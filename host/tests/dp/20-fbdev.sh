@@ -6,6 +6,10 @@
 # names that copy on COM2; scene_check.py (DP-1's) compares QMP screendump with it pixel by pixel. Then the program
 # is killed and the console must have the screen back. Two boots: native 2560x1440 and screen=1024x768 (a row is
 # exactly one page there, at 1440p a page holds 0.4 rows). Needs the musl sysroot (abi-fbdev in the image).
+# proves: an fbdev program's picture equals MCP screen's source and QEMU's screendump pixel for pixel, and the console gets the screen back after the program is killed
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 export CARGO_TARGET_DIR="$BITSOS_ROOT/target"

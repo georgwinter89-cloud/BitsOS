@@ -9,6 +9,10 @@
 # The us.enum ktests check the controller's view (route strings, TT, rings past their links, a restart that
 # finds everything again); this script checks the log for the nine devices of the second controller (the boot
 # stick sits on the first), the two hubs, the routes and the endpoint 0 sizes (8 = the Evaluate Context path).
+# proves: enumeration through two hub tiers finds all nine devices of the second controller with their routes, TT and endpoint 0 sizes
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/us-20-enum}"

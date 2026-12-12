@@ -112,12 +112,13 @@ pub fn find_route(t: Target) -> Option<(RouteInfo, String)> {
     Some((RouteInfo { card, src_ip: addr.0, src_mac: s.mac, dst_mac: wire::ETH_BROADCAST, done }, s.name.clone()))
 }
 
-fn bind() -> Result<alloc::boxed::Box<dyn UdpSocket>, NetError> {
+fn bind() -> Result<Arc<dyn UdpSocket>, NetError> {
     let stack = net::stack().ok_or(NetError::Unreachable)?;
     // V1's source port when free (the emergency frames use it too), else any.
     stack
         .udp_bind(SockAddr { ip: Ipv4::ANY, port: wire::DEFAULT_PORT })
         .or_else(|_| stack.udp_bind(SockAddr { ip: Ipv4::ANY, port: 0 }))
+        .map(Arc::from)
 }
 
 fn reload_counter() -> u32 {
@@ -126,7 +127,7 @@ fn reload_counter() -> u32 {
 
 /// What a start of the listener's view gave (for the `mirror.live` event).
 struct Live {
-    sock: alloc::boxed::Box<dyn UdpSocket>,
+    sock: Arc<dyn UdpSocket>,
     ifname: String,
     src: [u8; 4],
     id: u32,
@@ -138,7 +139,7 @@ struct Live {
 
 /// Steps 1-3 of a start (boot or resume): a route to the listener, a socket, the start datagram. Gives up
 /// only if the start datagram cannot be built (never with `DGRAM_MAX`). Every wait is bounded and repeats.
-fn go_live(m: &'static Mirror, sock: Option<alloc::boxed::Box<dyn UdpSocket>>) -> Option<Live> {
+fn go_live(m: &'static Mirror, sock: Option<Arc<dyn UdpSocket>>) -> Option<Live> {
     let t0 = time::now_ns();
     let mut sock = sock;
     let mut next_note = t0 + WAIT_NOTE_NS;
@@ -187,6 +188,7 @@ fn go_live(m: &'static Mirror, sock: Option<alloc::boxed::Box<dyn UdpSocket>>) -
                 if send_fails > 0 {
                     klog::event!(Info, "klog", "mirror.start_ok", tries = send_fails + 1);
                 }
+                m.set_stack(s.clone());
                 m.set_live(true);
                 return Some(Live { sock: s, ifname, src, id, reload, start_pos, skipped, waited_ms: (time::now_ns() - t0) / 1_000_000 });
             }

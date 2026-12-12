@@ -52,16 +52,29 @@ pub fn spawn(ctx: &Arc<Ctx>, job: Job) -> bool {
         // `one` gives the chat back itself before its last line; only a fault leaves it to this.
         if catch_unwind(AssertUnwindSafe(|| one(&c, job))).is_err() {
             keep(&c, &chat, &Record::Failed(FAULT.into()));
-            let conv = c.store.load(&chat).map(|l| l.conversation()).unwrap_or_default();
+            let conv = kept(&c, &chat);
             c.state.finished(&chat, conv);
-            c.parts.events.emit(Level::Error, "ask.end", &format!("chat={chat} id={id} outcome=fault"));
+            c.parts.events.emit(Level::Error, "serve.ask.end", &format!("chat={chat} id={id} outcome=fault"));
             out.line(&proto::ev("error", id).with("chat", chat.as_str()).with("message", FAULT));
         }
     });
     if started.is_err() {
-        ctx.state.finished(&chat, ctx.store.load(&chat).map(|l| l.conversation()).unwrap_or_default());
+        ctx.state.finished(&chat, kept(ctx, &chat));
     }
     started.is_ok()
+}
+
+/// The chat's conversation as its file keeps it. One that cannot be loaded is empty, said (decision for Georg,
+/// cleanup-survey.md: the turn then goes on without the history before it, where the right answer may be to
+/// refuse the question).
+fn kept(ctx: &Ctx, chat: &str) -> Conversation {
+    match ctx.store.load(chat) {
+        Ok(l) => l.conversation(),
+        Err(e) => {
+            ctx.parts.events.emit(Level::Warn, "serve.chat.load_failed", &format!("chat={} reason={}", q(chat), q(&e)));
+            Conversation::default()
+        }
+    }
 }
 
 /// Keeps the newest picture in the conversation and puts words in place of the older ones: a follow-up about
@@ -86,7 +99,7 @@ fn keep(ctx: &Ctx, chat: &str, r: &Record) {
         return;
     }
     if let Err(e) = ctx.store.add(chat, r) {
-        ctx.parts.events.emit(Level::Warn, "chat.write", &format!("chat={chat} reason={}", q(&e)));
+        ctx.parts.events.emit(Level::Warn, "serve.chat.write", &format!("chat={chat} reason={}", q(&e)));
     }
 }
 
@@ -94,7 +107,7 @@ fn keep(ctx: &Ctx, chat: &str, r: &Record) {
 fn one(ctx: &Ctx, job: Job) {
     let settings: &dyn Settings = &*ctx.parts.settings;
     let meta = ctx.state.meta(&job.chat);
-    let mut conv = job.conv.clone().or_else(|| ctx.store.load(&job.chat).ok().map(|l| l.conversation())).unwrap_or_default();
+    let mut conv = job.conv.clone().unwrap_or_else(|| kept(ctx, &job.chat));
     let first = conv.messages.is_empty();
     keep(ctx, &job.chat, &Record::Georg { text: job.text.clone(), context: job.seen.text.clone(), picture: job.seen.image.is_some(), by: job.by.name().into() });
     ctx.state.update(&job.chat, |m| {
@@ -108,15 +121,16 @@ fn one(ctx: &Ctx, job: Job) {
     let tools = (ctx.parts.tools)(settings, Seat { chat: &job.chat, desk: Some(&desk) });
     let (note, log) = tools.greeting();
     if let Some(l) = log {
-        ctx.parts.events.emit(Level::Info, "tools", &format!("line={}", q(&l)));
+        ctx.parts.events.emit(Level::Info, "serve.tools", &format!("line={}", q(&l)));
     }
     let mut ui = Stream::new(ctx, job.out.clone(), &job.chat, job.id, job.by, job.cancel.clone());
     let mut session = Session::new(settings, &*tools, (ctx.parts.budget)());
+    // A chat the state does not know (removed meanwhile) asks as Georg's own.
     session.origin = meta.map(|m| m.origin).unwrap_or_default();
     session.by = job.by;
     session.conv = std::mem::take(&mut conv);
     let look = status::look(settings);
-    ctx.parts.events.emit(Level::Info, "ask", &format!("chat={} id={} by={} provider={} place={}", job.chat, job.id, job.by.name(), q(look.provider.as_deref().unwrap_or("-")), look.place_name().unwrap_or("-")));
+    ctx.parts.events.emit(Level::Info, "serve.ask", &format!("chat={} id={} by={} provider={} place={}", job.chat, job.id, job.by.name(), q(look.provider.as_deref().unwrap_or("-")), look.place_name().unwrap_or("-")));
     ui.start(&look);
     if let Some(g) = note.filter(|_| first) {
         ui.note(&g);
@@ -164,7 +178,7 @@ fn one(ctx: &Ctx, job: Job) {
         Err(_) if stopped => ui.end(Some(proto::CANCELLED)),
         Err(why) => ui.end(Some(&why)),
     }
-    ctx.parts.events.emit(Level::Info, "ask.end", &format!("chat={} id={} outcome={outcome}", job.chat, job.id));
+    ctx.parts.events.emit(Level::Info, "serve.ask.end", &format!("chat={} id={} outcome={outcome}", job.chat, job.id));
 }
 
 #[cfg(test)]

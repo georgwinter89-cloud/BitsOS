@@ -99,33 +99,35 @@ fn journal_trims_to_history_keep() {
 fn secrets_and_confirm() {
     let env = Env::new("secret", true);
     let (mut r, _) = env.open();
+    // A package's own program (the AI's namespace takes no registration since RV-4).
+    let vault = settingsd::peer::Peer::program(1000, "/data/pkgs/vault/bin/vault");
     let k = reg_def(
-        r#"{"key":"ai.provider.t.key","schema":{"type":"text","max_bytes":200},"default":"","text":{"de":"API-Schlüssel","en":"API key"},"safety":"secret"}"#,
-        "assist",
+        r#"{"key":"vault.key","schema":{"type":"text","max_bytes":200},"default":"","text":{"de":"API-Schlüssel","en":"API key"},"safety":"secret"}"#,
+        "vault",
     );
     let c = reg_def(
-        r#"{"key":"ai.provider.t.allow_run","schema":{"type":"bool"},"default":false,"text":{"de":"Darf Programme starten","en":"May run programs"},"safety":"confirm"}"#,
-        "assist",
+        r#"{"key":"vault.allow_run","schema":{"type":"bool"},"default":false,"text":{"de":"Darf Programme starten","en":"May run programs"},"safety":"confirm"}"#,
+        "vault",
     );
-    r.register("assist", vec![k, c], &prog("assist")).unwrap();
-    let a = r.set("ai.provider.t.key", &s("sk-very-secret"), &WHO).unwrap();
+    r.register("vault", vec![k, c], &vault).unwrap();
+    let a = r.set("vault.key", &s("sk-very-secret"), &WHO).unwrap();
     assert_eq!(a.get("new"), Some(&s("***")));
-    assert_eq!(value(&r, "ai.provider.t.key"), s("***"));
-    assert_eq!(r.get("ai.provider.t.key", Some("assist"), &prog("assist")).unwrap().get("value"), Some(&s("sk-very-secret")));
+    assert_eq!(value(&r, "vault.key"), s("***"));
+    assert_eq!(r.get("vault.key", Some("vault"), &vault).unwrap().get("value"), Some(&s("sk-very-secret")));
     assert_eq!(entries(&r, 1)[0].get("new"), Some(&s("***")));
     assert!(!env.stick_file("settings/journal.log").contains("very-secret"));
     assert_eq!(r.undo(1, &WHO).unwrap_err().code, "not_undoable");
-    assert_eq!(r.set("ai.provider.t.allow_run", &Json::Bool(true), &WHO).unwrap_err().code, "needs_confirm");
+    assert_eq!(r.set("vault.allow_run", &Json::Bool(true), &WHO).unwrap_err().code, "needs_confirm");
     let yes = Who { source: "test", confirmed: true, asker: None };
-    r.set("ai.provider.t.allow_run", &Json::Bool(true), &yes).unwrap();
+    r.set("vault.allow_run", &Json::Bool(true), &yes).unwrap();
     // An undo is a change too: Georg's confirmed change is not reverted without a confirmation.
     assert_eq!(r.undo(1, &WHO).unwrap_err().code, "needs_confirm");
-    assert_eq!(value(&r, "ai.provider.t.allow_run"), Json::Bool(true));
+    assert_eq!(value(&r, "vault.allow_run"), Json::Bool(true));
     r.undo(1, &yes).unwrap();
-    assert_eq!(value(&r, "ai.provider.t.allow_run"), Json::Bool(false));
+    assert_eq!(value(&r, "vault.allow_run"), Json::Bool(false));
     // Secret-class values are kept in clear in the group file (like wlan_psk in CONFIG.TXT): the stick is
     // Georg's; only the journal, history and answers hide them.
-    assert!(env.stick_file("settings/ai.toml").contains("sk-very-secret"));
+    assert!(env.stick_file("settings/vault.toml").contains("sk-very-secret"));
 }
 
 #[test]
@@ -346,4 +348,25 @@ fn the_context_services_folders_take_georgs_own_yes() {
     assert_eq!(r.set("context.private_roots", &s(""), &WHO).unwrap_err().code, "needs_confirm", "/d/Privat would go to the AI");
     r.set("context.roots", &s(""), &WHO).unwrap();
     r.set("context.private_roots", &s(""), &WHO).unwrap();
+}
+
+#[test]
+fn an_unreadable_journal_or_owner_list_is_read_as_empty_and_said() {
+    let env = Env::new("unreadable-journal", true);
+    {
+        let (mut r, _) = env.open();
+        r.set("theme.accent", &s("#ff8800"), &WHO).unwrap();
+    }
+    let dir = env.paths.stick.join("settings");
+    for f in ["journal.log", settingsd::owners::FILE] {
+        let _ = std::fs::remove_file(dir.join(f));
+        std::fs::create_dir(dir.join(f)).unwrap();
+    }
+    let (r, log) = env.open();
+    assert_eq!(value(&r, "theme.accent"), s("#ff8800"), "the values are read as before");
+    assert!(entries(&r, 10).is_empty(), "the journal is empty as before");
+    let log = log.lock().unwrap().clone();
+    for f in ["journal.log", settingsd::owners::FILE] {
+        assert!(log.iter().any(|l| l.starts_with("settingsd file.unreadable ") && l.contains(f)), "{f}: {log:?}");
+    }
 }

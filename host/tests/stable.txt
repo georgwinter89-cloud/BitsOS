@@ -3639,7 +3639,6 @@ host:snd::src/lib.rs::tests::without_any_output_the_clock_runs
 host:snd::src/lib.rs::tests::writer_below_the_lead_is_not_starved
 host:snd::src/lib.rs::tests::xrun_reports_how_late_the_mixer_woke
 host:snd::src/lib.rs::tests_alsa::buffer_time_near_like_aplay
-host:snd::src/lib.rs::tests_alsa::cobalt_sink_policy
 host:snd::src/lib.rs::tests_alsa::float_and_s32_conversion
 host:snd::src/lib.rs::tests_alsa::hostile_sizes
 host:snd::src/lib.rs::tests_alsa::hw_params_choose_as_linux
@@ -5016,7 +5015,6 @@ ktest:mm.thp.fork_refused
 ktest:mm.thp.modes
 ktest:mm.thp.tlb
 ktest:mm.tlb.batch
-ktest:mm.tlb.cobalt
 ktest:mm.tlb.ended_root_refused
 ktest:mm.tlb.give_up
 ktest:mm.tlb.give_up_device

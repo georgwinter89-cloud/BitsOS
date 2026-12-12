@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """MC-9a scenario client: install requests through bitsmcp to the installer bitsinstall, decided by the test
-confirmer (CONFIG.TXT mcp_confirmer=test), under mcp=both.
+confirmer (CONFIG.TXT mcp_confirmer=test), under mcp=service. Two clients over TLS on the one port (W65-1): `k`,
+the test image's key with full access (the harness: run, read_file, events), and `s`, its second key, paired
+without full access (the subject: its requests go to the installer).
 
-Usage: installer_check.py <kernel port> <service port> <token> <qmp socket> <serial log>
+Usage: installer_check.py <port> <token> <qmp socket> <serial log>
 
 Steps: the services up (init's glue, or typed into the root console shell through QEMU's USB keyboard); the
 kernel refuses the installer's role to a non-root program, a copy of /bin/bitsinstall and a second claim; the hub
@@ -17,9 +19,12 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 next_id = 0
-KPORT, SPORT, TOKEN, QMP_PATH, LOG = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+PORT, TOKEN, QMP_PATH, LOG = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 GRANT_S = 40
 
 
@@ -46,12 +51,11 @@ def wait_serial(pattern, what, timeout=60, after=0):
 
 
 class Client:
-    def __init__(self, port, wait_s=60):
-        self.port = port
+    def __init__(self, store, wait_s=60):
         end = time.time() + wait_s
         while True:
             try:
-                self.c = http.client.HTTPConnection("127.0.0.1", port, timeout=420)
+                self.c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=420, store=store)
                 self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "mc9a", "version": "1"}})
                 return
             except (OSError, http.client.HTTPException, ValueError) as e:
@@ -130,16 +134,17 @@ def decided(by, decision, tool, after=0):
 
 
 def main():
-    k = Client(KPORT)
-    print("kernel server up", flush=True)
-    wait_serial(r"init: started the console shell", "the console shell", 120)
+    k = Client(mcp_tls.test_store(), 240)
+    print("bitsmcp answers the granted key", flush=True)
+    wait_serial(r"init: (started the console shell|first start: asking)", "the console shell", 120)
     q = Qmp(QMP_PATH)
-    q.type("\n")
+    # STB: the first start's answer, then root's console shell through Alt+Up and sudo (as before wave 64).
+    sudo_console.to_root_mcp(lambda n, a: k.call(n, a)[1])
     # init's glue starts both before the shell; without it they are typed in (as root).
     if not re.search(r"init: started the MCP service", serial()):
         q.type("bitsmcp serve &\n")
         print("note: init has no bitsmcp glue; started from the console shell", flush=True)
-    wait_serial(r"bitsmcp: serving MCP on port 8766", "bitsmcp serves", 60)
+    wait_serial(r"bitsmcp: serving MCP on port 8765", "bitsmcp serves", 60)
     if not re.search(r"init: started the installer", serial()):
         q.type("bitsinstall serve &\n")
         print("note: init has no bitsinstall glue; started from the console shell", flush=True)
@@ -147,8 +152,10 @@ def main():
     need(m.group(1) == "/bin/bitsinstall", "under mcp_confirmer=test the confirmer is the test program", m.group(0))
     need(re.search(r"mcp installer\.claimed pid=\d+", serial()) is not None, "the kernel gave the boot's /bin/bitsinstall the installer's role")
     e, t = k.call("read_file", {"path": "/proc/bitsos/mcp", "encoding": "text"})
-    need(not e and "mode=both port=8766 confirmer=test" in t, "/proc/bitsos/mcp names the test confirmer", t)
-    s = Client(SPORT)
+    need(not e and "mode=service port=8765 confirmer=test" in t, "/proc/bitsos/mcp names the test confirmer", t)
+    s = Client(mcp_tls.ungranted_store())
+    e, t = s.call("access_status")
+    need(not t.startswith("full access"), "the second key is paired without full access", t)
     names = {t["name"]: t for t in s.rpc("tools/list")["tools"]}
     need(all(n in names for n in ["install_kernel", "install_system", "reload", "reboot", "system_pin"]), "the service lists the installer's tools", sorted(names))
 

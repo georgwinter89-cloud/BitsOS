@@ -82,7 +82,12 @@ pub fn run(dir: &Path, allow_copy: bool) -> Result<(), String> {
     copy_tree(&st.apps, &snap.join("apps"))?;
     copy_tree(&st.data, &snap.join("appdata"))?;
     let lib = st.version_dir("selftest", "1").join("lib/libsame.so.1");
-    need(fs::OpenOptions::new().append(true).open(&lib).is_err() || is_root(), "package files not writable")?;
+    // Only a refusal proves it: a file that is not there (or another error) is no proof of read-only files.
+    let refused = match fs::OpenOptions::new().append(true).open(&lib) {
+        Ok(_) => is_root(),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(30),
+    };
+    need(refused, "package files not writable")?;
     install::switch(&st, "selftest", "2")?;
     remove::remove_version(&st, "selftest", "1")?;
     need(prog(&st).contains("echo 2") && verify::verify(&st, None, true)?.is_empty(), "remove version 1, 2 intact")?;
@@ -96,7 +101,11 @@ pub fn run(dir: &Path, allow_copy: bool) -> Result<(), String> {
     need(prog(&st).contains("echo 2"), "B1: rollback undoes it")?;
     remove::remove(&st, "selftest", false)?;
     remove::gc(&st)?;
-    let left: Vec<String> = fs::read_dir(st.content()).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into()).collect()).unwrap_or_default();
+    // A store that cannot be listed is no proof that it is empty: that is a failure with its reason.
+    let mut left: Vec<String> = Vec::new();
+    for e in fs::read_dir(st.content()).map_err(|e| fsx::err(&st.content(), e))? {
+        left.push(e.map_err(|e| fsx::err(&st.content(), e))?.file_name().to_string_lossy().into());
+    }
     need(!st.pkg("selftest").exists() && !st.data_dir("selftest").exists() && left.is_empty(), "remove leaves no package, data or store file")?;
     fsx::remove_tree(&work)?;
     for line in crate::clean::round_trip(&crate::clean::work_in(dir))? {

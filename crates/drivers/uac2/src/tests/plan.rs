@@ -3,6 +3,9 @@ use crate::desc::*;
 use crate::plan::*;
 use crate::range::Ranges;
 
+/// What the V2 mixer would first ask of the board's speaker jack.
+const SPEAKER_S16_48K: Want = Want { jack: terminal::SPEAKER, rate: 48_000, channels: 2, bits: 16, full_speed: false };
+
 fn function() -> Function {
     Function::parse(&fixture::config()).unwrap()
 }
@@ -237,5 +240,5 @@ fn a_feedback_endpoint_after_the_data_endpoint_is_not_taken_for_it() {
     assert_eq!((alt.endpoint.address, alt.feedback), (0x05, Some(0x85)));
     let rates = range_reply(&SPEAKER_RATES);
     let r = crate::range::Ranges::parse(&rates).unwrap();
-    assert_eq!(crate::plan::plan(&f, &crate::plan::SPEAKER_S16_48K, &r), Err(PlanError::NeedsFeedback(0x05)), "still refused by name");
+    assert_eq!(crate::plan::plan(&f, &SPEAKER_S16_48K, &r), Err(PlanError::NeedsFeedback(0x05)), "still refused by name");
 }

@@ -1,5 +1,5 @@
-//! SN-10 ktests (`sn.out.*`, Safe): `/sys/bitsos/snd_output` and `snd_output_status` through the file calls and the MCP tool `snd` over a
-//! loopback server of the test's own (port 27560 or the next free one). Neither plays sound. With HDMI sound
+//! SN-10 ktests (`sn.out.*`, Safe): `/sys/bitsos/snd_output` and `snd_output_status` through the file calls and the MCP tool `snd` through
+//! the kernel's call machinery (`mcp::testclient`). Neither plays sound. With HDMI sound
 //! possible (the Mini-PC) the `hdmi`/`hdmi-off` steps are left out (they write display registers: that is the
 //! desk's check list, not a Safe test); without it (QEMU) they must be refused with the target unchanged. Both
 //! put the target back as it was, so they rerun in one boot.
@@ -11,7 +11,6 @@ use alloc::sync::Arc;
 use ktest::{TestResult, kassert, ktest};
 use uapi::errno::{EACCES, EINVAL, ENODEV};
 
-const PORT: u16 = 27560;
 
 fn hdmi_possible() -> bool {
     hda::hdmi::gpu_controller().is_some() && hda::hdmi::display_state_now() != Some(hdacodec::dpaudio::State::Absent)
@@ -112,9 +111,9 @@ fn sysfs() -> TestResult {
 ktest!("sn.out.sysfs", Safe, sysfs);
 
 fn tool() -> TestResult {
-    use mcp::testclient::with_server;
+    use mcp::testclient::with_tools;
     keeping_target(|m| {
-        with_server(PORT, mcp::TOOLS.entries(), |c| {
+        with_tools(mcp::TOOLS.entries(), |c| {
             let t = c.ok("snd", "{}")?;
             kassert!(t.contains("target=") && t.contains("\nmixer=running") && t.contains("\nhdmi display="), "status {t}");
             for o in hda_outputs() {

@@ -73,7 +73,7 @@ fn rig() -> (SimMem, Engine) {
     mem.map(0, RING, 256 * 4).unwrap();
     mem.map(0, BUF, 0x1_0000).unwrap();
     let mut e = Engine::new(Isa::Pm4, RING, 256, 0, limits()).unwrap();
-    e.speak_gfx12();
+    e.speak_gfx12(gfx12::Gfx12Ring::Gfx);
     (mem, e)
 }
 

@@ -1,5 +1,5 @@
 //! MM-11: shootdowns counted by what asked for them, so a storm of shootdown IPIs (YT-4a/YT-5: 50-78k per
-//! second on single CPUs while Brave and Cobalt play video) names its source. Every initiator (`tlb::flush_user`,
+//! second on single CPUs while Brave and others play video) names its source. Every initiator (`tlb::flush_user`,
 //! `flush_kernel`, `leave`) passes its cause; the counters are atomics only (initiators run with interrupts
 //! off), read through `tlb::stats().by_cause`.
 

@@ -6,22 +6,25 @@
 //! program as owner, UDP peers by `SmolUdp`.
 //!
 //! Locks: a socket's state is a short spin section (never held across a wait, a stack call that allocates, or
-//! the drop of a connection: those happen outside). All AF_INET readiness waits on one queue, `READY`, which the
-//! stack's poll rounds, the loopback pipes, accept queues and loopback datagrams wake (the stack has no
-//! per-socket wake-ups yet; NW-7 may add them).
+//! the drop of a connection: those happen outside). Each socket waits on its own queue (`InetSock::wq`, Linux
+//! `sk->sk_wq`): its connection (smoltcp's wakers through the stack's round, a loopback pipe), its accept queue
+//! and its loopback datagram queue wake it, never another socket's sleepers (`crate::sockq`).
 
 #[path = "inet6.rs"]
 mod inet6;
 #[path = "inet_ctl.rs"]
 mod ctl;
+#[path = "inet_opts.rs"]
+mod opts;
 
 use super::abi::*;
 use super::addr::{encode_in, family, parse_in};
 use inet6::{Fam, LO6};
 pub use inet6::{IPV6_V6ONLY, SOL_IPV6, opt6_len};
-use super::{Caller, Deadline, Opts, Quiet, Received, Source, flag, wait};
+pub use opts::TCP_BITSOS_RESERVE;
+use super::{Caller, Deadline, Opts, Received, Source, flag, wait};
 use crate::conn::Conn;
-use crate::stack::sockets::ProgListener;
+use crate::stack::sockets::{ProgBufs, ProgListener};
 use crate::stack::udp::{PortGuard, SmolUdp};
 use crate::loopback::Side;
 use crate::netns::NetView;
@@ -37,19 +40,6 @@ use uapi::errno::*;
 use vfs::Errno;
 
 klog::counter!(CONNECT_FAILED, "net.sock.connect_failed");
-
-/// Every AF_INET socket's readiness changes are announced here. A `PollQueue` (NW-10): poll, select and epoll
-/// subscribe to it, so a program sleeping in them wakes with the data; as a plain `WaitQueue` they looked again
-/// only every 10 ms (`vfs::poll::LEGACY_SLICE_NS`), which stalled BusyBox wget for ~9 ms each time its receive
-/// buffer ran dry (the sender then idles with nothing in flight). Readers blocked in recv wait on it as before.
-pub static READY: vfs::poll::PollQueue = vfs::poll::PollQueue::new();
-
-/// Wakes AF_INET waiters (cheap without any).
-pub fn notify() {
-    if READY.waiter_count() > 0 {
-        READY.wake_all();
-    }
-}
 
 static STACK: ksync::OnceRef<Stack> = ksync::OnceRef::new();
 
@@ -192,7 +182,7 @@ impl Tables {
             q.push_back(LoDgram { data: v, from, at: ctl::Arrival { to: to.ip, v6, ifindex: 1, spec: to.ip } });
             break;
         }
-        notify();
+        r.wq.wake_poll(crate::sockq::READ);
         true
     }
 }
@@ -384,6 +374,8 @@ fn port_take(at: Place<'_>, me: PortUse, port: u16) -> Result<u16, Errno> {
 
 pub(crate) struct LoUdp {
     q: SpinLock<VecDeque<LoDgram>>,
+    /// The receiving socket's queue (`InetSock::wq`).
+    wq: Arc<vfs::poll::PollQueue>,
     /// What the queued datagrams cost (`lo_cost`), against `rcvbuf`.
     bytes: AtomicUsize,
     rcvbuf: AtomicUsize,
@@ -472,6 +464,8 @@ struct TcpSt {
     /// Linux's SS_CONNECTING: a non-blocking connect is under way, or ended and the program has not called
     /// connect() again to see the result.
     in_progress: bool,
+    /// `TCP_BITSOS_RESERVE` was set before `listen` (`opts.rs`): the listener takes the stack's kept pool.
+    reserve: bool,
     /// The connection failed or was reset and that was turned into the pending error (`tcp_done`: both
     /// directions shut).
     dead: bool,
@@ -506,6 +500,8 @@ enum Proto {
 
 pub struct InetSock {
     proto: Proto,
+    /// Its wait queue (Linux `sk->sk_wq`): its own calls, poll, select and epoll sleep here; what it owns wakes it.
+    wq: Arc<vfs::poll::PollQueue>,
     pub(crate) opts: Opts,
     owner: Caller,
     /// SOL_IP / SOL_TCP / SOL_UDP values set by the program (kept and given back; NODELAY and keep-alive reach
@@ -524,13 +520,9 @@ pub struct InetSock {
     pub(crate) acc: vfs::access::NetTally,
 }
 
-/// SOL_IP options accepted with their defaults (`ip_setsockopt`/`ip_getsockopt`: IP_TOS, IP_TTL, IP_PKTINFO,
-/// IP_MTU_DISCOVER, IP_RECVERR, IP_RECVTTL, IP_RECVTOS, IP_FREEBIND, IP_BIND_ADDRESS_NO_PORT, IP_MULTICAST_TTL,
-/// IP_MULTICAST_LOOP); others are ENOPROTOOPT.
-const IP_OPTS: &[(u32, i32)] = &[(1, 0), (2, 64), (8, 0), (10, 1), (11, 0), (12, 0), (13, 0), (15, 0), (24, 0), (33, 1), (34, 1)];
 
 fn idle_tcp() -> TcpSt {
-    TcpSt { s: Tcp::Idle, local: None, peer: None, port: None, err: 0, shutdown: 0, in_progress: false, dead: false }
+    TcpSt { s: Tcp::Idle, local: None, peer: None, port: None, err: 0, shutdown: 0, in_progress: false, reserve: false, dead: false }
 }
 
 impl InetSock {
@@ -565,8 +557,10 @@ impl InetSock {
             Proto::Tcp(_) => Opts::new(TCP_WMEM_DEFAULT, TCP_RMEM_DEFAULT),
             Proto::Udp(_) => Opts::new(WMEM_DEFAULT, RMEM_DEFAULT),
         };
+        let wq = Arc::new(vfs::poll::PollQueue::new());
         Ok(Arc::new(InetSock {
             proto,
+            wq,
             opts,
             // Without `ids`: a socket must not keep its creator's cred and namespaces alive; capability checks
             // use the caller of each call (`sockopt_ns_capable`).
@@ -582,6 +576,16 @@ impl InetSock {
 
     fn id(&self) -> usize {
         self as *const InetSock as usize
+    }
+
+    /// Its wait queue (`SockFile::poll_wait`).
+    pub(crate) fn queue(&self) -> &vfs::poll::PollQueue {
+        &self.wq
+    }
+
+    /// A change of its own state (shutdown, a pending error, a disconnect): its sleepers and subscribers look.
+    fn wake(&self) {
+        self.wq.wake_all();
     }
 
     /// NW-11: the socket's network namespace (its creator's; None: the initial one).
@@ -651,7 +655,7 @@ impl InetSock {
         }
         policy::check(&self.owner.subject, &a).map_err(|d| {
             klog::event!(Info, "net", "policy.refused", pid = self.owner.pid, program = self.owner.subject.program.0, reason = d.reason.as_str());
-            EACCES
+            d.errno(EACCES)
         })
     }
 
@@ -775,12 +779,12 @@ impl InetSock {
         let Some(port) = guard.as_ref().map(|g| g.0).or(guard6.as_ref().map(|g| g.0)).or(ns_port.as_ref().map(|g| g.port)) else { return Err(EADDRINUSE) };
         // An IPv6-only socket hears no IPv4 host: it stays off the cards (a namespace has none).
         let smol = match (&guard, at) {
-            (Some(g), Place::Stack(st)) if !a.ip.is_loopback() && fam != Fam::Only6 => Some(Arc::new(SmolUdp::bind_prog(st, a.ip, g, self.owner.subject).map_err(errno)?)),
+            (Some(g), Place::Stack(st)) if !a.ip.is_loopback() && fam != Fam::Only6 => Some(Arc::new(SmolUdp::bind_prog(st, a.ip, g, self.owner.subject, self.wq.clone()).map_err(errno)?)),
             _ => None,
         };
         // A group-bound socket takes the group's datagrams only: none reach it over the loopback.
         let lo = if group.is_none() && (a.ip.is_loopback() || a.ip.is_unspecified()) {
-            let r = Arc::new(LoUdp { q: SpinLock::named("net.inet.lo_udp_q", VecDeque::new()), bytes: AtomicUsize::new(0), rcvbuf: AtomicUsize::new(self.opts.rcvbuf()) });
+            let r = Arc::new(LoUdp { q: SpinLock::named("net.inet.lo_udp_q", VecDeque::new()), wq: self.wq.clone(), bytes: AtomicUsize::new(0), rcvbuf: AtomicUsize::new(self.opts.rcvbuf()) });
             let mut t = at.tables().lo_udp.lock();
             for v6 in lo_slots(fam) {
                 t.insert((port, *v6), Arc::downgrade(&r));
@@ -950,7 +954,7 @@ impl InetSock {
         let Proto::Tcp(t) = &self.proto else { return Err(EOPNOTSUPP) };
         let at = self.place()?;
         let _b = self.bind_mx.lock();
-        let (local, has_port) = {
+        let (local, has_port, reserve) = {
             let g = t.lock();
             match &g.s {
                 // Linux only adjusts the backlog of a listening socket; the stack keeps the first one.
@@ -958,8 +962,12 @@ impl InetSock {
                 Tcp::Idle if !g.in_progress => {}
                 _ => return Err(EINVAL),
             }
-            (g.local.unwrap_or(SockAddr { ip: Ipv4::ANY, port: 0 }), g.port.is_some())
+            (g.local.unwrap_or(SockAddr { ip: Ipv4::ANY, port: 0 }), g.port.is_some(), g.reserve)
         };
+        // The kept pool is the kernel stack's; a namespace's loopback has none to give.
+        if reserve && matches!(at, Place::Ns(_)) {
+            return Err(EOPNOTSUPP);
+        }
         self.policy(policy::Access::NetListen { port: local.port })?;
         // Built before `tcp_ports` is locked (`fam_of` takes the option lock).
         let fam = self.fam_of(local.ip);
@@ -973,7 +981,7 @@ impl InetSock {
         } else {
             port_take(at, me, 0)?
         };
-        let (rx, tx) = self.bufs();
+        let bufs = if reserve { ProgBufs::Reserve } else { let (rx, tx) = self.bufs(); ProgBufs::Own(rx, tx) };
         // An IPv6-only :: listens on the loopback only (no IPv6 reaches the cards).
         let (on, side) = match fam {
             Fam::V4 => (local.ip, Side::V4),
@@ -981,7 +989,7 @@ impl InetSock {
             Fam::Only6 => (LO6, Side::V6),
         };
         let made = match at {
-            Place::Stack(st) => st.listen_prog(SockAddr { ip: on, port }, side, backlog, self.owner.subject, rx, tx),
+            Place::Stack(st) => st.listen_prog(SockAddr { ip: on, port }, side, backlog, self.owner.subject, bufs),
             Place::Ns(v) => ProgListener::on_loopback(&v.lo, SockAddr { ip: on, port }, side),
         };
         let l = match made {
@@ -996,6 +1004,7 @@ impl InetSock {
         self.t().port_update(port, self.id(), |u| u.listening = true);
         // `inet_csk_listen_start` clears the ACK state, pingpong included (inet_connection_sock.c:1247).
         self.opts.set(flag::PINGPONG, false);
+        l.set_wait_queue(self.wq.clone());
         let mut g = t.lock();
         g.port = Some(port);
         g.local = Some(SockAddr { ip: local.ip, port });
@@ -1029,6 +1038,7 @@ impl InetSock {
                 n.opts.copy_from(&self.opts);
                 let inherited = self.ip_opts.lock().clone();
                 *n.ip_opts.lock() = inherited;
+                conn.set_wait_queue(n.wq.clone());
                 if let Proto::Tcp(nt) = &n.proto {
                     let mut g = nt.lock();
                     g.local = Some(local);
@@ -1046,7 +1056,7 @@ impl InetSock {
                     _ => true,
                 }
             };
-            if !wait(&READY, dl, ready)? {
+            if !wait(&self.wq, dl, ready)? {
                 return Err(EAGAIN);
             }
         }
@@ -1114,7 +1124,7 @@ impl InetSock {
                     c.shutdown();
                 }
                 drop(old);
-                notify();
+                self.wake();
                 Ok(())
             }
             Proto::Udp(u) => {
@@ -1188,12 +1198,13 @@ impl InetSock {
                     g.in_progress = true;
                     g.shutdown = SHUTDOWN_MASK;
                     drop(g);
-                    notify();
+                    self.wake();
                     return Err(EINPROGRESS);
                 }
                 Err(NetError::AddrInUse) => return Err(EADDRNOTAVAIL),
                 Err(e) => return Err(errno(e)),
             };
+            conn.set_wait_queue(self.wq.clone());
             if self.opts.has(flag::NODELAY) {
                 conn.set_nodelay(true);
             }
@@ -1223,17 +1234,14 @@ impl InetSock {
             return Err(EINPROGRESS);
         }
         let dl = Deadline::new(false, self.opts.sndtimeo.load(Ordering::Relaxed));
-        let quiet = Quiet::new();
         let done = || match &t.lock().s {
             Tcp::Connecting(c) => {
-                quiet.look(c.change_seq(), || {
-                    let s = c.state();
-                    s.error.is_some() || !s.connecting
-                })
+                let s = c.state();
+                s.error.is_some() || !s.connecting
             }
             _ => true,
         };
-        let ok = wait(&READY, dl, done)?;
+        let ok = wait(&self.wq, dl, done)?;
         self.sync(t);
         if !ok {
             return Err(EINPROGRESS);
@@ -1355,7 +1363,6 @@ impl InetSock {
                 return if sent > 0 { Ok(sent) } else { Err(EAGAIN) };
             }
             // Another thread's shutdown(SHUT_WR) or a pending error ends the wait too (`sk_stream_wait_memory`).
-            let quiet = Quiet::new();
             let ready = || {
                 let g = t.lock();
                 if g.shutdown & SEND_SHUTDOWN != 0 || g.err != 0 || g.dead {
@@ -1363,16 +1370,14 @@ impl InetSock {
                 }
                 match &g.s {
                     Tcp::Connected(c) => {
-                        quiet.look(c.change_seq(), || {
-                            let s = c.state();
-                            s.writable || s.error.is_some() || s.closed
-                        })
+                        let s = c.state();
+                        s.writable || s.error.is_some() || s.closed
                     }
                     Tcp::Connecting(c) => !c.state().connecting,
                     _ => true,
                 }
             };
-            match wait(&READY, dl, ready) {
+            match wait(&self.wq, dl, ready) {
                 Ok(true) => {}
                 Ok(false) => return if sent > 0 { Ok(sent) } else { Err(EAGAIN) },
                 Err(e) => return if sent > 0 { Ok(sent) } else { Err(e) },
@@ -1488,7 +1493,6 @@ impl InetSock {
                     }
                     // Another thread's shutdown(SHUT_RD) ends the wait with EOF (`tcp_recvmsg` looks at
                     // RCV_SHUTDOWN after every wake).
-                    let quiet = Quiet::new();
                     let ready = || {
                         let g = t.lock();
                         if g.shutdown & RCV_SHUTDOWN != 0 || g.err != 0 || g.dead {
@@ -1496,16 +1500,14 @@ impl InetSock {
                         }
                         match &g.s {
                             Tcp::Connected(c) => {
-                                quiet.look(c.change_seq(), || {
-                                    let s = c.state();
-                                    s.readable || s.eof || s.error.is_some()
-                                })
+                                let s = c.state();
+                                s.readable || s.eof || s.error.is_some()
                             }
                             Tcp::Connecting(c) => !c.state().connecting,
                             _ => true,
                         }
                     };
-                    match wait(&READY, dl, ready) {
+                    match wait(&self.wq, dl, ready) {
                         Ok(true) => {}
                         Ok(false) | Err(_) if copied > 0 => break,
                         Ok(false) => return Err(EAGAIN),
@@ -1598,7 +1600,7 @@ impl InetSock {
             if !at.tables().lo_deliver(&data, from, dest, v6) && connected {
                 // Linux's ICMP port unreachable reaches a connected socket at once: its next call sees it.
                 u.lock().err = ECONNREFUSED;
-                notify();
+                self.wake();
             }
             return Ok(len);
         }
@@ -1614,8 +1616,9 @@ impl InetSock {
             if dl.nonblocking() || dl.expired() {
                 return Err(EAGAIN);
             }
-            // The card's send queue frees without a socket event: look again shortly.
-            let _ = wait(&READY, Deadline(Some(super::now().saturating_add(UDP_RETRY_NS))), || false)?;
+            // The card's send queue frees without a socket event: look again shortly (a sleep that only a kill or a
+            // signal ends early, with EINTR; its "not ready" answer at the deadline says nothing new).
+            wait(&self.wq, Deadline(Some(super::now().saturating_add(UDP_RETRY_NS))), || false)?;
         }
     }
 
@@ -1668,12 +1671,11 @@ impl InetSock {
             if dl.nonblocking() {
                 return Err(EAGAIN);
             }
-            let quiet = Quiet::new();
             let ready = || {
                 let g = u.lock();
-                g.err != 0 || g.shutdown & RCV_SHUTDOWN != 0 || g.lo.as_ref().is_some_and(|l| !l.q.lock().is_empty()) || g.smol.as_ref().is_some_and(|s| quiet.look(s.change_seq(), || s.readable()))
+                g.err != 0 || g.shutdown & RCV_SHUTDOWN != 0 || g.lo.as_ref().is_some_and(|l| !l.q.lock().is_empty()) || g.smol.as_ref().is_some_and(|s| s.readable())
             };
-            if !wait(&READY, dl, ready)? {
+            if !wait(&self.wq, dl, ready)? {
                 return Err(EAGAIN);
             }
         }
@@ -1717,7 +1719,7 @@ impl InetSock {
                     c.shutdown();
                 }
                 drop(stop);
-                notify();
+                self.wake();
                 r
             }
             Proto::Udp(u) => {
@@ -1725,7 +1727,7 @@ impl InetSock {
                 g.shutdown |= mode;
                 let r = if g.peer.is_none() { Err(ENOTCONN) } else { Ok(()) };
                 drop(g);
-                notify();
+                self.wake();
                 r
             }
         }
@@ -1835,7 +1837,7 @@ impl InetSock {
             Proto::Tcp(t) => t.lock().err = e,
             Proto::Udp(u) => u.lock().err = e,
         }
-        notify();
+        self.wake();
     }
 
     /// SIOCINQ (EINVAL on a listener, as Linux).
@@ -1883,99 +1885,6 @@ impl InetSock {
         }
     }
 
-    /// Non-SOL_SOCKET options: SOL_TCP on TCP (`do_tcp_setsockopt`), SOL_UDP on UDP, SOL_IP on both
-    /// (`ip_setsockopt`, common options kept and given back). `val`: the first bytes the program gave.
-    pub fn setsockopt(&self, level: u32, name: u32, optlen: usize, val: Result<Vec<u8>, Errno>, c: &Caller) -> Result<(), Errno> {
-        let tcp = matches!(self.proto, Proto::Tcp(_));
-        let int = |val: Result<Vec<u8>, Errno>| -> Result<i32, Errno> {
-            if optlen < 4 {
-                return Err(EINVAL);
-            }
-            let v = val?;
-            Ok(i32::from_le_bytes(v.get(..4).ok_or(EFAULT)?.try_into().unwrap_or([0; 4])))
-        };
-        match level {
-            SOL_TCP if tcp => {
-                let v = int(val)?;
-                match name {
-                    TCP_NODELAY => {
-                        self.opts.set(flag::NODELAY, v != 0);
-                        self.options_changed();
-                    }
-                    TCP_CORK => self.opts.set(flag::CORK, v != 0),
-                    // `__tcp_sock_set_quickack` (linux-7.3.1/net/ipv4/tcp.c:3687): 0 enters pingpong mode, else
-                    // leaves it.
-                    TCP_QUICKACK => {
-                        self.opts.set(flag::PINGPONG, v == 0);
-                        self.options_changed();
-                    }
-                    TCP_MAXSEG if !(88..=65535).contains(&v) && v != 0 => return Err(EINVAL),
-                    TCP_KEEPIDLE | TCP_KEEPINTVL if !(1..=32767).contains(&v) => return Err(EINVAL),
-                    TCP_KEEPCNT if !(1..=127).contains(&v) => return Err(EINVAL),
-                    TCP_MAXSEG | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT => {
-                        self.ip_opts.lock().insert((level, name), v);
-                    }
-                    _ => return Err(ENOPROTOOPT),
-                }
-                Ok(())
-            }
-            SOL_IP => {
-                if !IP_OPTS.iter().any(|(n, _)| *n == name) {
-                    return Err(ENOPROTOOPT);
-                }
-                // ip_setsockopt takes a byte for the small options and an int otherwise.
-                let v = if optlen >= 4 {
-                    int(val)?
-                } else if optlen >= 1 {
-                    val?.first().copied().unwrap_or(0) as i32
-                } else {
-                    return Err(EINVAL);
-                };
-                self.ip_opts.lock().insert((level, name), v);
-                Ok(())
-            }
-            SOL_IPV6 if self.is_v6() => self.setsockopt6(name, optlen, val, c),
-            SOL_UDP if !tcp => {
-                let v = int(val)?;
-                // UDP_CORK (1), UDP_SEGMENT (103), UDP_GRO (104): kept, not acted on.
-                if ![1, 103, 104].contains(&name) {
-                    return Err(ENOPROTOOPT);
-                }
-                self.ip_opts.lock().insert((level, name), v);
-                Ok(())
-            }
-            _ => Err(ENOPROTOOPT),
-        }
-    }
-
-    pub fn getsockopt(&self, level: u32, name: u32) -> Result<Vec<u8>, Errno> {
-        let tcp = matches!(self.proto, Proto::Tcp(_));
-        let stored = |d: i32| self.ip_opts.lock().get(&(level, name)).copied().unwrap_or(d);
-        let v = match level {
-            SOL_TCP if tcp => match name {
-                TCP_NODELAY => self.opts.has(flag::NODELAY) as i32,
-                TCP_CORK => self.opts.has(flag::CORK) as i32,
-                TCP_QUICKACK => !self.opts.has(flag::PINGPONG) as i32,
-                TCP_MAXSEG => stored(536),
-                TCP_KEEPIDLE => stored(7200),
-                TCP_KEEPINTVL => stored(75),
-                TCP_KEEPCNT => stored(9),
-                _ => return Err(ENOPROTOOPT),
-            },
-            SOL_IP => match IP_OPTS.iter().find(|(n, _)| *n == name) {
-                Some((_, d)) => stored(*d),
-                None => return Err(ENOPROTOOPT),
-            },
-            SOL_UDP if !tcp && [1, 103, 104].contains(&name) => stored(0),
-            SOL_UDP if !tcp => return Err(ENOPROTOOPT),
-            SOL_IPV6 if self.is_v6() => return self.getsockopt6(name),
-            // A level the protocol does not know: `ip_getsockopt` says EOPNOTSUPP (its setsockopt ENOPROTOOPT),
-            // `ipv6_getsockopt` ENOPROTOOPT.
-            _ => return Err(if self.is_v6() { ENOPROTOOPT } else { EOPNOTSUPP }),
-        };
-        Ok(v.to_le_bytes().to_vec())
-    }
-
     /// The last fd went: a connection closes gracefully (SO_LINGER with 0 s: reset), a listener resets what
     /// waits, ports go back.
     pub fn release(&self) {
@@ -2008,6 +1917,6 @@ impl InetSock {
                 drop((lo, smol, guard, guard6, ns_port));
             }
         }
-        notify();
+        self.wake();
     }
 }

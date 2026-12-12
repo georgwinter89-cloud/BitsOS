@@ -3,6 +3,10 @@
 # host/tests/fs/progs/fs-epoll.c (each wait kind sleeps until data arrives twice, then sees EOF; a program asleep
 # in epoll_wait(-1) ends when killed). The single-process modes are checked by `cargo xtask abi-diff abi-epoll`
 # (the same program as user/abi-tests/c/epoll.c).
+# proves: Linux itself behaves as the fs.epoll ktests expect of fs-epoll.c: every wait kind sleeps until data and sees EOF, a killed epoll_wait ends
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "$BITSOS_ROOT"
 RUN="${BITSOS_RUN_DIR:-$(mktemp -d)}"

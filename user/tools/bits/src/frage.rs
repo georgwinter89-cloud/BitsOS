@@ -56,7 +56,10 @@ fn wait_yes(n: u64, secs: u64) -> R<()> {
             _ => return Err(Fail::refused(NO_ANSWER)),
         }
         if start.elapsed() >= limit {
-            let _ = sock::ctl(&format!("bits-antwort {n} nein"));
+            // The desktop takes the question down itself at its own limit; this only ends it sooner.
+            if let Err(f) = sock::ctl(&format!("bits-antwort {n} nein")) {
+                crate::report("question.withdraw_failed", &format!("n={n} why={}", svcevents::q(&f.message)));
+            }
             return Err(Fail::refused(NO_ANSWER));
         }
         std::thread::sleep(POLL);

@@ -5,8 +5,6 @@ edition = "2024"
 description = "The native assistant client of BitsOS (CL-3a): console chat with the AI provider Georg chose, tool use through the settings registry"
 publish = false
 
-# The same exact pins as user/tools/fetch (spec/rust-ecosystem.md 2.4: rustls 0.23.46 + ring 0.17.14 in user
-# space; rustls without default features because aws-lc-rs is not cached and needs cmake).
 [dependencies]
 # JSON, the six settings tools with their schemas and the R8 guard: one definition for settingsd and the client.
 settingsd = { path = "../settingsd" }
@@ -16,15 +14,21 @@ mcpreg = { path = "../../lib/mcpreg" }
 # (`bitsinstall::judge_peer`, as bitspkgd uses it), and the own uid comes from usys (no unsafe code here).
 bitsinstall = { path = "../bitsinstall" }
 usys = { path = "../../tools/usys" }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = { version = "=1.15.1", features = ["std"] }
-rustls-webpki = { version = "=0.103.15", default-features = false }
+# loeschen on BitsOS: the kernel's remover child and its entry, one piece with the file view (bitsfiles).
+papierkorb = { path = "../../lib/papierkorb" }
+# The HTTP/1.1 client of the providers and of web_holen (UL-H: moved out of src/net, shared with fetch).
+httpc = { path = "../../lib/httpc" }
+# The random bytes of a helper's bell name (src/provider/program/bell.rs); the version httpc pins.
 ring = { version = "=0.17.14", default-features = false }
 # text_suchen (EINS K3): the regular expressions of the native search tool; no dependencies of its own, and
 # user/Cargo.lock already locks it (symphonia's).
 regex-lite = "=0.1.9"
-# termios and the window size of the console (src/term/sys.rs, the crate's only unsafe code).
+# termios and the window size of the console (src/term/sys.rs), and the O_PATH open of a tools socket
+# (src/tools/local/wire.rs): the crate's only unsafe code.
 libc = "=0.2.190"
+# The bounds of a question (how many pictures, how big, how many words): declared once in the line's messages, for
+# `assist --once` and a program's question over its window's line alike.
+progwin = { path = "../../lib/progwin" }
 
 [lib]
 path = "src/lib.rs"

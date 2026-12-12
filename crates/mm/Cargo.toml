@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Address spaces, VMAs, faults, DMA pools (owner: MM)"
 
+# RV-15: its ktests that read the lock statistics are built only into the test kernel (kernel feature `ktest`).
+[features]
+lockstat = ["ksync/lockstat"]
+
 [dependencies]
 bootinfo = { path = "../bootinfo" }
 hal = { path = "../hal" }

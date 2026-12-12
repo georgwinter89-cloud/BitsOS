@@ -4,7 +4,7 @@
 //! mremap moves them; a guarded 2 MiB never takes a huge page and a guarded 64 KiB block no fault-around;
 //! device and locked VMAs refuse an install with EINVAL, mlock over a guard is ENOMEM.
 
-use crate::linux::{madv, Errno, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MREMAP_FIXED, MREMAP_MAYMOVE};
+use crate::linux::{madv, Errno, MmapArgs, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MREMAP_FIXED, MREMAP_MAYMOVE};
 use crate::{AddressSpace, FaultReason, Fill, LockLimit, MmError};
 use alloc::format;
 use alloc::string::String;
@@ -131,7 +131,7 @@ fn carried() -> TestResult {
     drop(b);
     // mremap to another place: the guard comes along, the old place is free of it.
     let to = BASE + 64 * P;
-    kassert!(a.sys_mremap(m, 4 * P, 4 * P, MREMAP_MAYMOVE | MREMAP_FIXED, to).map_err(e)? == to);
+    kassert!(a.sys_mremap_by(&crate::limits::Caller::KERNEL, m, 4 * P, 4 * P, MREMAP_MAYMOVE | MREMAP_FIXED, to).map_err(e)? == to);
     guarded(&a, to + P, "moved by mremap")?;
     touch(&a, to, true).map_err(|r| format!("beside the moved guard: {r:?}"))?;
     a.sys_mmap(m, 4 * P, RW, AP | MAP_FIXED, 0).map_err(e)?;
@@ -216,7 +216,7 @@ fn device_pages(a: &AddressSpace) -> TestResult {
     let Ok(f) = vfs::root_ns().open_flags(b"/dev/zero", vfs::abi::O_RDWR, 0) else { return ktest::fail("no /dev/zero to stand in for a device file") };
     let buf = DmaBuffer::alloc(2 * P as usize, DmaConstraints::dma64()).map_err(e)?;
     let dev = DeviceMap::new(alloc::sync::Arc::new(Dev), alloc::vec![Aperture::Ram(alloc::sync::Arc::new(buf))]).map_err(e)?;
-    let d = a.sys_mmap_device(0, 2 * P, RW, crate::linux::MAP_SHARED, 0, &f, &dev).map_err(e)?;
+    let d = a.sys_mmap_device(MmapArgs { addr: 0, len: 2 * P, prot: RW, flags: crate::linux::MAP_SHARED, off: 0 }, &f, &dev).map_err(e)?;
     a.write_u64(d, 7).map_err(e)?;
     kassert!(paging::translate(a.root(), d).is_some(), "the device page is not mapped");
     for pfn in [false, true] {

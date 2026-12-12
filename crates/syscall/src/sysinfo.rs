@@ -70,7 +70,6 @@ pub(crate) fn start_sampler() {
 }
 
 /// `struct sysinfo` from its parts (pure, host-tested).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn sysinfo_bytes(uptime_ns: u64, loads: [u64; 3], total: u64, free: u64, shared: u64, procs: u64) -> [u8; SYSINFO_SIZE] {
     let mut b = [0u8; SYSINFO_SIZE];
     let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());

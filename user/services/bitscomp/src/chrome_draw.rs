@@ -5,7 +5,8 @@ pub mod buehne;
 pub mod strip;
 
 use crate::canvas::{Box2, Canvas, Glyph, glyph_into};
-use crate::chrome::{Chrome, Part, fav_font, fav_label};
+use crate::chrome::{Chrome, FAV_ICON, FAV_ICON_GAP, FAV_PAD, Part, fav_font};
+use crate::fav_show::FavShow;
 use crate::deco::hud::{self, Glass};
 use crate::desk::Ring;
 use crate::header::px_rect;
@@ -64,6 +65,8 @@ pub struct TopLook {
     pub library: bool,
     /// The context chip slot (none until the context service, CX-6).
     pub context: Option<String>,
+    /// Wave 70 (TB): the TV item as fritzd's state shows it, and whether its list is open.
+    pub tv: Option<(crate::tv::Shown, bool)>,
 }
 
 pub fn top(l: &TopLook, t: &Theme) -> Canvas {
@@ -142,8 +145,11 @@ pub fn top(l: &TopLook, t: &Theme) -> Canvas {
         let cx = (x + f16.width(before)) as f32 + 1.0;
         c.line((cx, ar.y as f32 + p.v(10.0)), (cx, (ar.y + ar.h) as f32 - p.v(10.0)), p.v(1.5), t.accent);
     }
+    if let (Some(r), Some((s, open))) = (c0.tv, &l.tv) {
+        crate::tv_draw::item(&mut c, &p, t, r, s, l.hover == Some(Part::Tv), *open);
+    }
     // The ring button: Claude's ring, small; it folds the sidebar in and out. The ring itself is its own sprite
-    // over this image (`ring_sprite`), so a busy ring redraws only itself.
+    // over this image (`ring_sprite`), its motion the animation set's over that.
     let rb = p.r(c0.ring);
     if l.hover == Some(Part::Ring) {
         c.disc(rb.x as f32 + rb.w as f32 / 2.0, rb.y as f32 + rb.h as f32 / 2.0, rb.w as f32 / 2.0, t.chip);
@@ -156,8 +162,8 @@ pub fn top(l: &TopLook, t: &Theme) -> Canvas {
 pub struct RingLook {
     pub rect: Rect,
     pub ring: Ring,
-    /// The busy step (`anim::RingClock`), 0 when still.
-    pub step: u32,
+    /// The core at rest (false where an animation set draws the ring: its dash and core are the set's).
+    pub core: bool,
     /// The mock-up box in logical px (the top bar's 40 * 48/44 * 0.9, the sidebar's 44 * 48/44 * 0.92).
     pub size: f32,
     pub theme: u64,
@@ -167,7 +173,7 @@ pub fn ring_sprite(l: &RingLook, t: &Theme) -> Canvas {
     let p = Px::new(l.rect, t.scale);
     let (w, h) = p.size();
     let mut c = Canvas::new(w, h);
-    crate::ring::draw(&mut c, w as f32 / 2.0, h as f32 / 2.0, p.v(l.size), l.ring, l.step, t);
+    crate::ring::draw(&mut c, w as f32 / 2.0, h as f32 / 2.0, p.v(l.size), l.ring, l.core, t);
     c
 }
 
@@ -183,7 +189,7 @@ pub fn side_ring_rect(side: Rect) -> Rect {
 pub struct FavLook {
     pub chrome: Chrome,
     pub theme: u64,
-    pub items: Vec<String>,
+    pub items: Vec<FavShow>,
     pub hover: Option<usize>,
 }
 
@@ -201,7 +207,16 @@ pub fn favs(l: &FavLook, t: &Theme) -> Canvas {
         if on {
             c.rrect(p.b(*r), p.v(6.0), t.chip);
         }
-        c.text_mid(&f, p.r(*r), fav_label(a), if on { t.text } else { t.muted });
+        let text = match &a.icon {
+            Some(icon) => {
+                let ib = p.r(Rect { x: r.x + FAV_PAD, y: r.y + (r.h - FAV_ICON) / 2, w: FAV_ICON, h: FAV_ICON });
+                crate::library_draw::icon(&mut c, icon, &a.label, ib, &t.font(Family::Display, 11.0, Weight::SemiBold), t);
+                let x = r.x + FAV_PAD + FAV_ICON + FAV_ICON_GAP;
+                Rect { x, w: r.x + r.w - FAV_PAD - x, ..*r }
+            }
+            None => *r,
+        };
+        c.text_mid(&f, p.r(text), &a.label, if on { t.text } else { t.muted });
     }
     c
 }
@@ -212,6 +227,8 @@ pub struct ListLook {
     pub theme: u64,
     /// Name and "2 Kacheln · 3 Tabs" per workspace.
     pub entries: Vec<(String, String)>,
+    /// Wave 53: each workspace's kind, one per entry (a Windows room's entry carries the mark before its name).
+    pub kinds: Vec<crate::room::RoomKind>,
     /// WY-12: the minimised windows' names (title, else program), oldest first.
     pub minimized: Vec<String>,
     pub active: usize,
@@ -229,6 +246,39 @@ pub fn list(l: &ListLook, t: &Theme) -> Canvas {
     let p = Px::new(c0.list, t.scale);
     let (w, h) = p.size();
     let mut c = Canvas::new(w, h);
+    list_head(&mut c, &p, t, l, h);
+    let pen = ListPen { p: &p, t, name_on: font(t, 15.0, Weight::SemiBold), name: font(t, 15.0, Weight::Medium), sub: font(t, 12.0, Weight::Regular) };
+    for (i, r) in c0.ws_items.iter().take(c0.ws_shown()).enumerate() {
+        let Some(entry) = l.entries.get(i) else { break };
+        ws_entry(&mut c, &pen, l, i, *r, entry);
+    }
+    if c0.ws_new.y + c0.ws_new.h <= c0.list_end() {
+        let b = p.b(c0.ws_new);
+        if l.hover == Some(Part::WsNew) {
+            c.rrect(b, p.v(10.0), t.panel2);
+        }
+        dashed(&mut c, b, p.v(10.0), p.line(), t, if l.hover == Some(Part::WsNew) { t.panel2 } else { t.panel });
+        let r = p.r(Rect { x: c0.ws_new.x + 12, w: c0.ws_new.w - 24, ..c0.ws_new });
+        c.text_fit(&font(t, 14.0, Weight::Regular), r, "+ Neuer Arbeitsraum", t.muted);
+    }
+    minimised(&mut c, &pen, l);
+    home(&mut c, &p, t, l);
+    c
+}
+
+/// What the list's entries are drawn with: the scale, the theme and the entries' fonts (the active workspace's
+/// name, a name, the line under it).
+struct ListPen<'a> {
+    p: &'a Px,
+    t: &'a Theme,
+    name_on: Font,
+    name: Font,
+    sub: Font,
+}
+
+/// The list's glass, its edge, "ARBEITSRÄUME" and the fold button.
+fn list_head(c: &mut Canvas, p: &Px, t: &Theme, l: &ListLook, h: i32) {
+    let c0 = &l.chrome;
     // Glass when docked over the wallpaper; revealed over the tiles it is the same colour, solid.
     c.clear(hud::glass(t, Glass::Bar));
     let edge = p.r(Rect { x: c0.list.x + c0.list.w - 1, w: 1, ..c0.list });
@@ -241,46 +291,53 @@ pub fn list(l: &ListLook, t: &Theme) -> Canvas {
         c.rrect(fb, p.v(8.0), t.panel2);
     }
     let g = if c0.list_docked { Glyph::Fold } else { Glyph::Pin };
-    glyph_into(&mut c, g, fb.inset(p.v(4.0)), if on { t.text } else { t.muted });
-    let (name_on, name, sub) = (font(t, 15.0, Weight::SemiBold), font(t, 15.0, Weight::Medium), font(t, 12.0, Weight::Regular));
-    for (i, r) in c0.ws_items.iter().take(c0.ws_shown()).enumerate() {
-        let Some((n, s)) = l.entries.get(i) else { break };
-        let b = p.b(*r);
-        let active = i == l.active;
-        if active {
-            c.rrect(b, p.v(10.0), t.chip);
-            c.rrect_line(b, p.v(10.0), p.line(), t.accent);
-        } else if l.hover == Some(Part::Ws(i)) {
-            c.rrect(b, p.v(10.0), t.panel2);
-        }
-        let on_x = l.hover == Some(Part::WsClose(i));
-        let x_rect = c0.ws_close.get(i).filter(|_| (on_x || l.hover == Some(Part::Ws(i))) && l.closable.get(i) == Some(&true));
-        if let Some(x) = x_rect {
-            let xb = p.b(*x);
-            if on_x {
-                c.rrect(xb, p.v(6.0), t.panel2);
-            }
-            crate::chrome_draw::buehne::close_x(&mut c, xb.x + xb.w / 2.0, xb.y + xb.h / 2.0, p.v(5.0), p.v(1.6), if on_x { t.text } else { t.muted });
-        }
-        let r = &if x_rect.is_some() { Rect { w: r.w - 32, ..*r } } else { *r };
-        let inner = p.r(Rect { x: r.x + 12, w: r.w - 24, ..*r });
-        if r.h >= crate::chrome::WS_FULL {
-            let top = Rect { y: inner.y + p.v(10.0) as i32, h: p.v(20.0) as i32, ..inner };
-            c.text_fit(if active { &name_on } else { &name }, top, n, t.text);
-            c.text_fit(&sub, Rect { y: top.y + top.h + p.v(2.0) as i32, h: p.v(16.0) as i32, ..inner }, s, t.muted);
-        } else {
-            c.text_fit(if active { &name_on } else { &name }, inner, n, t.text);
-        }
+    glyph_into(c, g, fb.inset(p.v(4.0)), if on { t.text } else { t.muted });
+}
+
+/// Workspace `i`'s entry at `r`: lit when active, its x while the pointer is on a closable one, its name and
+/// (when tall enough) its counts.
+fn ws_entry(c: &mut Canvas, pen: &ListPen, l: &ListLook, i: usize, r: Rect, (n, s): &(String, String)) {
+    let (p, t, c0) = (pen.p, pen.t, &l.chrome);
+    let b = p.b(r);
+    let active = i == l.active;
+    if active {
+        c.rrect(b, p.v(10.0), t.chip);
+        c.rrect_line(b, p.v(10.0), p.line(), t.accent);
+    } else if l.hover == Some(Part::Ws(i)) {
+        c.rrect(b, p.v(10.0), t.panel2);
     }
-    if c0.ws_new.y + c0.ws_new.h <= c0.list_end() {
-        let b = p.b(c0.ws_new);
-        if l.hover == Some(Part::WsNew) {
-            c.rrect(b, p.v(10.0), t.panel2);
+    let on_x = l.hover == Some(Part::WsClose(i));
+    let x_rect = c0.ws_close.get(i).filter(|_| (on_x || l.hover == Some(Part::Ws(i))) && l.closable.get(i) == Some(&true));
+    if let Some(x) = x_rect {
+        let xb = p.b(*x);
+        if on_x {
+            c.rrect(xb, p.v(6.0), t.panel2);
         }
-        dashed(&mut c, b, p.v(10.0), p.line(), t, if l.hover == Some(Part::WsNew) { t.panel2 } else { t.panel });
-        let r = p.r(Rect { x: c0.ws_new.x + 12, w: c0.ws_new.w - 24, ..c0.ws_new });
-        c.text_fit(&font(t, 14.0, Weight::Regular), r, "+ Neuer Arbeitsraum", t.muted);
+        crate::chrome_draw::buehne::close_x(c, xb.x + xb.w / 2.0, xb.y + xb.h / 2.0, p.v(5.0), p.v(1.6), if on_x { t.text } else { t.muted });
     }
+    let r = &if x_rect.is_some() { Rect { w: r.w - 32, ..r } } else { r };
+    let inner = p.r(Rect { x: r.x + 12, w: r.w - 24, ..*r });
+    let windows = l.kinds[i] == crate::room::RoomKind::Windows;
+    let name_line = if r.h >= crate::chrome::WS_FULL { Rect { y: inner.y + p.v(10.0) as i32, h: p.v(20.0) as i32, ..inner } } else { inner };
+    let name_band = if windows { room_mark(c, p, t, name_line) } else { name_line };
+    c.text_fit(if active { &pen.name_on } else { &pen.name }, name_band, n, t.text);
+    if r.h >= crate::chrome::WS_FULL {
+        c.text_fit(&pen.sub, Rect { y: name_line.y + name_line.h + p.v(2.0) as i32, h: p.v(16.0) as i32, ..inner }, s, t.muted);
+    }
+}
+
+/// Wave 53: a Windows room's mark at the start of its name's line, in the accent; the band left for the name.
+fn room_mark(c: &mut Canvas, p: &Px, t: &Theme, line: Rect) -> Rect {
+    let side = p.v(16.0);
+    let b = Box2 { x: line.x as f32, y: line.y as f32 + (line.h as f32 - side) / 2.0, w: side, h: side };
+    glyph_into(c, Glyph::Windows, b, t.accent);
+    let skip = (side + p.v(8.0)) as i32;
+    Rect { x: line.x + skip, w: (line.w - skip).max(1), ..line }
+}
+
+/// "MINIMIERT", an entry per minimised window that fits (with its x while the pointer is on it), and "+N weitere".
+fn minimised(c: &mut Canvas, pen: &ListPen, l: &ListLook) {
+    let (p, t, c0, name) = (pen.p, pen.t, &l.chrome, &pen.name);
     if !c0.min_items.is_empty() || c0.min_more.is_some() {
         c.text_fit(&label(t), p.r(c0.min_title), "MINIMIERT", t.muted);
     }
@@ -292,18 +349,18 @@ pub fn list(l: &ListLook, t: &Theme) -> Canvas {
             c.rrect(b, p.v(10.0), t.panel2);
         }
         let ib = Box2 { x: b.x + p.v(8.0), y: b.y + (b.h - p.v(18.0)) / 2.0, w: p.v(18.0), h: p.v(18.0) };
-        glyph_into(&mut c, Glyph::Restore, ib, t.muted);
+        glyph_into(c, Glyph::Restore, ib, t.muted);
         let tx = r.x + 34;
         // DESK-LEFT: the x at the entry's right end while the pointer is on the entry (as a workspace entry's).
         let x = c0.min_close.get(i).filter(|_| on);
         let end = x.map_or(r.x + r.w - 8, |x| x.x - 4);
-        c.text_fit(&name, p.r(Rect { x: tx, w: end - tx, ..*r }), n, t.text);
+        c.text_fit(name, p.r(Rect { x: tx, w: end - tx, ..*r }), n, t.text);
         if let Some(x) = x {
             let xb = p.b(*x);
             if on_x {
                 c.rrect(xb, p.v(6.0), t.panel2);
             }
-            crate::chrome_draw::buehne::close_x(&mut c, xb.x + xb.w / 2.0, xb.y + xb.h / 2.0, p.v(5.0), p.v(1.6), if on_x { t.text } else { t.muted });
+            crate::chrome_draw::buehne::close_x(c, xb.x + xb.w / 2.0, xb.y + xb.h / 2.0, p.v(5.0), p.v(1.6), if on_x { t.text } else { t.muted });
         }
     }
     // DESK-LEFT: "+N weitere" opens the list of every minimised window beside the window list.
@@ -317,11 +374,15 @@ pub fn list(l: &ListLook, t: &Theme) -> Canvas {
             c.rrect(b, p.v(10.0), t.panel2);
         }
         let tx = r.x + 34;
-        c.text_fit(&name, p.r(Rect { x: r.x + 10, w: 22, ..r }), &format!("+{n}"), t.muted);
-        c.text_fit(&name, p.r(Rect { x: tx, w: r.x + r.w - 8 - tx, ..r }), if n == 1 { "weiteres Fenster" } else { "weitere Fenster" }, t.text);
+        c.text_fit(name, p.r(Rect { x: r.x + 10, w: 22, ..r }), &format!("+{n}"), t.muted);
+        c.text_fit(name, p.r(Rect { x: tx, w: r.x + r.w - 8 - tx, ..r }), if n == 1 { "weiteres Fenster" } else { "weitere Fenster" }, t.text);
     }
-    let hb = p.r(c0.home);
-    // DESK-LEFT: lit while the start page is shown, as the active workspace's entry (and the Bühne's button).
+}
+
+/// "Startseite" at the list's foot; DESK-LEFT: lit while the start page is shown, as the active workspace's entry
+/// (and the Bühne's button).
+fn home(c: &mut Canvas, p: &Px, t: &Theme, l: &ListLook) {
+    let hb = p.r(l.chrome.home);
     if l.home_lit {
         c.rrect(Box2::of(hb), p.v(10.0), t.chip);
         c.rrect_line(Box2::of(hb), p.v(10.0), p.line(), t.accent);
@@ -329,10 +390,9 @@ pub fn list(l: &ListLook, t: &Theme) -> Canvas {
         c.rrect(Box2::of(hb), p.v(10.0), t.panel2);
     }
     let icon = Box2 { x: hb.x as f32 + p.v(8.0), y: hb.y as f32 + (hb.h as f32 - p.v(20.0)) / 2.0, w: p.v(20.0), h: p.v(20.0) };
-    glyph_into(&mut c, Glyph::Home, icon, if l.home_lit { t.text } else { t.muted });
+    glyph_into(c, Glyph::Home, icon, if l.home_lit { t.text } else { t.muted });
     let tx = hb.x + p.v(34.0) as i32;
     c.text_fit(&font(t, 14.0, Weight::Regular), Rect { x: tx, w: hb.x + hb.w - tx, ..hb }, "Startseite", if l.home_lit { t.text } else { t.muted });
-    c
 }
 
 /// A dashed border: the full line, then gaps painted over its straight parts in the colour below (`under`).

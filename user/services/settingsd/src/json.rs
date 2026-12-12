@@ -112,7 +112,7 @@ pub fn write_str(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                write!(out, "\\u{:04x}", c as u32).expect("a String takes any text");
             }
             c => out.push(c),
         }
@@ -125,10 +125,10 @@ fn write_value(out: &mut String, v: &Json) {
         Json::Null => out.push_str("null"),
         Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Json::Int(n) => {
-            let _ = write!(out, "{n}");
+            write!(out, "{n}").expect("a String takes any text");
         }
         Json::Float(f) if f.is_finite() => {
-            let _ = write!(out, "{f:?}");
+            write!(out, "{f:?}").expect("a String takes any text");
         }
         Json::Float(_) => out.push_str("null"),
         Json::Str(s) => write_str(out, s),

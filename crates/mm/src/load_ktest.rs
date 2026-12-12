@@ -22,8 +22,12 @@
 //! `mm.migrate.load_long` (its own boot, host/tests/mm/81-load-long.sh, never on hardware) is the same for ten
 //! minutes with a second, larger program beside it (a sixth of memory, ten threads, regions up to 8 MiB, six more
 //! CPUs keeping it loaded), and judges every minute against the desk's stop numbers for the Mini-PC
-//! (`STOP_*`) and the longest wait and hold of `mm.as` (250 ms); its buffers come at about the rate of generation
-//! 137's busiest minute. The short run's come four times as fast, so its minutes are only written out.
+//! (`STOP_*`); its buffers come at about the rate of generation 137's busiest minute. The short run's come four
+//! times as fast, so its minutes are only written out. The longest wait and hold of `mm.as` (250 ms) is a time: it
+//! is judged on real hardware only (Georg 27.11.2026), by `mm.migrate.load` over its two minutes in the Mini-PC's
+//! ktest rounds; a long real round with a game is judged by the desk's lock-class row in
+//! plan/guides/memory-under-load.md. Under QEMU it is only written out (the host's stolen time is in it: 380 ms in a
+//! gate of wave 50).
 
 use crate::linux::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE};
 use crate::{AddressSpace, Fill};
@@ -49,7 +53,8 @@ const STOP_PCP_DRAIN: u64 = 30_000;
 const STOP_FREE_SCANNED: u64 = 60_000_000;
 const STOP_DAEMON_SCANNED: u64 = 60_000_000;
 const STOP_STALL: u64 = 6_000;
-/// Longest wait for and hold of `mm.as` (the long run judges it; QEMU's clock, so only the long run).
+/// Longest wait for and hold of `mm.as`, judged on real hardware only (the stop number of
+/// plan/guides/memory-under-load.md).
 const STOP_AS_US: u64 = 250_000;
 /// Interrupts for freed kernel ranges, a second on average.
 const IPIS_PER_S: u64 = 4_000;
@@ -296,15 +301,20 @@ fn watched() -> [u64; NW] {
     v
 }
 
+/// Under the Mini-PC's load of 12.11.2026, small, memory keeps its bounds and nothing reads wrong.
+///
+/// Judges time: on real hardware the longest wait and hold of `mm.as` (`STOP_AS_US`).
 fn load() -> TestResult {
     run(RUN_S, false)
 }
 
+/// Under that load for ten minutes with a second program, every minute stays under the desk's stop numbers and
+/// nothing reads wrong.
 fn load_long() -> TestResult {
     run(LONG_S, true)
 }
 
-/// The load for `run_s` seconds; `big`: with the second program, and `mm.as` judged.
+/// The load for `run_s` seconds; `big`: with the second program.
 fn run(run_s: u64, big: bool) -> TestResult {
     let cpus = 1 + crate::tlb_ktest::aps().len();
     kassert!(cpus >= 8, "{cpus} CPUs: this is the load of a machine with many (host/tests/mm/80-load.sh boots 16)");
@@ -408,7 +418,8 @@ fn run(run_s: u64, big: bool) -> TestResult {
         if sec.is_multiple_of(60) {
             let dm: Vec<u64> = now.iter().zip(minute0.iter()).map(|(n, l)| n - l).collect();
             klog::event!(Info, "mm", "ktest.load_min", t = sec, ipis_vmap = dm[5], new_scatter = dm[9].saturating_sub(dm[17]), pcp_drain = dm[12], free_scanned = dm[2],
-                daemon_scanned = dm[18] + dm[19], stall = dm[0], patient = dm[20], cut = dm[21]);
+                daemon_scanned = dm[18] + dm[19], stall = dm[0], patient = dm[20], cut = dm[21], deferred_total = metric("mm.compact.deferred"),
+                daemon_wakes_total = metric("mm.compact.daemon_wake"));
             if minute_err.is_none() {
                 minute_err = under_stop(&dm, 60, sec).err();
             }
@@ -427,8 +438,10 @@ fn run(run_s: u64, big: bool) -> TestResult {
     let (huge_runs, huge_scanned) = (s.huge_compacts.load(Relaxed), s.huge_scanned.load(Relaxed));
     // The small blocks' direct runs (all direct runs less the huge-page faults').
     let (runs, scanned) = (all_runs.saturating_sub(huge_runs), all_scanned.saturating_sub(huge_scanned));
-    let as_lock = ksync::stats::class("mm.as");
-    let us = |t: u64| ksync::stats::ticks_to_ns(t).unwrap_or(0) / 1000;
+    // Every boot counts its locks and has the TSC's rate before a ktest runs: a missing number is an error, not a 0.
+    let as_lock = ksync::stats::class("mm.as").ok_or_else(|| String::from("no lock of class mm.as was taken: its wait and hold judge nothing"))?;
+    let us = |t: u64| ksync::stats::ticks_to_ns(t).map(|n| n / 1000).ok_or_else(|| String::from("the lock statistics' ticks have no time base"));
+    let (as_wait_us, as_hold_us) = (us(as_lock.wait_max_ticks)?, us(as_lock.hold_max_ticks)?);
     let kept_pages = mm_core::HEAP.stats().scatter.kept_bytes / P;
     klog::event!(Info, "mm", "ktest.load", cpus = cpus, total_mb = total >> 8, heap_mb = heap >> 8, rounds = s.rounds.load(Relaxed), errors = s.errors.load(Relaxed),
         blocks = s.blocks.load(Relaxed), block_fails = s.block_fails.load(Relaxed), cache_reads = s.cache_reads.load(Relaxed), still_seconds = still,
@@ -437,7 +450,7 @@ fn run(run_s: u64, big: bool) -> TestResult {
         patient_allocs = d[20], patience_cut = d[21], regain_max_us = metric("mm.heap.regain_max_us"),
         huge_asked = s.huge_asked.load(Relaxed), huge_got = s.huge_got.load(Relaxed), huge_compacts = huge_runs, huge_scan_per_run = huge_scanned / huge_runs.max(1), huge_scan_bound = HUGE_SCAN_PER_RUN, moved = d[13] + d[14], moved_bound = MOVED_PER_S * run_s, anon_moved = d[14],
         worst_ms = s.worst_all_ns.load(Relaxed) / 1_000_000, block_ms = s.block_all_ns.load(Relaxed) / 1_000_000,
-        as_wait_max_us = as_lock.as_ref().map_or(0, |c| us(c.wait_max_ticks)), as_hold_max_us = as_lock.as_ref().map_or(0, |c| us(c.hold_max_ticks)), unjoined = unjoined);
+        as_wait_max_us = as_wait_us, as_hold_max_us = as_hold_us, unjoined = unjoined);
     kassert!(unjoined == 0, "{unjoined} threads did not end");
     kassert!(s.errors.load(Relaxed) == 0, "{} calls failed or read wrong", s.errors.load(Relaxed));
     for i in (0..heap).step_by(97) {
@@ -468,9 +481,8 @@ fn run(run_s: u64, big: bool) -> TestResult {
     if let Some(x) = minute_err {
         return Err(x);
     }
-    if big {
-        let (w, h) = as_lock.as_ref().map_or((0, 0), |c| (us(c.wait_max_ticks), us(c.hold_max_ticks)));
-        kassert!(w <= STOP_AS_US && h <= STOP_AS_US, "mm.as: longest wait {w} us, longest hold {h} us (stop number {STOP_AS_US} us)");
+    if !hal::cpu::detect().hypervisor {
+        kassert!(as_wait_us <= STOP_AS_US && as_hold_us <= STOP_AS_US, "mm.as: longest wait {as_wait_us} us, longest hold {as_hold_us} us (stop number {STOP_AS_US} us)");
     }
     Ok(())
 }

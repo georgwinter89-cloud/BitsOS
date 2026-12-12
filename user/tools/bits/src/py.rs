@@ -47,7 +47,9 @@ pub fn install() -> Result<PathBuf, String> {
         Ok(()) => Ok(dir),
         // Another bits made it at the same moment: its copy is the same.
         Err(_) if dir.join("bitsos").join("__init__.py").is_file() => {
-            let _ = std::fs::remove_dir_all(&tmp);
+            if let Err(e) = std::fs::remove_dir_all(&tmp) {
+                crate::report_io("tmp.remove_failed", &tmp, &e);
+            }
             Ok(dir)
         }
         Err(e) => Err(format!("{}: {e}", dir.display())),

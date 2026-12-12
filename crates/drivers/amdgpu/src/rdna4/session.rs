@@ -58,6 +58,8 @@ pub struct Session {
     pub tmr_done: bool,
     /// (image, MC address, bytes, where the PSP put it).
     pub loaded: Vec<(Id, u64, u32, u64)>,
+    /// Wave 46 (GD): the versions of the files `fw` read in this boot (INFO's FW_VERSION for what `loaded` holds).
+    pub versions: Vec<super::fwlist::Version>,
     /// The images of the list that follow the autoload, already in VRAM: (image, MC address, bytes).
     pub(super) pending: Vec<(Id, u64, u32)>,
     pub fw_done: bool,
@@ -70,6 +72,8 @@ pub struct Session {
     pub smu: Option<SmuFacts>,
     /// Wave 43: the power controller's start and what it learned (`pmfw`).
     pub pmfw: super::pmfw::State,
+    /// Wave 46: the display's microcontroller (`dmubstage`); its memory is kept for the boot.
+    pub dmub: super::dmubstage::State,
     /// Wave 44: the graphics block's command processor (`cpstage`).
     pub cp: super::cpstage::State,
     /// Wave 44: MES and the kernel queues mapped through it (`messtage`, `meskq`).
@@ -78,6 +82,10 @@ pub struct Session {
     pub rings: super::ringstage::State,
     /// Wave 43: SDMA's two engines (`sdmastage`).
     pub sdma: super::sdmastage::State,
+    /// Wave 50: Linux's late init and the card's GFXOFF (`latestage`, `gfxoff`).
+    pub late: super::latestage::State,
+    /// Wave 58: what the boot's step `dal` told the PMFW of the display (`dalrun`).
+    pub dal: super::dalstate::State,
     /// The note of this boot's last ring change (also handed to the next kernel under the card's own tag).
     pub note: Option<StopNote>,
     /// What the card saw of the trace section whose stages run now: each stage call is held against Linux's trace
@@ -108,7 +116,7 @@ impl Session {
     /// What this boot's stages did to the card, in one line (the stage `state` and the card's snapshot show it).
     pub fn summary(&self) -> String {
         format!(
-            "next of the chain {}; {}, window {}, bootloader commands {} of 9{}, secure os {:?}, ring {}, reserved {:?}, toc {:?}, tmr {}, images {} (+{} after the autoload), autoload {}, trusted applications {:?}, smu {}, power controller {}, {}, {}, {}, {}, {}; {}",
+            "next of the chain {}; {}, window {}, bootloader commands {} of 9{}, secure os {:?}, ring {}, reserved {:?}, toc {:?}, tmr {}, images {} (+{} after the autoload), autoload {}, trusted applications {:?}, smu {}, power controller {}, {}, {}, {}, {}, {}, {}, {}, {}; {}",
             self.next().map_or("none (it stands)", Stage::name),
             self.nb.describe(),
             self.layout.as_ref().map_or(String::from("none"), |l| format!("{:#x}..{:#x} (mc {:#x})", l.window.start, l.window.end, l.mc_base)),
@@ -125,11 +133,14 @@ impl Session {
             self.tas,
             if self.smu.is_some() { "asked" } else { "not asked" },
             self.pmfw.describe(),
+            self.dmub.describe(),
             self.gc.describe(),
             self.cp.describe(),
             self.mes.describe(),
             self.rings.describe(),
             self.sdma.describe(),
+            self.late.describe(),
+            self.dal.describe(),
             self.nb.ih.as_ref().map_or(String::from("thermal taker: no IH in this boot"), |i| i.reader.thermal.describe())
         )
     }
@@ -151,6 +162,9 @@ impl Session {
             // Not while `fw` is half-way through a load of the PMFW's firmware: the graphics block was started
             // anew for it, and `gcboot` stands on the start of the PMFW that load brings.
             Stage::Pmfw => self.pmfw.passed && !self.pmfw.reload_began,
+            // The DMUB's start stands on the PMFW's start before it, as `gcboot` did: a `fw` that began to load the
+            // PMFW anew voids it for the chain too.
+            Stage::Dmub => self.dmub.passed && self.passed(Stage::Pmfw),
             Stage::GcBoot => self.gc.boot.is_some(),
             Stage::GcHub => self.gc.hub,
             Stage::GcCp => self.cp.passed,
@@ -197,7 +211,8 @@ impl Session {
     /// (its engines' starts and its hub are the card's state, which a ring's destroy does not touch; a second
     /// `fw` on the next ring is what starts the block anew, `gcstage::before_fw`) and its command processor, what the
     /// bootloader got and how the secure OS runs, the SMU's answers and the power controller's start (the PMFW
-    /// runs on until `fw` loads its firmware again), the note; MES and SDMA's engines, which no ring command stops.
+    /// runs on until `fw` loads its firmware again), the note; MES and SDMA's engines, which no ring command stops;
+    /// the DMUB, which runs on in its memory (the VRAM manager keeps that memory taken).
     pub(super) fn after_destroy(&mut self, note: StopNote) {
         let sos = self.sos.map(|x| match x {
             // The secure OS now has had a ring: the next ring stage looks before it writes.
@@ -217,12 +232,15 @@ impl Session {
             mes: core::mem::take(&mut self.mes),
             rings: core::mem::take(&mut self.rings),
             sdma: core::mem::take(&mut self.sdma),
+            late: core::mem::take(&mut self.late),
+            dal: core::mem::take(&mut self.dal),
             boot: self.boot.take(),
             boot_before: self.boot_before,
             sos,
             smu_asked: self.smu_asked,
             smu: self.smu.take(),
             pmfw: core::mem::take(&mut self.pmfw),
+            dmub: core::mem::take(&mut self.dmub),
             note: Some(note),
             ..Session::default()
         };
@@ -247,6 +265,7 @@ impl SessionSlot {
             tmr_size: None,
             tmr_done: false,
             loaded: Vec::new(),
+            versions: Vec::new(),
             pending: Vec::new(),
             fw_done: false,
             autoload: false,
@@ -256,10 +275,13 @@ impl SessionSlot {
             smu_asked: false,
             smu: None,
             pmfw: super::pmfw::State::new(),
+            dmub: super::dmubstage::State::new(),
             cp: super::cpstage::State::new(),
             mes: super::messtage::State::new(),
             rings: super::ringstage::State::new(),
             sdma: super::sdmastage::State::new(),
+            late: super::latestage::State::new(),
+            dal: super::dalstate::State::new(),
             note: None,
             seq: super::chainseq::Seen::new(),
         }))

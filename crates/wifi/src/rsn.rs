@@ -12,6 +12,8 @@ const fn suite(t: u32) -> u32 {
     0x000f_ac00 | t
 }
 
+// The suite lists mirror the standard's tables, so a peer's offer has a name even where no code chooses it.
+
 /// Cipher suites (802.11-2020 Table 9-149)
 pub mod cipher {
     use super::suite;

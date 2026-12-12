@@ -27,8 +27,16 @@
 #     SYS, CONFIG.TXT and \EFI\BOOT\BOOTX64.EFI unchanged, the token never in the serial log.
 # Ports: MCP hostfwd LO+180; push.mjs's server on 127.0.0.1 in LO+480..LO+489 (BITSOS_PUSH_PORTS; the guest
 # fetches from 10.0.2.2, QEMU slirp's way to the host).
+# proves: push.mjs puts a 50 MB package tree on the stick, refuses unsafe targets, resumes cut pushes, rejects a corrupted file, finishes a cut commit and leaves a clean FAT
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib-wait.bash
+. host/tests/lib-wait.bash
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-40-push}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -74,7 +82,7 @@ TOTAL=$(find "$T" -type f | wc -l)
 echo "tree: $TOTAL files, $(du -sm "$T" | cut -f1) MB"
 
 # ---- the image ----
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" | tail -1
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" | tail -1
 ESP="target/xtask/esp-$NAME"
 IMG="target/xtask/$NAME.img"
 CONTENT=$(du -sb "$ESP" | cut -f1)
@@ -93,8 +101,7 @@ rm -f "$LOG" "$SOCK"
 cargo xtask qemu --name "$NAME" --net virtio --mem 2048 --hostfwd "$FWD:8765" --timeout 1200 --serial-log "$LOG" \
     -- -action reboot=reset -qmp "unix:$SOCK,server,nowait" > "$RUN_DIR/qemu.out" 2>&1 &
 WPID=$!
-for _ in $(seq 100); do [ -S "$SOCK" ] && break; sleep 0.1; done
-[ -S "$SOCK" ] || fail "no QMP socket"
+wait_qmp_socket "$SOCK" "$WPID" || fail "no QMP socket"
 python3 -I "$HERE/ovmf_nudge.py" "$LOG" "$SOCK" > "$RUN_DIR/nudge.log" 2>&1 &
 NPID=$!
 CALL() { node host/mcp/mcp-call.mjs "127.0.0.1:$FWD" "$@"; }
@@ -230,27 +237,27 @@ CALL stat '{"path":"/boot/BITSOS2/.push-mcpushtest"}' > /dev/null 2>&1 && fail "
 echo "ok: --file replaced one file and made one, the rest of the package untouched"
 H="$RUN_DIR/home"
 rm -rf "$H"
-mkdir -p "$H/.cobalt/storage"
-echo "profile a" > "$H/.cobalt/storage/a.db"
-head -c 300000 /dev/urandom > "$H/.cobalt/cache.bin"
+mkdir -p "$H/.brave/storage"
+echo "profile a" > "$H/.brave/storage/a.db"
+head -c 300000 /dev/urandom > "$H/.brave/cache.bin"
 "${PUSH[@]}" --tree "$H" --name home --home --dry-run > "$RUN_DIR/home0.out"
 grep -q "push: dry run: 2 files would change, 0 would be removed" "$RUN_DIR/home0.out" || { cat "$RUN_DIR/home0.out"; fail "--home dry run"; }
 "${PUSH[@]}" --tree "$H" --name home --home | tee "$RUN_DIR/home1.out" | grep -v "^  "
 grep -q "push: home: 2 files uploaded .*, 0 removed, 0 unchanged; /boot/BITSOS2/home holds the tree" "$RUN_DIR/home1.out" || fail "--home push"
 grep -q "into the user's home" "$RUN_DIR/home1.out" || fail "move_tree did not say it went into the home"
-for d in /boot/BITSOS2/home/.cobalt /boot/BITSOS2/home/.cobalt/storage; do owner_is "$d" 1000 0700; done
-for f in /boot/BITSOS2/home/.cobalt/storage/a.db /boot/BITSOS2/home/.cobalt/cache.bin; do owner_is "$f" 1000 0600; done
+for d in /boot/BITSOS2/home/.brave /boot/BITSOS2/home/.brave/storage; do owner_is "$d" 1000 0700; done
+for f in /boot/BITSOS2/home/.brave/storage/a.db /boot/BITSOS2/home/.brave/cache.bin; do owner_is "$f" 1000 0600; done
 CALL write_file '{"path":"/boot/BITSOS2/home/user-keep.txt","text":"mine"}' > /dev/null || fail "cannot write into the home"
-echo "profile b" > "$H/.cobalt/storage/a.db"
+echo "profile b" > "$H/.brave/storage/a.db"
 "${PUSH[@]}" --tree "$H" --name Home. --home | tee "$RUN_DIR/home2.out" | grep -v "^  "
 grep -q "push: home: 1 files uploaded .*, 0 removed, 1 unchanged; .*files only on BitsOS kept" "$RUN_DIR/home2.out" || fail "second --home push"
 grep -q "^  remove " "$RUN_DIR/home2.out" && fail "--home planned a removal"
 CALL stat '{"path":"/boot/BITSOS2/home/user-keep.txt"}' > /dev/null 2>&1 || fail "--home removed a file only the home had"
-owner_is /boot/BITSOS2/home/.cobalt/storage/a.db 1000 0600
-head -c 1000 /dev/urandom >> "$H/.cobalt/cache.bin"
-"${PUSH[@]}" --file "$H/.cobalt/cache.bin" --to /boot/BITSOS2/home/.cobalt/cache.bin --home | tee "$RUN_DIR/home3.out" | grep -v "^  "
-grep -q "push: /boot/BITSOS2/home/.cobalt/cache.bin: 1 files uploaded .* equals the file" "$RUN_DIR/home3.out" || fail "--file --home"
-owner_is /boot/BITSOS2/home/.cobalt/cache.bin 1000 0600
+owner_is /boot/BITSOS2/home/.brave/storage/a.db 1000 0600
+head -c 1000 /dev/urandom >> "$H/.brave/cache.bin"
+"${PUSH[@]}" --file "$H/.brave/cache.bin" --to /boot/BITSOS2/home/.brave/cache.bin --home | tee "$RUN_DIR/home3.out" | grep -v "^  "
+grep -q "push: /boot/BITSOS2/home/.brave/cache.bin: 1 files uploaded .* equals the file" "$RUN_DIR/home3.out" || fail "--file --home"
+owner_is /boot/BITSOS2/home/.brave/cache.bin 1000 0600
 CALL stat '{"path":"/boot/BITSOS2/.push-home"}' > /dev/null 2>&1 && fail "staging tree of the home left"
 echo "ok: --home pushed into the user's home with the user's owner, kept what only the home has"
 
@@ -262,8 +269,8 @@ wait_mcp
 grep -q "push: dry run: 0 files would change, 0 would be removed" "$RUN_DIR/after.out" || fail "not equal after the reboot"
 "${PUSH[@]}" --tree "$H" --name home --home --dry-run > "$RUN_DIR/home-after.out"
 grep -q "push: dry run: 0 files would change, 0 would be removed" "$RUN_DIR/home-after.out" || { cat "$RUN_DIR/home-after.out"; fail "the home is not the tree after the reboot"; }
-owner_is /boot/BITSOS2/home/.cobalt 1000 0700
-owner_is /boot/BITSOS2/home/.cobalt/storage/a.db 1000 0600
+owner_is /boot/BITSOS2/home/.brave 1000 0700
+owner_is /boot/BITSOS2/home/.brave/storage/a.db 1000 0600
 cat "$RUN_DIR/nudge.log"
 
 echo "== 10. on the host"

@@ -8,6 +8,10 @@
 # Every image carries a header in block 0 (id, flags, pattern ranges; crates/drivers/usb-msd/src/ktests.rs).
 # The script answers the ktests' cues through QMP (eject, new medium, device_del) and afterwards checks the
 # checksums the kernel logged against the image files, and that hs.img holds exactly what the write test wrote.
+# proves: USB mass storage reads 3 TiB, 4 KiB-block, multi-LUN and hub disks right, handles eject, a new medium and an unplug, and writes only the scratch range
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/us-50-msd}"

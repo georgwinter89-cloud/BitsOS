@@ -7,12 +7,17 @@
 //! policy knows pids, not process names: this crate tells it the owner's names when a connection opens
 //! (`policy::Owners`, PM-2c), and a query names what is still unnamed from processes still running (started
 //! before the connection), so names stay after the process ends.
+//!
+//! PM-3: `node` is permd's node /dev/bitsos/permd (asks out, answers and rules in; `asks` the queue).
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+mod asks;
 mod ktests;
+pub mod node;
+mod node_ktests;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -66,7 +71,7 @@ pub fn name_programs(v: &mut [ConnInfo]) {
 }
 
 /// The owner names policy stores with a connection when it opens (PM-2c): the closes of a program that has
-/// ended (Brave's helpers, Cobalt) then still name it. The process that runs this code is usually the owner
+/// ended (Brave's helpers) then still name it. The process that runs this code is usually the owner
 /// (connect, send) and is found without the table; else the table (a peer's connection to a program's server,
 /// accepted in the net poll). The table lock is a short one that takes nothing of net or policy under it.
 struct Owners;

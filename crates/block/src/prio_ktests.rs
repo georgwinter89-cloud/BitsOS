@@ -33,26 +33,7 @@ use ksync::SpinLock;
 use ktest::{kassert, ktest, TestResult};
 use sched::Class;
 
-const MS: u64 = 1_000_000;
-
-fn e<T: core::fmt::Debug>(x: T) -> String {
-    format!("{x:?}")
-}
-
-fn now() -> u64 {
-    ksync::now_ns().unwrap_or(0)
-}
-
-fn until(ms: u64, f: impl Fn() -> bool) -> bool {
-    let end = now() + ms * MS;
-    while now() < end {
-        if f() {
-            return true;
-        }
-        sched::sleep_ns(MS);
-    }
-    f()
-}
+use crate::ktests::{MS, e, now, until};
 
 fn disk(name: &str, blocks: u64) -> Result<(Arc<RamDisk>, Arc<Disk>), String> {
     let r = Arc::new(RamDisk::try_new(name, 512, blocks).map_err(e)?.with_max_blocks(8));

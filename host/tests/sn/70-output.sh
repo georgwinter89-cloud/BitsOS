@@ -3,11 +3,17 @@
 # hda-duplex (the jack) and a usb-audio on a qemu-xhci, sound only into WAV files. A normal boot with MCP over
 # hostfwd; out_mcp.py drives the MCP tool `snd` and reads /sys/bitsos/snd_output (+ _status) through busybox sh (MCP's
 # programs are uid 1000, so their write is EACCES; root's writes are ktest sn.out.sysfs): jack and usb switch, a
-# playing alsa-hw cobalt moves from the jack to the headset, hdmi and hdmi-off are refused with the target unchanged,
+# playing alsa-hw stream moves from the jack to the headset, hdmi and hdmi-off are refused with the target unchanged,
 # a bad value is a bad argument; then the log: the switch, no error events. SN-11: CONFIG stores snd_output=hdmi,
 # so the boot switch (snd/boot-out) must log the fallback (no GPU HD Audio function) and the target start auto.
+# proves: the output switch over sysfs and MCP moves a playing stream between jack and headset, refuses HDMI without a GPU function, and the boot switch logs its fallback
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN="${BITSOS_RUN_DIR:-target/xtask/runs/sn-70-output}"
 mkdir -p "$RUN"
 RUN="$(realpath "$RUN")"
@@ -21,7 +27,7 @@ TOKEN="sn10-output-scenario-7a2d"
 NAME="$LANE-output"
 LOG="$RUN/output.log"
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;snd_output=hdmi"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;snd_output=hdmi"
 stop_qemu "$NAME"
 rm -f "$LOG" "$RUN/h.wav" "$RUN/u.wav"
 cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 300 --smp 4 --serial-log "$LOG" -- \

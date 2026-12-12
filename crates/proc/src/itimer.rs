@@ -53,6 +53,13 @@ pub(crate) fn nudge() {
     WQ.wake_all();
 }
 
+/// RV-8: group `g`'s RLIMIT_CPU was set or came with a fork: the service watches it while the soft limit is set.
+pub fn watch_cpu_limit(g: &Arc<Group>) {
+    if crate::cpu_limit::set(g) {
+        watch(g);
+    }
+}
+
 /// Group `g` has a timer set: the service watches it (from now until it has none).
 fn watch(g: &Arc<Group>) {
     {
@@ -96,7 +103,7 @@ fn prune() {
     a.retain(|w| match w.upgrade() {
         None => false,
         Some(g) => {
-            let keep = !g.is_finished() && g.signals.raw(|s| s.timers.configured());
+            let keep = !g.is_finished() && (g.signals.raw(|s| s.timers.configured()) || crate::cpu_limit::set(&g));
             if !keep {
                 g.timers_listed.store(false, Ordering::Release);
             }
@@ -143,6 +150,12 @@ fn pass(g: &Arc<Group>) -> Option<u64> {
         klog::event!(Debug, "proc", "timer.fired", pid = g.tgid, signal = uapi::ab::signal_names::name(sig));
         g.after_send(sig, out);
     }
+    // RV-8: RLIMIT_CPU on the process's whole CPU time, like a process CPU timer.
+    let rlimit = if crate::cpu_limit::set(g) { crate::cpu_limit::check(g, crate::signal::pick(&g.cpu_times(), CPU_PROF)) } else { None };
+    let cpu = match (cpu, rlimit) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let cpu_at = cpu.map(|left| now.saturating_add((left / sched::online_cpus().max(1) as u64).clamp(CPU_SLICE_MIN_NS, CPU_SLICE_MAX_NS)));
     match (wall, cpu_at) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -353,9 +366,4 @@ impl Group {
         nudge();
         Ok(())
     }
-}
-
-/// Timer signals sent so far (ktests).
-pub fn fired_count() -> u64 {
-    FIRED.get()
 }

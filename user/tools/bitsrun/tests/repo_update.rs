@@ -9,6 +9,8 @@
 //! package with an unknown signature is refused and the keyring kept; an older database stays refused; removal
 //! leaves no `.pkgs` entry.
 
+mod common;
+
 use bitspkg::store::Store;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -21,14 +23,7 @@ const CHILD: &str = "PK6E_CHILD_ARGS";
 #[test]
 fn child() {
     let Ok(args) = std::env::var(CHILD) else {
-        // Not the child: check that the helper process really runs bitspkg, so this test never passes empty.
-        let o = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "child", "--nocapture", "--test-threads=1"])
-            .env(CHILD, format!("{}\u{1f}vercmp\u{1f}1:1-1\u{1f}2-1", std::env::temp_dir().join("bitsrun-child-probe").display()))
-            .output()
-            .unwrap();
-        let out = String::from_utf8_lossy(&o.stdout);
-        assert!(o.status.code() == Some(0) && out.trim_end().rsplit(char::is_whitespace).next() == Some("1"), "the helper process did not run bitspkg: {out}");
+        common::helper_runs_bitspkg(CHILD);
         return;
     };
     let mut a: Vec<String> = args.split('\u{1f}').map(str::to_string).collect();

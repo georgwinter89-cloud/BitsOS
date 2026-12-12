@@ -14,3 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 usys = { path = "../tools/usys" }
+# The gate's word in /proc/bitsos/mcp (`mcp_wire::gate::ARMED_WORD`), one spelling with the kernel and bitsinstall.
+mcp-wire = { path = "../../crates/mcp-wire" }
+
+[dev-dependencies]
+# tests/harvest.rs: PR_SET_CHILD_SUBREAPER, which usys does not wrap (init itself is PID 1 and needs none).
+libc = "=0.2.190"

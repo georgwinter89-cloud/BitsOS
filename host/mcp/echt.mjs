@@ -14,8 +14,7 @@
 // not the expected end), 2 = BitsOS cannot be asked.
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
-import { connect, McpError, readToken, upload } from './mcp-call.mjs';
-import { tokenFileFor } from './token.mjs';
+import { connect, deskOpts, McpError, upload } from './mcp-call.mjs';
 
 const opts = {}, rest = [];
 for (let i = 2; i < process.argv.length; i++) {
@@ -43,7 +42,7 @@ if (elf.length < 64 || elf.toString('latin1', 0, 4) !== '\x7fELF' || elf[4] !== 
 }
 
 async function main() {
-  const session = await connect(host, { token: readToken(tokenFileFor(opts['token-file'], opts['gaming-pc'])), tls: opts.tls, tokenFile: opts['token-file'] });
+  const session = await connect(host, deskOpts(opts));
   let up;
   try {
     up = await upload(session, elf, to, { mode: '0755', parents: true });

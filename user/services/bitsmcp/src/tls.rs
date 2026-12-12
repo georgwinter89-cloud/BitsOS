@@ -4,8 +4,8 @@
 //! judged: a pinned key is trusted because it was paired, the Mini-PC's clock is not. No session resumption, so
 //! every connection shows its key again.
 //!
-//! While no client is paired the service serves plain HTTP with the token (MC-8a) and takes one `bitsos/pair`;
-//! after it, it serves TLS only. MC-10: the proof of both keys is the TLS 1.3 handshake itself (the server's
+//! While no client is paired plain HTTP carries only one `bitsos/pair`, asked at the machine's keyboard; after
+//! it, the service serves TLS only. MC-10: the proof of both keys is the TLS 1.3 handshake itself (the server's
 //! and the client's CertificateVerify sign this connection's transcript, so nothing of an earlier connection
 //! can be replayed); `serve` takes the client's key from the verified certificate for every request.
 
@@ -35,10 +35,10 @@ pub struct Paired {
 
 impl Paired {
     fn knows(&self, der: &[u8]) -> bool {
-        self.certs.read().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c == der)
+        crate::read(&self.certs).iter().any(|c| c == der)
     }
     fn count(&self) -> usize {
-        self.certs.read().unwrap_or_else(|e| e.into_inner()).len()
+        crate::read(&self.certs).len()
     }
 }
 
@@ -180,7 +180,7 @@ impl Tls {
             crate::log::warn(&format!("the one-time pairing failed to write paired/first.der ({e}); no pairing until the service starts again"));
             return Err(Refused::Write(e.to_string()));
         }
-        self.paired.certs.write().unwrap_or_else(|e| e.into_inner()).push(der.to_vec());
+        crate::write(&self.paired.certs).push(der.to_vec());
         Ok(cert::fingerprint(der))
     }
 }

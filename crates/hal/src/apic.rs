@@ -65,6 +65,8 @@ pub const APIC_BASE_EXTD: u64 = 1 << 10;
 pub const APIC_BASE_EN: u64 = 1 << 11;
 pub const APIC_BASE_ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 
+/// The spurious vector register's enable and the LVT entries' bits, the whole layout (SDM 11.5.1): not every bit
+/// has a reader.
 pub const SVR_ENABLE: u32 = 1 << 8;
 pub const LVT_MASKED: u32 = 1 << 16;
 pub const LVT_LEVEL: u32 = 1 << 15;
@@ -258,6 +260,7 @@ pub fn eoi() {
 pub fn isr_bit(vector: u8) -> bool {
     reg_bit(REG_ISR, vector)
 }
+/// Ktest seam: used by acpi's ktests.
 pub fn irr_bit(vector: u8) -> bool {
     reg_bit(REG_IRR, vector)
 }
@@ -654,6 +657,7 @@ static NMI_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 /// While held, no CPU sends an NMI IPI (`send_ipi` returns `Paused`); taking it waits for sends already past
 /// the check. For `idt::soft_int_nmi`'s test, which a real NMI on the same CPU would break. Sources outside the
 /// LAPIC ICR (LINT1, a watchdog through perf counters) are not covered.
+/// Ktest seam: used by the ktests of kexec and platform.
 pub fn pause_nmi_ipis() -> NmiPause {
     NMI_PAUSE.fetch_add(1, Ordering::SeqCst);
     // A send in flight finishes within one ICR write (x2APIC) or the bounded delivery poll (xAPIC).
@@ -679,7 +683,6 @@ static NMI_BROADCAST_BLOCK: AtomicUsize = AtomicUsize::new(0);
 /// holds it from an AP's first INIT until that AP has loaded the kernel's IDT (or was parked with INIT): a
 /// broadcast reaches a starting AP too, and before its IDT is loaded an NMI triple-faults it, which on real
 /// hardware resets the machine. Taking it waits for NMI sends already past the check.
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 pub(crate) fn block_nmi_broadcast() -> NmiBroadcastBlock {
     NMI_BROADCAST_BLOCK.fetch_add(1, Ordering::SeqCst);
     while NMI_IN_FLIGHT.load(Ordering::SeqCst) != 0 {
@@ -716,7 +719,6 @@ pub fn send_ipi(dest: IpiDest, kind: IpiKind) -> Result<(), IpiError> {
 }
 
 /// INIT or SIPI to one CPU by APIC ID: hal's AP start-up only (CP-4), never reachable from safe code outside hal.
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 pub(crate) fn send_init_sipi(apic_id: u32, kind: IpiKind) -> Result<(), IpiError> {
     match kind {
         IpiKind::Init | IpiKind::Startup(_) => send_raw(IpiDest::Physical(apic_id), kind),

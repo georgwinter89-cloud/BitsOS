@@ -1,10 +1,14 @@
-//! Raw test frames for the drivers' own ktests (virtio-net, igc: ARP to the gateway, DHCP DISCOVER to QEMU's
-//! user network), written before the stack existed (NW-3 brought smoltcp). Only those ktests use them; the stack
-//! never does. Not cfg-gated (C1): ktests compile in every build (`bitsos_no_ktests` only drops their
-//! registration), and two driver crates share them. Builders and bounds-checked parsers; nothing here panics on
-//! any input.
+//! Raw test frames and the two receive loops (`exchange`, `arp_gateway`) for the drivers' own ktests (virtio-net,
+//! igc: ARP to the gateway, DHCP DISCOVER to QEMU's user network), written before the stack existed (NW-3 brought
+//! smoltcp). Only those ktests use them; the stack never does. Not cfg-gated (C1): ktests compile in every build
+//! (`bitsos_no_ktests` only drops their registration), and two driver crates share them. Builders, bounds-checked
+//! parsers and the loops over a card; nothing here panics on any input.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
+use devmodel::DevError;
+use devmodel::net::NetDevice;
 
 pub const ETH_BROADCAST: [u8; 6] = [0xFF; 6];
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -194,6 +198,61 @@ pub fn parse_dhcp_reply(f: &[u8], xid: u32) -> Option<DhcpReply> {
         }
     }
     Some(DhcpReply { kind: kind?, your_ip, server })
+}
+
+/// Receives on `d` until `want` accepts a frame or `wait_ns` passes; `resend` runs at the start and every
+/// `every_ns` (a full TX ring, `Timeout`, waits for the next round).
+pub fn exchange(
+    d: &dyn NetDevice,
+    wait_ns: u64,
+    every_ns: u64,
+    mut resend: impl FnMut() -> Result<(), DevError>,
+    mut want: impl FnMut(&[u8]) -> bool,
+) -> Result<bool, String> {
+    let start = time::now_ns();
+    let mut next = start;
+    let mut buf = alloc::vec![0u8; 2048];
+    while time::now_ns() - start < wait_ns {
+        if time::now_ns() >= next {
+            match resend() {
+                Ok(()) | Err(DevError::Timeout) => {}
+                Err(e) => return Err(format!("send failed: {e:?}")),
+            }
+            next = time::now_ns() + every_ns;
+        }
+        while let Some(n) = d.receive(&mut buf) {
+            if want(&buf[..n]) {
+                return Ok(true);
+            }
+        }
+        d.poll();
+        hal::cpu::spin_hint();
+    }
+    Ok(false)
+}
+
+/// The MAC of `gateway`, asked by ARP from `ip` every 500 ms for at most `wait_ns`; `emergency` sends through
+/// `poll_tx` (the panic mirror's path) instead of `transmit`.
+pub fn arp_gateway(d: &dyn NetDevice, ip: [u8; 4], gateway: [u8; 4], wait_ns: u64, emergency: bool) -> Result<[u8; 6], String> {
+    let mac = d.mac().0;
+    let req = arp_request(mac, ip, gateway);
+    let mut gw = None;
+    let got = exchange(d, wait_ns, 500_000_000, || {
+        if emergency {
+            if d.poll_tx(&req) { Ok(()) } else { Err(DevError::Io) }
+        } else {
+            d.transmit(&req)
+        }
+    }, |f| {
+        gw = parse_arp_reply(f, mac, gateway);
+        gw.is_some()
+    })?;
+    if !got {
+        let g = gateway;
+        let secs = wait_ns / 1_000_000_000;
+        return Err(format!("no ARP reply from {}.{}.{}.{} within {secs} s", g[0], g[1], g[2], g[3]));
+    }
+    gw.ok_or_else(|| "ARP reply without MAC".into())
 }
 
 #[cfg(test)]

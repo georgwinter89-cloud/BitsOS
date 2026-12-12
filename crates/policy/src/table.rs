@@ -6,7 +6,7 @@
 //! (`allows_any`). With the bit set the program's set is looked up under a read lock; a process may keep a
 //! `Cache` of its program's unconditional decisions, valid while the table generation is unchanged.
 
-use crate::rules::{Decision, Learned, RuleSet};
+use crate::rules::{Decision, RuleSet};
 use crate::{AccessClass, ProgramId, CLASSES};
 use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -14,16 +14,13 @@ use ksync::RwSpinLock;
 
 struct Table {
     sets: BTreeMap<ProgramId, RuleSet>,
-    /// For foreign programs without a set of their own; None = allow all (B3 default).
+    /// For foreign programs without a set of their own; None = allow all (until permd installs PM-3's).
+    /// The kernel keeps no answers of its own: permd stores "immer" and "nie" as settings and hands them back
+    /// as the program's set.
     default: Option<RuleSet>,
-    /// "Always" answers per program, kept apart from the set so a program without a set of its own keeps
-    /// following the default (a copy would freeze it). A matching learned rule decides before the set (Georg's
-    /// latest word on exactly that access). `set_rules` of the program replaces them too (PM-3 keeps learned
-    /// answers as settings and hands them back with the set); `set_default_rules` leaves them.
-    learned: BTreeMap<ProgramId, RuleSet>,
 }
 
-static TABLE: RwSpinLock<Table> = RwSpinLock::named("policy.table", Table { sets: BTreeMap::new(), default: None, learned: BTreeMap::new() });
+static TABLE: RwSpinLock<Table> = RwSpinLock::named("policy.table", Table { sets: BTreeMap::new(), default: None });
 static GEN: AtomicU64 = AtomicU64::new(1);
 static MASK: AtomicU8 = AtomicU8::new(0);
 
@@ -47,53 +44,41 @@ fn conditional_mask(s: &RuleSet) -> u8 {
     m
 }
 
-/// Classes in which learned rules exist (their defaults never decide).
-fn learned_mask(s: &RuleSet) -> u8 {
-    let mut m = 0;
-    for c in crate::ALL_CLASSES {
-        if s.unconditional(c).is_none() {
-            m |= 1 << c as u8;
-        }
-    }
-    m
-}
-
 /// Called with the write lock held: recompute the mask and publish a new generation.
 fn republish(t: &Table) {
     let mut m = t.default.as_ref().map_or(0, conditional_mask);
     for s in t.sets.values() {
         m |= conditional_mask(s);
     }
-    for s in t.learned.values() {
-        m |= learned_mask(s);
-    }
     MASK.store(m, Ordering::Release);
     GEN.fetch_add(1, Ordering::AcqRel);
 }
 
-/// The set that applies to `program`: its own, else (BitsOS itself: allow all) the default.
+/// The set that applies to `program`: its own, else (BitsOS's own programs: allow all) the default.
 fn set_of(t: &Table, program: ProgramId) -> Option<&RuleSet> {
     match t.sets.get(&program) {
         Some(s) => Some(s),
-        None if program == ProgramId::SYSTEM => None,
+        None if program.is_own() => None,
         None => t.default.as_ref(),
     }
+}
+
+/// The programs with rules of their own (permd checks them against the installed packages).
+pub fn ruled_programs() -> alloc::vec::Vec<ProgramId> {
+    TABLE.read().sets.keys().copied().collect()
+}
+
+/// The set for foreign programs without rules of their own (None: allow all), for permd's view.
+pub fn default_rules() -> Option<RuleSet> {
+    TABLE.read().default.clone()
 }
 
 pub fn rules_of(program: ProgramId) -> RuleSet {
     set_of(&TABLE.read(), program).cloned().unwrap_or_default()
 }
 
-/// The program's "always" answers (only the rule lists are meaningful), for PM-3 to show and store.
-pub fn learned_rules(program: ProgramId) -> RuleSet {
-    TABLE.read().learned.get(&program).cloned().unwrap_or_default()
-}
-
-/// Unconditional decision of class `c` for `program` (None: depends on the access), learned rules included.
+/// Unconditional decision of class `c` for `program` (None: depends on the access).
 fn unconditional_in(t: &Table, program: ProgramId, c: AccessClass) -> Option<Decision> {
-    if t.learned.get(&program).is_some_and(|l| l.unconditional(c).is_none()) {
-        return None;
-    }
     set_of(t, program).map_or(Some(Decision::Allow), |s| s.unconditional(c))
 }
 
@@ -107,14 +92,10 @@ pub(crate) struct Verdict {
 /// Decided under the read lock (no Arc copied, nothing allocated); an ask waits after the lock is gone.
 pub(crate) fn decide(program: ProgramId, a: &crate::Access<'_>) -> Verdict {
     let t = TABLE.read();
-    let mut v = match set_of(&t, program) {
+    match set_of(&t, program) {
         Some(s) => Verdict { decision: s.decide(a), on_timeout: s.on_timeout(a.class()), timeout_ns: s.ask_timeout_ns },
         None => Verdict { decision: Decision::Allow, on_timeout: Decision::Allow, timeout_ns: None },
-    };
-    if let Some(d) = t.learned.get(&program).and_then(|l| l.matched(a)) {
-        v.decision = d;
     }
-    v
 }
 
 pub(crate) fn unconditional(program: ProgramId, c: AccessClass) -> Option<Decision> {
@@ -129,7 +110,6 @@ pub fn set_rules(program: ProgramId, rules: Option<RuleSet>) {
             Some(r) => t.sets.insert(program, r),
             None => t.sets.remove(&program),
         };
-        t.learned.remove(&program);
         republish(&t);
         generation()
     };
@@ -145,14 +125,6 @@ pub fn set_default_rules(rules: Option<RuleSet>) {
         generation()
     };
     klog::event!(Info, "policy", "rules.default", generation = generation_now; "default rules changed");
-}
-
-/// An "always" answer: the learned rule joins the program's learned rules (an identical one is replaced, so
-/// two waiters answered together add it once).
-pub(crate) fn learn(program: ProgramId, l: Learned) {
-    let mut t = TABLE.write();
-    l.add_to(t.learned.entry(program).or_default());
-    republish(&t);
 }
 
 // ---------------------------------------------------------------------------------------------------------

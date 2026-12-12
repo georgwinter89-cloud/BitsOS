@@ -197,32 +197,65 @@ pub struct UnmapStats {
 /// (1 = PT, 2 = PD, 3 = PDPT) that end up empty are freed and their entry cleared; the kernel passes 3 so the
 /// PDPTs that every root shares stay. `f` sees each removed leaf; the caller flushes TLBs.
 pub fn unmap(t: &mut impl Tables, root: u64, virt: u64, len: u64, free_below: u32, f: &mut dyn FnMut(Unmapped)) -> Result<UnmapStats, MapError> {
-    let (lo, hi, high) = unmap_range(virt, len)?;
-    if lo == hi {
+    let r = unmap_range(virt, len)?;
+    if r.lo == r.hi {
         return Ok(UnmapStats::default());
     }
-    check_partial(t, root, 4, 0, lo, hi)?;
+    check_partial(t, root, 4, 0, r)?;
     let mut st = UnmapStats::default();
-    walk_unmap(t, root, 4, 0, lo, hi, high, free_below, f, &mut st);
+    walk_unmap(t, root, 4, 0, &mut Unmap { r, free_below, f, st: &mut st });
     Ok(st)
 }
 
-/// [lo, hi) of an unmap with the sign-extension bits cut off (walks use those) and the bits themselves, to add back
-/// for the callback. `lo == hi` for an empty range.
-fn unmap_range(virt: u64, len: u64) -> Result<(u64, u64, u64), MapError> {
+/// [lo, hi) of a walk with the sign-extension bits cut off (walks use those) and `high`, the bits themselves, to add
+/// back for the callback.
+#[derive(Clone, Copy)]
+struct Bounds {
+    lo: u64,
+    hi: u64,
+    high: u64,
+}
+
+impl Bounds {
+    /// [lo, hi) cut, or `None` when it is empty or does not lie in one canonical half.
+    fn half(lo: u64, hi: u64) -> Option<Bounds> {
+        let high = lo & 0xFFFF_0000_0000_0000;
+        if hi <= lo || (hi - 1) & 0xFFFF_0000_0000_0000 != high {
+            return None;
+        }
+        Some(Bounds { lo: lo & 0xFFFF_FFFF_FFFF, hi: ((hi - 1) & 0xFFFF_FFFF_FFFF) + 1, high })
+    }
+
+    /// The slots [lo, hi) touches in the table at `level` that starts at `base`.
+    fn slots(self, level: u32, base: u64) -> core::ops::RangeInclusive<usize> {
+        let sz = span(level);
+        ((self.lo.max(base) - base) / sz) as usize..=((self.hi.min(base + 512 * sz) - 1 - base) / sz) as usize
+    }
+
+    /// The leaf entry `e` at `level` for the address `s` (sign-extension bits cut off).
+    fn leaf(self, e: u64, level: u32, s: u64) -> Unmapped {
+        Unmapped { virt: self.high | s, phys: leaf_phys(e, level), size: PageSize::from_level(level), flags: PageFlags(leaf_flags(e, level)) }
+    }
+}
+
+/// What one unmap walk carries down the tables.
+struct Unmap<'a> {
+    r: Bounds,
+    free_below: u32,
+    f: &'a mut dyn FnMut(Unmapped),
+    st: &'a mut UnmapStats,
+}
+
+/// The range of an unmap; `lo == hi` for an empty one.
+fn unmap_range(virt: u64, len: u64) -> Result<Bounds, MapError> {
     if virt & 0xFFF != 0 || len & 0xFFF != 0 {
         return Err(MapError::NotAligned);
     }
     let end = virt.checked_add(len).ok_or(MapError::NotAligned)?;
     if len == 0 {
-        return Ok((0, 0, 0));
+        return Ok(Bounds { lo: 0, hi: 0, high: 0 });
     }
-    // Canonical addresses: walk with the sign-extension bits cut off, add them back for the callback.
-    let high = virt & 0xFFFF_0000_0000_0000;
-    if (end - 1) & 0xFFFF_0000_0000_0000 != high {
-        return Err(MapError::NotAligned);
-    }
-    Ok((virt & 0xFFFF_FFFF_FFFF, ((end - 1) & 0xFFFF_FFFF_FFFF) + 1, high))
+    Bounds::half(virt, end).ok_or(MapError::NotAligned)
 }
 
 /// `unmap` of one range in short steps, so a lock can be let go between them (`kernel::unmap_kernel`): `check` once,
@@ -239,8 +272,8 @@ pub(super) struct UnmapSlices {
 
 impl UnmapSlices {
     pub(super) fn new(virt: u64, len: u64) -> Result<UnmapSlices, MapError> {
-        let (lo, hi, high) = unmap_range(virt, len)?;
-        Ok(UnmapSlices { start: lo, next: lo, hi, high })
+        let r = unmap_range(virt, len)?;
+        Ok(UnmapSlices { start: r.lo, next: r.lo, hi: r.hi, high: r.high })
     }
 
     pub(super) fn done(&self) -> bool {
@@ -275,7 +308,7 @@ impl UnmapSlices {
             return;
         }
         let end = step_end(t, root, self.next).min(self.hi);
-        walk_unmap(t, root, 4, 0, self.next, end, self.high, free_below, f, st);
+        walk_unmap(t, root, 4, 0, &mut Unmap { r: Bounds { lo: self.next, hi: end, high: self.high }, free_below, f, st });
         self.next = end;
     }
 
@@ -286,7 +319,7 @@ impl UnmapSlices {
             return;
         }
         for at in [self.start, self.hi - 1] {
-            walk_unmap(t, root, 4, 0, at, at + 1, self.high, free_below, &mut |_| {}, st);
+            walk_unmap(t, root, 4, 0, &mut Unmap { r: Bounds { lo: at, hi: at + 1, high: self.high }, free_below, f: &mut |_| {}, st });
         }
     }
 }
@@ -326,32 +359,28 @@ fn step_end(t: &impl Tables, root: u64, at: u64) -> u64 {
     end_of(2) + free * span(2)
 }
 
-fn check_partial(t: &impl Tables, table: u64, level: u32, base: u64, lo: u64, hi: u64) -> Result<(), MapError> {
+fn check_partial(t: &impl Tables, table: u64, level: u32, base: u64, r: Bounds) -> Result<(), MapError> {
     let sz = span(level);
-    let (first, last) = (((lo.max(base) - base) / sz) as usize, ((hi.min(base + 512 * sz) - 1 - base) / sz) as usize);
-    for i in first..=last {
+    for i in r.slots(level, base) {
         let e = t.read(table, i);
         if e & PageFlags::PRESENT == 0 {
             continue;
         }
         let s = base + i as u64 * sz;
         if level > 1 && e & PageFlags::HUGE != 0 && level <= 3 {
-            if s < lo || s + sz > hi {
+            if s < r.lo || s + sz > r.hi {
                 return Err(MapError::PartialHugePage);
             }
         } else if level > 1 {
-            check_partial(t, e & ADDR_MASK, level - 1, s, lo, hi)?;
+            check_partial(t, e & ADDR_MASK, level - 1, s, r)?;
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_unmap(t: &mut impl Tables, table: u64, level: u32, base: u64, lo: u64, hi: u64, high: u64, free_below: u32,
-    f: &mut dyn FnMut(Unmapped), st: &mut UnmapStats) {
+fn walk_unmap(t: &mut impl Tables, table: u64, level: u32, base: u64, u: &mut Unmap<'_>) {
     let sz = span(level);
-    let (first, last) = (((lo.max(base) - base) / sz) as usize, ((hi.min(base + 512 * sz) - 1 - base) / sz) as usize);
-    for i in first..=last {
+    for i in u.r.slots(level, base) {
         let e = t.read(table, i);
         if e & PageFlags::PRESENT == 0 {
             continue;
@@ -359,16 +388,16 @@ fn walk_unmap(t: &mut impl Tables, table: u64, level: u32, base: u64, lo: u64, h
         let s = base + i as u64 * sz;
         if level == 1 || (e & PageFlags::HUGE != 0 && level <= 3) {
             t.write(table, i, 0);
-            st.leaves += 1;
-            f(Unmapped { virt: high | s, phys: leaf_phys(e, level), size: PageSize::from_level(level), flags: PageFlags(leaf_flags(e, level)) });
+            u.st.leaves += 1;
+            (u.f)(u.r.leaf(e, level, s));
             continue;
         }
         let child = e & ADDR_MASK;
-        walk_unmap(t, child, level - 1, s, lo, hi, high, free_below, f, st);
-        if level - 1 < free_below && t.may_free(high | s, sz) && (0..512).all(|j| t.read(child, j) == 0) {
+        walk_unmap(t, child, level - 1, s, u);
+        if level - 1 < u.free_below && t.may_free(u.r.high | s, sz) && (0..512).all(|j| t.read(child, j) == 0) {
             t.write(table, i, 0);
             t.free_table(child);
-            st.tables_freed += 1;
+            u.st.tables_freed += 1;
         }
     }
 }
@@ -378,66 +407,54 @@ fn walk_unmap(t: &mut impl Tables, table: u64, level: u32, base: u64, lo: u64, h
 /// A large leaf must lie wholly inside the range (`PartialHugePage` otherwise, checked before anything
 /// changes), so a protect never changes rights outside what was asked for.
 pub fn update_leaves(t: &mut impl Tables, root: u64, lo: u64, hi: u64, f: &mut dyn FnMut(Unmapped) -> Option<u64>) -> Result<u64, MapError> {
-    if hi <= lo || (hi - 1) & 0xFFFF_0000_0000_0000 != lo & 0xFFFF_0000_0000_0000 {
-        return Ok(0);
-    }
-    let high = lo & 0xFFFF_0000_0000_0000;
-    #[allow(clippy::too_many_arguments)]
-    fn walk(t: &mut impl Tables, table: u64, level: u32, base: u64, lo: u64, hi: u64, high: u64, f: &mut dyn FnMut(Unmapped) -> Option<u64>) -> u64 {
+    let Some(r) = Bounds::half(lo, hi) else { return Ok(0) };
+    fn walk(t: &mut impl Tables, table: u64, level: u32, base: u64, r: Bounds, f: &mut dyn FnMut(Unmapped) -> Option<u64>) -> u64 {
         let sz = span(level);
-        let (first, last) = (((lo.max(base) - base) / sz) as usize, ((hi.min(base + 512 * sz) - 1 - base) / sz) as usize);
         let mut n = 0;
-        for i in first..=last {
+        for i in r.slots(level, base) {
             let e = t.read(table, i);
             if e & PageFlags::PRESENT == 0 {
                 continue;
             }
             let s = base + i as u64 * sz;
             if level == 1 || (e & PageFlags::HUGE != 0 && level <= 3) {
-                let phys = leaf_phys(e, level);
-                let u = Unmapped { virt: high | s, phys, size: PageSize::from_level(level), flags: PageFlags(leaf_flags(e, level)) };
+                let u = r.leaf(e, level, s);
                 if let Some(nf) = f(u) {
-                    let ne = phys | leaf_bits(nf, level);
+                    let ne = u.phys | leaf_bits(nf, level);
                     if ne != e {
                         t.write(table, i, ne);
                         n += 1;
                     }
                 }
             } else {
-                n += walk(t, e & ADDR_MASK, level - 1, s, lo, hi, high, f);
+                n += walk(t, e & ADDR_MASK, level - 1, s, r, f);
             }
         }
         n
     }
-    let (l, h) = (lo & 0xFFFF_FFFF_FFFF, ((hi - 1) & 0xFFFF_FFFF_FFFF) + 1);
-    check_partial(t, root, 4, 0, l, h)?;
-    Ok(walk(t, root, 4, 0, l, h, high, f))
+    check_partial(t, root, 4, 0, r)?;
+    Ok(walk(t, root, 4, 0, r, f))
 }
 
 /// Every present leaf in [lo, hi) of `root` (a read-only walk, e.g. to copy mappings into a new root).
 pub fn for_each_leaf(t: &impl Tables, root: u64, lo: u64, hi: u64, f: &mut dyn FnMut(Unmapped)) {
-    if hi <= lo || (hi - 1) & 0xFFFF_0000_0000_0000 != lo & 0xFFFF_0000_0000_0000 {
-        return;
-    }
-    let high = lo & 0xFFFF_0000_0000_0000;
-    #[allow(clippy::too_many_arguments)]
-    fn walk(t: &impl Tables, table: u64, level: u32, base: u64, lo: u64, hi: u64, high: u64, f: &mut dyn FnMut(Unmapped)) {
+    let Some(r) = Bounds::half(lo, hi) else { return };
+    fn walk(t: &impl Tables, table: u64, level: u32, base: u64, r: Bounds, f: &mut dyn FnMut(Unmapped)) {
         let sz = span(level);
-        let (first, last) = (((lo.max(base) - base) / sz) as usize, ((hi.min(base + 512 * sz) - 1 - base) / sz) as usize);
-        for i in first..=last {
+        for i in r.slots(level, base) {
             let e = t.read(table, i);
             if e & PageFlags::PRESENT == 0 {
                 continue;
             }
             let s = base + i as u64 * sz;
             if level == 1 || (e & PageFlags::HUGE != 0 && level <= 3) {
-                f(Unmapped { virt: high | s, phys: leaf_phys(e, level), size: PageSize::from_level(level), flags: PageFlags(leaf_flags(e, level)) });
+                f(r.leaf(e, level, s));
             } else {
-                walk(t, e & ADDR_MASK, level - 1, s, lo, hi, high, f);
+                walk(t, e & ADDR_MASK, level - 1, s, r, f);
             }
         }
     }
-    walk(t, root, 4, 0, lo & 0xFFFF_FFFF_FFFF, ((hi - 1) & 0xFFFF_FFFF_FFFF) + 1, high, f);
+    walk(t, root, 4, 0, r, f);
 }
 
 #[cfg(test)]

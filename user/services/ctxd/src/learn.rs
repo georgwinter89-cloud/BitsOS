@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -202,6 +202,8 @@ pub struct CoUse {
     pub tied: f32,
 }
 
+/// Its locks are poisoned only by a panic, which its message reported; a reader of a poisoned one answers as if
+/// nothing were learned, a writer gives up its change.
 pub struct Learn {
     dir: PathBuf,
     salt: [u8; 16],
@@ -214,10 +216,8 @@ pub struct Learn {
 }
 
 fn read_events(dir: &Path) -> (Vec<Event>, u32) {
-    let mut names: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut names: Vec<PathBuf> = crate::util::entries(dir)
         .into_iter()
-        .flatten()
-        .flatten()
         .map(|e| e.path())
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("events-") && n.ends_with(".jsonl")))
         .collect();
@@ -225,7 +225,13 @@ fn read_events(dir: &Path) -> (Vec<Event>, u32) {
     let last = names.last().and_then(|p| p.file_stem()?.to_str()?.strip_prefix("events-")?.parse().ok()).unwrap_or(0);
     let mut out = Vec::new();
     for p in &names {
-        let Ok(f) = File::open(p) else { continue };
+        let f = match File::open(p) {
+            Ok(f) => f,
+            Err(e) => {
+                crate::event!("warn", "usage.unreadable", file = p.display().to_string(), error = e.to_string());
+                continue;
+            }
+        };
         for line in BufReader::new(f).lines().map_while(Result::ok) {
             match serde_json::from_str::<Event>(&line) {
                 Ok(e) => out.push(e),
@@ -240,6 +246,7 @@ fn read_events(dir: &Path) -> (Vec<Event>, u32) {
 impl Learn {
     pub fn open(data: &Path) -> Learn {
         let dir = data.join("usage");
+        // The file opened below fails then too and says it.
         let _ = std::fs::create_dir_all(&dir);
         let salt = Self::salt(&dir);
         let (events, last) = read_events(&dir);
@@ -255,23 +262,29 @@ impl Learn {
         l
     }
 
+    /// The salt of the query keys; a new one at the first start. A salt file that cannot be read or is not 16
+    /// bytes is replaced, said (decision for Georg, cleanup-survey.md: the keys learned so far then no longer
+    /// match); one that cannot be written is said (the next start makes another).
     fn salt(dir: &Path) -> [u8; 16] {
         let p = dir.join("salt");
-        if let Ok(b) = std::fs::read(&p)
-            && let Ok(s) = <[u8; 16]>::try_from(b.as_slice())
-        {
-            return s;
+        match std::fs::read(&p) {
+            Ok(b) => match <[u8; 16]>::try_from(b.as_slice()) {
+                Ok(s) => return s,
+                Err(_) => crate::event!("warn", "usage.salt_replaced", reason = format!("{} bytes", b.len())),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => crate::event!("warn", "usage.salt_replaced", reason = e.to_string()),
         }
         let id = crate::util::new_id("s");
-        let s: [u8; 16] = blake3::hash(id.as_bytes()).as_bytes()[..16].try_into().unwrap_or([0; 16]);
-        let _ = crate::util::write_atomic(&p, &s, true);
+        let s: [u8; 16] = *blake3::hash(id.as_bytes()).as_bytes().first_chunk::<16>().expect("a hash has 32 bytes");
+        if let Err(e) = crate::util::write_atomic(&p, &s, true) {
+            crate::event!("warn", "usage.salt_unsaved", error = e.to_string());
+        }
         s
     }
 
     fn open_file(dir: &Path, n: u32) -> Option<(File, u64, u32)> {
-        let f = OpenOptions::new().create(true).append(true).open(dir.join(format!("events-{n:06}.jsonl"))).ok()?;
-        let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-        Some((f, size, n))
+        crate::util::open_events(dir, n, "usage")
     }
 
     /// Seconds since 1970, plus what `advance` moved the clock.
@@ -306,9 +319,8 @@ impl Learn {
         if e.ts == 0 {
             e.ts = self.now();
         }
-        if let Ok(line) = serde_json::to_string(&e)
-            && let Ok(mut f) = self.file.lock()
-        {
+        let line = crate::util::json_line(&e);
+        if let Ok(mut f) = self.file.lock() {
             if let Some((_, size, n)) = f.as_ref()
                 && *size > ROTATE
             {
@@ -430,16 +442,12 @@ impl Learn {
         let kept: Vec<Event> = events.into_iter().filter_map(keep).collect();
         let mut text = String::new();
         for e in &kept {
-            if let Ok(l) = serde_json::to_string(e) {
-                text.push_str(&l);
-                text.push('\n');
-            }
+            text.push_str(&crate::util::json_line(e));
+            text.push('\n');
         }
         let next = last + 1;
-        let old: Vec<PathBuf> = std::fs::read_dir(&self.dir)
+        let old: Vec<PathBuf> = crate::util::entries(&self.dir)
             .into_iter()
-            .flatten()
-            .flatten()
             .map(|e| e.path())
             .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("events-")))
             .collect();
@@ -490,8 +498,12 @@ impl Learn {
         let n = self.events();
         if let Ok(mut f) = self.file.lock() {
             *f = None;
-            for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-                let _ = std::fs::remove_file(e.path());
+            let mut left = 0u64;
+            for e in crate::util::entries(&self.dir) {
+                left += u64::from(std::fs::remove_file(e.path()).is_err());
+            }
+            if left > 0 {
+                crate::event!("warn", "forget.left_behind", count = left);
             }
             *f = Self::open_file(&self.dir, 1);
         }

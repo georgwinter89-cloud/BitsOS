@@ -8,6 +8,9 @@
 //!
 //! The description is no permission: a picture still goes only after Georg's own yes (or his Automodus) in
 //! Durchblick. A wrong description at worst sends a picture to a helper of his that ignores it.
+//!
+//! Version 6 of the request (a program's form and up to eight pictures) goes only to a helper whose description says
+//! `request = 6`; the description's own format stays that of version 4, which the settings page reads.
 
 use crate::conv::Image;
 use std::os::unix::fs::MetadataExt;
@@ -29,12 +32,12 @@ pub const TYPES: [&str; 2] = ["image/png", "image/jpeg"];
 pub fn owner_home() -> Option<PathBuf> {
     match std::env::var_os("HOME").map(PathBuf::from) {
         Some(h) if h.is_absolute() && h != Path::new("/") => Some(h),
-        _ => uid().map(|u| PathBuf::from(format!("/data/home/{u}"))),
+        _ => Some(PathBuf::from(format!("/data/home/{}", uid()))),
     }
 }
 
-fn uid() -> Option<u32> {
-    usys::geteuid().ok().and_then(|u| u32::try_from(u).ok())
+fn uid() -> u32 {
+    usys::geteuid().map(|u| u as u32).expect("geteuid cannot fail")
 }
 
 /// Only the owner (or root) wrote it, and nobody else can.
@@ -45,15 +48,17 @@ fn own(m: &std::fs::Metadata, uid: u32) -> bool {
 /// The longest name of a helper shown in Durchblick's note (the settings page takes no longer one).
 pub const NAME_MAX: usize = 60;
 
-/// What a description says about its program: the program's path, the name to show, whether it takes pictures.
+/// What a description says about its program: the program's path, the name to show, whether it takes pictures,
+/// the newest request it reads.
 struct Said<'a> {
     path: &'a str,
     name: Option<&'a str>,
     pictures: bool,
+    reads: u32,
 }
 
 fn said(text: &str) -> Option<Said<'_>> {
-    let (mut version, mut path, mut name, mut pictures) = (None, None, None, false);
+    let (mut version, mut path, mut name, mut pictures, mut reads) = (None, None, None, false, 0);
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let Some((k, v)) = line.split_once('=') else { return None };
         match (k.trim(), v.trim()) {
@@ -61,16 +66,22 @@ fn said(text: &str) -> Option<Said<'_>> {
             ("path", v) => path = Some(v),
             ("name", v) => name = Some(v).filter(|v| !v.is_empty() && v.chars().count() <= NAME_MAX && !v.chars().any(char::is_control)),
             ("pictures", v) => pictures = v == "yes",
+            // Version 6 of the request: `schema`, `images`, `keep`. A word that is no number says nothing.
+            ("request", v) => reads = v.parse::<u32>().unwrap_or(0),
             _ => {}
         }
     }
     let version = version?;
-    Some(Said { path: path?, name, pictures: pictures && version >= VERSION })
+    Some(Said { path: path?, name, pictures: pictures && version >= VERSION, reads })
 }
 
+/// A description file: none when it is not there (or not a plain file of the owner within bounds); one that is
+/// but cannot be read is none too, said.
 fn read(path: &Path, uid: u32) -> Option<String> {
     let m = std::fs::symlink_metadata(path).ok()?;
-    (m.is_file() && own(&m, uid) && m.len() <= SIZE_MAX).then(|| std::fs::read_to_string(path).ok()).flatten()
+    (m.is_file() && own(&m, uid) && m.len() <= SIZE_MAX)
+        .then(|| std::fs::read_to_string(path).map_err(|e| crate::report::failed("helper.description_unreadable", &path.display().to_string(), e)).ok())
+        .flatten()
 }
 
 /// What the descriptions below `home` say about the helper at `address`.
@@ -80,12 +91,15 @@ pub struct Described {
     pub name: Option<String>,
     /// A description of version 3 or later announces that it takes pictures.
     pub pictures: bool,
+    /// The newest request version it says it reads (`request = 6`); 0: not said, so version 5 at most.
+    pub reads: u32,
 }
 
 /// Reads the descriptions below `home` for the helper at `address` (none found: the default).
 pub fn describe(home: &Path, address: &str) -> Described {
     let mut out = Described::default();
-    let (Some(uid), Ok(program)) = (uid(), std::fs::canonicalize(address)) else { return out };
+    // A helper address that cannot be resolved has no descriptions.
+    let (uid, Ok(program)) = (uid(), std::fs::canonicalize(address)) else { return out };
     let dir = home.join(DIR);
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && own(&m, uid)) {
         return out;
@@ -101,13 +115,9 @@ pub fn describe(home: &Path, address: &str) -> Described {
             out.name = s.name.map(str::to_string).or(out.name);
         }
         out.pictures |= s.pictures;
+        out.reads = out.reads.max(s.reads);
     }
     out
-}
-
-/// Whether the helper at `address` announced in a description below `home` that it takes pictures.
-pub fn takes_pictures(home: &Path, address: &str) -> bool {
-    describe(home, address).pictures
 }
 
 /// A picture a helper may get: PNG or JPEG, base64 only, not bigger than [`PICTURE_MAX`].
@@ -133,6 +143,15 @@ mod tests {
         // The name is told for every version, but only a one-line, short one.
         assert_eq!(said("bitsos_helper = 2\nname = Mein Helfer\npath = /x/h").map(|s| (s.name, s.pictures)), Some((Some("Mein Helfer"), false)));
         assert_eq!(said(&format!("bitsos_helper = 3\nname = {}\npath = /x/h", "n".repeat(NAME_MAX + 1))).and_then(|s| s.name), None);
+    }
+
+    /// `request = 6` is read from any description of the helper, a word that is no number from none; without it a
+    /// helper of version 5 would get fields it skips and answer without the form.
+    #[test]
+    fn a_description_says_which_request_its_helper_reads() {
+        assert_eq!(said("bitsos_helper = 4\npath = /x/h\nrequest = 6\n").map(|s| s.reads), Some(6));
+        assert_eq!(said("bitsos_helper = 4\npath = /x/h\nrequest = sechs\n").map(|s| s.reads), Some(0));
+        assert_eq!(said("bitsos_helper = 4\npath = /x/h\n").map(|s| s.reads), Some(0));
     }
 
     #[test]

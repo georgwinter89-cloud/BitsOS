@@ -4,12 +4,13 @@
 //! class (B5): `read` (looks only), `change` (changes state), `delete_overwrite` (destroys or replaces data;
 //! the policy hook asks Georg by default once PM-1 lands). Every call passes `policy::check` (B3) first.
 //!
-//! MC-1: the HTTP/1.1 + JSON-RPC server on `net::KSocket` (`server`, `conn`, `http`, `rpc`); the kernel starts
-//! it with `start_kernel` (kernel.rs), host tests with `server::start` over `net::host::StdSockets` and
-//! `host::StdEnv`.
-//! MC-2: the tool framework (`calls`, `worker`): handlers run in worker threads (class Normal, never KernelRt),
+//! MC-1: the JSON-RPC methods over the kernel's tools (`rpc`); since wave 65 the kernel has no network listener:
+//! the user-space MCP service bitsmcp (TLS, pairing, MC-10's full-access grant) is the one remote way, and it
+//! reaches the tools through the gate. `start_kernel` (kernel.rs) starts the kernel's side from CONFIG.TXT.
+//! MC-2: the tool framework (`shared`, `calls`, `worker`): handlers run in worker threads (class Normal; `reboot`
+//! Interactive, `shared::Urgency`),
 //! waited for until the call's deadline; after it the caller gets "Still running ... (call n)" and the call's
-//! progress text and result wait for `output`, `stop` asks it to end (both answered by the server itself);
+//! progress text and result wait for `output`, `stop` asks it to end (both answered by the machinery itself);
 //! `ToolContext::after_answer` runs an action only after the answer is out (reboot, reload). The generic tools
 //! live in `tools` (`hw_info`, `net_info`, `ktest`, `cpus`, `reboot`, `msr_read`, `read_phys`); `boot` keeps
 //! what BootInfo says about the running generation (`set_boot_info`). There is no power-off tool (R8f).
@@ -19,22 +20,22 @@
 //! to the built-in ones (`catalog`).
 //! MC-8a: the protocol code (HTTP head, JSON, JSON-RPC answers, the argument check) lives in `mcp_wire`, shared
 //! with the user-space MCP service bitsmcp; the kernel's narrow interface for that service is the gate
-//! (`gate`, `/dev/bitsos/mcp`), armed under CONFIG.TXT `mcp=both|service` (default `kernel`: today's server only).
+//! (`gate`, `/dev/bitsos/mcp`), armed only under CONFIG.TXT `mcp=service` (W65-8; without it nothing listens).
 //! MC-L: `/run/bitsos/tools.sock` (`local`): a local program (the assistant) lists and calls the tools marked
 //! `local` (`ToolEntry::local`, `mcp_tool!(... local: true ...)`), judged by the kernel (SO_PEERCRED and the
-//! peer's executable); everything else stays behind the network side.
+//! peer's executable); everything else stays behind the gate.
 #![cfg_attr(target_os = "none", no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
 pub use mcp_wire::b64;
-mod deflate;
+/// Wave 65: the pinned certificates' DER (the Gaming-PC's report counts bitsmcp's paired desks).
+pub use mcp_wire::der;
 mod boot;
 pub mod bounded;
 mod calls;
 pub mod catalog;
-mod conn;
 /// MC-8a: `/dev/bitsos/mcp`, the narrow interface of the user-space MCP service.
 pub mod gate;
 #[cfg(not(target_os = "none"))]
@@ -43,11 +44,10 @@ pub use mcp_wire::{http, json};
 mod kernel;
 /// MC-L: `/run/bitsos/tools.sock`, the local door to the tools marked `local`.
 pub mod local;
-pub mod png;
 pub mod rpc;
-pub mod server;
 /// MC-push: SHA-256 for `manifest`.
 pub mod sha256;
+pub mod shared;
 pub mod svc;
 pub mod testclient;
 pub mod tools;
@@ -56,7 +56,7 @@ mod worker;
 pub use boot::{BootFacts, facts as boot_facts, reason_name, running_reason_with, set_boot_info, set_report_source, set_running_kernel_id};
 pub use calls::{AfterAnswer, DEFAULT_GRACE_MS, KEEP_NS, MAX_GRACE_MS, OUTPUT_KEEP, ProcessTools, StopTarget, set_process_tools};
 pub use kernel::{KernelEnv, start_kernel};
-pub use server::{Env, ServerConfig, ServerHandle, SpawnFailed, StartError, ThreadKind, start, start_with};
+pub use shared::{Config, Env, SpawnFailed, StartError};
 pub use svc::Registry;
 
 use alloc::string::String;
@@ -177,16 +177,16 @@ mcp_tool!(
     handler: version,
 );
 
-/// `output` and `stop` are answered by the server itself (`calls.rs`); these handlers only run when a handler is
-/// called outside a server.
+/// `output` and `stop` are answered by the call machinery itself (`calls.rs`); these handlers only run when a
+/// handler is called outside it.
 pub(crate) fn server_only(_ctx: &ToolContext, _args: &Json) -> ToolResult {
-    Err(ToolError::Failed(String::from("answered by the MCP server itself; no server is handling this call")))
+    Err(ToolError::Failed(String::from("answered by the MCP call machinery itself; nothing is handling this call")))
 }
 mcp_tool!(
     name: "output",
     owner: "MC",
     safety: Read,
-    description: "Progress and state of a tool call that is still running (its caller got 'Still running ... (call n)'), and its result once it ended. call: its number; or pid: the program a run call started (its new stdout/stderr); a pid no call runs (a console job) is described with its state (its output goes to its terminal, not here). Without call or pid: the newest one. Answered by the server itself, also while every worker is busy.",
+    description: "Progress and state of a tool call that is still running (its caller got 'Still running ... (call n)'), and its result once it ended. call: its number; or pid: the program a run call started (its new stdout/stderr); a pid no call runs (a console job) is described with its state (its output goes to its terminal, not here). Without call or pid: the newest one. Answered by the call machinery itself, also while every worker is busy.",
     schema: r#"{"type":"object","properties":{"call":{"type":"integer","minimum":1,"description":"the call number from the Still running answer"},"pid":{"type":"integer","minimum":1,"description":"a program's pid (from run or ps)"}}}"#,
     handler: server_only,
 );

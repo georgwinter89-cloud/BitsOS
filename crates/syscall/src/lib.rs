@@ -4,7 +4,8 @@
 //! once from the `kreg` registry (a `Vec` indexed by number, sized by the highest registered number). Unknown
 //! numbers return -ENOSYS and are logged once each (the to-do list, R6). Every number has counters (calls,
 //! errors; unknown ones: ENOSYS hits) for `stats()`; `/proc/bitsos/syscalls` (0444, `stats_text`) shows them
-//! (C1), so GM and YT can compare error counts per call without ptrace.
+//! (C1), so GM and YT can compare error counts per call without ptrace, and the ioctl commands answered ENOTTY and
+//! socket options answered ENOPROTOOPT (`gap` lines, with their counts).
 //!
 //! AB-3 (wave A, `spec/rust-ecosystem.md` §3.5): what a static musl or Rust std program needs besides the file
 //! calls (FS registers those in `vfs-sys`): memory and arch (`memory.rs`), signals basics (`signal.rs`),
@@ -28,12 +29,14 @@ mod fhandle;
 mod fork;
 mod fsfreeze;
 mod fsfreeze_ktests;
+mod getflags_ktests;
 mod cputime_sys;
 pub mod futex;
 mod futex_ktests;
 pub mod ntsync;
 mod ntsync_ktests;
 mod ab5_ktests;
+mod fslocks_ktests;
 mod ab6_ktests;
 mod ab6_more_ktests;
 mod ab12_ktests;
@@ -45,11 +48,15 @@ mod ab17_ktests;
 mod gm_wine_ktests;
 mod ab7_ktests;
 mod ab7b_ktests;
+mod yama_ktests;
+mod rlimit_ktests;
 mod caps;
 mod cred_ktests;
 mod info;
 mod ioctl;
 mod itimer;
+mod ktest_kit;
+mod memlimit_ktests;
 mod ktests;
 mod ldt;
 mod ab10a_ktests;
@@ -80,6 +87,7 @@ mod signal;
 mod signalfd;
 pub mod sysinfo;
 pub mod timerfd;
+mod sigwake_ktests;
 mod socket;
 mod socket_ktests;
 mod uts;
@@ -283,6 +291,8 @@ pub fn init() {
     proc::set_exit_release(futex::exit_release);
     // AB-5: the load average sysinfo reports.
     sysinfo::start_sampler();
+    // The DHCP client sends the host name (option 12).
+    net::stack::dhcp::set_host_name_source(uts::init_host_name);
     klog::event!(
         Info,
         "syscall",
@@ -351,7 +361,7 @@ pub fn calls(nr: usize) -> u64 {
 }
 
 /// ENOSYS answers for `nr` (numbers from 4096 on share one count).
-pub fn enosys_count(nr: usize) -> u64 {
+pub(crate) fn enosys_count(nr: usize) -> u64 {
     if nr >= ENOSYS_TRACKED_BELOW {
         return ENOSYS_OTHER.load(Ordering::Relaxed);
     }
@@ -363,6 +373,16 @@ pub fn stats_text() -> String {
     let mut s = String::new();
     for st in stats() {
         let _ = writeln!(s, "{:>4} {:<20} calls={} errors={}{}", st.nr, st.name, st.calls, st.errors, if st.enosys { " ENOSYS" } else { "" });
+    }
+    // The ioctl and socket option gaps (`note_gap`): logged once at Info, listed here at every log level. No
+    // `calls=`/`errors=` words: readers that sum those (bitscomp's system page) leave these lines out.
+    let gaps: Vec<((u8, u64), u64)> = GAPS.lock().iter().map(|(k, n)| (*k, *n)).collect();
+    for ((kind, key), n) in gaps {
+        if kind == 0 {
+            let _ = writeln!(s, "gap ioctl cmd={key:#x} ENOTTY count={n}");
+        } else {
+            let _ = writeln!(s, "gap sockopt level={} optname={} ENOPROTOOPT count={n}", key >> 32, key as u32);
+        }
     }
     let u = hal::usercopy::stats();
     let _ = writeln!(

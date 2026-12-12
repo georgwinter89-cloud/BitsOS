@@ -22,8 +22,6 @@
 //! What this cannot see: who drives the owner's program (its
 //! terminal, its arguments).
 
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 
 /// Where a peer's program was learnt.
@@ -35,6 +33,9 @@ pub enum Source {
     Proc,
     /// Not asked of a socket: the MCP bridge, a peer the caller vouches for.
     Given,
+    /// The desk on the kernel's MCP line with Georg's full-access grant (MC-10): no program of its own, root's
+    /// rights for the system settings (`rules.rs`), nothing else.
+    Granted,
 }
 
 /// A program as an owner of settings: the uid it ran as and its executable as the kernel resolved it.
@@ -51,15 +52,21 @@ pub struct Peer {
     pub uid: Option<u32>,
     pub exe: Option<String>,
     pub by: Source,
+    /// Whether MCP's `run` started it, from the kernel's label (`usys::label::mcp_run`): Some(false) not, Some(true)
+    /// it did, None the label could not be asked or does not say. Root's yes counts only from Some(false) (`vouch`).
+    pub mcp_run: Option<bool>,
 }
 
 /// A caller inside settingsd itself (the MCP bridge): it has no program of its own, so no secret is its.
-pub static INSIDE: Peer = Peer { pid: 0, uid: None, exe: None, by: Source::Given };
+pub static INSIDE: Peer = Peer { pid: 0, uid: None, exe: None, by: Source::Given, mcp_run: Some(false) };
+
+/// A call of the MCP bridge that the kernel marked as the desk's full access (`mcpreg::Call::full_access`).
+pub static GRANTED: Peer = Peer { pid: 0, uid: None, exe: None, by: Source::Granted, mcp_run: Some(false) };
 
 impl Peer {
     /// A peer the caller vouches for: tests, and code that holds a registry in its own process.
     pub fn program(uid: u32, exe: &str) -> Peer {
-        Peer { pid: 0, uid: Some(uid), exe: Some(exe.to_string()), by: Source::Given }
+        Peer { pid: 0, uid: Some(uid), exe: Some(exe.to_string()), by: Source::Given, mcp_run: Some(false) }
     }
 
     /// A program on the socket that settingsd could not tell (it was gone, or not the file at its path, by
@@ -78,6 +85,7 @@ impl Peer {
             Source::Kernel => "kernel",
             Source::Proc => "proc",
             Source::Given => "-",
+            Source::Granted => "full_access",
         };
         crate::json::Json::obj().with("pid", u64::from(self.pid)).with("uid", self.uid.map(u64::from)).with("exe", self.exe.clone()).with("by", by)
     }
@@ -90,57 +98,14 @@ impl Peer {
             Source::Kernel => " by=kernel",
             Source::Proc => " by=proc",
             Source::Given => "",
+            Source::Granted => " by=full_access",
         };
         format!("pid={} uid={uid} exe={}{by}", self.pid, crate::events::q(self.exe.as_deref().unwrap_or("-")))
     }
 }
 
-/// What every label of BitsOS's kernel starts with (kernel: `proc::peer::LABEL` without its version).
-const LABEL: &str = "bitsos:program:";
-
-/// The kernel's record of the program that called `connect`, from its label
-/// `bitsos:program:1:<init|own>:<st_dev>:<st_ino>:<path>` (the kernel's `proc::peer` writes it; the path is
-/// last and may hold any byte). `None`: not such a label, the kernel has no record to give (the caller asks
-/// `/proc`). `Some(None)`: the kernel answered, and names nobody settingsd can tell: a program in a user or
-/// mount namespace of its own (the module's text says why that is nobody), one without a file or whose file
-/// has no name in the boot's view, or a label of a version this settingsd does not read. `/proc` is not
-/// asked then.
-pub fn recorded(label: &[u8]) -> Option<Option<Runs>> {
-    let rest = label.strip_prefix(LABEL.as_bytes())?;
-    let runs = || {
-        let mut f = rest.splitn(5, |&b| b == b':');
-        let (version, ns, dev, ino, path) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
-        let num = |b: &[u8]| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
-        let path = std::str::from_utf8(path).ok()?;
-        (version == b"1" && ns == b"init" && path.starts_with('/'))
-            .then_some(Runs { path: path.to_string(), dev: num(dev)?, ino: num(ino)? })
-    };
-    Some(runs())
-}
-
-/// The file a process runs, as `/proc` shows it: the path the kernel names and the file behind the link.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Runs {
-    pub path: String,
-    pub dev: u64,
-    pub ino: u64,
-}
-
-impl Runs {
-    /// The path, when it names, here, the very file the process runs. `/proc/<pid>/exe` leads to that file
-    /// itself, so a program started in a mount namespace or root of its own (bwrap, chroot) that has some
-    /// other file under the owner's path is not taken for the owner; neither is a removed file. `at` is the
-    /// file system's answer for a path (device, inode) and may wait for a disk.
-    pub fn told(self, at: impl FnOnce(&str) -> Option<(u64, u64)>) -> Option<String> {
-        (at(&self.path)? == (self.dev, self.ino)).then_some(self.path)
-    }
-}
-
-/// The file at `path` in settingsd's own view. Walks the path: the stick may be asked, and may hang.
-pub fn on_disk(path: &str) -> Option<(u64, u64)> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.dev(), m.ino()))
-}
+pub use usys::label::{Runs, on_disk, recorded};
+pub use usys::label::peer::Socket;
 
 /// What the lookup needs from `/proc`; tests bring their own to play a pid that changes hands. Both answers
 /// come from the kernel's memory: the accept loop asks them.
@@ -157,24 +122,13 @@ pub struct ProcFs;
 
 impl Procs for ProcFs {
     fn start(&self, pid: u32) -> Option<u64> {
-        let t = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // The name (field 2) may hold spaces and brackets; the fields after its last `)` cannot.
-        t.rsplit_once(')')?.1.split_ascii_whitespace().nth(19)?.parse().ok()
+        usys::label::peer::start(pid)
     }
-    /// `stat` through the magic link reaches the file the process holds open, without a walk over its path.
     fn runs(&self, pid: u32) -> Option<Runs> {
-        let link = format!("/proc/{pid}/exe");
-        let file = std::fs::metadata(&link).ok()?;
-        let path = std::fs::read_link(&link).ok()?.into_os_string().into_string().ok()?;
-        Some(Runs { path, dev: file.dev(), ino: file.ino() })
+        usys::label::peer::runs(pid)
     }
-    /// `/proc/<pid>/ns/<kind>` names a namespace as `kind:[number]`; the same text means the same namespace.
     fn native(&self, pid: u32) -> bool {
-        let named = |who: &str, kind: &str| std::fs::read_link(format!("/proc/{who}/ns/{kind}")).ok();
-        ["user", "mnt"].iter().all(|kind| {
-            let theirs = named(&pid.to_string(), kind);
-            theirs.is_some() && theirs == named("self", kind)
-        })
+        usys::label::peer::same_namespaces(pid, &["user", "mnt"])
     }
 }
 
@@ -198,25 +152,7 @@ pub struct Seen {
     uid: Option<u32>,
     runs: Option<Runs>,
     by: Source,
-}
-
-/// What the kernel says about a socket's peer; tests bring their own to play a kernel that keeps the record.
-pub trait Socket {
-    /// `SO_PEERCRED`: (pid, uid) as recorded at connect; None when the socket has no peer.
-    fn cred(&self) -> Option<(u32, u32)>;
-    /// `SO_PEERSEC`: the label recorded at connect; None when the kernel has none.
-    fn label(&self) -> Option<Vec<u8>>;
-}
-
-impl Socket for UnixStream {
-    fn cred(&self) -> Option<(u32, u32)> {
-        let fd = usize::try_from(self.as_raw_fd()).ok()?;
-        // No peer: pid 0 and ids -1 (linux/net/core/sock.c `cred_to_ucred`).
-        usys::peer_cred(fd).ok().filter(|&(pid, uid, _)| pid != 0 && pid <= i32::MAX as u32 && uid != u32::MAX).map(|(pid, uid, _)| (pid, uid))
-    }
-    fn label(&self) -> Option<Vec<u8>> {
-        usys::peer_label(usize::try_from(self.as_raw_fd()).ok()?).ok()
-    }
+    mcp_run: Option<bool>,
 }
 
 /// The peer of a connection just accepted: the part that never waits for a disk.
@@ -225,12 +161,15 @@ pub fn seen(s: &UnixStream) -> Seen {
 }
 
 /// [`seen`] with the kernel's answers given. The record of `connect` decides where there is one; only
-/// without one is `/proc` asked what the pid runs now.
+/// without one is `/proc` asked what the pid runs now. A label the kernel could not give names nobody (never
+/// `/proc`, which only stands in for a kernel that keeps no record).
 pub fn seen_by(s: &dyn Socket, procs: &dyn Procs) -> Seen {
-    let Some((pid, uid)) = s.cred() else { return Seen { pid: 0, uid: None, runs: None, by: Source::Given } };
-    match s.label().as_deref().and_then(recorded) {
-        Some(runs) => Seen { pid, uid: Some(uid), runs, by: Source::Kernel },
-        None => Seen { pid, uid: Some(uid), runs: running(procs, pid), by: Source::Proc },
+    let Some((pid, uid)) = s.cred() else { return Seen { pid: 0, uid: None, runs: None, by: Source::Given, mcp_run: None } };
+    let Ok(label) = s.label() else { return Seen { pid, uid: Some(uid), runs: None, by: Source::Kernel, mcp_run: None } };
+    let mcp_run = usys::label::mcp_run(label.as_deref());
+    match label.as_deref().and_then(recorded) {
+        Some(runs) => Seen { pid, uid: Some(uid), runs, by: Source::Kernel, mcp_run },
+        None => Seen { pid, uid: Some(uid), runs: running(procs, pid), by: Source::Proc, mcp_run },
     }
 }
 
@@ -251,7 +190,7 @@ impl Seen {
     }
 
     pub fn settle_by(self, at: impl FnOnce(&str) -> Option<(u64, u64)>) -> Peer {
-        Peer { pid: self.pid, uid: self.uid, exe: self.runs.and_then(|r| r.told(at)), by: self.by }
+        Peer { pid: self.pid, uid: self.uid, exe: self.runs.and_then(|r| r.told(at)), by: self.by, mcp_run: self.mcp_run }
     }
 }
 
@@ -473,51 +412,20 @@ mod tests {
     /// process that is gone by then is still the program it was when settingsd looked.
     #[test]
     fn the_second_step_asks_only_the_file_system() {
-        let seen = Seen { pid: 7, uid: Some(1000), runs: Some(file("/bin/owner")), by: Source::Proc };
+        let seen = Seen { pid: 7, uid: Some(1000), runs: Some(file("/bin/owner")), by: Source::Proc, mcp_run: Some(false) };
         let asked = Cell::new(0);
         let at = |p: &str| {
             asked.set(asked.get() + 1);
             (p == "/bin/owner").then_some((1, 1))
         };
-        assert_eq!(seen.settle_by(at), Peer { pid: 7, uid: Some(1000), exe: Some("/bin/owner".into()), by: Source::Proc });
+        assert_eq!(seen.settle_by(at), Peer { pid: 7, uid: Some(1000), exe: Some("/bin/owner".into()), by: Source::Proc, mcp_run: Some(false) });
         assert_eq!(asked.get(), 1);
         // Another file lies at the path, or none: a program on the socket that cannot be told.
         for other in [Some((1, 2)), Some((2, 1)), None] {
-            let p = Seen { pid: 7, uid: Some(1000), runs: Some(file("/bin/owner")), by: Source::Proc }.settle_by(|_| other);
+            let p = Seen { pid: 7, uid: Some(1000), runs: Some(file("/bin/owner")), by: Source::Proc, mcp_run: Some(false) }.settle_by(|_| other);
             assert!(p.untold() && p.ident().is_none(), "{other:?}");
         }
         assert!(!INSIDE.untold());
-    }
-
-    /// The label as BitsOS's kernel writes it (crates/proc/src/peer.rs; its ktest `mc.local.user_record`
-    /// holds the same text for a real /bin/assist).
-    #[test]
-    fn the_kernels_label_is_read() {
-        let runs = |path: &str, dev, ino| Some(Some(Runs { path: path.into(), dev, ino }));
-        assert_eq!(recorded(b"bitsos:program:1:init:2049:77:/bin/assist"), runs("/bin/assist", 2049, 77));
-        // The path is last and may hold anything.
-        assert_eq!(recorded(b"bitsos:program:1:init:5:6:/data/a:b c/x"), runs("/data/a:b c/x", 5, 6));
-        // The kernel's answer, and nobody: a namespace of its own, no file, no name in the boot's view,
-        // a path that is not text, numbers that are none, a version from the future.
-        for nobody in [
-            &b"bitsos:program:1:own:2049:77:/bin/assist"[..],
-            b"bitsos:program:1:init:0:0:",
-            b"bitsos:program:1:init:2049:77:",
-            b"bitsos:program:1:init:2049:77:bin/assist",
-            b"bitsos:program:1:init:2049:77:/bin/\xff",
-            b"bitsos:program:1:init:x:77:/bin/assist",
-            b"bitsos:program:1:init:2049:-1:/bin/assist",
-            b"bitsos:program:1:INIT:2049:77:/bin/assist",
-            b"bitsos:program:1:init:2049",
-            b"bitsos:program:2:init:2049:77:/bin/assist",
-            b"bitsos:program:",
-        ] {
-            assert_eq!(recorded(nobody), Some(None), "{}", String::from_utf8_lossy(nobody));
-        }
-        // Not this kernel's label (another system's security label, nothing): the caller asks /proc.
-        for other in [&b"unconfined"[..], b"system_u:system_r:init_t:s0", b"", b"bitsos:program", b"/bin/assist"] {
-            assert_eq!(recorded(other), None, "{}", String::from_utf8_lossy(other));
-        }
     }
 
     /// A socket whose kernel keeps the record.
@@ -530,8 +438,8 @@ mod tests {
         fn cred(&self) -> Option<(u32, u32)> {
             self.cred
         }
-        fn label(&self) -> Option<Vec<u8>> {
-            self.label.map(<[u8]>::to_vec)
+        fn label(&self) -> usys::SysResult<Option<Vec<u8>>> {
+            Ok(self.label.map(<[u8]>::to_vec))
         }
     }
 
@@ -566,19 +474,39 @@ mod tests {
             (p.exe, p.by, procs.0.get() > 0)
         };
         let s = |t: &str| Some(t.to_string());
-        assert_eq!(told(Some(b"bitsos:program:1:init:1:1:/tmp/stranger")), (s("/tmp/stranger"), Source::Kernel, false));
-        assert_eq!(told(Some(b"bitsos:program:1:init:1:1:/bin/owner")), (s("/bin/owner"), Source::Kernel, false));
+        assert_eq!(told(Some(b"bitsos:program:2:0:init:1:1:/tmp/stranger")), (s("/tmp/stranger"), Source::Kernel, false));
+        assert_eq!(told(Some(b"bitsos:program:2:0:init:1:1:/bin/owner")), (s("/bin/owner"), Source::Kernel, false));
         // The owner's program, started in a namespace somebody made; and a record nobody can read.
-        assert_eq!(told(Some(b"bitsos:program:1:own:1:1:/bin/owner")), (None, Source::Kernel, false));
+        assert_eq!(told(Some(b"bitsos:program:2:0:own:1:1:/bin/owner")), (None, Source::Kernel, false));
         assert_eq!(told(Some(b"bitsos:program:9:init:1:1:/bin/owner")), (None, Source::Kernel, false));
         // The file at the recorded path is another one in settingsd's view.
-        assert_eq!(told(Some(b"bitsos:program:1:init:1:2:/bin/owner")), (None, Source::Kernel, false));
+        assert_eq!(told(Some(b"bitsos:program:2:0:init:1:2:/bin/owner")), (None, Source::Kernel, false));
         // No record (Linux), or another system's label: /proc is all there is.
         assert_eq!(told(None), (s("/bin/owner"), Source::Proc, true));
         assert_eq!(told(Some(b"unconfined")), (s("/bin/owner"), Source::Proc, true));
         // A socket without a peer is nobody, whatever else is said.
-        let p = seen_by(&Recorded { cred: None, label: Some(b"bitsos:program:1:init:1:1:/bin/owner") }, &NowOwner(Cell::new(0))).settle_by(at);
+        let p = seen_by(&Recorded { cred: None, label: Some(b"bitsos:program:2:0:init:1:1:/bin/owner") }, &NowOwner(Cell::new(0))).settle_by(at);
         assert_eq!((p.uid, p.untold(), p.exe), (None, false, None));
+        // A label the kernel could not give: nobody, and `/proc` is not asked in its place.
+        struct Unasked;
+        impl Socket for Unasked {
+            fn cred(&self) -> Option<(u32, u32)> {
+                Some((7, 1000))
+            }
+            fn label(&self) -> usys::SysResult<Option<Vec<u8>>> {
+                Err(usys::EINVAL)
+            }
+        }
+        let procs = NowOwner(Cell::new(0));
+        let p = seen_by(&Unasked, &procs).settle_by(at);
+        assert_eq!((p.uid, p.untold(), p.by, procs.0.get()), (Some(1000), true, Source::Kernel, 0));
+        assert_eq!(p.mcp_run, None, "a label not asked does not say MCP's run did not start it");
+        // What the label says of MCP's run reaches the peer (`vouch::judge` refuses root's yes from it).
+        let mcp = |label: &'static [u8]| seen_by(&Recorded { cred: Some((7, 0)), label: Some(label) }, &procs).settle_by(at).mcp_run;
+        assert_eq!(mcp(b"bitsos:program:2:1:init:1:1:/bin/owner"), Some(true));
+        // A line MCP's run started that then ran a package's file: the kernel still writes id 1 (proc.exec.program_id).
+        assert_eq!(mcp(b"bitsos:program:2:1:init:1:1:/apps/vault/1/bin/vault"), Some(true));
+        assert_eq!(mcp(b"bitsos:program:2:0:init:1:1:/bin/owner"), Some(false));
     }
 
     #[test]

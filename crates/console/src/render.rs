@@ -14,7 +14,7 @@ pub fn cursor_height(font: &Font) -> u32 {
 }
 
 /// The colour of one pixel of a cell (the host tests' model uses the same rule independently of `draw_cell`).
-pub fn cell_pixel(font: &Font, cell: Cell, cursor: bool, x: u32, y: u32) -> u32 {
+pub(crate) fn cell_pixel(font: &Font, cell: Cell, cursor: bool, x: u32, y: u32) -> u32 {
     let (fg, bg) = (screen::fg_of(cell.attr), screen::bg_of(cell.attr));
     if cursor && y >= font.h - cursor_height(font) {
         return fg;
@@ -54,7 +54,7 @@ impl Default for Shade {
 
 /// Draws one cell at grid position (`col`, `row`) and marks it. Builds a blend table for this one cell: for a
 /// single cell (tests); every drawing path keeps a `Shade` and calls `draw_cell_shaded`.
-pub fn draw_cell(f: &mut RamFrame, font: &Font, col: u32, row: u32, cell: Cell, cursor: bool) {
+pub(crate) fn draw_cell(f: &mut RamFrame, font: &Font, col: u32, row: u32, cell: Cell, cursor: bool) {
     draw_cell_shaded(f, font, col, row, cell, cursor, &mut Shade::new());
 }
 
@@ -99,7 +99,7 @@ pub fn draw_cell_shaded(
 }
 
 /// Draws screen row `r` as the view shows it (one blend table for this row; see `draw_cell`).
-pub fn draw_row(f: &mut RamFrame, font: &Font, s: &Screen, r: u32) {
+pub(crate) fn draw_row(f: &mut RamFrame, font: &Font, s: &Screen, r: u32) {
     draw_row_shaded(f, font, s, r, &mut Shade::new());
 }
 

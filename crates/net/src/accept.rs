@@ -4,21 +4,30 @@
 //! nobody accepted), later ones are refused.
 
 use crate::conn::Conn;
+use crate::sockq::SockQueue;
 use crate::{NetError, TcpStream};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use ksync::{SpinLock, WaitQueue};
 
 pub struct AcceptQueue {
     q: SpinLock<VecDeque<Box<dyn Conn>>>,
     wq: WaitQueue,
+    /// The listening program socket's queue (a kernel listener has none): accept, poll and epoll wait there.
+    sock: SockQueue,
     closed: AtomicBool,
 }
 
 impl AcceptQueue {
     pub fn new() -> Self {
-        AcceptQueue { q: SpinLock::named("net.accept", VecDeque::new()), wq: WaitQueue::new(), closed: AtomicBool::new(false) }
+        AcceptQueue { q: SpinLock::named("net.accept", VecDeque::new()), wq: WaitQueue::new(), sock: SockQueue::new(), closed: AtomicBool::new(false) }
+    }
+
+    /// The listening program socket names its wait queue.
+    pub(crate) fn set_wait_queue(&self, q: Arc<vfs::poll::PollQueue>) {
+        self.sock.attach(q);
     }
 
     /// Queues an established connection. A closed queue resets it and says so.
@@ -42,7 +51,7 @@ impl AcceptQueue {
             }
         }
         self.wq.wake_all();
-        crate::sock::inet::notify();
+        self.sock.wake(crate::sockq::READ);
         Ok(())
     }
 
@@ -91,7 +100,7 @@ impl AcceptQueue {
             s.shutdown();
         }
         self.wq.wake_all();
-        crate::sock::inet::notify();
+        self.sock.wake(0);
     }
 }
 

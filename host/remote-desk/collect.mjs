@@ -2,11 +2,17 @@
 // order, saves every answer to <out>/<step>.txt and judges each step by its want/refuse words. Read-only by default;
 // --write adds the two write checks, --ktest the ktest round. Plain Node (20 or newer), no shell, any OS.
 //
-//   node host/remote-desk/collect.mjs <host[:port]> [--token-file <path>] [--out <dir>] [--only <id prefixes, comma-separated>]
-//        [--write] [--ktest] [--heartbeat-s N] [--confirm-wait-s N]
+//   node host/remote-desk/collect.mjs <host[:port]> [--token-file <path>] [--tls <store>|auto] [--request-access [--hours H]]
+//        [--out <dir>] [--only <id prefixes, comma-separated>] [--write] [--ktest] [--heartbeat-s N] [--confirm-wait-s N]
 //   node host/remote-desk/collect.mjs <host[:port]> --phase <id> [--from <step id>] [--bundle <dir>] [--sound] [...]
 //
 // The token as mcp-call.mjs takes it (--token-file, BITSOS_TOKEN, else the default token file of host/mcp/token.mjs).
+// Wave 65: always mutual TLS to the MCP service bitsmcp, with the key store pair.mjs made (--tls <store>; default
+// auto: BITSOS_MCP_STORE, else bitsos-mcp/ beside the token file, token.mjs storeBase). A key that is not the
+// paired one stops at once, never retried. Nearly every step needs the full access Georg grants at the Gaming-PC's
+// keyboard (MC-10): without it the run holds before the first step (exit 3) and names the command that asks him
+// (--request-access: request_access, his answer within about 4 minutes); a step refused because the access ended
+// holds the same way.
 // GP-R2: the machine's own settings decide what a step expects (checks.json "facts": read from its kernel log
 // before the first step, never guessed), and a heartbeat (reload_info every --heartbeat-s, default 10 s, on its own
 // connection, also while a long ktest call runs) keeps MCP answering: a generation on its one try confirms itself
@@ -22,9 +28,10 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { connect, McpError, readToken } from '../mcp/mcp-call.mjs';
+import { accessState, hoursOf, REQUEST_MS } from '../mcp/access.mjs';
+import { connect, deskOpts, McpError, NOT_LOADED } from '../mcp/mcp-call.mjs';
+import { storeOf } from '../mcp/mcp-keys.mjs';
 import { isMain } from '../mcp/is-main.mjs';
-import { tokenFileFor } from '../mcp/token.mjs';
 import * as ph from './phase.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -169,19 +176,27 @@ async function readFacts(session, checks, out, say) {
   return facts;
 }
 
+// A tool answer the service gave because this desk has no full access (any more): crates/mcp-wire gate.rs
+// dropped_text. The step is not red then: the run holds until Georg grants it again.
+export const NO_ACCESS = /is not offered by the user-space MCP service/;
+
+// Whether a failed connect may be tried again (BitsOS still starting): not when it showed another key than the
+// paired one or the store lacks the pairing; that never changes by waiting.
+export const retryable = (e) => e instanceof McpError && e.kind !== 'pin';
+
 // A link to BitsOS that survives a reboot: the session, its heartbeat and what reload_info said last.
-class Link {
-  constructor(host, token, everyS, say) {
-    Object.assign(this, { host, token, everyS, say, confirm: { state: 'other' } });
+export class Link {
+  constructor(host, token, store, everyS, say) {
+    Object.assign(this, { host, token, store, everyS, say, confirm: { state: 'other' } });
   }
   async open(waitMs = 0) {
     const end = Date.now() + waitMs;
     for (;;) {
       try {
-        this.session = await connect(this.host, { token: this.token, ms: 60000 });
+        this.session = await connect(this.host, { token: this.token, ms: 60000, tls: this.store });
         break;
       } catch (e) {
-        if (!(e instanceof McpError) || Date.now() >= end) throw e;
+        if (!retryable(e) || Date.now() >= end) throw e;
         await sleep(2000);
       }
     }
@@ -207,9 +222,9 @@ class Link {
 }
 
 // install.mjs as a child (the desk's bundle, --upload: no port opens on this machine); its output is the answer.
-function runInstall(step, host, bundle, token) {
+function runInstall(step, host, bundle, token, store) {
   return new Promise((done) => {
-    const p = spawn(process.execPath, ph.installArgv(step, host, bundle), { env: { ...process.env, BITSOS_TOKEN: token } });
+    const p = spawn(process.execPath, ph.installArgv(step, host, bundle, store), { env: { ...process.env, BITSOS_TOKEN: token } });
     let text = '';
     const take = (d) => { text += d; process.stdout.write(`       | ${String(d).replace(/\n(?=.)/g, '\n       | ')}`); };
     p.stdout.on('data', take);
@@ -229,7 +244,7 @@ async function runStep(s, link, ctx) {
   }
   if (s.kind === 'install') {
     if (!ctx.bundle) return { judged: false, why: 'no --bundle given (an optional install)' };
-    const r = await runInstall(s, link.host, ctx.bundle, link.token);
+    const r = await runInstall(s, link.host, ctx.bundle, link.token, link.store);
     save(r.text);
     if (s.reboot && !r.isError) {
       link.close();
@@ -266,6 +281,7 @@ async function runStep(s, link, ctx) {
   }
   const r = await ask(link.session, s.tool, s.args, s.kind === 'ktest' ? 900000 : 120000);
   save(r.text);
+  if (r.isError && NO_ACCESS.test(r.text)) return { bad: [], noAccess: r.text };
   const bad = judge(s, r.isError, r.text);
   if (s.twice && !r.isError) {
     await sleep(s.twice.after_s * 1000);
@@ -287,8 +303,8 @@ function parse(argv) {
   const opts = { write: false, ktest: false, sound: false }, rest = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--write' || a === '--ktest' || a === '--sound') opts[a.slice(2)] = true;
-    else if (['--token-file', '--out', '--only', '--heartbeat-s', '--confirm-wait-s', '--phase', '--from', '--bundle', '--checks'].includes(a)) opts[a.slice(2)] = argv[++i];
+    if (a === '--write' || a === '--ktest' || a === '--sound' || a === '--request-access') opts[a.slice(2)] = true;
+    else if (['--token-file', '--tls', '--hours', '--out', '--only', '--heartbeat-s', '--confirm-wait-s', '--phase', '--from', '--bundle', '--checks'].includes(a)) opts[a.slice(2)] = argv[++i];
     else rest.push(a);
   }
   return { opts, rest };
@@ -298,9 +314,9 @@ async function main(argv) {
   const { opts, rest } = parse(argv);
   const [host] = rest;
   const num = (k, d) => (opts[k] === undefined ? d : /^\d+$/.test(opts[k]) ? Number(opts[k]) : NaN);
-  const everyS = num('heartbeat-s', 10), waitS = num('confirm-wait-s', 200);
-  if (!host || rest.length > 1 || !(everyS >= 1) || Number.isNaN(waitS)) {
-    console.error('usage: node host/remote-desk/collect.mjs <host[:port]> [--token-file <path>] [--out <dir>] [--only <id prefixes, comma-separated>] [--write] [--ktest] [--heartbeat-s N (1 or more)] [--confirm-wait-s N] [--phase <id> [--from <step id>] [--bundle <dir>] [--sound]]');
+  const everyS = num('heartbeat-s', 10), waitS = num('confirm-wait-s', 200), hours = opts.hours === undefined ? 8 : hoursOf(opts.hours);
+  if (!host || rest.length > 1 || !(everyS >= 1) || Number.isNaN(waitS) || hours === undefined || Object.values(opts).includes(undefined)) {
+    console.error('usage: node host/remote-desk/collect.mjs <host[:port]> [--token-file <path>] [--tls <store>|auto] [--request-access [--hours 1..168]] [--out <dir>] [--only <id prefixes, comma-separated>] [--write] [--ktest] [--heartbeat-s N (1 or more)] [--confirm-wait-s N] [--phase <id> [--from <step id>] [--bundle <dir>] [--sound]]');
     return 2;
   }
   const checks = list(opts.checks ? resolve(opts.checks) : undefined);
@@ -319,15 +335,22 @@ async function main(argv) {
   const say = (t) => console.log(t);
   let link;
   try {
-    link = new Link(host, readToken(tokenFileFor(opts['token-file'], true)), everyS, say);
+    const desk = deskOpts(opts, true);
+    link = new Link(host, desk.token, storeOf(opts.tls ?? 'auto', desk.tokenFile), everyS, say);
     await link.open();
   } catch (e) {
     if (!(e instanceof McpError)) throw e;
     console.error(e.message);
+    if (e.kind === 'pin') console.error('not paired with this Gaming-PC yet (or it shows another key): pair once first (host/remote-desk/README.md section 1b)');
     return 2;
   }
   let red = 0, ran = 0, held = false;
   try {
+    if (!(await fullAccess(link, opts, hours, say))) {
+      link.close();
+      say(`0 steps; the answers would go to ${out}`);
+      return 3;
+    }
     const facts = await readFacts(link.session, checks, out, say);
     const ctx = { out, say, facts, checks, bundle: opts.bundle && resolve(opts.bundle), waitS };
     let steps = checks.steps;
@@ -361,6 +384,12 @@ async function main(argv) {
       }
       const s = ph.withPlus(shape(raw, facts));
       const r = await runStep(s, link, ctx);
+      if (r.noAccess) {
+        say(`ASK  ${s.id}: the full access ended (or Georg took it back): ${r.noAccess.split('\n')[0]}`);
+        say(`     then: tell Georg a question comes on the Gaming-PC, and the same command with --request-access${p ? ` --from ${s.id}` : ''}`);
+        held = true;
+        break;
+      }
       ran++;
       const look = (s.partly || r.partly ? `\n       not judged: ${s.partly ?? r.partly}` : '') + (s.note ? `\n       look: ${s.note}` : '');
       if (s.judge === false || r.judged === false) {
@@ -392,6 +421,25 @@ async function main(argv) {
   }
   say(`${ran} steps, ${red} red; heartbeats ${link.hb.beats} (missed ${link.hb.misses}); the answers are in ${out}`);
   return red ? 1 : held ? 3 : 0;
+}
+
+// MC-10: whether this desk has full access now; without it, with --request-access, Georg is asked at the
+// Gaming-PC's keyboard (his answer within about 4 minutes), else the run holds and says how to ask him.
+async function fullAccess(link, opts, hours, say) {
+  const st = await ask(link.session, 'access_status', {});
+  const now = accessState(st);
+  if (now === 'full') { say(`ok   access: ${st.text.split('\n')[0]}`); return true; }
+  if (now === 'loading') say(`note access: BitsOS still says "${NOT_LOADED}" after the wait; asking anyway`);
+  if (!opts['request-access']) {
+    say(`ASK  access: this desk has no full access (${st.text.split('\n')[0]}); nearly every step needs it`);
+    say(`     then: tell Georg a question "Vollzugriff" comes on the Gaming-PC (he picks the hours and types the code shown), and at once the same command with --request-access`);
+    return false;
+  }
+  say(`asking Georg at the Gaming-PC's keyboard for full access (${hours} h preselected; the question waits up to 4 minutes) ...`);
+  const reason = `Prüfliste der Fernwartung${opts.phase ? `, Abschnitt ${opts.phase}` : ''}`;
+  const r = await ask(link.session, 'request_access', { hours, reason }, REQUEST_MS);
+  say(`${r.isError ? 'note' : 'ok  '} access: ${r.text.split('\n')[0]}`);
+  return !r.isError;
 }
 
 if (isMain(import.meta.url)) process.exitCode = await main(process.argv.slice(2));

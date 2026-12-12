@@ -56,6 +56,7 @@ impl Progress {
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "running": self.running.load(Ordering::Relaxed),
+            // Poisoned only by a panic, which its message reported.
             "phase": self.phase.lock().map(|p| p.clone()).unwrap_or_default(),
             "total": self.total.load(Ordering::Relaxed),
             "done": self.done.load(Ordering::Relaxed),
@@ -120,18 +121,17 @@ fn parallel<T: Send, R: Send>(items: Vec<T>, threads: usize, f: impl Fn(T) -> R 
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
             s.spawn(|| {
+                // A worker that panics makes the scope panic: the locks are never seen poisoned here.
                 loop {
-                    let next = q.lock().ok().and_then(|mut q| q.pop());
+                    let next = q.lock().expect("no worker panicked").pop();
                     let Some((i, item)) = next else { break };
                     let r = f(item);
-                    if let Ok(mut o) = out.lock() {
-                        o.push((i, r));
-                    }
+                    out.lock().expect("no worker panicked").push((i, r));
                 }
             });
         }
     });
-    let mut v = out.into_inner().unwrap_or_default();
+    let mut v = out.into_inner().expect("no worker panicked");
     v.sort_by_key(|x| x.0);
     v.into_iter().map(|x| x.1).collect()
 }
@@ -159,7 +159,8 @@ fn calibrate_with_titles(
     let mut x: u64 = 0x2545_f491_4f6c_dd1d;
     for batch in picks.chunks(emb.batch().max(1)) {
         let titles: Vec<&str> = batch.iter().map(|&i| docs[i].title.as_str()).collect();
-        let qs = emb.embed(EmbedKind::Query, &titles, timeout).ok()?;
+        // The caller falls back to the passages' own calibration.
+        let qs = emb.embed(EmbedKind::Query, &titles, timeout).map_err(|e| crate::event!("info", "index.calibrate_titles_failed", error = e.to_string())).ok()?;
         for (&i, q) in batch.iter().zip(&qs) {
             let d = &docs[i];
             own.push(vi.doc_best(q, d.chunk_start as usize, d.chunk_count as usize)?.0);
@@ -221,6 +222,37 @@ pub fn run_once(ctx: &Ctx, prev: Option<&Catalog>) -> Result<Outcome, String> {
     r
 }
 
+/// The previous catalog's paths by (dev, inode).
+type PrevPath<'c> = HashMap<(u64, u64), (&'c PathRec, &'c DocRec)>;
+
+/// The documents of a run with their chunk ranges (`n_chunks` in all).
+struct Docs {
+    docs: Vec<DocRec>,
+    ranges: Vec<Vec<(u32, u32)>>,
+    n_chunks: usize,
+}
+
+/// What the embedding gave: the vectors in chunk order, how many chunks it embedded, whether the model failed.
+#[derive(Default)]
+struct Embedded {
+    vectors: Vec<f32>,
+    chunks: usize,
+    failed: bool,
+}
+
+/// Everything a new generation is written from.
+struct NewGeneration {
+    docs: Docs,
+    vectors: Vec<f32>,
+    emb_id: Option<String>,
+    dim: usize,
+    sig: String,
+    root_recs: Vec<RootRec>,
+    denied: Vec<roots::Denied>,
+    scan: roots::Scan,
+    unhashable: u64,
+}
+
 fn run_inner(ctx: &Ctx, prev: Option<&Catalog>, t0: Instant) -> Result<Outcome, String> {
     let cfg = ctx.cfg;
     let p = ctx.progress;
@@ -228,6 +260,7 @@ fn run_inner(ctx: &Ctx, prev: Option<&Catalog>, t0: Instant) -> Result<Outcome, 
     let (roots, denied) = roots::resolve(&cfg.roots, &cfg.forbidden_roots);
     let scan_ns = now_ns();
     // Never the service's own folder (it holds the text of private roots) nor a forbidden place below a root.
+    // One that cannot be resolved (not there) is skipped as it was given.
     let mut skip: Vec<PathBuf> = cfg.forbidden_roots.iter().map(|f| std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())).collect();
     skip.push(std::fs::canonicalize(&ctx.store.dir).unwrap_or_else(|_| ctx.store.dir.clone()));
     let scan = roots::scan(&roots, &cfg.excludes, cfg.index.max_file_mb << 20, &skip);
@@ -237,61 +270,13 @@ fn run_inner(ctx: &Ctx, prev: Option<&Catalog>, t0: Instant) -> Result<Outcome, 
     let mut dim = ctx.embedder.map(|e| e.dim()).unwrap_or(0);
     let sig = chunk_sig(cfg);
 
-    // 1. Content hashes, reusing the previous catalog when (dev, inode, size, mtime, ctime, path) are unchanged
-    //    in nanoseconds and the earlier hash was not taken in the same moment as a write ("racy").
-    let mut prev_path: HashMap<(u64, u64), (&PathRec, &DocRec)> = HashMap::new();
-    if let Some(c) = prev {
-        for d in &c.docs {
-            for pr in &d.paths {
-                prev_path.insert((pr.dev, pr.ino), (pr, d));
-            }
-        }
-    }
-    p.set("hash", scan.files.len() as u64);
-    let hashed: Vec<(FileInfo, Option<String>)> = parallel(scan.files.clone(), cfg.index.threads, |f| {
-        let known = prev_path.get(&(f.dev, f.ino)).and_then(|(pr, d)| {
-            (!pr.racy
-                && pr.size == f.size
-                && pr.mtime_ns == f.mtime_ns
-                && pr.ctime_ns == f.ctime_ns
-                && Path::new(&pr.path) == f.path)
-                .then(|| d.hash.clone())
-        });
-        let h = known.or_else(|| hash_file(&f.path).ok());
-        p.tick();
-        (f, h)
-    });
-    let mut groups: BTreeMap<String, Vec<FileInfo>> = BTreeMap::new();
-    for (f, h) in hashed {
-        if let Some(h) = h {
-            groups.entry(h).or_default().push(f);
-        }
-    }
-
-    // Nothing changed: same files, same content, same roots, same embedder and chunking.
-    if let Some(c) = prev {
-        type Key = (String, String, u64, i64, i64);
-        let now: HashSet<Key> = groups
-            .iter()
-            .flat_map(|(h, fs)| {
-                fs.iter().map(move |f| (f.path.display().to_string(), h.clone(), f.size, f.mtime_ns, f.ctime_ns))
-            })
-            .collect();
-        let before: HashSet<Key> = c
-            .docs
-            .iter()
-            .flat_map(|d| {
-                d.paths.iter().map(move |pr| (pr.path.clone(), d.hash.clone(), pr.size, pr.mtime_ns, pr.ctime_ns))
-            })
-            .collect();
-        if now == before && c.embedder == emb_id && c.chunk_sig == sig && c.roots == root_recs {
-            return Ok(Outcome {
-                docs: c.docs.len(),
-                chunks: c.n_chunks,
-                seconds: t0.elapsed().as_secs_f64(),
-                ..Default::default()
-            });
-        }
+    let prev_path = prev_paths(prev);
+    let unhashable = AtomicU64::new(0);
+    let groups = hash_contents(ctx, &scan, &prev_path, &unhashable);
+    if let Some(c) = prev
+        && unchanged(c, &groups, &emb_id, &sig, &root_recs)
+    {
+        return Ok(Outcome { docs: c.docs.len(), chunks: c.n_chunks, seconds: t0.elapsed().as_secs_f64(), ..Default::default() });
     }
     crate::event!(
         "info",
@@ -303,7 +288,102 @@ fn run_inner(ctx: &Ctx, prev: Option<&Catalog>, t0: Instant) -> Result<Outcome, 
         symlinks = scan.symlinks
     );
 
-    // 2. Extraction of contents without cached text, in the worker processes.
+    let (extracted, failed) = extract_missing(ctx, &groups);
+    let docs = documents(ctx, prev, &groups, &prev_path, &roots, scan_ns);
+    let emb = embed_docs(ctx, &docs, &sig, dim)?;
+    if emb.failed {
+        // The finished documents' vectors are in the cache already; the retry takes them from there.
+        (emb_id, dim) = (None, 0);
+    }
+    let n_chunks = docs.n_chunks;
+    let next = NewGeneration { docs, vectors: emb.vectors, emb_id, dim, sig, root_recs, denied, scan, unhashable: unhashable.load(Ordering::Relaxed) };
+    let (gn, cat) = write_generation(ctx, next)?;
+    Ok(Outcome {
+        generation: Some(gn),
+        docs: cat.docs.len(),
+        chunks: n_chunks,
+        extracted,
+        failed,
+        embedded_chunks: emb.chunks,
+        seconds: t0.elapsed().as_secs_f64(),
+        embedder_failed: emb.failed,
+    })
+}
+
+/// The previous catalog's paths by (dev, inode), for the hashes and ids it can lend.
+fn prev_paths(prev: Option<&Catalog>) -> PrevPath<'_> {
+    let mut prev_path: HashMap<(u64, u64), (&PathRec, &DocRec)> = HashMap::new();
+    if let Some(c) = prev {
+        for d in &c.docs {
+            for pr in &d.paths {
+                prev_path.insert((pr.dev, pr.ino), (pr, d));
+            }
+        }
+    }
+    prev_path
+}
+
+/// 1. Content hashes, reusing the previous catalog when (dev, inode, size, mtime, ctime, path) are unchanged in
+/// nanoseconds and the earlier hash was not taken in the same moment as a write ("racy"). The files that could
+/// not be read count in `unhashable`.
+fn hash_contents(ctx: &Ctx, scan: &roots::Scan, prev_path: &PrevPath<'_>, unhashable: &AtomicU64) -> BTreeMap<String, Vec<FileInfo>> {
+    let (cfg, p) = (ctx.cfg, ctx.progress);
+    p.set("hash", scan.files.len() as u64);
+    // A file gone since the scan is no news; one that cannot be read is left out, counted and said at the end.
+    let hashed: Vec<(FileInfo, Option<String>)> = parallel(scan.files.clone(), cfg.index.threads, |f| {
+        let known = prev_path.get(&(f.dev, f.ino)).and_then(|(pr, d)| {
+            (!pr.racy
+                && pr.size == f.size
+                && pr.mtime_ns == f.mtime_ns
+                && pr.ctime_ns == f.ctime_ns
+                && Path::new(&pr.path) == f.path)
+                .then(|| d.hash.clone())
+        });
+        let h = known.or_else(|| {
+            hash_file(&f.path)
+                .map_err(|e| {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        unhashable.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+                .ok()
+        });
+        p.tick();
+        (f, h)
+    });
+    let mut groups: BTreeMap<String, Vec<FileInfo>> = BTreeMap::new();
+    for (f, h) in hashed {
+        if let Some(h) = h {
+            groups.entry(h).or_default().push(f);
+        }
+    }
+
+    groups
+}
+
+/// Nothing changed since `c`: same files, same content, same roots, same embedder and chunking.
+fn unchanged(c: &Catalog, groups: &BTreeMap<String, Vec<FileInfo>>, emb_id: &Option<String>, sig: &str, root_recs: &[RootRec]) -> bool {
+    type Key = (String, String, u64, i64, i64);
+    let now: HashSet<Key> = groups
+        .iter()
+        .flat_map(|(h, fs)| {
+            fs.iter().map(move |f| (f.path.display().to_string(), h.clone(), f.size, f.mtime_ns, f.ctime_ns))
+        })
+        .collect();
+    let before: HashSet<Key> = c
+        .docs
+        .iter()
+        .flat_map(|d| {
+            d.paths.iter().map(move |pr| (pr.path.clone(), d.hash.clone(), pr.size, pr.mtime_ns, pr.ctime_ns))
+        })
+        .collect();
+    now == before && c.embedder == *emb_id && c.chunk_sig == sig && c.roots == root_recs
+}
+
+/// 2. Extraction of the contents without cached text, in the worker processes: how many were tried and how many
+/// failed.
+fn extract_missing(ctx: &Ctx, groups: &BTreeMap<String, Vec<FileInfo>>) -> (usize, usize) {
+    let (cfg, p) = (ctx.cfg, ctx.progress);
     let todo: Vec<(String, std::path::PathBuf)> = groups
         .iter()
         .filter(|(h, _)| ctx.store.get_text(h, EXTRACTOR_VERSION).is_none())
@@ -350,7 +430,12 @@ fn run_inner(ctx: &Ctx, prev: Option<&Catalog>, t0: Instant) -> Result<Outcome, 
         p.tick();
     });
 
-    // 3. Documents with stable ids, chunk ranges.
+    (extracted, failed.load(Ordering::Relaxed) as usize)
+}
+
+/// 3. Documents with stable ids (by inode, else by content, from the previous catalog) and their chunk ranges.
+fn documents(ctx: &Ctx, prev: Option<&Catalog>, groups: &BTreeMap<String, Vec<FileInfo>>, prev_path: &PrevPath<'_>, roots: &[roots::Root], scan_ns: i64) -> Docs {
+    let cfg = ctx.cfg;
     let mut prev_hash: HashMap<&str, &str> = HashMap::new();
     if let Some(c) = prev {
         for d in &c.docs {
@@ -360,7 +445,7 @@ fn run_inner(ctx: &Ctx, prev: Option<&Catalog>, t0: Instant) -> Result<Outcome, 
     let mut used = HashSet::new();
     let mut docs: Vec<DocRec> = Vec::with_capacity(groups.len());
     let mut ranges: Vec<Vec<(u32, u32)>> = Vec::with_capacity(groups.len());
-    for (h, fs) in &groups {
+    for (h, fs) in groups {
         let Some(ct) = ctx.store.get_text(h, EXTRACTOR_VERSION) else { continue };
         let by_inode = fs.iter().find_map(|f| prev_path.get(&(f.dev, f.ino)).map(|(_, d)| d.id.as_str()));
         let id = by_inode
@@ -413,84 +498,94 @@ fn run_inner(ctx: &Ctx, prev: Option<&Catalog>, t0: Instant) -> Result<Outcome, 
     }
     let n_chunks = start as usize;
 
-    // 4. Vectors: cached per (embedder, content, chunking, title); the rest in batches.
+    Docs { docs, ranges, n_chunks }
+}
+
+/// 4. Vectors: cached per (embedder, content, chunking, title); the rest in batches. A model that fails twice
+/// ends the embedding: `failed`, and the finished documents' vectors are in the cache for the retry.
+fn embed_docs(ctx: &Ctx, d: &Docs, sig: &str, dim: usize) -> Result<Embedded, String> {
+    let Some(emb) = ctx.embedder else { return Ok(Embedded::default()) };
+    let (cfg, p) = (ctx.cfg, ctx.progress);
+    let (docs, ranges, n_chunks) = (&d.docs, &d.ranges, d.n_chunks);
     let mut vectors: Vec<f32> = Vec::new();
     let mut embedded_chunks = 0;
     let mut embedder_failed = false;
-    if let Some(emb) = ctx.embedder {
-        let eid = emb.id().to_string();
-        let mut per_doc: Vec<Option<Vec<f32>>> = vec![None; docs.len()];
-        let mut need: Vec<usize> = Vec::new();
-        for (i, d) in docs.iter().enumerate() {
-            let key = format!("{sig}{}", &Store::bytes_sum(d.title.as_bytes())[..8]);
-            match ctx.store.get_vecs(&eid, &d.hash, &key, dim) {
-                Some((r, v)) if r == ranges[i] => per_doc[i] = Some(v),
-                _ => need.push(i),
-            }
-        }
-        let need_chunks: usize = need.iter().map(|&i| ranges[i].len()).sum();
-        p.set("embed", need_chunks as u64);
-        let batch = emb.batch().max(1);
-        let timeout = Duration::from_millis(cfg.embedder.batch_timeout_ms.max(1000));
-        // Work list of (doc, chunk index); a doc's vectors are cached as soon as all its chunks are done.
-        let mut pending: HashMap<usize, (usize, Vec<f32>)> = HashMap::new();
-        let mut queue: Vec<(usize, usize)> =
-            need.iter().flat_map(|&i| (0..ranges[i].len()).map(move |c| (i, c))).collect();
-        queue.reverse();
-        let mut cur: Option<(usize, CachedText)> = None;
-        while !queue.is_empty() {
-            if cfg.index.background {
-                crate::prio::QUIET.between();
-            }
-            let take: Vec<(usize, usize)> = (0..batch).filter_map(|_| queue.pop()).collect();
-            let mut texts = Vec::with_capacity(take.len());
-            for &(i, c) in &take {
-                if cur.as_ref().is_none_or(|(ci, _)| *ci != i) {
-                    cur = Some((i, ctx.store.get_text(&docs[i].hash, EXTRACTOR_VERSION).ok_or("text cache vanished")?));
-                }
-                let ct = &cur.as_ref().ok_or("text cache vanished")?.1;
-                let (s, e) = ranges[i][c];
-                texts.push(passage_text(&docs[i].title, ct.text.get(s as usize..e as usize).unwrap_or("")));
-            }
-            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            // Once more after a failure (llama.rs revives a dead server); then this run goes on without
-            // vectors: a keyword generation now beats no generation until the next rescan.
-            let vecs = match emb.embed(EmbedKind::Passage, &refs, timeout).or_else(|_| emb.embed(EmbedKind::Passage, &refs, timeout)) {
-                Ok(v) => v,
-                Err(e) => {
-                    crate::event!("error", "embedder.failed", reason = e.to_string(), fallback = "keyword_only");
-                    embedder_failed = true;
-                    break;
-                }
-            };
-            for (&(i, _), v) in take.iter().zip(vecs) {
-                let e = pending.entry(i).or_insert_with(|| (0, Vec::with_capacity(ranges[i].len() * dim)));
-                e.0 += 1;
-                e.1.extend_from_slice(&v);
-                p.tick();
-                if e.0 == ranges[i].len() {
-                    let (_, v) = pending.remove(&i).unwrap_or_default();
-                    let key = format!("{sig}{}", &Store::bytes_sum(docs[i].title.as_bytes())[..8]);
-                    if let Err(e) = ctx.store.put_vecs(&eid, &docs[i].hash, &key, dim, &ranges[i], &v) {
-                        crate::event!("error", "store.write_failed", what = "vectors", error = e.to_string());
-                    }
-                    per_doc[i] = Some(v);
-                }
-            }
-            embedded_chunks += take.len();
-        }
-        if embedder_failed {
-            // The finished documents' vectors are in the cache already; the retry takes them from there.
-            (emb_id, dim) = (None, 0);
-        } else {
-            vectors.reserve(n_chunks * dim);
-            for v in per_doc {
-                vectors.extend(v.ok_or("vectors missing after embedding")?);
-            }
+    let eid = emb.id().to_string();
+    let mut per_doc: Vec<Option<Vec<f32>>> = vec![None; docs.len()];
+    let mut need: Vec<usize> = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        let key = format!("{sig}{}", &Store::bytes_sum(d.title.as_bytes())[..8]);
+        match ctx.store.get_vecs(&eid, &d.hash, &key, dim) {
+            Some((r, v)) if r == ranges[i] => per_doc[i] = Some(v),
+            _ => need.push(i),
         }
     }
+    let need_chunks: usize = need.iter().map(|&i| ranges[i].len()).sum();
+    p.set("embed", need_chunks as u64);
+    let batch = emb.batch().max(1);
+    let timeout = Duration::from_millis(cfg.embedder.batch_timeout_ms.max(1000));
+    // Work list of (doc, chunk index); a doc's vectors are cached as soon as all its chunks are done.
+    let mut pending: HashMap<usize, (usize, Vec<f32>)> = HashMap::new();
+    let mut queue: Vec<(usize, usize)> =
+        need.iter().flat_map(|&i| (0..ranges[i].len()).map(move |c| (i, c))).collect();
+    queue.reverse();
+    let mut cur: Option<(usize, CachedText)> = None;
+    while !queue.is_empty() {
+        if cfg.index.background {
+            crate::prio::QUIET.between();
+        }
+        let take: Vec<(usize, usize)> = (0..batch).filter_map(|_| queue.pop()).collect();
+        let mut texts = Vec::with_capacity(take.len());
+        for &(i, c) in &take {
+            if cur.as_ref().is_none_or(|(ci, _)| *ci != i) {
+                cur = Some((i, ctx.store.get_text(&docs[i].hash, EXTRACTOR_VERSION).ok_or("text cache vanished")?));
+            }
+            let ct = &cur.as_ref().ok_or("text cache vanished")?.1;
+            let (s, e) = ranges[i][c];
+            texts.push(passage_text(&docs[i].title, ct.text.get(s as usize..e as usize).unwrap_or("")));
+        }
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        // Once more after a failure (llama.rs revives a dead server); then this run goes on without
+        // vectors: a keyword generation now beats no generation until the next rescan.
+        let vecs = match emb.embed(EmbedKind::Passage, &refs, timeout).or_else(|_| emb.embed(EmbedKind::Passage, &refs, timeout)) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::event!("error", "embedder.failed", reason = e.to_string(), fallback = "keyword_only");
+                embedder_failed = true;
+                break;
+            }
+        };
+        for (&(i, _), v) in take.iter().zip(vecs) {
+            let e = pending.entry(i).or_insert_with(|| (0, Vec::with_capacity(ranges[i].len() * dim)));
+            e.0 += 1;
+            e.1.extend_from_slice(&v);
+            p.tick();
+            if e.0 == ranges[i].len() {
+                let (_, v) = pending.remove(&i).expect("the entry was made above");
+                let key = format!("{sig}{}", &Store::bytes_sum(docs[i].title.as_bytes())[..8]);
+                if let Err(e) = ctx.store.put_vecs(&eid, &docs[i].hash, &key, dim, &ranges[i], &v) {
+                    crate::event!("error", "store.write_failed", what = "vectors", error = e.to_string());
+                }
+                per_doc[i] = Some(v);
+            }
+        }
+        embedded_chunks += take.len();
+    }
+    if !embedder_failed {
+        vectors.reserve(n_chunks * dim);
+        for v in per_doc {
+            vectors.extend(v.ok_or("vectors missing after embedding")?);
+        }
+    }
+    Ok(Embedded { vectors, chunks: embedded_chunks, failed: embedder_failed })
+}
 
-    // 5. A new generation: chunks, vectors, keyword index, catalog; then commit.
+
+/// 5. A new generation: chunks, vectors, keyword index, catalog; then commit, the old ones collected and what
+/// could not be read said. Answers the generation and its catalog.
+fn write_generation(ctx: &Ctx, g: NewGeneration) -> Result<(u64, Catalog), String> {
+    let (cfg, p) = (ctx.cfg, ctx.progress);
+    let NewGeneration { docs: Docs { docs, ranges, n_chunks }, vectors, emb_id, dim, sig, root_recs, denied, scan, unhashable } = g;
     p.set("commit", 1);
     let (gn, gdir) = ctx.store.begin_generation().map_err(|e| format!("generation: {e}"))?;
     let mut chunk_bin = Vec::with_capacity(n_chunks * 12);
@@ -542,7 +637,7 @@ fn run_inner(ctx: &Ctx, prev: Option<&Catalog>, t0: Instant) -> Result<Outcome, 
                 body: text.get(s as usize..e as usize).unwrap_or(""),
             })
         });
-        kindex::build(&gdir.join("bm25"), entries, cfg.index.threads).map_err(|e| format!("keyword index: {e}"))?;
+        kindex::build(&gdir.join("bm25"), entries).map_err(|e| format!("keyword index: {e}"))?;
     }
     let cat = Catalog {
         version: 1,
@@ -566,18 +661,13 @@ fn run_inner(ctx: &Ctx, prev: Option<&Catalog>, t0: Instant) -> Result<Outcome, 
     Store::write_catalog(&gdir, &cat).map_err(werr)?;
     ctx.store.commit(gn).map_err(|e| format!("commit: {e}"))?;
     ctx.store.gc();
+    let (unhashable, cache_bad) = (unhashable, ctx.store.cache_bad.swap(0, Ordering::Relaxed));
+    if unhashable + cache_bad > 0 {
+        crate::event!("warn", "index.unreadable", files = unhashable, cache_entries = cache_bad);
+    }
     crate::event::METRICS.docs.store(cat.docs.len() as u64, Ordering::Relaxed);
     crate::event::METRICS.chunks.store(n_chunks as u64, Ordering::Relaxed);
-    Ok(Outcome {
-        generation: Some(gn),
-        docs: cat.docs.len(),
-        chunks: n_chunks,
-        extracted,
-        failed: failed.load(Ordering::Relaxed) as usize,
-        embedded_chunks,
-        seconds: t0.elapsed().as_secs_f64(),
-        embedder_failed,
-    })
+    Ok((gn, cat))
 }
 
 #[cfg(test)]

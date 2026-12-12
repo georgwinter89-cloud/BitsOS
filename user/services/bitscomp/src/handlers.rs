@@ -58,35 +58,18 @@ impl CompositorHandler for App {
             }
             if let Some(window) = self.find_window(&root) {
                 window.on_commit();
-                if self.note_first_frame(&window, surface) {
-                    // DESK-LEFT: a question its program asks before closing a minimised window.
-                    self.min_close_answer(&window);
-                    // WY-5b: a foot of ours has its signal handlers now.
-                    if let Ok(pid) = u32::try_from(self.pid_of(&window)) {
-                        self.foot_drawn(pid);
-                        // PE-1: its start showed a window.
-                        self.prog_mapped(pid);
-                        // WY-7: its start (or its launcher's: the same process group) is answered now.
-                        let group = Self::group_of(pid);
-                        if self.launches.mapped(pid) | self.launches.mapped(group) {
-                            self.needs_frame = true;
-                        }
-                    }
-                    // WY-5: the start page's "recently used" (the app id is known by the first frame).
-                    let id = crate::ctl::names(&window).0;
-                    // GM-6b: its program's play time runs from now (sofa-mode.md 3.4).
-                    self.play_mapped(&window);
-                    if !id.is_empty() {
-                        let a = self.address_of(&window);
-                        self.recent_add(&a);
-                    }
-                }
+                self.drawn(&window, surface);
+                self.float_follow(&window);
                 if let Some(toplevel) = window.toplevel()
                     && !toplevel.is_initial_configure_sent()
                 {
                     // DB4: a learned state (maximised, a tile's width) before the window is first seen.
                     self.habit_initial(&window);
-                    // The size and server-side frame were set as pending state when the window was placed.
+                    // Its place, size and states go into this first configure, not into a second one after the
+                    // dispatch: Wine 11 acked such an empty first configure after the second and was ended for it.
+                    if self.layout_dirty {
+                        self.apply_layout();
+                    }
                     toplevel.send_configure();
                 }
             }
@@ -95,7 +78,8 @@ impl CompositorHandler for App {
         if let Some(PopupKind::Xdg(xdg)) = self.popups.find_popup(surface)
             && !xdg.is_initial_configure_sent()
         {
-            let _ = xdg.send_configure();
+            // Refused only for a popup configured already (smithay 0.7 `PopupSurface::send_configure`), checked here.
+            xdg.send_configure().expect("a popup's first configure is always allowed");
         }
     }
 }
@@ -115,13 +99,53 @@ fn answer(app: &App, surface: &ToplevelSurface, sent: bool) {
 
 struct FirstFrameSeen;
 
+/// Whether the window showed its first frame (`App::drawn`).
+pub(crate) fn has_drawn(window: &Window) -> bool {
+    window.user_data().get::<FirstFrameSeen>().is_some()
+}
+
+#[cfg(test)]
+#[path = "xdg_ack_tests.rs"]
+mod xdg_ack_tests;
+
 impl App {
+    /// A window's first frame: what waited for it, and the keyboard focus, which goes to a window only from now on
+    /// (`sync_keyboard_focus`). `surface` is the committed one, the window's own or one of its subsurfaces.
+    pub(crate) fn drawn(&mut self, window: &Window, surface: &WlSurface) {
+        if !self.note_first_frame(window, surface) {
+            return;
+        }
+        // DESK-LEFT: a question its program asks before closing a minimised window.
+        self.min_close_answer(window);
+        // WY-5b: a foot of ours has its signal handlers now.
+        if let Ok(pid) = u32::try_from(self.pid_of(window)) {
+            self.foot_drawn(pid);
+            // PE-1: its start showed a window.
+            self.prog_mapped(pid);
+            // WY-7: its start (or its launcher's: the same process group) is answered now.
+            let group = Self::group_of(pid);
+            if self.launches.mapped(pid) | self.launches.mapped(group) {
+                self.needs_frame = true;
+            }
+        }
+        // WY-5: the start page's "recently used" (the app id is known by the first frame).
+        let id = crate::ctl::names(window).0;
+        // GM-6b: its program's play time runs from now (sofa-mode.md 3.4).
+        self.play_mapped(window);
+        // A file dialog is no place of its own to come back to (wave 62).
+        if !id.is_empty() && !crate::files_dialog_desk::is_dialog(window) {
+            let a = self.address_of(window);
+            self.recent_add(&a);
+        }
+        self.sync_keyboard_focus();
+    }
+
     /// B6: a window's first frame, once, with its program's pid and, for a program bitscomp started, the time
     /// since the spawn (WY-1b: foot's startup time on V2).
     fn note_first_frame(&self, window: &Window, surface: &WlSurface) -> bool {
         let has_buffer = smithay::backend::renderer::utils::with_renderer_surface_state(surface, |s| s.buffer().is_some())
             .unwrap_or(false);
-        if !has_buffer || window.user_data().get::<FirstFrameSeen>().is_some() {
+        if !has_buffer || has_drawn(window) {
             return false;
         }
         window.user_data().insert_if_missing(|| FirstFrameSeen);
@@ -178,6 +202,7 @@ impl XdgShellHandler for App {
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
         self.unconstrain_popup(&surface);
+        // Err(DeadResource): its parent is gone already, so there is nothing to track.
         let _ = self.popups.track_popup(PopupKind::Xdg(surface));
     }
 
@@ -262,11 +287,14 @@ impl XdgDecorationHandler for App {
     }
 
     fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecoMode) {
-        // BitsOS draws every frame itself (§8a.2), whatever the client asks for.
+        // BitsOS draws every toplevel's frame itself (§8a.2), whatever the client asks for: also one that asks for
+        // client side because it has no caption of its own (Wine does so for a caption-less toplevel), as every
+        // toplevel without xdg-decoration gets its frame; menus and tooltips are popups or subsurfaces, framed by
+        // nobody. The mode is answered also when it stays (xdg-decoration: set_mode is answered by a configure; a
+        // decoration made after the toplevel's first configure gets its first mode so).
         toplevel.with_pending_state(|s| s.decoration_mode = Some(DecoMode::ServerSide));
-        if toplevel.is_initial_configure_sent() {
-            toplevel.send_pending_configure();
-        }
+        let sent = toplevel.is_initial_configure_sent() && toplevel.send_pending_configure().is_some();
+        answer(self, &toplevel, sent);
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
@@ -291,6 +319,7 @@ impl SeatHandler for App {
             self.grant = None;
         }
         set_data_device_focus(&self.dh, seat, client);
+        self.clip_relay(focused);
         self.text_in.focus(focused);
     }
 

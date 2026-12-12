@@ -2,8 +2,9 @@
 //! :1500). The table has Linux's `RLIM_NLIMITS` entries (an ABI constant). Defaults are the kernel's
 //! `INIT_RLIMITS` (include/asm-generic/resource.h) with NPROC and SIGPENDING computed from RAM as `fork_init`
 //! does. RLIMIT_NOFILE acts on the fd table (FS), RLIMIT_NPROC on fork and clone (AB-4), RLIMIT_STACK on
-//! execve's argument space (AB-4); the others are kept and reported (R1: the memory hook, not rlimits, bounds
-//! memory).
+//! execve's argument space (AB-4), RLIMIT_FSIZE on file writes (`vfs::fsize`, RV-8), RLIMIT_CPU through the
+//! timer service (`cpu_limit`, RV-8), RLIMIT_MEMLOCK on mlock (mm), RLIMIT_SIGPENDING on queued signals, NICE and
+//! RTPRIO on priorities; RLIMIT_CORE is kept and reported (V2 writes no core files).
 
 use ksync::SpinLock;
 use uapi::ab::rlimit::*;
@@ -101,6 +102,12 @@ impl Limits {
     }
     pub fn prlimit(&self, resource: u32, new: Option<Rlimit>, nr_open: u64, privileged: bool) -> Result<Rlimit, Errno> {
         apply(&mut self.t.lock(), resource, new, nr_open, privileged)
+    }
+    /// RLIMIT_CPU's soft value passed: Linux moves it itself (`cpu_limit`).
+    pub(crate) fn set_cur(&self, resource: u32, cur: u64) {
+        if let Some(r) = self.t.lock().get_mut(resource as usize) {
+            r.cur = cur;
+        }
     }
     /// fork: the child starts with the parent's limits (Linux `copy_signal` copies `rlim`).
     pub fn copy(&self) -> Self {

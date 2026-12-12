@@ -13,6 +13,8 @@ settingsd = { path = "../../services/settingsd" }
 mcpreg = { path = "../../lib/mcpreg" }
 # VS-3: a program's restore puts its package version back through bitspkg's own install (store, hooks).
 bitspkg = { path = "../bitspkg" }
+# W49: the shared event and line writers (path dependency, std only).
+svcevents = { path = "../../lib/svcevents" }
 
 [lib]
 path = "src/lib.rs"

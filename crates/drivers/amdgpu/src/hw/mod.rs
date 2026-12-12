@@ -17,6 +17,7 @@ pub mod ihwatch;
 pub mod jobs;
 pub mod live;
 mod lost;
+pub mod queue;
 pub mod rings;
 mod rungs;
 mod run;
@@ -71,6 +72,26 @@ pub trait RegIo: Send + Sync {
 pub struct TscRegs {
     pub upper: u32,
     pub lower: u32,
+}
+
+/// The GPU clock counter: SMUIO's TSC pair read upper, lower, upper, and the lower again when the upper moved
+/// (`gfx_v11_0_get_gpu_clock_counter`, `smuio_v14_0_2_get_gpu_clock_counter`); `freq_khz` is DEV_INFO's
+/// `gpu_counter_freq`. The 780M's and the RX 9070 XT's.
+pub fn clock_counter(regs: &dyn RegIo, tsc: Option<TscRegs>, freq_khz: u32) -> u64 {
+    let counted = tsc.and_then(|t| {
+        let pre = regs.read(t.upper)?;
+        let mut lo = regs.read(t.lower)?;
+        let hi = regs.read(t.upper)?;
+        if pre != hi {
+            lo = regs.read(t.lower)?;
+        }
+        Some(u64::from(hi) << 32 | u64::from(lo))
+    });
+    // No SMUIO answer: the kernel's clock at the same rate, so a program's calibration still holds.
+    counted.unwrap_or_else(|| {
+        let ns = u128::from(drm::fence::now().unwrap_or(0));
+        (ns * u128::from(freq_khz) / 1_000_000) as u64
+    })
 }
 
 /// Told of each GTT and system object (a test whose fake engines must reach their frames).
@@ -340,20 +361,7 @@ impl GpuDevice for HardwareGpu {
         self.regs.read(reg.offset.checked_mul(4)?)
     }
     fn gpu_clock_counter(&self) -> u64 {
-        let counted = self.tsc.and_then(|t| {
-            let pre = self.regs.read(t.upper)?;
-            let mut lo = self.regs.read(t.lower)?;
-            let hi = self.regs.read(t.upper)?;
-            if pre != hi {
-                lo = self.regs.read(t.lower)?;
-            }
-            Some(u64::from(hi) << 32 | u64::from(lo))
-        });
-        // No SMUIO answer: the kernel's clock at the same rate, so a program's calibration still holds.
-        counted.unwrap_or_else(|| {
-            let ns = u128::from(drm::fence::now().unwrap_or(0));
-            (ns * u128::from(self.facts.dev_info.gpu_counter_freq) / 1_000_000) as u64
-        })
+        clock_counter(&*self.regs, self.tsc, self.facts.dev_info.gpu_counter_freq)
     }
     /// GX-9b: until `start_dpm` SENSOR answers ENOENT, as Linux with DPM off.
     fn dpm_enabled(&self) -> bool {

@@ -18,71 +18,7 @@ pub fn write_page_through_stack<M: UserMem + ?Sized>(m: &M, addr: u64, page: &cr
     crate::sys_page::through_stack(m, addr, page, off, n)
 }
 
-/// The calling program's memory.
-pub trait UserMem {
-    /// Copies from user memory; false on a fault.
-    fn read(&self, addr: u64, buf: &mut [u8]) -> bool;
-    /// Copies to user memory; false on a fault.
-    fn write(&self, addr: u64, data: &[u8]) -> bool;
-    /// A NUL-terminated string of fewer than `max` bytes: EFAULT, or ENAMETOOLONG without a NUL in `max`.
-    fn read_cstr(&self, addr: u64, max: usize) -> Result<Vec<u8>, Errno>;
-    /// PF-4: whether `write_page` copies straight from the page-cache frame to the program (then reads copy
-    /// page by page with no buffer); false (the default): reads gather pages into one buffer per user copy.
-    fn direct_page_copy(&self) -> bool {
-        false
-    }
-    /// PF-4: copies the `n` bytes of the cache page `page` from `off` (inside the page) to user memory at
-    /// `addr`; returns the bytes that reached it, fewer only on a fault: then exactly the bytes before the first
-    /// user page that faulted (Linux's short `copy_to_user`). Used when `direct_page_copy`; the default goes
-    /// through a stack buffer and `write` (the kernel's `vfs-sys::ProcMem` copies from the frame itself, PF-6).
-    fn write_page(&self, addr: u64, page: &crate::pagecache::CachePage, off: usize, n: usize) -> usize {
-        crate::sys_page::through_stack(self, addr, page, off, n)
-    }
-    /// PF-5: whether `write_page_nofault` copies (then a read with `direct_page_copy` copies cached pages to the
-    /// program inside a lockless read section); false (the default): such reads take the locked path.
-    fn nofault_page_copy(&self) -> bool {
-        false
-    }
-    /// PF-5: `write_page` (`page` None: `n` zero bytes) without handling a fault: it runs inside a read section
-    /// (no sleep), so a user page that is not present and writable ends the copy (Linux's
-    /// `copy_to_user_nofault` under `pagefault_disable`). Returns the bytes copied, exactly those before the
-    /// first user page it could not write; the read goes on from there on the locked path, which may fault.
-    fn write_page_nofault(&self, _addr: u64, _page: Option<&crate::pagecache::CachePage>, _off: usize, _n: usize) -> usize {
-        0
-    }
-    /// PF-4: `n` (at most a page) zero bytes to user memory at `addr` (a hole of a tmpfs file), counted as
-    /// `write_page` counts.
-    fn write_zeros(&self, addr: u64, n: usize) -> usize {
-        crate::sys_page::write_counted(self, addr, &crate::sys_page::ZEROS[..n.min(crate::frame::PAGE)])
-    }
-    /// FS-4: whether the calling program is being ended (a kill; Linux `fatal_signal_pending`): poll/select/epoll
-    /// waits end with EINTR, an epoll harvest too. The caller's process, also when a kernel thread makes the call
-    /// for it (ktests).
-    fn interrupted(&self) -> bool {
-        crate::dentry::interrupted()
-    }
-    /// The open file's status flags (Linux `file->f_flags`) for a device ioctl, so O_NONBLOCK set with F_SETFL or
-    /// FIONBIO reaches it (SN-4 CR 1); None where the caller has no open file (host tests, plain syscalls).
-    fn file_status(&self) -> Option<u64> {
-        None
-    }
-    /// FS-4: whether a signal waits for its handler (Linux `signal_pending`): a wait that found no event ends
-    /// with EINTR (events first). The default (no process behind the call: host tests) says no; vfs-sys
-    /// answers for the calling thread.
-    fn signal_pending(&self) -> bool {
-        false
-    }
-    /// FS-4: sets the calling thread's temporary signal mask (`set_user_sigmask`; SIGKILL/SIGSTOP stay
-    /// deliverable) and acts on a pending signal it unblocks whose default ends the program. Returns the mask
-    /// before and the mask now in place, None without signal state (host tests).
-    fn set_sigmask(&self, _mask: u64) -> Option<(u64, u64)> {
-        None
-    }
-    /// FS-4: `restore_saved_sigmask_unless(interrupted)`: puts `old` back, but only while `temp` (what
-    /// `set_sigmask` put in place) is still the mask. `interrupted`: the call ends with EINTR for a signal; Linux
-    /// then keeps `temp` until the handler ran (AB-6's saved mask); without that hand-over the mask goes back now.
-    fn restore_sigmask(&self, _old: u64, _temp: u64, _interrupted: bool) {}
-}
+pub use crate::user_mem::UserMem;
 
 /// PF-7: where a call finds the calling thread's cwd, root and umask. The kernel's source (`proc::ThreadFs`) looks
 /// them up at the first use: read, write and every other call on an fd never touch the state its threads share.
@@ -147,13 +83,13 @@ pub(crate) const CHUNK: usize = 64 * 1024;
 
 /// `access_ok` of x86-64 Linux 6.6 (arch/x86/include/asm/uaccess_64.h): the range must not wrap and must end
 /// in the lower half. Anything else in it faults in the copy itself.
-pub(crate) fn access_ok(buf: u64, count: u64) -> bool {
+pub fn access_ok(buf: u64, count: u64) -> bool {
     buf.checked_add(count).is_some_and(|end| (end as i64) >= 0)
 }
 
 /// A zeroed kernel buffer that answers ENOMEM instead of aborting when the heap is exhausted (a full tmpfs can
 /// bring the heap there).
-pub(crate) fn zeroed(n: usize) -> Result<Vec<u8>, Errno> {
+pub fn zeroed(n: usize) -> Result<Vec<u8>, Errno> {
     let mut v = Vec::new();
     v.try_reserve_exact(n).map_err(|_| ENOMEM)?;
     v.resize(n, 0);
@@ -456,8 +392,8 @@ pub(crate) fn file_write(s: &Sys<'_>, f: &Arc<OpenFile>, buf: u64, count: u64) -
         p.dentry.sb.wait_thawed()?;
     }
     f.with_pos_as(f.alone(s.fds), |pos| {
-        // FS-10: a sealed tmpfs file decides on the whole request (Linux writes it in one pass).
-        let count = f.seal_clip(*pos, count)?;
+        // FS-10: a sealed tmpfs file decides on the whole request (Linux writes it in one pass); RLIMIT_FSIZE first.
+        let count = crate::fsize::write_clip(s.mem, f, *pos, count)?;
         write_from(s, buf, count, |_, chunk| f.write_locked(pos, chunk))
     })
 }
@@ -530,14 +466,13 @@ pub fn pwrite64(s: &Sys<'_>, a: Args) -> i64 {
         if !access_ok(a[1], a[2]) {
             return Err(EFAULT);
         }
-        let count = f.seal_clip(off as u64, a[2])?;
+        let count = crate::fsize::write_clip(s.mem, &f, off as u64, a[2])?;
         notify_rw(&f, write_from(s, a[1], count, |done, chunk| f.pwrite(off as u64 + done as u64, chunk)), true)
     })())
 }
 
 /// The iovec array (`import_iovec`, linux-7.3.1/lib/iov_iter.c:1436): EINVAL above UIO_MAXIOV, EFAULT for the array,
-/// EINVAL for a negative length (while copying, so before any address check), then EFAULT for a segment that
-/// fails `access_ok`; the total is clipped to MAX_RW_COUNT.
+/// then `iovecs_from`.
 pub(crate) fn iovecs(s: &Sys<'_>, iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, Errno> {
     if cnt > abi::UIO_MAXIOV {
         return Err(EINVAL);
@@ -546,8 +481,15 @@ pub(crate) fn iovecs(s: &Sys<'_>, iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>,
     if !s.mem.read(iov, &mut raw) {
         return Err(EFAULT);
     }
+    iovecs_from(&raw)
+}
+
+/// `import_iovec` after the copy: the (base, len) pairs of the array `raw` as the program wrote it, EINVAL for a
+/// negative length (while copying, so before any address check), then EFAULT for a segment that fails `access_ok`;
+/// the total is clipped to MAX_RW_COUNT. The sockets' iovecs share it.
+pub fn iovecs_from(raw: &[u8]) -> Result<Vec<(u64, u64)>, Errno> {
     let mut out = Vec::new();
-    out.try_reserve_exact(cnt as usize).map_err(|_| ENOMEM)?;
+    out.try_reserve_exact(raw.len() / 16).map_err(|_| ENOMEM)?;
     for c in raw.chunks_exact(16) {
         let base = u64::from_le_bytes(c[0..8].try_into().unwrap_or([0; 8]));
         let len = u64::from_le_bytes(c[8..16].try_into().unwrap_or([0; 8]));
@@ -653,7 +595,7 @@ fn writev_inner(s: &Sys<'_>, f: &Arc<OpenFile>, a: Args, extra: u64) -> Result<i
             }
         }
         // FS-10: a sealed tmpfs file decides on the whole vector once (Linux: one `generic_perform_write`).
-        let mut allowed = if f.file.seekable() { f.seal_clip(f.pos(), v.iter().map(|x| x.1).sum())? } else { u64::MAX };
+        let mut allowed = if f.file.seekable() { crate::fsize::write_clip(s.mem, &f, f.pos(), v.iter().map(|x| x.1).sum())? } else { u64::MAX };
         let mut total = 0i64;
         for (base, len) in v {
             if len == 0 {
@@ -799,13 +741,12 @@ const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
 
-static LOCKS_UNTRACKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// POSIX and OFD record locks (linux-7.3.1/fs/locks.c:2437 `fcntl_getlk`, :2565 `fcntl_setlk`, :510
-/// `flock64_to_posix_lock`, :2548 `check_fmode_for_setlk`), checked like Linux but not recorded yet: every lock is
-/// granted and F_GETLK always answers F_UNLCK. Within one process that is exactly Linux's answer (a process never
-/// conflicts with its own POSIX locks); between processes locks do not exclude each other until a lock table exists
-/// (open item in plan/notes/desk-offen.md, group G3).
+/// The record-lock commands as FS's host harness meets them (`cases_test.rs`, the "lock" lines of
+/// host/tests/fs/cases.txt, checked against Linux's tmpfs by host/tests/fs/10-cases-linux.sh). The kernel never
+/// sends them here: its fcntl hands them to the lock table (`syscall::fcntl` → `proc::locks`, which vfs cannot
+/// reach). The arguments are checked as Linux checks them (linux-7.3.1/fs/locks.c:2437 `fcntl_getlk`, :2565
+/// `fcntl_setlk`, :510 `flock64_to_posix_lock`, :2548 `check_fmode_for_setlk`) and the answer is the one of a
+/// process alone, which never conflicts with its own POSIX locks: set succeeds, F_GETLK answers F_UNLCK.
 fn posix_lock(s: &Sys<'_>, f: &OpenFile, cmd: u64, arg: u64) -> Result<i64, Errno> {
     // struct flock (x86-64): l_type i16, l_whence i16, pad, l_start i64, l_len i64, l_pid i32, pad: 32 bytes.
     let mut fl = [0u8; 32];
@@ -851,9 +792,6 @@ fn posix_lock(s: &Sys<'_>, f: &OpenFile, cmd: u64, arg: u64) -> Result<i64, Errn
     }
     if matches!(cmd, F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW) && pid != 0 {
         return Err(EINVAL);
-    }
-    if l_type != F_UNLCK && !LOCKS_UNTRACKED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        klog::event!(Info, "vfs", "locks.untracked", cmd = cmd; "record locks are granted without a lock table");
     }
     if get {
         fl[0..2].copy_from_slice(&F_UNLCK.to_le_bytes());
@@ -1121,7 +1059,7 @@ pub fn truncate(s: &Sys<'_>, a: Args) -> i64 {
     if (a[1] as i64) < 0 {
         return -EINVAL;
     }
-    ret(at_path(s, AT_FDCWD as u64, a[0]).and_then(|(b, p)| s.ctx().truncate(b.as_ref(), &p, a[1])).map(|_| 0))
+    ret(at_path(s, AT_FDCWD as u64, a[0]).and_then(|(b, p)| s.ctx().truncate_for(b.as_ref(), &p, a[1], Some(s.mem))).map(|_| 0))
 }
 
 pub fn ftruncate(s: &Sys<'_>, a: Args) -> i64 {
@@ -1138,6 +1076,7 @@ pub fn ftruncate(s: &Sys<'_>, a: Args) -> i64 {
             Some(p) => Some(p.dentry.sb.write_begin()?),
             None => None,
         };
+        crate::fsize::grow_ok(Some(s.mem), i, a[1])?;
         i.truncate(a[1])?;
         if let Some(p) = &f.path {
             crate::inotify::hooks::changed(&p.dentry, crate::setattr::ATTR_MTIME, true);
@@ -1185,6 +1124,7 @@ pub fn fallocate(s: &Sys<'_>, a: Args) -> i64 {
         }
         let (Some(i), Some(p)) = (inode, f.path.as_ref()) else { return Err(EOPNOTSUPP) };
         let _g = p.dentry.sb.write_begin()?;
+        crate::fsize::fallocate_ok(s.mem, i, mode, off as u64 + len as u64)?;
         i.fallocate(mode, off as u64, len as u64)?;
         // `vfs_fallocate`: IN_MODIFY after every success (KEEP_SIZE too).
         crate::inotify::hooks::file(&f, crate::inotify::IN_MODIFY);

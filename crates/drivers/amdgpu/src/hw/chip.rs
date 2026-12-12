@@ -141,8 +141,7 @@ pub fn tsc_regs(d: &Discovery) -> Option<TscRegs> {
 
 /// `ucode_feature_version`, the first dword after the common header of a GFX, RLC or SDMA file.
 fn feature(f: &FwFile) -> u32 {
-    let at = crate::gpucore::ucode::COMMON_BYTES;
-    f.bytes.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    crate::gpucore::ucode::le32(&f.bytes, crate::gpucore::ucode::COMMON_BYTES).unwrap_or(0)
 }
 
 /// Reads the chip's shape on the kept owner, as `gfx_v11_0_get_cu_info` and `gfx_v11_0_setup_rb` do, with

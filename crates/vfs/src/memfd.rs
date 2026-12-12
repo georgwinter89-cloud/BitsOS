@@ -2,7 +2,7 @@
 //! seal checks of linux-7.3.1/mm/shmem.c.
 //!
 //! A memfd is a nameless tmpfs file on an internal tmpfs instance (Linux's `shm_mnt`): its pages are an FS-5
-//! page cache charged to that instance's pool at size change (ENOMEM from the system pool, R2), it maps like
+//! page cache charged to that instance's pool page by page (the system's commit; the instance has no size), it maps like
 //! any tmpfs file (`mmap`), and its dentry is named `memfd:<name>` and already unlinked, so `/proc/<pid>/fd`
 //! and `/proc/<pid>/maps` show `/memfd:<name> (deleted)`. Every tmpfs file has seals (they start as
 //! F_SEAL_SEAL, so only a memfd made with MFD_ALLOW_SEALING or MFD_NOEXEC_SEAL can get more); the seals live
@@ -157,11 +157,14 @@ crate::procdir!("/proc/sys/vm", proc_sys_vm);
 
 static SHM: ksync::Once<Arc<Mount>> = ksync::Once::new();
 
-/// The internal tmpfs every memfd lives on (Linux `shm_mnt`): mounted nowhere, kept for good. Its pool has no
-/// size of its own, so memfds are bounded by the system pool only (as /dev/shm, R2).
+/// The internal tmpfs every memfd, SysV segment and shared anonymous mapping lives on (Linux `shm_mnt`): mounted
+/// nowhere, kept for good. A kernel mount has no size and no inode limit of its own (`shmem_fill_super` with
+/// SB_KERNMOUNT), so they are bounded by the system's commit only.
 pub fn shm_mount() -> Arc<Mount> {
     SHM.get_or_init(|| {
         let (sb, root) = crate::tmpfs::new_fs(0o1777);
+        sb.pool.set_size(None);
+        sb.pool.set_max_inodes(None);
         Mount::new(sb, root, false)
     })
     .clone()
@@ -196,7 +199,7 @@ pub fn create(name: &[u8], flags: u32, cred: Cred) -> Result<Arc<OpenFile>, Errn
 /// but MFD_NOEXEC_SEAL is EACCES.
 /// SX-IPC: a SysV segment's file (`shmem_kernel_file_setup(name, size, acct)`, linux-7.3.1/ipc/shm.c:767): named
 /// exactly `name` and unlinked on the memfd instance, so `/proc/<pid>/maps` shows `/<name> (deleted)`. Charged by size
-/// as Linux under strict overcommit, or page by page with `noreserve`; never sealable (no fd ever reaches a program).
+/// (`shmem_acct_size`), or page by page with `noreserve`; never sealable (no fd ever reaches a program).
 pub fn create_sysv(name: &[u8], size: u64, noreserve: bool, cred: Cred) -> Result<Arc<OpenFile>, Errno> {
     let mnt = shm_mount();
     let mut owned = Vec::new();

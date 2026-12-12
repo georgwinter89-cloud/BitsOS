@@ -9,7 +9,10 @@
 
 use std::ffi::OsString;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+
+use smithay::reexports::calloop::LoopHandle;
 
 fn uid() -> u32 {
     // SAFETY: getuid has no failure and touches no memory.
@@ -82,7 +85,7 @@ pub fn choose_for(env: Option<OsString>, target: u32, is_dir: impl Fn(&Path) -> 
 pub fn select(drop_to: Option<u32>) -> PathBuf {
     let env = std::env::var_os("XDG_RUNTIME_DIR");
     let d = match drop_to {
-        Some(t) => choose_for(env.clone(), t, |p| p.is_dir(), |p| std::fs::symlink_metadata(p).ok().map(|m| m.uid())),
+        Some(t) => choose_for(env.clone(), t, |p| p.is_dir(), |p| owner_of(p, "rundir.owner_unread")),
         None => dir(),
     };
     if drop_to.is_some() || env.as_ref().is_none_or(|v| v.is_empty()) {
@@ -107,11 +110,11 @@ pub fn ensure(d: &Path) -> Result<(), String> {
 /// runs, and the socket then says so). A foreign cache directory is moved aside (it cannot be emptied by us).
 /// Called by a dropping root start while still root, so a lock root made 0600 can still be probed and removed.
 pub fn clear_foreign(d: &Path, socket_name: &str, owner: u32) {
-    let foreign = |p: &Path| std::fs::symlink_metadata(p).ok().is_some_and(|m| m.uid() != owner);
+    let foreign = |p: &Path| owner_of(p, "rundir.foreign_unread").is_some_and(|uid| uid != owner);
     let lock = d.join(format!("{socket_name}.lock"));
     if foreign(&lock) {
         match unheld(&lock) {
-            Some(true) => {
+            Ok(true) => {
                 for p in [lock.clone(), d.join(socket_name)] {
                     match std::fs::remove_file(&p) {
                         Ok(()) => eprintln!("bitscomp: removed {} (left by another user's bitscomp)", p.display()),
@@ -120,9 +123,9 @@ pub fn clear_foreign(d: &Path, socket_name: &str, owner: u32) {
                     }
                 }
             }
-            Some(false) => {}
-            None => eprintln!(
-                "bitscomp: {} belongs to another user and cannot be read: remove it and {} by hand",
+            Ok(false) => {}
+            Err(e) => eprintln!(
+                "bitscomp: {} belongs to another user and cannot be read ({e}): remove it and {} by hand",
                 lock.display(),
                 d.join(socket_name).display()
             ),
@@ -138,14 +141,74 @@ pub fn clear_foreign(d: &Path, socket_name: &str, owner: u32) {
     }
 }
 
-/// Whether nobody holds `p`'s flock (a read-only open suffices for flock); None: it cannot be opened. Never
-/// follows a symlink (root probes a directory the user owns).
-fn unheld(p: &Path) -> Option<bool> {
+/// Whether nobody holds `p`'s flock (a read-only open suffices for flock); the error when it cannot be opened.
+/// Never follows a symlink (root probes a directory the user owns).
+fn unheld(p: &Path) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
-    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p).ok()?;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p)?;
     // SAFETY: flock on our own open fd; the lock goes with the fd at the end of this function.
-    Some(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 })
+    Ok(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 })
+}
+
+/// The uid owning `p` (not followed), None when there is no such path; another error is said as `event`, and the
+/// path then counts as there being none, as before.
+fn owner_of(p: &Path, event: &str) -> Option<u32> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) => Some(m.uid()),
+        Err(e) => {
+            if !crate::report::not_found(&e) {
+                crate::report::failed(event, &p.to_string_lossy(), &e);
+            }
+            None
+        }
+    }
+}
+
+/// Removes a file bitscomp made (a socket, a lock) if it is still there; another error than "not there" is said as
+/// `event` (the next start finds the file then, and says so itself).
+pub fn remove_if_there(p: &Path, event: &str) {
+    if let Err(e) = std::fs::remove_file(p)
+        && !crate::report::not_found(&e)
+    {
+        crate::report::failed(event, &p.to_string_lossy(), &e);
+    }
+}
+
+/// What one of bitscomp's own sockets hands each peer to, on the loop.
+pub type Accept = fn(&mut crate::state::App, &LoopHandle<'static, crate::state::App>, UnixStream);
+
+/// Listens at `p` (a file an ended bitscomp left there goes first) and hands every peer to `accept`; `what` names
+/// the socket's events (`WHAT.socket_unremoved`, `WHAT.accept_failed`). A refused accept (no fd left) comes back
+/// every turn of the level-triggered loop, so it is said once until an accept works again.
+pub fn listen(handle: &LoopHandle<'static, crate::state::App>, p: &Path, what: &'static str, accept: Accept) -> std::io::Result<()> {
+    use smithay::reexports::calloop::generic::Generic;
+    use smithay::reexports::calloop::{Interest, Mode, PostAction};
+    remove_if_there(p, &format!("{what}.socket_unremoved"));
+    let listener = UnixListener::bind(p)?;
+    listener.set_nonblocking(true)?;
+    let h = handle.clone();
+    let failed = format!("{what}.accept_failed");
+    handle
+        .insert_source(Generic::new(listener, Interest::READ, Mode::Level), move |_, l, app| {
+            static ACCEPT: crate::report::Latch = crate::report::Latch::new();
+            loop {
+                match l.accept() {
+                    Ok((s, _)) => {
+                        ACCEPT.works(&failed);
+                        accept(app, &h, s);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        ACCEPT.error(&failed, e);
+                        break;
+                    }
+                }
+            }
+            Ok(PostAction::Continue)
+        })
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -191,10 +254,28 @@ mod tests {
         use std::os::fd::AsRawFd;
         // SAFETY: flock on an fd this test holds open.
         assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
-        assert_eq!(unheld(&d.join("wayland-t.lock")), Some(false), "a held lock is held");
+        assert_eq!(unheld(&d.join("wayland-t.lock")).ok(), Some(false), "a held lock is held");
         drop(f);
-        assert_eq!(unheld(&d.join("wayland-t.lock")), Some(true));
-        assert_eq!(unheld(&d.join("missing.lock")), None);
+        assert_eq!(unheld(&d.join("wayland-t.lock")).ok(), Some(true));
+        assert_eq!(unheld(&d.join("missing.lock")).ok(), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_no_error_but_any_other_is_said() {
+        let d = scratch("gone");
+        prepare(&d, uid(), true).unwrap();
+        let c = crate::report::tests::capture();
+        let count = |name: &str| crate::report::tests::lines(&c).iter().filter(|l| l.starts_with(&format!("bitscomp {name} "))).count();
+        remove_if_there(&d.join("missing.sock"), "rundir.test.missing");
+        assert_eq!(owner_of(&d.join("missing"), "rundir.test.owner"), None);
+        assert_eq!((count("rundir.test.missing"), count("rundir.test.owner")), (0, 0), "absence is no event");
+        // A directory is no file to remove: the error is said and nothing else happens.
+        std::fs::create_dir(d.join("dir.sock")).unwrap();
+        remove_if_there(&d.join("dir.sock"), "rundir.test.dir");
+        assert!(d.join("dir.sock").is_dir());
+        assert_eq!(count("rundir.test.dir"), 1);
+        assert_eq!(owner_of(&d, "rundir.test.owner"), Some(uid()));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -221,7 +302,7 @@ mod tests {
         assert!(d.join("wayland-h.lock").exists() && d.join("wayland-h").exists(), "a held lock stays");
         drop(held);
         std::os::unix::fs::symlink(d.join("wayland-h"), d.join("wayland-l.lock")).unwrap();
-        assert_eq!(unheld(&d.join("wayland-l.lock")), None, "a symlinked lock is never followed");
+        assert_eq!(unheld(&d.join("wayland-l.lock")).ok(), None, "a symlinked lock is never followed");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -32,7 +32,7 @@ use mcpreg::{Event, Replier, Service, Tool};
 use perm::{Gate, Permissions};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// One action: its tool name (unique among all tools; not `app.` (MC-7's) nor `settings*`), what it does for the
@@ -76,6 +76,9 @@ pub struct Ctx {
     replier: Replier,
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
+    ev: Events,
+    /// A progress line could not be sent: reported once per call, not per line.
+    progress_lost: AtomicBool,
 }
 
 impl Ctx {
@@ -113,7 +116,11 @@ impl Ctx {
 
     /// Progress text, shown by the kernel's `output` tool while the call runs.
     pub fn progress(&self, text: &str) {
-        let _ = self.replier.progress(self.call.id, text);
+        if let Err(e) = self.replier.progress(self.call.id, text)
+            && !self.progress_lost.swap(true, Ordering::Relaxed)
+        {
+            self.ev.emit(Level::Warn, "progress.failed", &format!("id={} why={}", self.call.id, q(&e.to_string())));
+        }
     }
 }
 
@@ -166,17 +173,22 @@ pub fn serve(cfg: &Config, actions: Vec<Action>, handler: Arc<dyn Handler>, ev: 
     while let Some(e) = svc.next()? {
         match e {
             Event::Cancelled { id, reason } => {
-                if let Some(f) = running.lock().ok().and_then(|m| m.get(&id).cloned()) {
+                if let Some(f) = calls(&running).get(&id).cloned() {
                     f.store(true, Ordering::Release);
                 }
                 ev.emit(Level::Info, "call.cancelled", &format!("id={id} reason={}", q(&reason)));
             }
             Event::Call(call) => {
                 let flag = Arc::new(AtomicBool::new(false));
-                if let Ok(mut m) = running.lock() {
-                    m.insert(call.id, flag.clone());
-                }
-                let ctx = Ctx { deadline: deadline_of(call.timeout_ms), call, replier: svc.replier(), cancelled: flag };
+                calls(&running).insert(call.id, flag.clone());
+                let ctx = Ctx {
+                    deadline: deadline_of(call.timeout_ms),
+                    call,
+                    replier: svc.replier(),
+                    cancelled: flag,
+                    ev: ev.clone(),
+                    progress_lost: AtomicBool::new(false),
+                };
                 let (id, name) = (ctx.call.id, ctx.call.name.clone());
                 let (h, acts, perms, ev2, run2) = (handler.clone(), actions.clone(), perms.clone(), ev.clone(), running.clone());
                 let r = std::thread::Builder::new().name(format!("call-{id}")).spawn(move || {
@@ -184,22 +196,26 @@ pub fn serve(cfg: &Config, actions: Vec<Action>, handler: Arc<dyn Handler>, ev: 
                     if let Err(e) = ctx.replier.reply(id, reply) {
                         ev2.emit(Level::Warn, "reply.failed", &format!("id={id} why={}", q(&e.to_string())));
                     }
-                    if let Ok(mut m) = run2.lock() {
-                        m.remove(&id);
-                    }
+                    calls(&run2).remove(&id);
                 });
                 if let Err(e) = r {
                     ev.emit(Level::Error, "call.no_thread", &format!("id={id} tool={} why={}", q(&name), q(&e.to_string())));
-                    let _ = svc.replier().reply(id, Reply::error(format!("{name}: no thread for the call ({e})")));
-                    if let Ok(mut m) = running.lock() {
-                        m.remove(&id);
+                    if let Err(e) = svc.replier().reply(id, Reply::error(format!("{name}: no thread for the call ({e})"))) {
+                        ev.emit(Level::Warn, "reply.failed", &format!("id={id} why={}", q(&e.to_string())));
                     }
+                    calls(&running).remove(&id);
                 }
             }
         }
     }
     ev.emit(Level::Warn, "ended", "why=\"the kernel closed the connection\"");
     Ok(())
+}
+
+/// The running calls' cancel flags. Nothing panics while holding the map (insert, get, remove), so it cannot be
+/// poisoned; into_inner says so without a branch that never runs.
+fn calls(m: &Mutex<HashMap<u64, Arc<AtomicBool>>>) -> std::sync::MutexGuard<'_, HashMap<u64, Arc<AtomicBool>>> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn run_one(ctx: &Ctx, acts: &HashMap<String, Action>, perms: &Permissions, h: &dyn Handler, ev: &Events) -> Reply {

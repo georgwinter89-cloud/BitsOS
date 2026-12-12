@@ -776,15 +776,6 @@ fn ring_lengths_are_checked_before_any_dma() {
 /// MemBus with a DMA window up to 2 GB: the kit's 960 KB cannot hold Linux's ring lengths
 struct BigBus<'a>(&'a mut MemBus);
 impl Bus for BigBus<'_> {
-    fn read(&mut self, w: crate::bus::Width, a: u32) -> crate::bus::BusResult<u32> {
-        self.0.read(w, a)
-    }
-    fn write(&mut self, w: crate::bus::Width, a: u32, v: u32) -> crate::bus::BusResult<()> {
-        self.0.write(w, a, v)
-    }
-    fn rmw(&mut self, w: crate::bus::Width, a: u32, c: u32, s: u32) -> crate::bus::BusResult<()> {
-        self.0.rmw(w, a, c, s)
-    }
     fn poll(
         &mut self,
         w: crate::bus::Width,
@@ -795,15 +786,6 @@ impl Bus for BigBus<'_> {
     ) -> crate::bus::BusResult<()> {
         self.0.poll(w, a, m, v, ms)
     }
-    fn delay_us(&mut self, us: u32) -> crate::bus::BusResult<()> {
-        self.0.delay_us(us)
-    }
-    fn cfg_read(&mut self, o: u16) -> crate::bus::BusResult<u32> {
-        self.0.cfg_read(o)
-    }
-    fn cfg_write(&mut self, o: u16, v: u32) -> crate::bus::BusResult<()> {
-        self.0.cfg_write(o, v)
-    }
     fn dma_alloc(&mut self, size: usize, align: usize) -> crate::bus::BusResult<u32> {
         crate::membus::bump_alloc(&mut self.0.dma_next, 0x8000_0000, size, align)
             .ok_or(BusError::DmaExhausted { size, align })
@@ -811,21 +793,10 @@ impl Bus for BigBus<'_> {
     fn dma_free(&mut self, _a: u32, _s: usize) -> crate::bus::BusResult<()> {
         Ok(())
     }
-    fn mem_write(&mut self, w: crate::bus::MemWidth, a: u32, v: u64) -> crate::bus::BusResult<()> {
-        self.0.mem_write(w, a, v)
-    }
-    fn mem_read32(&mut self, a: u32) -> crate::bus::BusResult<u32> {
-        self.0.mem_read32(a)
-    }
-    fn mem_write_bytes(&mut self, a: u32, d: &[u8]) -> crate::bus::BusResult<()> {
-        self.0.mem_write_bytes(a, d)
-    }
-    fn mem_read_bytes(&mut self, a: u32, o: &mut [u8]) -> crate::bus::BusResult<()> {
-        self.0.mem_read_bytes(a, o)
-    }
     fn now_ms(&mut self) -> u64 {
         0
     }
+    crate::forward_bus!(0: read, write, rmw, delay_us, cfg_read, cfg_write, mem_write, mem_read32, mem_write_bytes, mem_read_bytes);
 }
 
 #[test]

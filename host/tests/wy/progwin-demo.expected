@@ -1,0 +1,61 @@
+item id=side kind=side text="Notizen" chosen=true
+item id=side kind=side text="Einstellungen" chosen=false
+item id=tabs kind=tab text="Alle" chosen=true
+item id=tabs kind=tab text="Heute" chosen=false
+item id=tabs kind=tab text="Archiv" chosen=false
+item id=title kind=heading text="Notizen"
+item id=count kind=number role=accent value="40" unit="Notizen" label="insgesamt"
+item id=state kind=badge role=muted text="gespeichert"
+item id=late kind=badge role=warn text="2 überfällig"
+item id=new kind=card role=plain
+item id=note kind=field label="Neue Notiz" text="" hint="Text eingeben"
+item id=add kind=button role=accent text="Hinzufügen" enabled=true
+item id=clear kind=button role=warn text="Alle löschen" enabled=true
+item id=later kind=button role=plain text="Später" enabled=false
+item id=search kind=icon_button role=plain icon=search
+item id=pinned kind=toggle label="Nur angeheftete" on=false
+item id=sync kind=progress permille=640 label="Abgleich 64 %"
+item id=pixel kind=image alt="Ein grüner Punkt" pic=1x1
+item id=notes kind=row index=0 text="Notiz 1" detail="" badge="" selected=false
+item id=notes kind=row index=1 text="Notiz 2" detail="" badge="neu" selected=true
+item id=notes kind=row index=2 text="Notiz 3" detail="Zeile 3" badge="" selected=false
+item id=notes kind=row index=3 text="Notiz 4" detail="" badge="" selected=false
+item id=notes kind=row index=4 text="Notiz 5" detail="" badge="" selected=false
+item id=notes kind=row index=5 text="Notiz 6" detail="Zeile 6" badge="" selected=false
+item id=notes kind=row index=6 text="Notiz 7" detail="" badge="" selected=false
+item id=notes kind=row index=7 text="Notiz 8" detail="" badge="" selected=false
+item id=notes kind=row index=8 text="Notiz 9" detail="Zeile 9" badge="" selected=false
+item id=notes kind=row index=9 text="Notiz 10" detail="" badge="" selected=false
+item id=notes kind=row index=10 text="Notiz 11" detail="" badge="" selected=false
+item id=notes kind=row index=11 text="Notiz 12" detail="Zeile 12" badge="" selected=false
+item id=notes kind=row index=12 text="Notiz 13" detail="" badge="" selected=false
+item id=notes kind=row index=13 text="Notiz 14" detail="" badge="" selected=false
+item id=notes kind=row index=14 text="Notiz 15" detail="Zeile 15" badge="" selected=false
+item id=notes kind=row index=15 text="Notiz 16" detail="" badge="" selected=false
+item id=notes kind=row index=16 text="Notiz 17" detail="" badge="" selected=false
+item id=notes kind=row index=17 text="Notiz 18" detail="Zeile 18" badge="" selected=false
+item id=notes kind=row index=18 text="Notiz 19" detail="" badge="" selected=false
+item id=notes kind=row index=19 text="Notiz 20" detail="" badge="" selected=false
+item id=notes kind=row index=20 text="Notiz 21" detail="Zeile 21" badge="" selected=false
+item id=notes kind=row index=21 text="Notiz 22" detail="" badge="" selected=false
+item id=notes kind=row index=22 text="Notiz 23" detail="" badge="" selected=false
+item id=notes kind=row index=23 text="Notiz 24" detail="Zeile 24" badge="" selected=false
+item id=notes kind=row index=24 text="Notiz 25" detail="" badge="" selected=false
+item id=notes kind=row index=25 text="Notiz 26" detail="" badge="" selected=false
+item id=notes kind=row index=26 text="Notiz 27" detail="Zeile 27" badge="" selected=false
+item id=notes kind=row index=27 text="Notiz 28" detail="" badge="" selected=false
+item id=notes kind=row index=28 text="Notiz 29" detail="" badge="" selected=false
+item id=notes kind=row index=29 text="Notiz 30" detail="Zeile 30" badge="" selected=false
+item id=notes kind=row index=30 text="Notiz 31" detail="" badge="" selected=false
+item id=notes kind=row index=31 text="Notiz 32" detail="" badge="" selected=false
+item id=notes kind=row index=32 text="Notiz 33" detail="Zeile 33" badge="" selected=false
+item id=notes kind=row index=33 text="Notiz 34" detail="" badge="" selected=false
+item id=notes kind=row index=34 text="Notiz 35" detail="" badge="" selected=false
+item id=notes kind=row index=35 text="Notiz 36" detail="Zeile 36" badge="" selected=false
+item id=notes kind=row index=36 text="Notiz 37" detail="" badge="" selected=false
+item id=notes kind=row index=37 text="Notiz 38" detail="" badge="" selected=false
+item id=notes kind=row index=38 text="Notiz 39" detail="Zeile 39" badge="" selected=false
+item id=notes kind=row index=39 text="Notiz 40" detail="" badge="" selected=false
+item id=none kind=empty title="Keine archivierten Notizen" text="Archivierte Notizen erscheinen hier."
+item id=echo kind=text role=muted text="Noch nichts geschehen."
+end

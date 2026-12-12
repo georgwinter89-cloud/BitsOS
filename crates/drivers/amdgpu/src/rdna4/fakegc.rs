@@ -63,6 +63,8 @@ pub struct FakeGc {
     pub faults_raised: [u32; 2],
     pub fault_reads: [u32; 2],
     pub faults_cleared: [u32; 2],
+    /// Wave 45: the client VMIDs (`fakevm12`).
+    pub vm: alloc::boxed::Box<super::fakevm12::FakeVm>,
 }
 
 pub(super) fn hub_index(k: Kind) -> usize {
@@ -91,6 +93,7 @@ impl FakeGc {
             faults_raised: [0; 2],
             fault_reads: [0; 2],
             faults_cleared: [0; 2],
+            vm: alloc::boxed::Box::default(),
         };
         g.cold(n);
         g
@@ -131,6 +134,7 @@ impl FakeGc {
             put(member(h.context0_cntl, i, 1), 0x03FF_FC00);
         }
         (self.grbm, self.ctx0, self.context0, self.acked, self.raised) = (0, 0, false, false, [false; 3]);
+        *self.vm = super::fakevm12::FakeVm::default();
         self.starts.clear();
     }
 

@@ -3,6 +3,7 @@
 
 use bitsaccess::kernel;
 use bitsaccess::model::{self, Entry};
+use bitsaccess::peer;
 use bitsaccess::query;
 use bitsaccess::serve::{self, State};
 use bitsaccess::settings::{self, Settings};
@@ -71,7 +72,7 @@ fn names_on_the_page() {
     assert_eq!(model::device_class("/dev/bitsos/events"), "andere");
     assert_eq!(model::private_root("/data/home/1000/Briefe/2026", &roots()), Some("/data/home/1000/Briefe"));
     assert_eq!(model::private_root("/data/home/1000/Briefe-alt", &roots()), None);
-    assert!(model::is_system("/bin/bitspkgd", 1000) && model::is_system("/apps/x", 0) && !model::is_system("/apps/brave/brave", 1000));
+    assert!(model::is_system_path("/bin/bitspkgd") && model::is_system_path("") && !model::is_system_path("/apps/brave/brave"));
     assert_eq!(model::host_words("127.0.0.1"), "dieser Rechner");
     assert_eq!(model::host_words("192.168.100.1"), "192.168.100.1 (Heimnetz)");
     assert_eq!(model::port_words("tcp", 443), "Port 443, sicheres Web");
@@ -149,13 +150,86 @@ fn summary_groups_per_program_with_the_page_words() {
 fn shared(dir: &std::path::Path) -> serve::Shared {
     let mut store = Store::open(dir);
     store.add(kernel::parse(BATCH, bitsaccess::now_ms()).entries, &roots(), bitsaccess::now_ms());
-    Arc::new(Mutex::new(State { store, settings: Settings { private_roots: roots(), ..Settings::default() }, known: true, reload: false }))
+    Arc::new(Mutex::new(State { store, settings: Settings { private_roots: roots(), ..Settings::default() }, known: true, reload: false, ..State::default() }))
 }
 
-fn ask(state: &serve::Shared, uid: Option<u32>, req: &str) -> String {
+/// The kernel as a test plays it: SO_PEERCRED's (pid, uid) and SO_PEERSEC's label (Err: SO_PEERSEC failed).
+struct Sock {
+    cred: Option<(u32, u32)>,
+    label: Result<Option<&'static [u8]>, usys::Errno>,
+}
+
+impl settingsd::peer::Socket for Sock {
+    fn cred(&self) -> Option<(u32, u32)> {
+        self.cred
+    }
+    fn label(&self) -> usys::SysResult<Option<Vec<u8>>> {
+        self.label.map(|l| l.map(<[u8]>::to_vec))
+    }
+}
+
+/// `/proc` for a kernel without the label (Linux): pid 40 runs `exe` (file 3:42), in bitsaccess's namespaces.
+struct Proc(&'static str);
+
+impl settingsd::peer::Procs for Proc {
+    fn start(&self, _: u32) -> Option<u64> {
+        Some(7)
+    }
+    fn runs(&self, _: u32) -> Option<settingsd::peer::Runs> {
+        Some(settingsd::peer::Runs { path: self.0.into(), dev: 3, ino: 42 })
+    }
+    fn native(&self, _: u32) -> bool {
+        true
+    }
+}
+
+/// The file system: every path named here is file 3:42.
+fn files(path: &str) -> Option<(u64, u64)> {
+    ["/boot/BITSOS2/bin/bitscomp", "/bin/assist", "/bin/busybox", "/bin/bitsaccess"].contains(&path).then_some((3, 42))
+}
+
+const DESKTOP: &[u8] = b"bitsos:program:2:0:init:3:42:/boot/BITSOS2/bin/bitscomp";
+const ASSIST: &[u8] = b"bitsos:program:2:0:init:3:42:/bin/assist";
+/// BitsOS's holder file while the peer (pid 40) holds fb0's compositor grant.
+const HOLDS: Holder = Holder::Text("holder=40\n");
+
+/// The kernel's holder file as a test plays it.
+#[derive(Clone, Copy)]
+enum Holder {
+    /// A kernel without the file (Linux).
+    None,
+    Text(&'static str),
+    /// The file is there and cannot be read.
+    Unread,
+}
+
+impl Holder {
+    fn read(self) -> Result<Option<String>, String> {
+        match self {
+            Holder::None => Ok(None),
+            Holder::Text(t) => Ok(Some(t.into())),
+            Holder::Unread => Err("/proc/bitsos/compositor: Permission denied".into()),
+        }
+    }
+}
+
+fn open(state: &serve::Shared, who: &Sock, holder: Holder) -> (UnixStream, std::thread::JoinHandle<()>) {
     let (a, b) = UnixStream::pair().unwrap();
+    let seen = peer::seen(who, &Proc("/nowhere")).unwrap();
     let st = state.clone();
-    let t = std::thread::spawn(move || serve::handle(b, &st, uid));
+    (a, std::thread::spawn(move || serve::handle(b, &st, seen, files, &|| holder.read())))
+}
+
+/// One connection through both steps of the service (`peer::seen` on the accept thread, `serve::handle` on the
+/// connection's): its first answer line. A peer refused at accept gets the refusal there.
+fn ask_as(state: &serve::Shared, who: &Sock, procs: &dyn settingsd::peer::Procs, holder: Holder, req: &str) -> String {
+    let (a, b) = UnixStream::pair().unwrap();
+    let seen = match peer::seen(who, procs) {
+        Ok(seen) => seen,
+        Err(why) => return format!("{{\"error\":\"refused at accept: {why}\"}}"),
+    };
+    let st = state.clone();
+    let t = std::thread::spawn(move || serve::handle(b, &st, seen, files, &|| holder.read()));
     let mut w = a.try_clone().unwrap();
     writeln!(w, "{req}").unwrap();
     w.shutdown(std::net::Shutdown::Write).unwrap();
@@ -165,24 +239,141 @@ fn ask(state: &serve::Shared, uid: Option<u32>, req: &str) -> String {
     line
 }
 
+/// As BitsOS's kernel answers: the label, and the holder file naming the peer (pid 40) as the grant's holder.
+fn ask(state: &serve::Shared, label: &'static [u8], uid: u32, req: &str) -> String {
+    ask_as(state, &Sock { cred: Some((40, uid)), label: Ok(Some(label)) }, &Proc("/nowhere"), HOLDS, req)
+}
+
+const SUMMARY: &str = r#"{"id":1,"op":"summary","args":{}}"#;
+
+fn refused(answer: &str) -> bool {
+    answer.contains("\"error\"") && !answer.contains("programs")
+}
+
+/// RV-10 with the real rights: the desktop of the session's user reads the log while its pid holds the compositor
+/// grant, root reads it; the assistant (it reads through the MCP tool), every other program of uid 1000, a second
+/// bitscomp that holds no grant (another program started it, and may steer it through LD_PRELOAD), whatever MCP's
+/// `run` started (root and the grant holder's pid too), a label the kernel could not give, a copy of the desktop
+/// in a namespace of its own, another file at the desktop's path, another user and a peer without credentials are
+/// refused.
 #[test]
-fn the_socket_answers_root_and_the_session_only() {
+fn the_socket_answers_the_desktop_and_root_only() {
     let dir = tmp("sock");
     let st = shared(&dir);
-    let ok = ask(&st, Some(1000), r#"{"id":7,"op":"summary","args":{"since_s":3600}}"#);
+    let ok = ask(&st, DESKTOP, 1000, r#"{"id":7,"op":"summary","args":{"since_s":3600}}"#);
     let j = Json::parse(ok.trim()).unwrap();
     assert_eq!(j.get("id").and_then(Json::as_u64), Some(7));
     assert_eq!(j.get("result").and_then(|r| r.get("programs")).and_then(Json::as_array).map(|a| a.len()), Some(2));
-    let ev = Json::parse(ask(&st, Some(0), r#"{"id":"x","op":"events","args":{"since_s":3600,"kind":"device","max":1}}"#).trim()).unwrap();
+    let ev = Json::parse(ask(&st, b"bitsos:program:2:0:init:3:42:/bin/bitsaccess", 0, r#"{"id":"x","op":"events","args":{"since_s":3600,"kind":"device","max":1}}"#).trim()).unwrap();
     let r = ev.get("result").unwrap();
     assert_eq!((r.get("events").and_then(Json::as_array).map(|a| a.len()), r.get("more").and_then(Json::as_u64)), (Some(1), Some(1)));
-    for who in [Some(1001), Some(65534), None] {
-        let no = ask(&st, who, r#"{"id":1,"op":"summary","args":{}}"#);
-        assert!(no.contains("\"error\"") && !no.contains("programs"), "{who:?}: {no}");
+    assert!(!refused(&ask(&st, b"bitsos:program:2:2:init:3:42:/bin/busybox", 0, SUMMARY)), "root at the console");
+    // Linux keeps no label and has no holder file: /proc names the program.
+    let linux = |exe, holder| ask_as(&st, &Sock { cred: Some((40, 1000)), label: Ok(None) }, &Proc(exe), holder, SUMMARY);
+    assert!(!refused(&linux("/boot/BITSOS2/bin/bitscomp", Holder::None)), "the desktop by /proc");
+    assert!(refused(&linux("/usr/bin/firefox", Holder::None)), "another program by /proc");
+    assert!(refused(&linux("/boot/BITSOS2/bin/bitscomp", HOLDS)), "a kernel with the holder file but no record of connect");
+    let desktop = |holder| ask_as(&st, &Sock { cred: Some((40, 1000)), label: Ok(Some(DESKTOP)) }, &Proc("/nowhere"), holder, SUMMARY);
+    for (holder, who) in [
+        (Holder::Text("holder=412\n"), "a second bitscomp while the desktop holds the grant"),
+        (Holder::Text("holder=none\n"), "bitscomp while nobody holds the grant"),
+        (Holder::Text("holder=x\n"), "a holder file that is not understood"),
+        (Holder::Unread, "a holder file that cannot be read"),
+    ] {
+        let no = desktop(holder);
+        assert!(refused(&no), "{who}: {no}");
     }
-    assert!(ask(&st, Some(0), r#"{"id":2,"op":"delete"}"#).contains("unbekannte Anfrage"));
+    for (label, uid, who) in [
+        (ASSIST, 1000, "the assistant: it reads through the MCP tool"),
+        (&b"bitsos:program:2:0:init:3:42:/bin/busybox"[..], 1000, "another program of the session"),
+        (b"bitsos:program:2:1:init:3:42:/bin/busybox", 1000, "a command MCP's run started"),
+        (b"bitsos:program:2:1:init:3:42:/boot/BITSOS2/bin/bitscomp", 1000, "the desktop's file MCP's run started, the holder's pid"),
+        (b"bitsos:program:2:1:init:3:42:/bin/assist", 1000, "the assistant's file MCP's run started"),
+        (b"bitsos:program:2:1:init:3:42:/bin/bitsaccess", 0, "root started by MCP's run"),
+        (b"bitsos:program:2:1:own:0:0:", 0, "root of MCP's run in a namespace of its own"),
+        (b"bitsos:program:2:0:own:3:42:/boot/BITSOS2/bin/bitscomp", 1000, "the desktop's file in a namespace of its own"),
+        (b"bitsos:program:2:0:init:3:43:/boot/BITSOS2/bin/bitscomp", 1000, "another file at the desktop's path"),
+        (b"bitsos:program:1:init:3:42:/boot/BITSOS2/bin/bitscomp", 1000, "a label this reader does not read"),
+        (b"bitsos:program:1:init:3:42:/bin/bitsaccess", 0, "root with a label this reader does not read"),
+        (DESKTOP, 1001, "another user"),
+        (DESKTOP, 65534, "nobody"),
+    ] {
+        let no = ask(&st, label, uid, SUMMARY);
+        assert!(refused(&no), "{who}: {no}");
+    }
+    let unasked = |uid| ask_as(&st, &Sock { cred: Some((40, uid)), label: Err(usys::EINVAL) }, &Proc("/boot/BITSOS2/bin/bitscomp"), HOLDS, SUMMARY);
+    assert!(refused(&unasked(1000)) && refused(&unasked(0)), "SO_PEERSEC failed: never /proc in its place");
+    assert!(refused(&ask_as(&st, &Sock { cred: None, label: Ok(Some(DESKTOP)) }, &Proc("/nowhere"), HOLDS, SUMMARY)), "no peer");
+    // The accept thread turns away another user, MCP's run and a label it could not ask; a program of the session
+    // is told on its own thread.
+    let at_accept = |cred, label| peer::seen(&Sock { cred, label }, &Proc("/nowhere")).is_err();
+    assert!(at_accept(Some((40, 1001)), Ok(Some(DESKTOP))));
+    assert!(at_accept(Some((40, 1000)), Ok(Some(b"bitsos:program:2:1:init:3:42:/boot/BITSOS2/bin/bitscomp"))));
+    assert!(at_accept(Some((40, 0)), Err(usys::EINVAL)));
+    assert!(at_accept(None, Ok(None)));
+    assert!(!at_accept(Some((40, 1000)), Ok(Some(b"bitsos:program:2:0:init:3:42:/bin/busybox"))));
+    let words = Json::parse(ask(&st, ASSIST, 1000, SUMMARY).trim()).unwrap();
+    assert_eq!(words.get("error").and_then(Json::as_str), Some(serve::REFUSAL));
+    assert!(ask(&st, DESKTOP, 0, r#"{"id":2,"op":"delete"}"#).contains("unbekannte Anfrage"));
     let tool = serve::tool_answer(&st, &Json::obj(vec![("op", Json::str("summary")), ("app", Json::str("brave"))]));
     assert!(format!("{tool:?}").contains("brave"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// RV-14: a request line longer than `REQUEST_MAX` is answered with an error and skipped, never kept; the next
+/// request on the same connection is answered.
+#[test]
+fn a_line_over_the_limit_is_refused_and_the_next_is_answered() {
+    let dir = tmp("long");
+    let st = shared(&dir);
+    let (a, t) = open(&st, &Sock { cred: Some((40, 1000)), label: Ok(Some(DESKTOP)) }, HOLDS);
+    let mut w = a.try_clone().unwrap();
+    let writer = std::thread::spawn(move || {
+        w.write_all(&vec![b'x'; serve::REQUEST_MAX + 1]).unwrap();
+        writeln!(w).unwrap();
+        writeln!(w, "{SUMMARY}").unwrap();
+        w.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+    let mut r = BufReader::new(a);
+    let (mut first, mut second) = (String::new(), String::new());
+    r.read_line(&mut first).unwrap();
+    r.read_line(&mut second).unwrap();
+    writer.join().unwrap();
+    t.join().unwrap();
+    assert!(first.contains("Anfrage länger als 65536 Bytes"), "{first}");
+    assert!(second.contains("\"programs\""), "{second}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// RV-11: a client that rests ends after `IDLE`, one that trickles a request a byte at a time (each well inside
+/// `IDLE`) ends `LINE_WAIT` after its first byte: neither holds its thread longer.
+/// Judges time: each end comes within 3 s after its deadline (the thread's wakeup on a loaded host).
+#[test]
+fn resting_and_trickling_clients_end_at_their_deadlines() {
+    use std::time::{Duration, Instant};
+    let dir = tmp("slow");
+    let st = shared(&dir);
+    let open = |st: &serve::Shared| open(st, &Sock { cred: Some((40, 1000)), label: Ok(Some(DESKTOP)) }, HOLDS);
+    let (_resting, t) = open(&st);
+    let at = Instant::now();
+    t.join().unwrap();
+    let took = at.elapsed();
+    assert!(took >= serve::IDLE && took < serve::IDLE + Duration::from_secs(3), "resting: {took:?}");
+    let (mut slow, t) = open(&st);
+    let at = Instant::now();
+    let feeder = std::thread::spawn(move || {
+        for b in SUMMARY.bytes() {
+            if slow.write_all(&[b]).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    t.join().unwrap();
+    let took = at.elapsed();
+    let line = usys::paced::LINE_WAIT;
+    assert!(took >= line - Duration::from_millis(50) && took < line + Duration::from_secs(3), "trickling: {took:?}");
+    feeder.join().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -197,17 +388,28 @@ fn settings_register_as_settingsd_reads_them_and_ignore_drops_programs() {
     }
     let mut s = Settings::default();
     assert_eq!((s.enabled, s.keep_days, s.max_mb), (true, 30, 64));
-    s.set("access.keep_days", &settingsd::json::Json::Int(9999));
-    s.set("access.ignore", &settingsd::json::Json::Str("brave; /bin/bitspkgd".into()));
-    s.set("access.enabled", &settingsd::json::Json::Bool(false));
+    s.set("access.keep_days", &settingsd::json::Json::Int(9999)).unwrap();
+    s.set("access.ignore", &settingsd::json::Json::Str("brave; /bin/bitspkgd".into())).unwrap();
+    s.set("access.enabled", &settingsd::json::Json::Bool(false)).unwrap();
     assert_eq!((s.keep_days, s.enabled), (365, false));
     let kept = serve::keep(kernel::parse(BATCH, NOW).entries, &s, 9);
     assert!(kept.is_empty(), "{kept:?}");
     let kept = serve::keep(kernel::parse(BATCH, NOW).entries, &Settings::default(), 300);
     assert!(kept.iter().all(|e| e.pid == 301), "its own pid's entries stay out");
-    let (d, why) = settings::load("/nonexistent/settings.sock");
+    let (d, why, bad) = settings::load("/nonexistent/settings.sock");
     assert_eq!(d, Settings::default());
-    assert!(why.is_some());
+    assert!(why.is_some() && bad.is_empty());
+}
+
+#[test]
+fn a_value_of_another_type_keeps_the_old_value_or_empties_a_list_and_says_so() {
+    let mut s = Settings { ignore: vec!["brave".into()], ..Settings::default() };
+    s.set("access.keep_days", &settingsd::json::Json::Int(7)).unwrap();
+    let e = s.set("access.keep_days", &settingsd::json::Json::Str("x".into())).unwrap_err();
+    assert!(e.contains("access.keep_days"), "{e}");
+    assert!(s.set("access.enabled", &settingsd::json::Json::Int(0)).is_err());
+    assert!(s.set("access.ignore", &settingsd::json::Json::Int(1)).is_err());
+    assert_eq!((s.keep_days, s.enabled, s.ignore.len()), (7, true, 0));
 }
 
 #[test]
@@ -330,5 +532,42 @@ fn starts_are_counted_and_only_quiet_shipped_programs_count_as_bitsos() {
     assert_eq!(sys("bitspkgd"), Some(true));
     assert_eq!(sys("werkzeug"), Some(false), "run as root but not shipped with BitsOS");
     assert_eq!(sys("bitsmon"), Some(false), "a rights entry is shown on its own");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lines_left_out_and_unknown_programs_are_counted_and_said_once_per_change() {
+    let text = format!("not json\n{BATCH}{}\n", r#"{"pid":999,"start":1,"k":"read","dir":"/tmp","n":1,"t0":9000000000,"t1":9000000000}"#);
+    let b = kernel::parse(&text, NOW);
+    let clean = kernel::parse(BATCH, NOW);
+    assert_eq!((b.bad_lines, b.unknown_programs, clean.bad_lines, clean.unknown_programs), (1, 1, 0, 0));
+    let odd = b.entries.iter().find(|e| e.pid == 999).expect("the entry stays");
+    assert_eq!((odd.uid, odd.exe.as_str()), (0, ""));
+    assert_eq!(b.entries.len(), clean.entries.len() + 1);
+    let mut flaws = kernel::Flaws::default();
+    let said = flaws.update(&b);
+    assert!(said.len() == 2 && said[0].starts_with("kernel.bad_lines") && said[1].starts_with("kernel.unknown_program"), "{said:?}");
+    assert!(flaws.update(&b).is_empty(), "the same flaws again are not said again");
+    assert!(flaws.update(&clean).is_empty());
+    assert_eq!(flaws.update(&b).len(), 2, "after a clean batch they are said again");
+}
+
+#[test]
+fn an_unreadable_day_and_bad_lines_are_left_out_and_named() {
+    let dir = tmp("unreadable");
+    let mut s = Store::open(&dir);
+    s.add(kernel::parse(BATCH, NOW).entries, &roots(), NOW);
+    s.flush().unwrap();
+    let days = dir.join("days");
+    std::fs::create_dir(days.join("2026-01-01.jsonl")).unwrap();
+    let today = days.join(format!("{}.jsonl", store::day_of(NOW)));
+    let mut f = std::fs::OpenOptions::new().append(true).open(&today).unwrap();
+    writeln!(f, "kaputt").unwrap();
+    let again = Store::open(&dir);
+    assert_eq!(again.since(0).count(), s.since(0).count(), "the good lines are all kept");
+    assert!(again.days.get("2026-01-01").is_some_and(|m| m.is_empty()), "an unreadable day stays empty");
+    assert_eq!(again.trouble.len(), 2, "{:?}", again.trouble);
+    assert!(again.trouble.iter().any(|t| t.starts_with("store.day_unreadable")));
+    assert!(again.trouble.iter().any(|t| t.starts_with("store.bad_lines") && t.ends_with("1 lines left out")));
     let _ = std::fs::remove_dir_all(dir);
 }

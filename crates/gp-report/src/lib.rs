@@ -10,6 +10,7 @@ extern crate alloc;
 pub mod ask;
 pub mod file;
 pub mod page;
+pub mod pairing;
 pub mod rows;
 
 use alloc::string::String;
@@ -124,9 +125,19 @@ impl Report {
     /// Renews the file's row in place (`rows::FILE_ROW`); adds it to the start group when there is none.
     pub fn set_file(&mut self, st: &rows::FileState) {
         let text = rows::file(st);
-        match self.rows.iter_mut().find(|r| r.text.starts_with(rows::FILE_ROW)) {
-            Some(r) => r.text = text,
-            None => self.push(Group::Start, text),
+        if !self.renew(rows::FILE_ROW, &text) {
+            self.push(Group::Start, text);
+        }
+    }
+
+    /// Renews the row that begins with `prefix` in place; false when there is none.
+    pub fn renew(&mut self, prefix: &str, text: &str) -> bool {
+        match self.rows.iter_mut().find(|r| r.text.starts_with(prefix)) {
+            Some(r) => {
+                r.text = String::from(text);
+                true
+            }
+            None => false,
         }
     }
 

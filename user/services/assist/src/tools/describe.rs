@@ -5,7 +5,6 @@
 //! real change off the screen or dress a harmful change up as a harmless one.
 
 use super::ToolSpec;
-use super::permit::own_leash;
 use crate::json::Json;
 use crate::settings::Settings;
 use crate::term::wrap;
@@ -73,8 +72,7 @@ pub(super) fn describe_undo(targets: &[Target]) -> String {
     let mut list: Vec<String> =
         targets.iter().take(LISTED).map(|t| format!("„{}“: {} → {}", plain(&t.key), show(t.now.as_ref()), show(t.after.as_ref()))).collect();
     if let Some(rest) = targets.get(LISTED..).filter(|r| !r.is_empty()) {
-        let own = if rest.iter().any(|t| own_leash(&t.key)) { ", darunter Einstellungen des Assistenten (ai.*)" } else { "" };
-        list.push(format!("und {} weitere{own}", rest.len()));
+        list.push(format!("und {} weitere", rest.len()));
     }
     format!("Änderung zurücknehmen: {}", list.join("; "))
 }
@@ -85,7 +83,8 @@ pub fn describe(spec: &ToolSpec, args: &Json, settings: &dyn Settings) -> String
     match spec.name.as_str() {
         "settings_set" => {
             let key = args.str("key").unwrap_or("?");
-            let old = crate::settings::get(settings, key).ok();
+            // A value that cannot be read is shown as unknown; the reason is said.
+            let old = crate::settings::get(settings, key).map_err(|e| crate::report::failed("describe.old_value_unread", key, e)).ok();
             format!("Einstellung „{}“ ändern: {} → {}", plain(key), show(old.as_ref()), show(args.get("value")))
         }
         "settings_undo" => match undo_targets(settings, undo_count(args)) {

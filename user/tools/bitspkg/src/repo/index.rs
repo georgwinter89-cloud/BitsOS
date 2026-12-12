@@ -59,6 +59,9 @@ pub struct Index {
     pub db_sha256: String,
     pub newest: i64,
     pub pkgs: BTreeMap<String, Pkg>,
+    /// The source's file lists for these packages (files.rs), or why there are none: then every package's list
+    /// is unknown to the plan.
+    pub files: Result<super::files::FileLists, String>,
 }
 
 pub fn render(db: &Db, db_sha256: &str) -> String {
@@ -144,5 +147,5 @@ pub fn parse(text: &str) -> Result<Index, String> {
     if pkgs.len() != count {
         return Err(format!("Index: {count} Pakete angesagt, {} gelesen", pkgs.len()));
     }
-    Ok(Index { db_sha256, newest, pkgs })
+    Ok(Index { db_sha256, newest, pkgs, files: Err("Dateilisten nicht gelesen".into()) })
 }

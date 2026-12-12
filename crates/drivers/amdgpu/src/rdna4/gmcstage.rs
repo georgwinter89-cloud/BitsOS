@@ -58,6 +58,8 @@ pub fn plan(s: &mut State, io: &mut Io, facts: &PciFacts, gop: Option<Gop>, atta
         None => *layout = Some(placed.clone()),
     }
     let bump = bump.get_or_insert_with(|| Bump::new(&placed));
+    // Wave 45: the scanout's second buffer, before any stage needs the window, where no stage's range goes.
+    bump.scanout_b(&placed);
     // A run that stopped after its plan gives its two ranges back before it plans again.
     if let Some(old) = s.plan.take() {
         bump.give_back(&old.table);
@@ -119,10 +121,37 @@ pub fn run(s: &mut State, io: &mut Io, out: &mut Vec<String>) -> Result<(), Stop
         return Err(stop("Speicher der Karte lässt sich nicht beschreiben", format!("default page at vram {:#x}", p.scratch.start)));
     }
     io.card.hw().store_barrier();
+    let mut gart = Gart::new(p.l, p.table.clone(), p.scratch.clone(), dummy);
+    work_area(io, &mut gart, out)?;
     let chosen = Chosen { table: p.table.start, scratch: p.scratch.start, dummy };
     let f = io.flush()?;
     start_hub(io, &hub41::MM, &p.l, &chosen, &f, out)?;
     out.push(format!("gmc: PCIE GART of {}M enabled (table at mc {:#x}), page table base {:#x}", p.l.gart_bytes >> 20, p.l.mc(p.table.start), hub41::pd_addr(&p.l, p.table.start)));
-    s.gart = Some(Gart::new(p.l, p.table, p.scratch, dummy));
+    s.gart = Some(gart);
     Ok(())
+}
+
+/// The gfx kernel queue's firmware work area (`gart12::WORK_AREA`): a zeroed system page at GART page 1, an MC
+/// address below the 64 KiB no program maps, so each program's VM can hold its own page there.
+fn work_area(io: &mut Io, gart: &mut Gart, out: &mut Vec<String>) -> Result<(), Stop> {
+    let mc = gart.l.gart_start + gart12::WORK_AREA_PAGE * pte12::PAGE;
+    if mc + pte12::PAGE > amdgpu_fmt::vm12::RESERVED_BOTTOM {
+        return Err(stop("Reihenfolge stimmt nicht", format!("the work area's mc {mc:#x} is not below the {:#x} no program maps", amdgpu_fmt::vm12::RESERVED_BOTTOM)));
+    }
+    let page = zeroed_page(io, "the gfx queue's work area")?;
+    gart.bind_work_area(io.card.hw(), page).map_err(|e| stop("Speicher der Karte lässt sich nicht beschreiben", format!("work area at mc {mc:#x}: {e:?}")))?;
+    out.push(format!("gmc: the gfx queue's work area, a zeroed system page at {page:#x}, bound at GART page {} (mc {mc:#x}), below what programs map", gart12::WORK_AREA_PAGE));
+    Ok(())
+}
+
+/// One zeroed system page the card reaches.
+fn zeroed_page(io: &mut Io, what: &str) -> Result<u64, Stop> {
+    let page = io.card.pages(pte12::PAGE).ok_or_else(|| stop("kein Arbeitsspeicher für die Karte frei", format!("no page for {what}")))?;
+    if !page.is_multiple_of(pte12::PAGE) || !policy::dma_reachable(page, pte12::PAGE) {
+        return Err(stop("der Arbeitsspeicher für die Karte liegt zu hoch", format!("{what}: page at {page:#x} is not a reachable page")));
+    }
+    if !io.card.sys_write(page, &[0u8; pte12::PAGE as usize]) {
+        return Err(stop("kein Arbeitsspeicher für die Karte frei", format!("{what}: page at {page:#x} could not be zeroed")));
+    }
+    Ok(page)
 }

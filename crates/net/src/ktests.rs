@@ -6,9 +6,11 @@
 
 mod atomic3;
 mod hardening;
+mod keyed_wakes;
 mod lifeline;
 mod netlink;
 mod netns;
+mod own_queue;
 mod parallel;
 mod sha256;
 mod table;
@@ -52,6 +54,14 @@ fn st() -> Result<&'static Stack, String> {
 
 fn e(x: impl core::fmt::Debug) -> String {
     format!("{x:?}")
+}
+
+/// The AF_INET socket of a `sock::sys::create` answer.
+fn inet(k: crate::sock::Kind) -> Result<Arc<crate::sock::inet::InetSock>, String> {
+    match k {
+        crate::sock::Kind::Inet(i) => Ok(i),
+        _ => Err(String::from("not an AF_INET socket")),
+    }
 }
 
 /// A configured card, or skip/fail: no card at all is a failure, a card without lease after 30 s a failure.
@@ -191,7 +201,7 @@ fn loopback_full_pipe() -> TestResult {
 }
 ktest!("nw.stack.loopback_full_pipe", Safe, loopback_full_pipe);
 
-/// NW-10 fixer: poll and epoll on an AF_INET socket sleep on `inet::READY` (no 10 ms looks, `vfs.poll.legacy_items`)
+/// NW-10 fixer, PF: poll and epoll on an AF_INET socket sleep on its own queue (no 10 ms looks, `vfs.poll.legacy_items`)
 /// and wake there on data and on the peer's FIN. A non-legacy epoll never looks again by itself, so a missing wake
 /// ends its 4 s wait without the event. Loopback only; every socket goes with the test (rerunnable).
 fn sock_poll_wake() -> TestResult {
@@ -201,14 +211,8 @@ fn sock_poll_wake() -> TestResult {
 }
 
 fn poll_wake_once() -> TestResult {
-    use crate::sock::{abi::*, addr::encode_in, inet::InetSock, sys, Caller, Kind, SockFile};
+    use crate::sock::{abi::*, addr::encode_in, sys, Caller, Kind, SockFile};
     let c = Caller::KERNEL;
-    let inet = |k: Kind| -> Result<Arc<InetSock>, String> {
-        match k {
-            Kind::Inet(i) => Ok(i),
-            _ => Err(String::from("not an AF_INET socket")),
-        }
-    };
     let at = encode_in(lo_at(LO_PORT + 5));
     let l = inet(sys::create(AF_INET as u64, SOCK_STREAM, 0, &c).map_err(e)?)?;
     l.bind(&at, &c).map_err(e)?;
@@ -216,14 +220,16 @@ fn poll_wake_once() -> TestResult {
     let cli = inet(sys::create(AF_INET as u64, SOCK_STREAM, 0, &c).map_err(e)?)?;
     cli.connect(&at, &c, false).map_err(e)?;
     let (a, _) = l.accept(false, &c).map_err(e)?;
+    let own = a.queue() as *const vfs::poll::PollQueue as usize;
+    kassert!(own != cli.queue() as *const vfs::poll::PollQueue as usize, "two sockets share a queue");
     let af = sys::open_file(SockFile::new(Kind::Inet(a)).map_err(e)?, 0);
     let mut named = 0;
     let mut other = false;
     af.file.poll_wait(&mut |q| {
         named += 1;
-        other |= !core::ptr::eq(q, &crate::sock::inet::READY);
+        other |= q as *const vfs::poll::PollQueue as usize != own;
     });
-    kassert!(named == 1 && !other, "an AF_INET socket names inet::READY alone ({named} queues)");
+    kassert!(named == 1 && !other, "an AF_INET socket names its own queue alone ({named} queues)");
     let ep = vfs::epoll::new_epoll();
     vfs::epoll::Epoll::ctl(&ep, vfs::epoll::EPOLL_CTL_ADD, &af, 3, (vfs::Events::IN | vfs::Events::RDHUP, 3), false).map_err(e)?;
     // Data from the peer.

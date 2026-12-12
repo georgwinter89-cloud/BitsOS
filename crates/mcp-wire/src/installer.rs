@@ -57,9 +57,12 @@ pub enum Kind {
     /// PK-6f (D6): bitspkgd's `program_install`, `program_remove` and `programs_refresh` (loading the package
     /// lists from the mirrors): Georg's yes at the machine, or his time grant (Strg+Alt+G).
     Program,
+    /// STB: sudo for the assistant's tree, only by Georg's time grant (Strg+Alt+G). No tool asks for it: /bin/sudo
+    /// reads the grant itself (bitsinstall `store`), the assistant never types the password.
+    Sudo,
 }
 
-pub const KINDS: [Kind; 10] = [Kind::Install, Kind::Pin, Kind::Reload, Kind::Reboot, Kind::Settings, Kind::Nvme, Kind::Other, Kind::Access, Kind::Pair, Kind::Program];
+pub const KINDS: [Kind; 11] = [Kind::Install, Kind::Pin, Kind::Reload, Kind::Reboot, Kind::Settings, Kind::Nvme, Kind::Other, Kind::Access, Kind::Pair, Kind::Program, Kind::Sudo];
 
 impl Kind {
     pub fn name(self) -> &'static str {
@@ -74,6 +77,7 @@ impl Kind {
             Kind::Access => "access",
             Kind::Pair => "pair",
             Kind::Program => "program",
+            Kind::Sudo => "sudo",
         }
     }
     pub fn parse(s: &str) -> Option<Kind> {
@@ -228,6 +232,7 @@ mod tests {
         assert_eq!((Kind::of("program_install"), Kind::of("program_remove"), Kind::of("programs_search")), (Kind::Program, Kind::Program, Kind::Other));
         assert_eq!((Kind::of("programs_refresh"), Kind::of("programs_info")), (Kind::Program, Kind::Other), "the refresh fetches from mirrors: asked like an install");
         assert!(Kind::Program.grantable(), "D6: a time grant (Strg+Alt+G) may cover programs");
+        assert!(Kind::Sudo.grantable() && Kind::of("sudo") == Kind::Other, "STB: sudo is only granted, no tool is of its kind");
         for k in KINDS {
             assert_eq!(Kind::parse(k.name()), Some(k));
         }

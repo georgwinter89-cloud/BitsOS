@@ -442,7 +442,7 @@ impl crate::gpu::GpuVm for Picky {
     fn update(&self, ops: &[crate::gpu::PtOp]) -> crate::gpu::VmUpdate {
         if let Some(vm) = self.feed.lock().unwrap().as_ref() {
             let n = self.ran.lock().unwrap().len() as u64;
-            crate::vm::map(vm, crate::vm::Owner::Prt, None, V + (n + 100) * P, 0, P, 0, false).unwrap();
+            crate::vm::map(vm, crate::vm::Owner::Prt, None, V + (n + 100) * P, 0, P, 0, false, crate::gem::UC_FLAGS).unwrap();
         }
         let mut done = 0;
         let mut error = None;
@@ -470,13 +470,13 @@ fn refused_clear_is_never_dropped() {
     let vm = FileVm::new();
     let b = picky();
     vm.set_backend_for_test(b.clone());
-    vmap(&vm, Owner::Prt, None, V, 0, 2 * P, 0, false).unwrap();
+    vmap(&vm, Owner::Prt, None, V, 0, 2 * P, 0, false, crate::gem::UC_FLAGS).unwrap();
     assert_eq!(vm.flush(), Ok(()));
     *b.refuse.lock().unwrap() = Some((b'C', EIO));
     clear(&vm, V, 2 * P).unwrap();
     assert_eq!(vm.flush(), Err(EIO));
     assert_eq!(vm.queued(), 1, "the Clear stays: the backend may still reach the range");
-    vmap(&vm, Owner::Prt, None, V, 0, P, 0, false).unwrap();
+    vmap(&vm, Owner::Prt, None, V, 0, P, 0, false, crate::gem::UC_FLAGS).unwrap();
     assert_eq!(vm.flush(), Err(EIO), "every flush fails while the Clear has not run");
     assert_eq!(vm.queued(), 2, "and nothing behind it runs");
     *b.refuse.lock().unwrap() = None;
@@ -485,12 +485,12 @@ fn refused_clear_is_never_dropped() {
     assert_eq!(*b.ran.lock().unwrap(), [(b'P', V), (b'C', V), (b'P', V)], "in queue order");
     // A refused Prt (or Map) job is dropped: the range faults, the queue moves on.
     *b.refuse.lock().unwrap() = Some((b'P', EINVAL));
-    vmap(&vm, Owner::Prt, None, V + 8 * P, 0, P, 0, false).unwrap();
+    vmap(&vm, Owner::Prt, None, V + 8 * P, 0, P, 0, false, crate::gem::UC_FLAGS).unwrap();
     assert_eq!(vm.flush(), Err(EINVAL));
     assert_eq!(vm.queued(), 0);
     // Memory: retried, never dropped.
     *b.refuse.lock().unwrap() = Some((b'P', ENOMEM));
-    vmap(&vm, Owner::Prt, None, V + 16 * P, 0, P, 0, false).unwrap();
+    vmap(&vm, Owner::Prt, None, V + 16 * P, 0, P, 0, false, crate::gem::UC_FLAGS).unwrap();
     assert_eq!(vm.flush(), Err(ENOMEM));
     assert_eq!(vm.queued(), 1);
     *b.refuse.lock().unwrap() = None;
@@ -505,7 +505,7 @@ fn flush_ends_while_others_queue() {
     let b = picky();
     vm.set_backend_for_test(b.clone());
     *b.feed.lock().unwrap() = Some(vm.clone());
-    vmap(&vm, Owner::Prt, None, V, 0, P, 0, false).unwrap();
+    vmap(&vm, Owner::Prt, None, V, 0, P, 0, false, crate::gem::UC_FLAGS).unwrap();
     // Every update queues one more job; the flush still returns, leaving that job to the next flush.
     assert_eq!(vm.flush(), Ok(()));
     assert_eq!(vm.queued(), 1);

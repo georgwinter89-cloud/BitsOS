@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
@@ -101,6 +101,8 @@ struct Mem {
     history: VecDeque<Recent>,
 }
 
+/// Its locks are poisoned only by a panic, which its message reported; a reader of a poisoned one answers as if
+/// nothing were known (no records, a switch on), a writer gives up its change.
 pub struct Habits {
     dir: PathBuf,
     mem: RwLock<Mem>,
@@ -121,10 +123,8 @@ fn cut(s: &str) -> String {
 }
 
 fn files(dir: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+    let mut v: Vec<PathBuf> = crate::util::entries(dir)
         .into_iter()
-        .flatten()
-        .flatten()
         .map(|e| e.path())
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("events-") && n.ends_with(".jsonl")))
         .collect();
@@ -139,11 +139,18 @@ fn number(p: &Path) -> u32 {
 impl Habits {
     pub fn open(data: &Path) -> Habits {
         let dir = data.join("habits");
+        // The file opened below fails then too and says it.
         let _ = crate::util::private_dir(&dir);
         let mut recs = Vec::new();
         let names = files(&dir);
         for p in &names {
-            let Ok(f) = File::open(p) else { continue };
+            let f = match File::open(p) {
+                Ok(f) => f,
+                Err(e) => {
+                    crate::event!("warn", "habits.unreadable", file = p.display().to_string(), error = e.to_string());
+                    continue;
+                }
+            };
             for line in BufReader::new(f).lines().map_while(Result::ok) {
                 match serde_json::from_str::<Rec>(&line) {
                     Ok(r) => recs.push(r),
@@ -233,7 +240,7 @@ impl Habits {
         if r.ts == 0 {
             r.ts = self.now();
         }
-        let Ok(line) = serde_json::to_string(&r) else { return };
+        let line = crate::util::json_line(&r);
         if let Ok(mut f) = self.file.lock() {
             if let Some((_, size, n)) = f.as_ref()
                 && *size > ROTATE
@@ -257,7 +264,8 @@ impl Habits {
         }
     }
 
-    /// C4 `habit_event`: one thing the desktop saw Georg do, into history and the records it teaches.
+    /// C4 `habit_event`: one thing the desktop saw Georg do, into history and the records it teaches. After the
+    /// check of `kind`, one match over the event kinds of C4 (long by its arms, not by its steps).
     pub fn event(&self, a: &Value) -> Result<(), String> {
         let kind = s(a, "kind").ok_or("kind is required")?.to_string();
         if kind.len() > KIND_MAX || !kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-' || b == b'.') {
@@ -289,6 +297,7 @@ impl Habits {
                         m.starts.push((app.clone(), ts));
                         p
                     }
+                    // Poisoned only by a panic, which its message reported.
                     Err(_) => Vec::new(),
                 };
                 self.record(rec("zeiten", &app));
@@ -423,10 +432,8 @@ impl Habits {
         let next = old.last().map(|p| number(p)).unwrap_or(0) + 1;
         let mut text = String::new();
         for r in &kept {
-            if let Ok(l) = serde_json::to_string(r) {
-                text.push_str(&l);
-                text.push('\n');
-            }
+            text.push_str(&crate::util::json_line(r));
+            text.push('\n');
         }
         let new = self.dir.join(format!("events-{next:06}.jsonl"));
         crate::util::write_atomic(&new, text.as_bytes(), true).map_err(|e| e.to_string())?;
@@ -448,7 +455,5 @@ impl Habits {
 }
 
 fn open_file(dir: &Path, n: u32) -> Option<(File, u64, u32)> {
-    let f = OpenOptions::new().create(true).append(true).open(dir.join(format!("events-{n:06}.jsonl"))).ok()?;
-    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-    Some((f, size, n))
+    crate::util::open_events(dir, n, "habits")
 }

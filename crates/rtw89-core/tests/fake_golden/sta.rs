@@ -71,7 +71,7 @@ fn reference() -> Vec<Rec> {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake/bringup-ref.mjs");
     let res = Command::new("node")
         .arg(&script)
-        .env("WLAN_TOOLS", wlan_dir())
+        .env("WLAN_TOOLS", crate::common::wlan_dir())
         .output()
         .expect("node");
     let text = String::from_utf8(res.stdout).unwrap();
@@ -153,21 +153,6 @@ impl Bus for RecBus<'_> {
         self.gone()?;
         self.inner.poll(w, addr, mask, want, ms)
     }
-    fn delay_us(&mut self, us: u32) -> BusResult<()> {
-        self.inner.delay_us(us)
-    }
-    fn cfg_read(&mut self, off: u16) -> BusResult<u32> {
-        self.inner.cfg_read(off)
-    }
-    fn cfg_write(&mut self, off: u16, val: u32) -> BusResult<()> {
-        self.inner.cfg_write(off, val)
-    }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.inner.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.inner.dma_free(addr, size)
-    }
     fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
         self.gone_w()?;
         self.inner.mem_write(w, addr, val)
@@ -186,15 +171,7 @@ impl Bus for RecBus<'_> {
         self.gone()?;
         self.inner.mem_read_bytes(addr, out)
     }
-    fn now_ms(&mut self) -> u64 {
-        self.inner.now_ms()
-    }
-    fn note(&mut self, text: &str) -> BusResult<()> {
-        self.inner.note(text)
-    }
-    fn flush(&mut self) -> BusResult<()> {
-        self.inner.flush()
-    }
+    rtw89_core::forward_bus!(inner: delay_us, cfg_read, cfg_write, dma_alloc, dma_free, now_ms, note, flush);
 }
 
 /// A virtual clock that moves only when the station sleeps (so the run's waits are the same

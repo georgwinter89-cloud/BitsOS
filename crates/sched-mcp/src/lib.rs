@@ -2,7 +2,7 @@
 //! `sched` (and so on `ksync`), so the registration lives in this crate on top of both.
 //!
 //! `locks` (Safety read-only): the hold/wait statistics per lock class and the lock-order checker's findings
-//! (`ksync::stats::report`). Arguments: `name` (class name prefix), `sort` (wait, hold, acquired, contended,
+//! (`ksync::stats::report`); RV-15: only the test kernel keeps them, the everyday kernel answers that it has none. Arguments: `name` (class name prefix), `sort` (wait, hold, acquired, contended,
 //! name), `max` (lines, 1..10000, default 50), `all` (also classes never taken).
 //!
 //! `sched` (Safety read-only, SC-3): per-CPU scheduler state and, with `threads`, every thread (`sched_tool`).
@@ -56,11 +56,13 @@ mcp::mcp_tool!(
     name: "locks",
     owner: "SC",
     safety: Read,
-    description: "Kernel locks: per lock class (= lock name) how often taken and contended, total and longest wait, average and longest hold, failed tries, timeouts; then the lock-order checker's violations (debug kernels). Sorted by total wait unless `sort` says otherwise.",
+    description: "Kernel locks (test kernel only; the everyday kernel keeps no lock statistics, as Linux without CONFIG_LOCK_STAT): per lock class (= lock name) how often taken and contended, total and longest wait, average and longest hold, failed tries, timeouts; then the lock-order checker's violations (debug kernels). Sorted by total wait unless `sort` says otherwise.",
     schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"only classes whose name starts with this"},"sort":{"type":"string","enum":["wait","hold","acquired","contended","name"]},"max":{"type":"integer","minimum":1,"maximum":10000,"description":"at most this many classes (default 50)"},"all":{"type":"boolean","description":"also classes never taken"}}}"#,
     handler: locks,
 );
 
+// RV-15: it reads the lock statistics, which only the test kernel keeps.
+#[cfg(feature = "lockstat")]
 fn ktest_locks_tool() -> ktest::TestResult {
     let t = mcp::find("locks").ok_or("tool locks not registered")?;
     ktest::kassert!(t.owner == "SC" && t.safety == mcp::Safety::Read);
@@ -77,6 +79,7 @@ fn ktest_locks_tool() -> ktest::TestResult {
     ktest::kassert!(matches!((t.handler)(&ctx, &bad), Err(ToolError::BadArgument(ref n)) if n == "sort"));
     Ok(())
 }
+#[cfg(feature = "lockstat")]
 ktest::ktest!("sc.locks.mcp_tool", Safe, ktest_locks_tool);
 
 #[cfg(test)]

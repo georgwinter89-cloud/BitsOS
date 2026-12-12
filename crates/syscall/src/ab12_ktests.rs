@@ -306,7 +306,8 @@ fn clone_parent() -> TestResult {
 ktest!("ab.pidfd.getfd", Safe, getfd);
 fn getfd() -> TestResult {
     let mut t = T::new("ab12-getter")?;
-    let mut target = T::with("ab12-getfd-target", 1000, false)?;
+    // RV-2 (Yama scope 1): the target is the getter's child; the stranger (another uid) is refused before Yama.
+    let mut target = T::child_of("ab12-getfd-target", &t.p)?;
     let mut stranger = T::with("ab12-getfd-stranger", 1001, false)?;
     let mut root = T::with("ab12-getfd-root", 0, false)?;
     let tfd = target.call(nr::EVENTFD2, &[0, 0]);

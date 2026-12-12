@@ -68,6 +68,8 @@ pub fn table() -> Pptable {
         // Invented but for the last level, which must reach Gen5 x16.
         pcie: PcieLevels { gen_speed: [0, 2, 4], lane_count: [6, 6, 6], lclk_freq: [310, 619, 619] },
         game_clock_ac: 2400,
+        // Linux's stable pstate clock on this card (plan/hw/gaming-pc-gpu-2026-11-18/amdgpu_pm_info.txt).
+        base_clock_ac: 1660,
         // Invented.
         temperature_limit: [100, 110, 108],
         fan_abnormal_temp_limit_offset: 0,
@@ -233,6 +235,9 @@ impl Model {
     /// how many reads of the answer register still show 0; or why Linux would not have sent it.
     fn pmfw_take(&mut self, m: u16) -> Result<(u32, u32), String> {
         let arg = self.c82;
+        if refuse::SMU_POWER.iter().any(|(x, _)| *x == m) {
+            return self.late_power(m, arg).map(|()| (arg, 0));
+        }
         let start = refuse::SMU_START.iter().any(|(x, _)| *x == m);
         if start && !self.pmfw.loaded {
             return Err(format!("{} before the secure processor loaded the SMU's firmware in this boot", name(m)));

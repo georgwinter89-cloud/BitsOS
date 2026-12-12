@@ -5,7 +5,7 @@
 //! writes without end cannot hold the compositor's loop. What is read is no business of the log: lines here say
 //! why a paste failed, never what it held.
 
-use std::io::{ErrorKind, PipeReader, Read};
+use std::io::{ErrorKind, PipeReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
 
@@ -15,11 +15,12 @@ use smithay::wayland::selection::data_device::{
     SelectionRequestError, current_data_device_selection_userdata, request_data_device_client_selection,
 };
 
+use crate::settings_write::wipe_bytes;
 use crate::state::App;
 
 /// Without a new byte for this long the owner is taken as stuck.
 pub const IDLE: Duration = Duration::from_secs(2);
-/// A paste is over after this long however the owner trickles.
+/// A paste of a field's text is over after this long however the owner trickles.
 pub const TOTAL: Duration = Duration::from_secs(5);
 /// A single-line field reads no more than this.
 pub const LINE_CAP: usize = 64 << 10;
@@ -29,16 +30,22 @@ pub enum Source {
     /// bitscomp's own copy (`sys_clip`).
     Own(String),
     /// A pipe its owner (a Wayland program, or the X11 bridge for an X program) writes into.
-    Pipe(PipeReader),
+    Pipe(Piped),
     /// Nobody owns the clipboard, or not as text.
     None,
+}
+
+/// The owner's pipe, and the form a path in it takes in the receiving room (wave 62, `clip_rooms`).
+pub struct Piped {
+    pub r: PipeReader,
+    pub form: Option<laufwerke::Form>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     /// No text on the clipboard (no owner, no text kind, nothing written, no UTF-8).
     Empty,
-    /// Its owner stopped giving the text (`IDLE`, `TOTAL`).
+    /// Its owner stopped giving the text (`IDLE`, or the `total` of the limits).
     Slow,
     /// More than the field takes.
     TooLong,
@@ -50,13 +57,18 @@ pub enum Why {
 pub struct Limits {
     pub cap: usize,
     pub idle: Duration,
-    pub total: Duration,
+    /// None: no end of its own; only `idle` ends an owner that stops giving.
+    pub total: Option<Duration>,
     /// A single-line field: only the first line that is not blank, without the spaces around it.
     pub line: bool,
 }
 
 impl Limits {
-    pub const LINE: Limits = Limits { cap: LINE_CAP, idle: IDLE, total: TOTAL, line: true };
+    pub const LINE: Limits = Limits { cap: LINE_CAP, idle: IDLE, total: Some(TOTAL), line: true };
+    /// Wave 60: a list of files (the file view's paste) has no size of its own to stop at (no fixed limits,
+    /// Georg 14.10.), and no time either (wave 61): a long list from a slow but steady owner is read whole; only
+    /// an owner that stops giving for `IDLE` is given up.
+    pub const FILES: Limits = Limits { cap: usize::MAX, idle: IDLE, total: None, line: false };
 }
 
 /// Ctrl+V or Shift+Insert (no other modifier with them).
@@ -81,12 +93,13 @@ thread_local! {
 }
 
 impl App {
-    /// The clipboard's owner is asked for its text.
-    pub(crate) fn clip_source(&mut self) -> Source {
+    /// The clipboard's owner is asked for its text, for a field in room `to` (None: one in no room).
+    pub(crate) fn clip_source(&mut self, to: Option<crate::room::RoomKind>) -> Source {
         for mime in crate::xsel::PREFERRED {
             let Ok((r, w)) = std::io::pipe() else { return Source::None };
+            let form = self.clip_form(mime, to);
             match request_data_device_client_selection(&self.seat, mime.to_string(), OwnedFd::from(w)) {
-                Ok(()) => return Source::Pipe(r),
+                Ok(()) => return Source::Pipe(Piped { r, form }),
                 Err(SelectionRequestError::ServerSideSelection) => {
                     // bitscomp's own copy (its selection has these kinds), else an X11 program's through the bridge.
                     if current_data_device_selection_userdata(&self.seat).is_some()
@@ -101,7 +114,7 @@ impl App {
                         mime.to_string(),
                         OwnedFd::from(w),
                     );
-                    return Source::Pipe(r);
+                    return Source::Pipe(Piped { r, form });
                 }
                 Err(SelectionRequestError::NoSelection) => return Source::None,
                 Err(SelectionRequestError::InvalidMimetype) => continue,
@@ -111,41 +124,123 @@ impl App {
     }
 }
 
+impl Piped {
+    /// The text as `read` gives it, a path in it converted first: the whole text is one path or nothing is
+    /// converted, so a field's first line of several is never one (a cut text is not whole either).
+    pub fn read(self, lim: Limits) -> Result<String, Why> {
+        let (data, cut) = gather(self.r, lim)?;
+        kept(if cut { data } else { crate::clip_rooms::across(self.form, data) }, lim, cut)
+    }
+}
+
 /// The text from the pipe's reading end, within `lim` (`read` on a thread of its own: it waits).
 pub fn read(r: PipeReader, lim: Limits) -> Result<String, Why> {
-    crate::xsel::nonblocking(&r);
-    let mut r = r;
-    let (mut data, mut buf) = (Vec::new(), [0u8; 16384]);
-    let (start, mut last, mut cut) = (Instant::now(), Instant::now(), false);
-    let out = loop {
-        if lim.line && line_done(&data) {
-            break Ok(());
+    let (data, cut) = gather(r, lim)?;
+    kept(data, lim, cut)
+}
+
+/// `keep` of the bytes read, which are wiped then.
+fn kept(mut data: Vec<u8>, lim: Limits, cut: bool) -> Result<String, Why> {
+    let text = keep(&data, lim.line, cut);
+    wipe_bytes(&mut data);
+    text
+}
+
+/// The bytes from the pipe's reading end within `lim`, and whether the cap cut them (`lim.line`: read up to the
+/// end of the first line that is not blank).
+fn gather(r: PipeReader, lim: Limits) -> Result<(Vec<u8>, bool), Why> {
+    let (mut data, mut cut) = (Vec::new(), false);
+    let out = pull(r, lim.idle, lim.total, |piece| {
+        let room = lim.cap.saturating_sub(data.len());
+        data.extend_from_slice(&piece[..piece.len().min(room)]);
+        cut = piece.len() > room;
+        !cut && !(lim.line && line_done(&data))
+    });
+    match out {
+        Ok(()) => Ok((data, cut)),
+        Err(why) => {
+            wipe_bytes(&mut data);
+            Err(why)
         }
+    }
+}
+
+/// Reads the pipe's reading end to its end, each piece handed to `take` (false: no more is wanted) and wiped
+/// then; an owner that gives nothing for `idle`, or still gives after `total`, is `Slow`.
+pub fn pull(r: PipeReader, idle: Duration, total: Option<Duration>, mut take: impl FnMut(&[u8]) -> bool) -> Result<(), Why> {
+    if let Err(e) = crate::xsel::nonblocking(&r) {
+        log(&format!("the clipboard's pipe cannot be read without waiting: {e}"));
+        return Err(Why::Failed);
+    }
+    let mut r = r;
+    let mut buf = [0u8; 16384];
+    let (start, mut last) = (Instant::now(), Instant::now());
+    loop {
         match r.read(&mut buf) {
-            Ok(0) => break Ok(()),
+            Ok(0) => return Ok(()),
             Ok(n) => {
-                let room = lim.cap.saturating_sub(data.len());
-                data.extend_from_slice(&buf[..n.min(room)]);
-                buf[..n].fill(0);
+                let more = take(&buf[..n]);
+                wipe_bytes(&mut buf[..n]);
                 last = Instant::now();
-                if n > room {
-                    cut = true;
-                    break Ok(());
+                if !more {
+                    return Ok(());
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                if last.elapsed() > lim.idle || start.elapsed() > lim.total {
-                    break Err(Why::Slow);
+                if last.elapsed() > idle || total.is_some_and(|t| start.elapsed() > t) {
+                    return Err(Why::Slow);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => break Err(Why::Failed),
+            Err(_) => return Err(Why::Failed),
         }
-    };
-    let text = out.and_then(|()| keep(&data, lim.line, cut));
-    data.fill(0);
-    std::hint::black_box(&data);
-    text
+    }
+}
+
+/// Hands `data` to a program that pastes, into the pipe it gave, on a thread of its own (B4: the reader may be
+/// slow); a reader that takes nothing for `IDLE` is taken as stuck and its pipe closed, so no writer waits for ever.
+/// bitscomp's own copy (`sys_clip`) and the file view's both give theirs this way.
+pub fn hand_over(fd: OwnedFd, data: Vec<u8>) {
+    let spawned = std::thread::Builder::new().name("bitscomp-clip".into()).spawn(move || {
+        crate::report::written("clip.write_failed", "clipboard pipe", give(fd, &data));
+    });
+    if let Err(e) = spawned {
+        crate::report::error("clip.no_thread", e);
+    }
+}
+
+/// The writing of `hand_over`.
+pub fn give(fd: OwnedFd, data: &[u8]) -> std::io::Result<()> {
+    give_on(&mut writer(fd)?, data)
+}
+
+/// The pipe a program reads a paste from, written without waiting (`give_on`).
+pub fn writer(fd: OwnedFd) -> std::io::Result<std::fs::File> {
+    let f = std::fs::File::from(fd);
+    crate::xsel::nonblocking(&f)?;
+    Ok(f)
+}
+
+/// `data` into the pipe of `writer`; a reader that takes nothing for `IDLE` is taken as stuck.
+pub fn give_on(f: &mut std::fs::File, data: &[u8]) -> std::io::Result<()> {
+    let (mut at, mut last) = (0, Instant::now());
+    while at < data.len() {
+        match f.write(&data[at..]) {
+            Ok(0) => return Err(std::io::Error::from(ErrorKind::WriteZero)),
+            Ok(n) => {
+                at += n;
+                last = Instant::now();
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                if last.elapsed() > IDLE {
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, format!("the reader took nothing for {} s", IDLE.as_secs())));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// The first line that is not blank has ended.
@@ -165,7 +260,7 @@ fn line_done(data: &[u8]) -> bool {
 fn keep(data: &[u8], line: bool, cut: bool) -> Result<String, Why> {
     let valid = match std::str::from_utf8(data) {
         Ok(s) => s,
-        Err(e) if e.error_len().is_none() => std::str::from_utf8(&data[..e.valid_up_to()]).unwrap_or_default(),
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&data[..e.valid_up_to()]).expect("the bytes before valid_up_to are UTF-8"),
         Err(_) => return Err(Why::Empty),
     };
     if !line {

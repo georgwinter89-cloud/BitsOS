@@ -40,6 +40,10 @@ pub struct Regs14 {
     pub thm_int_ena: u32,
     pub mp1_ih_sw_int: u32,
     pub mp1_ih_sw_int_ctrl: u32,
+    /// Wave 58: the display's mailbox to the PMFW (`rdna4_core::dalgate`), open only through its gate.
+    pub dal_message: u32,
+    pub dal_argument: u32,
+    pub dal_answer: u32,
     /// (byte, register) of everything above plus the refused registers, for `refuse::write_refused`.
     pub named: Vec<(u32, Reg)>,
 }
@@ -93,6 +97,9 @@ impl Regs14 {
             thm14::THERMAL_INT_ENA,
             thm14::MP1_IH_SW_INT,
             thm14::MP1_IH_SW_INT_CTRL,
+            rm::DAL_MESSAGE,
+            rm::DAL_ARGUMENT,
+            rm::DAL_ANSWER,
         ];
         let mut named = Vec::new();
         for r in known.into_iter().chain(NEVER_WRITTEN.iter().map(|(r, _)| *r)) {
@@ -120,6 +127,9 @@ impl Regs14 {
             thm_int_ena: b(thm14::THERMAL_INT_ENA)?,
             mp1_ih_sw_int: b(thm14::MP1_IH_SW_INT)?,
             mp1_ih_sw_int_ctrl: b(thm14::MP1_IH_SW_INT_CTRL)?,
+            dal_message: b(rm::DAL_MESSAGE)?,
+            dal_argument: b(rm::DAL_ARGUMENT)?,
+            dal_answer: b(rm::DAL_ANSWER)?,
             named,
         })
     }

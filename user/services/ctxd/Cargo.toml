@@ -18,6 +18,10 @@ test-knobs = []
 [dependencies]
 # The only unsafe code (raw system calls: SCHED_IDLE, peer credentials), no dependencies of its own.
 usys = { path = "../../tools/usys" }
+# The seccomp program's building blocks, shared with bitsmcp and bitsinstall (RV-8: the extract worker's filter).
+seccompbpf = { path = "../../lib/seccompbpf" }
+# The MCP listener's HTTP side (head, routing, limits, refusals), shared with other services.
+httpd = { path = "../../lib/httpd" }
 blake3 = "=1.8.7"
 encoding_rs = "=0.8.42"
 inotify = { version = "=0.11.0", default-features = false }

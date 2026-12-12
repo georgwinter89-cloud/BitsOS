@@ -3,7 +3,7 @@
 
 use crate::bdev::DiskFile;
 use crate::disk::{Data, Disk, Dispatch, PageSeg};
-use crate::frames::{Concat, HeapFrames, PageFrames};
+use crate::frames::{Concat, HeapFrames, PageFrames, io_page};
 use crate::gpt::Partition;
 use crate::policy::DiskKind;
 use crate::queue::Kind;
@@ -395,4 +395,22 @@ fn an_interactive_waiter_does_not_run_background_work_while_its_own_waits() {
     assert_eq!(i.join().unwrap().unwrap(), vec![9u8; 512], "the read after the write it waited for");
     assert!(bg.wait().is_ok());
     assert_eq!(d.pending(), (0, 0));
+}
+
+/// A page from `io_page` is one page that keeps what is written into it and refuses anything outside it.
+#[test]
+fn an_io_page_is_one_page_and_refuses_what_lies_outside() {
+    let b = io_page().expect("a page");
+    assert_eq!(b.len(), 4096);
+    let data = pattern(4096, 7);
+    assert!(b.write(0, &data));
+    let mut back = vec![0u8; 4096];
+    assert!(b.read(0, &mut back));
+    assert_eq!(back, data);
+    let mut one = [0u8; 1];
+    assert!(!b.read(4096, &mut one), "past the end");
+    assert!(!b.write(4000, &[0u8; 200]), "over the end");
+    assert!(b.slice(4095, 2).is_none());
+    // The host has no frame allocator: a heap page has no device address (the kernel's does).
+    assert!(b.phys(0).is_none() && b.phys(4096).is_none());
 }

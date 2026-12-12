@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use uapi::errno::*;
-use crate::{Cred, Errno, File};
+use crate::{Errno, File};
 
 struct Reader {
     /// (text, handed out up to).
@@ -61,36 +61,12 @@ fn rdev_number() -> u64 {
     crate::abi::encode_dev(10, 239)
 }
 
-struct Node;
-
-impl File for Node {
-    fn read_at(&self, _pos: u64, _buf: &mut [u8]) -> Result<usize, Errno> {
-        Err(EINVAL)
-    }
-    fn write_at(&self, _pos: u64, _buf: &[u8]) -> Result<usize, Errno> {
-        Err(EINVAL)
-    }
-    fn mode(&self) -> u32 {
-        uapi::S_IFCHR | 0o600
-    }
-    fn rdev(&self) -> u64 {
-        rdev_number()
-    }
-    fn open_node(&self, _flags: u64, who: Cred) -> Option<Result<Arc<dyn File>, Errno>> {
-        // Root only, whatever the node's mode was changed to.
-        if who.uid != 0 {
-            return Some(Err(EACCES));
-        }
-        Some(Ok(open_reader()))
-    }
-}
-
 pub(crate) fn open_reader() -> Arc<dyn File> {
     Arc::new(Reader { wait: ksync::Mutex::named("vfs.access.reader", (Vec::new(), 0)) })
 }
 
 fn make() -> Arc<dyn File> {
-    Arc::new(Node)
+    Arc::new(crate::node::RootCharNode { rdev: rdev_number(), open: open_reader })
 }
 crate::devnode!("/dev/bitsos/access", make);
 

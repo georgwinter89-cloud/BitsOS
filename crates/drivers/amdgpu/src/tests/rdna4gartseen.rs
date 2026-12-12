@@ -85,7 +85,7 @@ fn table_writes_need_a_store_barrier_before_the_flush() {
     let f = FlushRegs::of(&n, s.nb.hdp_flush(n.hdp_flush)).unwrap();
     let table = s.nb.gart.as_ref().unwrap().table_mc();
     let (barriers, regs) = (m.nb.barriers, m.regs.clone());
-    assert_eq!(barriers, 1, "gmc's own, after it filled the table");
+    assert_eq!(barriers, 2, "gmc's own, after it filled the table and after it bound the work area");
     let list = Allow { stage: "test", regs: f.written().to_vec(), mem: std::vec![table.clone()] };
     let mut card = Guard::new(Mc { hw: m, base, bytes }, list, regs);
     let entry = pte12::bound(SYS_BASE).unwrap();

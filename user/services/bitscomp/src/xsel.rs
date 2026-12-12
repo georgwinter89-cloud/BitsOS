@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -70,9 +70,8 @@ pub struct Sel {
     reads: VecDeque<(u32, OwnedFd)>,
     reading: Option<Reading>,
     next_id: u64,
-    /// Bitscomp's WM window owns CLIPBOARD for a Wayland client's selection with these mime types.
+    /// Bitscomp's WM window owns CLIPBOARD for a Wayland client's selection (its kinds: `App::clip`).
     pub(crate) owned: bool,
-    pub(crate) wl_mimes: Vec<String>,
     pub(crate) outgoing: Vec<crate::xsel_serve::Outgoing>,
 }
 
@@ -90,7 +89,6 @@ impl Default for Sel {
             reading: None,
             next_id: 0,
             owned: false,
-            wl_mimes: Vec::new(),
             outgoing: Vec::new(),
         }
     }
@@ -181,6 +179,7 @@ pub fn event(wm: &mut Xwm, app: &mut App, e: &[u8]) {
         if owner == 0 {
             if wm.sel.offered {
                 clear_data_device_selection(&app.dh, &app.seat);
+                app.clip_owner(None, Vec::new());
                 wm.sel.offered = false;
             }
             wm.sel.targets.clear();
@@ -316,9 +315,19 @@ fn publish(wm: &mut Xwm, app: &mut App) {
     }
     let mimes: Vec<String> = wm.sel.targets.iter().map(|(m, _)| m.clone()).collect();
     eprintln!("bitscomp: xsel: an X11 program owns the clipboard; offered to Wayland as {}", mimes.join(" "));
-    app.sys_clip_lost();
-    set_data_device_selection(&app.dh, &app.seat, mimes, ());
+    app.x_owner_published(mimes);
     wm.sel.offered = true;
+}
+
+impl App {
+    /// An X program's copy is offered to Wayland as `mimes`, copied in the room of the window with the keyboard.
+    /// Smithay offers it to that window's program, which is of the same room: a program of the other room gets
+    /// bitscomp's offer when the keyboard comes to it (`clip_relay` in `focus_changed`).
+    pub(crate) fn x_owner_published(&mut self, mimes: Vec<String>) {
+        self.sys_clip_lost();
+        self.clip_owner(self.focus_room(), mimes.clone());
+        set_data_device_selection(&self.dh, &self.seat, mimes, ());
+    }
 }
 
 pub fn property_notify(wm: &mut Xwm, _app: &mut App, win: u32, atom: u32, deleted: bool) {
@@ -391,10 +400,15 @@ fn finish(wm: &mut Xwm, ok: bool) {
 /// takes nothing for TRANSFER_IDLE loses the rest.
 fn write_out(handle: Option<&LoopHandle<'static, App>>, fd: OwnedFd, data: Vec<u8>) {
     let Some(h) = handle else { return };
-    nonblocking(&fd);
+    if let Err(e) = nonblocking(&fd) {
+        return crate::report::failed("xsel.paste_failed", "clipboard pipe", &e);
+    }
     let mut at = 0;
     let mut file = std::fs::File::from(fd);
-    let Ok(watch) = file.try_clone() else { return };
+    let watch = match file.try_clone() {
+        Ok(w) => w,
+        Err(e) => return crate::report::failed("xsel.paste_failed", "clipboard pipe", &e),
+    };
     let last = Rc::new(Cell::new(Some(Instant::now())));
     let seen = last.clone();
     let token = h.insert_source(Generic::new(watch, Interest::WRITE, Mode::Level), move |_, _, _| {
@@ -406,7 +420,11 @@ fn write_out(handle: Option<&LoopHandle<'static, App>>, fd: OwnedFd, data: Vec<u
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(PostAction::Continue),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => break,
+                // A reader that left (EPIPE) ends it quietly; any other error ends it too and is said.
+                Err(e) => {
+                    crate::report::written("xsel.paste_failed", "clipboard pipe", Err(e));
+                    break;
+                }
             }
         }
         seen.set(None);
@@ -441,14 +459,12 @@ pub(crate) fn idle_deadline(h: &LoopHandle<'static, App>, last: Rc<Cell<Option<I
     }
 }
 
-pub(crate) fn nonblocking(fd: &impl AsRawFd) {
-    // SAFETY: fcntl on an fd this function's caller owns; only the file status flags change.
-    unsafe {
-        let fl = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        if fl >= 0 {
-            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
-        }
-    }
+/// O_NONBLOCK on a pipe end, so every read and write of a transfer runs under its deadline; its failure is the
+/// caller's to report (a blocking end would wait for a stuck peer without a deadline).
+pub(crate) fn nonblocking(fd: &impl AsFd) -> std::io::Result<()> {
+    let fl = rustix::fs::fcntl_getfl(fd)?;
+    rustix::fs::fcntl_setfl(fd, fl | rustix::fs::OFlags::NONBLOCK)?;
+    Ok(())
 }
 
 /// Xwayland ended: an offer of its data is withdrawn.

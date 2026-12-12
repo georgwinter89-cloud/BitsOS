@@ -172,7 +172,7 @@ fn one_run_from_a_cold_card_through_both_rungs_equals_every_covered_section() {
     let l = s.layout.clone().unwrap();
     let compared = chainseq::equal(&done, &regs(&rig), &l, s.bump.as_ref(), s.mes.kiq, s.sdma.bound).unwrap_or_else(|e| panic!("{e}"));
     let names: Vec<&str> = compared.iter().map(|(n, _, _)| *n).collect();
-    assert_eq!(names, ["nbif", "mmhub", "ih", "psp-boot", "psp-ring", "smu", "gc-boot", "gc-hub", "gc-cp", "mes", "gc-ring", "sdma"]);
+    assert_eq!(names, ["nbif", "mmhub", "ih", "psp-boot", "psp-ring", "smu", "dmub", "gc-boot", "gc-hub", "gc-cp", "mes", "gc-ring", "sdma"]);
     for d in done.iter().filter(|d| [Stage::GcCp, Stage::MesQ, Stage::GcRing, Stage::Sdma].contains(&d.stage)) {
         assert!(d.lines.last().unwrap().ends_with(": equal"), "{:?}: {:?}", d.stage, d.lines.last());
     }

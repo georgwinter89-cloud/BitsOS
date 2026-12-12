@@ -163,6 +163,23 @@ impl Io<'_> {
         psp::write(self.card.hw(), b, v).map_err(gone)
     }
 
+    /// Read and write `f` of it whatever it is (Linux's read-modify-writes with no `def`); what was written.
+    pub fn modify(&mut self, r: Reg, f: impl Fn(u32) -> u32) -> Result<u32, Stop> {
+        let w = f(self.read(r)?);
+        self.write(r, w)?;
+        Ok(w)
+    }
+
+    /// Linux's `def != data`: read, and write `f` of it only when that changes it; what the register holds after.
+    pub fn update(&mut self, r: Reg, f: impl Fn(u32) -> u32) -> Result<u32, Stop> {
+        let v = self.read(r)?;
+        let w = f(v);
+        if w != v {
+            self.write(r, w)?;
+        }
+        Ok(w)
+    }
+
     /// `amdgpu_device_indirect_rreg` (amdgpu_reg_access.c:590-608): the address into the index register, the index
     /// read back, the data read.
     pub fn read_far(&mut self, target: u32) -> Result<u32, Stop> {

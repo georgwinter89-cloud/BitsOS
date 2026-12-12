@@ -8,7 +8,6 @@ use settingsd::change::Who;
 use settingsd::json::{Json, parse};
 use settingsd::key::KeyDef;
 use settingsd::peer::Peer;
-use settingsd::proto::{self, Reply};
 use settingsd::registry::Registry;
 use settingsd::server::Shared;
 use std::sync::{Arc, Mutex};
@@ -24,13 +23,6 @@ fn stranger() -> Peer {
 
 fn yes() -> Who<'static> {
     Who { source: "test", confirmed: true, asker: None }
-}
-
-fn ask(shared: &Arc<Shared>, peer: &Peer, line: &str) -> Json {
-    match proto::handle(shared, peer, line) {
-        Reply::Line(l) => parse(&l).unwrap(),
-        Reply::Watch(_) => panic!("watch"),
-    }
 }
 
 fn clear(r: &Registry, key: &str, p: &Peer) -> Result<Json, &'static str> {
@@ -59,7 +51,12 @@ fn a_name_on_the_list_makes_the_five_keys() {
     let (mut r, ev) = env.open();
     assert_eq!(r.get("ai.provider.claude.kind", None, &stranger()).unwrap_err().code, "unknown_key");
     let (rx, _) = r.watch("ai.provider");
-    r.set("ai.providers", &s("claude"), &who_is(&stranger())).unwrap();
+    // RV-4: only the desktop's page adds a provider (before RV-4 any program could).
+    for p in [stranger(), prog("assist"), prog("settings")] {
+        assert_eq!(r.set("ai.providers", &s("claude"), &who_is(&p)).unwrap_err().code, "not_desktop", "{p:?}");
+    }
+    assert!(rx.try_recv().is_err());
+    r.set("ai.providers", &s("claude"), &who_is(&prog("bitscomp"))).unwrap();
     // The page hears that rows came and reads them again.
     let told = parse(&rx.try_recv().unwrap()).unwrap();
     assert_eq!((told.str("event"), told.str("owner")), (Some("registered"), Some("assist")));
@@ -129,10 +126,19 @@ fn taking_a_name_off_removes_the_provider_in_one_confirmed_step() {
     add(&mut r, "strata");
     let (rx, _) = r.watch("ai.provider.claude");
     // Without a yes nothing happens, and the refusal says what would go. Whose yes it must be: tests/vouch.rs.
-    for (w, code) in [(WHO, "needs_confirm"), (who_is(&prog("bitscomp")), "needs_confirm"), (who_is(&prog("assist")), "not_confirmer"), (who_is(&stranger()), "not_confirmer")] {
+    for w in [WHO, who_is(&prog("bitscomp"))] {
         let e = r.set("ai.providers", &s("strata"), &w).unwrap_err();
-        assert_eq!(e.code, code);
+        assert_eq!(e.code, "needs_confirm");
         assert!(e.msg.contains("„claude“") && e.msg.contains("Schlüssel"), "{}", e.msg);
+    }
+    // RV-4: any other program is refused before anything else, confirmed or not (before: not_confirmer).
+    let (assist, stranger) = (prog("assist"), stranger());
+    for p in [&assist, &stranger] {
+        for confirmed in [false, true] {
+            let e = r.set("ai.providers", &s("strata"), &Who { confirmed, ..who_is(p) }).unwrap_err();
+            assert_eq!(e.code, "not_desktop", "{p:?}");
+            assert!(e.msg.contains("Das kannst nur du auf der Seite KI ändern"), "{}", e.msg);
+        }
     }
     assert_eq!(r.reset("ai.providers", &WHO).unwrap_err().code, "needs_confirm");
     assert_eq!(value(&r, "ai.providers"), s("claude, strata"));

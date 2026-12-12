@@ -39,7 +39,7 @@ impl Ops for Fake {
 }
 
 fn peer(uid: u32, exe: &str) -> Peer {
-    Peer { pid: 77, uid: Some(uid), exe: Some(exe.into()), by: settingsd::peer::Source::Kernel }
+    Peer { pid: 77, uid: Some(uid), exe: Some(exe.into()), by: settingsd::peer::Source::Kernel, mcp_run: Some(false) }
 }
 
 /// The compositor (and root) vouch, like settingsd's judge on a BitsOS whose grant bitscomp holds.

@@ -10,7 +10,7 @@ use smithay::reexports::wayland_server::Display;
 use super::*;
 use crate::assist::ARM;
 use crate::input::Origin;
-use crate::ki_ask::{NOT_YOURS, TYPE_NOW};
+use crate::ki_ask::{NOT_YOURS, REAL_INPUT, TYPE_NOW};
 use crate::layout::Rect;
 use crate::page::{Inputs, Row, layout, part_name};
 use crate::page_app::PageState;
@@ -21,7 +21,7 @@ pub(super) const PID: u32 = 7;
 const C: Rect = Rect { x: 300, y: 160, w: 1200, h: 900 };
 pub(super) const SECRET: &str = "sk-geheim-0815";
 
-pub(super) type Queue = Receiver<(u32, Req, Instant)>;
+pub(super) type Queue = Receiver<(u32, Req, Instant, bool)>;
 
 pub(super) fn new_app() -> (Display<App>, App, Queue) {
     let d = Display::<App>::new().expect("display");
@@ -58,7 +58,7 @@ pub(super) fn yes(app: &mut App, origin: Origin) {
 pub(super) fn open_key(app: &mut App) {
     click(app, "field=ai.provider.lokal1.key", Origin::Physical);
     yes(app, Origin::Physical);
-    assert!(app.ki_secret_edit(PID), "the key's field is open: {:?}", msg(app));
+    assert!(app.page_secret_edit(PID), "the key's field is open: {:?}", msg(app));
 }
 
 pub(super) fn set(app: &mut App, pairs: &[(&str, &str)]) {
@@ -82,7 +82,7 @@ pub(super) fn with_lokal1(app: &mut App) {
 }
 
 pub(super) fn sent(rx: &Queue) -> Vec<Req> {
-    rx.try_iter().map(|(_, r, _)| r).collect()
+    rx.try_iter().map(|(_, r, _, _)| r).collect()
 }
 
 pub(super) fn part(app: &App, name: &str) -> Part {
@@ -629,4 +629,19 @@ fn a_test_shows_its_one_line_and_an_old_answer_is_dropped() {
     app.ki.tests.insert("lokal1".into(), Test::Running);
     app.ki_probe_msg(Msg { id: "lokal1".into(), run: 7, end: End::Late });
     assert!(sub(&app).0.contains("Keine Antwort nach 65 Sekunden"));
+}
+
+/// RV-4: settingsd takes the AI's settings from this program by its identity alone, so the writer is told whose
+/// hand made each change and refuses what injected input made (settings_write's own test). A plain switch of the
+/// page goes there like every other change.
+#[test]
+fn the_writer_is_told_whose_hand_made_a_change() {
+    let (_d, mut app, rx) = new_app();
+    set(&mut app, &[("ai.local_only", "false")]);
+    for (origin, real) in [(Origin::Injected, false), (Origin::Physical, true)] {
+        click(&mut app, "switch=ai.local_only", origin);
+        let q: Vec<(Req, bool)> = rx.try_iter().map(|(_, r, _, h)| (r, h)).collect();
+        assert_eq!(q, [(Req::set("ai.local_only", Json::Bool(true)), real)], "{origin:?}");
+        app.pages.busy = 0;
+    }
 }

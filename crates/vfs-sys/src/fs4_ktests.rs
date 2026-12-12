@@ -554,3 +554,44 @@ fn signal_interrupts() -> TestResult {
     Ok(())
 }
 ktest!("fs.epoll.signal_interrupts", Safe, signal_interrupts);
+
+/// PF (Linux `ep_events_available`): an epoll_wait that finds nothing asks the ready list's published length, not
+/// its interrupt-off lock; a harvest of fewer items than its stack buffer and one of more both report every ready
+/// item once, in the order they became ready. (Whether a short harvest touches the heap is not counted: the kernel
+/// has no allocation counter.)
+fn wait_without_ready_lock() -> TestResult {
+    const LOOKS: u64 = 1000;
+    let ef = epoll::new_epoll();
+    let e = ep(&ef)?;
+    let mut pipes = Vec::new();
+    for i in 0..40u64 {
+        let (r, w) = vfs::pipe::kernel_pipe();
+        let f = anon_read(r);
+        add(&ef, &f, 10 + i as i32, Events::IN, i)?;
+        pipes.push((f, w));
+    }
+    let taken = || ksync::stats::class("vfs.epoll.ready").map_or(0, |c| c.acquired);
+    let mut out: Vec<(u32, u64)> = Vec::new();
+    let before = taken();
+    for _ in 0..LOOKS {
+        kassert!(e.wait(&mut out, 64, Some(0), &|| false) == Ok(0), "an event with nothing written");
+    }
+    let locks = taken() - before;
+    klog::event!(Info, "fs", "epoll.empty_looks", looks = LOOKS, ready_locks = locks);
+    kassert!(locks * 10 < LOOKS, "{locks} ready-list locks for {LOOKS} empty epoll_waits");
+    for (n, round) in [(3usize, "below"), (40, "above")] {
+        for (_, w) in pipes.iter().take(n) {
+            w.write_stream(b"x", false).map_err(|e| format!("write: {e}"))?;
+        }
+        out.clear();
+        let got = e.wait(&mut out, 64, Some(0), &|| false).map_err(|e| format!("epoll_wait: {e}"))?;
+        let order: Vec<u64> = out.iter().map(|x| x.1).collect();
+        kassert!(got == n && order == (0..n as u64).collect::<Vec<_>>(), "{round} the stack buffer: {got} events {order:?}");
+        for (f, _) in pipes.iter().take(n) {
+            let mut b = [0u8; 4];
+            kassert!(f.file.read_at(0, &mut b) == Ok(1), "drain");
+        }
+    }
+    Ok(())
+}
+ktest!("fs.epoll.wait_without_ready_lock", Safe, wait_without_ready_lock);

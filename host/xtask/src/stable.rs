@@ -5,15 +5,12 @@ use std::path::Path;
 
 pub const FILE: &str = "host/tests/stable.txt";
 
-/// Gate steps that are never left out: builds, static checks, the ledger, and the steps whose single tests are left
-/// out one by one instead (cargo tests by `--skip`, ktest boots by the filter, scenario boots by script).
-const NEVER_LEFT_OUT: &[&str] = &[
-    "host tests", "user host tests", "reaper (musl)", "bitscomp tests", "forbid-unsafe", "drop-bounds", "home paths",
-    "sysroot", "ledger start", "scenario boots", "ledger", "measure build", "warnings",
-];
-
+/// Gate steps that are never left out (`StepInfo::always`): builds, static checks, the ledger, the register's lints,
+/// and the steps whose single tests are left out one by one instead (cargo tests by `--skip`, ktest boots by the
+/// filter, scenario boots by script).
 pub fn step_can_be_left_out(name: &str) -> bool {
-    !NEVER_LEFT_OUT.contains(&name) && !name.starts_with("ktest")
+    let always = crate::suite::host_steps::GATE_STEPS.iter().any(|s| s.always && s.name == name);
+    !always && !name.starts_with("ktest")
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -118,23 +115,15 @@ pub fn host_skips(list_out: &str, st: &Stable) -> (Vec<String>, usize) {
 }
 
 /// Every string literal of ktest-name shape in the kernel's sources: the names a boot may have, new tests included.
-pub fn source_names(root: &Path) -> BTreeSet<String> {
+/// A folder that is not there has none; a folder, entry or source that cannot be read is an error: the names would
+/// be fewer, and which stable tests a boot leaves out would change without a word.
+pub fn source_names(root: &Path) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
-    let mut todo = vec![root.join("crates"), root.join("kernel")];
-    while let Some(d) = todo.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                todo.push(p);
-            } else if p.extension().is_some_and(|x| x == "rs")
-                && let Ok(text) = std::fs::read_to_string(&p)
-            {
-                out.extend(text.split('"').filter(|s| is_ktest_name(s)).map(String::from));
-            }
-        }
+    for p in crate::testreg::scan_ktest::rs_files(&[root.join("crates"), root.join("kernel")])? {
+        let text = std::fs::read_to_string(&p).map_err(|e| format!("ktest names: {}: {e}", p.display()))?;
+        out.extend(text.split('"').filter(|s| is_ktest_name(s)).map(String::from));
     }
-    out
+    Ok(out)
 }
 
 /// The listed ktest names a boot can leave out. The kernel's `-name` takes out every test whose name starts with it,
@@ -148,10 +137,10 @@ pub fn ktest_exclude(st: &Stable, known: &BTreeSet<String>) -> Vec<String> {
 }
 
 /// What an interim boot leaves out of this tree: `ktest_exclude` against the tree's sources.
-pub fn boot_exclude(root: &Path, st: &Stable) -> Vec<String> {
-    let mut known = source_names(root);
+pub fn boot_exclude(root: &Path, st: &Stable) -> Result<Vec<String>, String> {
+    let mut known = source_names(root)?;
     known.extend(st.ktest.iter().cloned());
-    ktest_exclude(st, &known)
+    Ok(ktest_exclude(st, &known))
 }
 
 /// `filter` with the names taken out (the kernel's `-prefix` terms).
@@ -190,7 +179,7 @@ mod tests {
 
     #[test]
     fn a_wrong_line_is_an_error() {
-        for bad in ["mm.alloc", "kest:mm.alloc", "ktest:Mm.Alloc", "host:hidparse::a", "scenario:reload", "step:warnings", "step:ktest release", "step:host tests"] {
+        for bad in ["mm.alloc", "kest:mm.alloc", "ktest:Mm.Alloc", "host:hidparse::a", "scenario:reload", "step:warnings", "step:ktest release", "step:host tests", "step:test register"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(host_key_parts("a::src/lib.rs::m::t") == Some(("a", "src/lib.rs", "m::t")));
@@ -249,5 +238,22 @@ mod tests {
         assert!(!::ktest::matches(&f, "mm.mapper.x"));
         let f = with_exclude("mm.", &ex);
         assert!(::ktest::matches(&f, "mm.alloc") && !::ktest::matches(&f, "fs.x"));
+    }
+
+    /// Made honest: a source the names come from that cannot be read is an error; fewer names would change which
+    /// stable tests a boot leaves out. A tree without kernel/ has no names from there.
+    #[test]
+    fn an_unreadable_source_is_an_error() {
+        let root = std::env::temp_dir().join(format!("xt-stable-src-{}", std::process::id()));
+        crate::util::unstick(&root);
+        std::fs::create_dir_all(root.join("crates/a/src")).unwrap();
+        std::fs::write(root.join("crates/a/src/lib.rs"), r#"ktest!("mm.alloc.big", || {});"#).unwrap();
+        assert_eq!(source_names(&root).unwrap().into_iter().collect::<Vec<_>>(), ["mm.alloc.big"]);
+        crate::util::unreadable(&root.join("crates/a/src/lib.rs"));
+        assert!(source_names(&root).unwrap_err().contains("lib.rs"));
+        crate::util::unreadable_dir(&root.join("crates/b"));
+        assert!(source_names(&root).is_err());
+        std::fs::set_permissions(root.join("crates/b"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::util::unstick(&root);
     }
 }

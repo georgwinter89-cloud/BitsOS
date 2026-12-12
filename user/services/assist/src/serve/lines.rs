@@ -7,12 +7,15 @@
 use std::io::Read;
 
 const CHUNK: usize = 16 * 1024;
+/// What is kept of a line that is too long: enough for a request's op and id when they come first, so its answer can
+/// name the request (`program::too_long`: the longest op, `program_picture`, and an i64 of 20 characters).
+pub const HEAD: usize = r#"{"op":"program_picture","id":"#.len() + 20 + 1;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Line {
     Text(String),
-    /// Longer than its bound: nothing of it was kept.
-    TooLong,
+    /// Longer than its bound: nothing of it was kept but its first [`HEAD`] bytes.
+    TooLong(Vec<u8>),
     /// Bytes came, the line is not complete yet.
     More,
     End,
@@ -23,8 +26,8 @@ pub struct Lines<R> {
     buf: Vec<u8>,
     /// Bytes of `buf` already searched for a line end.
     seen: usize,
-    /// Inside a line that is too long: its bytes are read away up to its end.
-    skipping: bool,
+    /// Inside a line that is too long: its bytes are read away up to its end; its head is kept.
+    skipping: Option<Vec<u8>>,
     max: usize,
     /// No byte of the next line was looked at yet.
     fresh: bool,
@@ -32,7 +35,7 @@ pub struct Lines<R> {
 
 impl<R: Read> Lines<R> {
     pub fn new(r: R) -> Lines<R> {
-        Lines { r, buf: Vec::new(), seen: 0, skipping: false, max: 0, fresh: true }
+        Lines { r, buf: Vec::new(), seen: 0, skipping: None, max: 0, fresh: true }
     }
 
     /// The next line without its end. An error of the reader (a timeout among them) is handed on.
@@ -48,13 +51,17 @@ impl<R: Read> Lines<R> {
                 let line: Vec<u8> = self.buf.drain(..=end).take(end).collect();
                 self.seen = 0;
                 self.fresh = true;
-                if std::mem::take(&mut self.skipping) || line.len() > self.max {
-                    return Ok(Line::TooLong);
+                if let Some(head) = self.skipping.take() {
+                    return Ok(Line::TooLong(head));
+                }
+                if line.len() > self.max {
+                    return Ok(Line::TooLong(line[..line.len().min(HEAD)].to_vec()));
                 }
                 return Ok(Line::Text(String::from_utf8_lossy(&line).into_owned()));
             }
             if self.buf.len() > self.max {
-                self.skipping = true;
+                let head = self.skipping.take().unwrap_or_else(|| self.buf[..self.buf.len().min(HEAD)].to_vec());
+                self.skipping = Some(head);
                 self.buf.clear();
             }
             self.seen = self.buf.len();
@@ -110,7 +117,7 @@ mod tests {
         assert_eq!(l.next(&mut bound).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(l.next(&mut bound).unwrap(), Line::Text("{\"a\":1}".into()));
         assert_eq!(l.next(&mut bound).unwrap(), Line::Text("second".into()));
-        assert_eq!(l.next(&mut bound).unwrap(), Line::TooLong);
+        assert_eq!(l.next(&mut bound).unwrap(), Line::TooLong(b"way too long for".to_vec()), "its head is kept");
         assert_eq!(l.next(&mut bound).unwrap(), Line::Text("ok".into()));
         assert_eq!(l.next(&mut bound).unwrap(), Line::End);
         assert_eq!(asked, 4, "the bound is asked once per line");

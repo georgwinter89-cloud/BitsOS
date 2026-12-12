@@ -30,15 +30,12 @@ struct Opened {
 }
 
 impl FileSource for Pagemap {
-    fn may_open(&self, _who: Cred, _write: bool) -> Result<(), Errno> {
+    /// The open's one check, on the image it binds (why: `/proc/<pid>/mem`'s bind, mem.rs).
+    fn bind(&self, _who: Cred) -> Result<Option<Arc<dyn FileSource>>, Errno> {
         let (_, p) = self.0.live()?;
         if !may_read_mm(&p) {
             return Err(EACCES);
         }
-        Ok(())
-    }
-    fn bind(&self, _who: Cred) -> Result<Option<Arc<dyn FileSource>>, Errno> {
-        let (_, p) = self.0.live()?;
         let show_pfn = proc::current().is_some_and(|me| cred::capable(&me.cred(), Cap::SysAdmin));
         Ok(Some(Arc::new(Opened { t: self.0.clone(), mm: Arc::downgrade(&p.mm), show_pfn })))
     }

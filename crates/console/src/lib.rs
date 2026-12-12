@@ -22,6 +22,7 @@ pub mod bootdraw;
 pub mod bootmarks;
 pub mod bootscreen;
 pub mod bootsteps;
+pub mod bootstill;
 pub mod stepdetail;
 pub mod evdev;
 pub mod evdevfs;
@@ -66,6 +67,8 @@ mod ktests_ask;
 mod tests;
 #[cfg(test)]
 mod tests_boot;
+#[cfg(test)]
+mod tests_bootstill;
 #[cfg(test)]
 mod tests_gs1;
 #[cfg(test)]
@@ -159,8 +162,8 @@ pub fn log_level() -> u8 {
 static PROFILE_LINES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Called by the kernel before `configure` (whose replay of the boot lines then shows them too) under the profile
-/// gaming-pc only. That machine has no GPU driver yet: its screen is the report page and the text console, so the
-/// boot screen and the desktop start stay off there (`bootscreen::configure`).
+/// gaming-pc only. Since wave 47 its card comes up at boot and its desktop starts as on every machine
+/// (`bootscreen::configure` names the profile); its report page takes the screen only where no desktop comes.
 pub fn set_profile_lines(on: bool) {
     PROFILE_LINES.store(on, Ordering::Release);
 }
@@ -223,11 +226,12 @@ pub(crate) fn attach_log() {
 /// CONFIG keys of the console (the kernel calls this right after `init`): `console_font=vga|noto`,
 /// `console_scrollback=<rows>`, `console_log=off|error|warn|info|debug|all` (default warn) and DS-4's test key
 /// `ktest_desktop_program=<path> [args]` (the desktop is /boot/BITSOS2/bin/bitscomp). The boot screen starts here and the desktop after boot
-/// (everywhere but the Gaming-PC, where the text console stays: `gaming_pc`). Attaches the log sink at the end.
-pub fn configure(get: &dyn Fn(&str) -> Option<String>) {
+/// (on every machine; the Gaming-PC's since wave 47). Attaches the log sink at the end.
+/// `initramfs`: the boot module's raw archive, read only during the call (the boot screen's still picture, AS-4).
+pub fn configure(get: &dyn Fn(&str) -> Option<String>, initramfs: Option<&[u8]>) {
     configure_keys(get);
     // DS-4: the boot screen, before the log sink so the replayed lines only go into the text model.
-    bootscreen::configure(get);
+    bootscreen::configure(get, initramfs);
     attach_log();
 }
 
@@ -474,9 +478,15 @@ impl vfs::tty::ConsoleBackend for ConsoleDev {
     fn ioctl_user(&self, cmd: u64, arg: u64, mem: &dyn vfs::sys::UserMem) -> Option<Result<i64, Errno>> {
         Some(Self::ioctl_user(cmd, arg, mem))
     }
-    /// IN-7: a session whose controlling terminal is a pty gets that pty for `/dev/tty`.
+    /// IN-7: as Linux's `tty_open_current_tty`, a process gets its controlling terminal for `/dev/tty` (a pty, or
+    /// the console) and ENXIO without one. A kernel thread gets the console: a BitsOS rule, Linux has no such case
+    /// (kernel code opens `/dev/tty` by path, e.g. the ktest `kreg.registries_present`).
     fn open_ctty(&self, flags: u64) -> Option<Result<alloc::sync::Arc<dyn File>, Errno>> {
-        pty::open_ctty(flags)
+        if let Some(pty) = pty::open_ctty(flags) {
+            return Some(pty);
+        }
+        let me = jobs::procs().current()?;
+        if tty().ctl().is_ctty(&me) { None } else { Some(Err(uapi::errno::ENXIO)) }
     }
 }
 

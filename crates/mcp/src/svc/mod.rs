@@ -5,12 +5,11 @@
 //!
 //! - every forwarded call ends at its deadline: the service gets `notifications/cancelled`, the caller an error,
 //!   the worker is free again (no "Still running" for service calls; a longer `timeout_ms` gives more time);
-//! - a connection waiting on a service does not hold one of the lifeline's places (`server::admit`), and at most
-//!   `mcp_conns` such calls wait at once (`Shared::enter_service`);
+//! - at most `mcp_conns` - 2 calls wait for services at once (`Shared::svc_places`): each holds a bitsmcp
+//!   connection busy, so two connections stay for the kernel's own tools, which answer meanwhile;
 //! - `tools/list` copies the registry under a short lock and never waits for a service; all services' tools
 //!   together take at most `LIST_BUDGET` of the 4 MB answer;
-//! - the registry's threads (one listener, one reader per service: class Normal) never run in the TCP server's
-//!   threads, and a service's bytes are never trusted (line cap, schema checks, names checked against the
+//! - the registry's threads (one listener, one reader per service: class Normal) are its own, and a service's bytes are never trusted (line cap, schema checks, names checked against the
 //!   kernel's own tools and every other service's);
 //! - a connection pins a thread only while it behaves: one that has not registered within `register_ns` (10 s)
 //!   is closed, at most max(8, 2 x registered services) unregistered ones wait at once, a service whose process
@@ -23,9 +22,9 @@
 
 pub mod link;
 pub mod proto;
-mod ktests;
+pub(crate) mod ktests;
 
-use crate::server::{Env, SpawnFailed, ThreadKind};
+use crate::shared::{Env, SpawnFailed, Urgency};
 use crate::{Json, Safety, ToolContext, ToolEntry, ToolError, ToolResult};
 use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
@@ -288,7 +287,7 @@ impl Registry {
         self.threads.fetch_add(1, Ordering::AcqRel);
         let reg = self.clone();
         let l2 = l.clone();
-        if self.env.spawn("mcp-svc-accept", ThreadKind::Worker, Box::new(move || reg.accept_loop(l2))).is_err() {
+        if self.env.spawn("mcp-svc-accept", Urgency::Normal, Box::new(move || reg.accept_loop(l2))).is_err() {
             self.threads.fetch_sub(1, Ordering::AcqRel);
             self.listener.lock().take();
             l.close();
@@ -297,7 +296,7 @@ impl Registry {
         }
         self.threads.fetch_add(1, Ordering::AcqRel);
         let reg = self.clone();
-        if self.env.spawn("mcp-svc-watch", ThreadKind::Worker, Box::new(move || reg.watch_loop())).is_err() {
+        if self.env.spawn("mcp-svc-watch", Urgency::Normal, Box::new(move || reg.watch_loop())).is_err() {
             // Without the watchdog a connection that never registers would pin its thread: no services then.
             self.threads.fetch_sub(1, Ordering::AcqRel);
             klog::event!(Error, "mcp", "svc.listen_failed", reason = "spawn watchdog");
@@ -398,7 +397,7 @@ impl Registry {
         SVC_CONNECTS.inc();
         klog::event!(Info, "mcp", "svc.connect", conn = conn, pid = peer.pid, uid = peer.uid);
         let (reg, s2) = (self.clone(), svc.clone());
-        if self.env.spawn("mcp-svc", ThreadKind::Worker, Box::new(move || reg.serve(s2))).is_err() {
+        if self.env.spawn("mcp-svc", Urgency::Normal, Box::new(move || reg.serve(s2))).is_err() {
             self.threads.fetch_sub(1, Ordering::AcqRel);
             self.drop_service(&svc, "no thread for the service");
             svc.link.close();

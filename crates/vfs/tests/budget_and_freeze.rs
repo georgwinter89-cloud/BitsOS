@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use uapi::errno::*;
 use vfs::abi::{O_CREAT, O_RDWR};
 use vfs::inode::{tmpfs_pages_used, PAGE};
-use vfs::pool::{set_system_limit, system_charged, system_meta, system_used};
+use vfs::pool::{system_charged, system_meta, system_used};
+
+mod room;
+use room::set_limit as set_system_limit;
 use vfs::{Ctx, FsFreeze, MountNs};
 
 static KILLED: AtomicBool = AtomicBool::new(false);

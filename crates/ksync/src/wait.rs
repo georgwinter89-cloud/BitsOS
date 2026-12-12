@@ -22,6 +22,10 @@
 //! Waiting never allocates inside the queue lock: the queue grows outside it first, and a waiter that cannot
 //! get room (no memory) yields and polls instead of sleeping, so it never panics on a full heap.
 //!
+//! Slices (`wait_sliced`, W67): a waiter that wants to say something while it waits (a `Mutex` naming its holder)
+//! wakes by its own timer once per slice, reports and sleeps on, still queued in its place: a waker that takes it
+//! off the queue meanwhile is seen (`is_queued` after `prepare_to_block`), so neither its place nor a wake is lost.
+//!
 //! Timeouts: by the scheduler's clock, else the TSC (`set_tsc_hz`). With neither (very early boot) a timed wait
 //! is bounded by a spin count instead (`CLOCKLESS_SPINS_PER_US`): longer than asked on a fast CPU, but bounded
 //! (B4); `clockless_timeouts()` counts such waits.
@@ -65,6 +69,48 @@ enum Limit {
     Spins(u64),
 }
 
+/// A sliced wait's own timer (`wait_sliced`).
+struct Slice<'a> {
+    len: u64,
+    /// When the next report is due.
+    next: u64,
+    report: &'a mut dyn FnMut(),
+}
+
+impl Slice<'_> {
+    /// Whether a report is due at `now`; moves the next one to the first slice boundary after `now`. In a fixed
+    /// beat from the wait's start: a late wake-up does not push the later reports back, and after a long stall the
+    /// slices missed are skipped (never more than one report per slice).
+    fn due(&mut self, now: u64) -> bool {
+        if now < self.next {
+            return false;
+        }
+        let missed = (now - self.next) / self.len + 1;
+        self.next = self.next.saturating_add(missed.saturating_mul(self.len));
+        true
+    }
+}
+
+/// The end of a wait of `timeout_ns` from now (None: no end): by the clock, else a spin count (module doc).
+fn limit_for(timeout_ns: Option<u64>) -> Limit {
+    let Some(t) = timeout_ns else { return Limit::None };
+    match wait_clock() {
+        Some(n) => Limit::At(n.saturating_add(t)),
+        None => {
+            CLOCKLESS.fetch_add(1, Ordering::Relaxed);
+            Limit::Spins((t / 1000).saturating_mul(CLOCKLESS_SPINS_PER_US).max(1))
+        }
+    }
+}
+
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
 pub struct WaitQueue {
     /// The sleepers with their rank as they queued (`SchedHooks::rank`, for `wake_best`).
     waiters: IrqSpinLock<VecDeque<(ThreadRef, u8)>>,
@@ -80,22 +126,29 @@ impl WaitQueue {
     /// Sleeps until `cond()` is true. `cond` is called with no lock held and must be cheap. B4: KernelRt and
     /// Interactive threads use `wait_until_timeout` when the condition depends on a program or a disk.
     pub fn wait_until(&self, mut cond: impl FnMut() -> bool) {
-        self.wait_inner(&mut cond, Limit::None);
+        self.wait_inner(&mut cond, Limit::None, None);
     }
 
     /// As `wait_until`, but gives up after `timeout_ns`. Returns whether `cond()` became true.
     pub fn wait_until_timeout(&self, mut cond: impl FnMut() -> bool, timeout_ns: u64) -> bool {
-        let limit = match wait_clock() {
-            Some(n) => Limit::At(n.saturating_add(timeout_ns)),
-            None => {
-                CLOCKLESS.fetch_add(1, Ordering::Relaxed);
-                Limit::Spins((timeout_ns / 1000).saturating_mul(CLOCKLESS_SPINS_PER_US).max(1))
-            }
-        };
-        self.wait_inner(&mut cond, limit)
+        self.wait_inner(&mut cond, limit_for(Some(timeout_ns)), None)
     }
 
-    fn wait_inner(&self, cond: &mut dyn FnMut() -> bool, mut limit: Limit) -> bool {
+    /// As `wait_until_for` (`timeout_ns` None: no end), calling `on_slice` each time the thread has slept another
+    /// `slice_ns` without `cond()` becoming true (see the module doc). Without a clock there are no slices.
+    pub fn wait_sliced(&self, mut cond: impl FnMut() -> bool, timeout_ns: Option<u64>, slice_ns: u64, on_slice: &mut dyn FnMut()) -> bool {
+        let limit = limit_for(timeout_ns);
+        let slice = wait_clock().map(|now| Slice { len: slice_ns.max(1), next: now.saturating_add(slice_ns), report: on_slice });
+        self.wait_inner(&mut cond, limit, slice)
+    }
+
+    /// `wait_until_timeout` with `Some(timeout_ns)`, `wait_until` with None (no end). Returns whether `cond()`
+    /// became true.
+    pub fn wait_until_for(&self, mut cond: impl FnMut() -> bool, timeout_ns: Option<u64>) -> bool {
+        self.wait_inner(&mut cond, limit_for(timeout_ns), None)
+    }
+
+    fn wait_inner(&self, cond: &mut dyn FnMut() -> bool, mut limit: Limit, mut slice: Option<Slice<'_>>) -> bool {
         // Set when a waker took us off the queue (we hold a wake we have not used yet).
         let mut woken = false;
         loop {
@@ -139,15 +192,27 @@ impl WaitQueue {
                         h.yield_now();
                         continue;
                     }
-                    // Pairs with the waker's fence (module doc): our `queued` store before our re-check.
-                    fence(Ordering::SeqCst);
-                    if cond() {
-                        // `prepare_to_block` without `block`: the scheduler keeps a thread in that state
-                        // running (sched: Blocking counts as running), so returning here is fine.
-                        self.remove(me);
-                        return true;
+                    loop {
+                        // Pairs with the waker's fence (module doc): our `queued` store before our re-check.
+                        fence(Ordering::SeqCst);
+                        if cond() {
+                            // `prepare_to_block` without `block`: the scheduler keeps a thread in that state
+                            // running (sched: Blocking counts as running), so returning here is fine.
+                            self.remove(me);
+                            return true;
+                        }
+                        h.block(earliest(deadline, slice.as_ref().map(|s| s.next)));
+                        let Some(s) = slice.as_mut() else { break };
+                        if !wait_clock().is_some_and(|now| s.due(now)) {
+                            break;
+                        }
+                        (s.report)();
+                        h.prepare_to_block();
+                        if !self.is_queued(me) {
+                            // A waker took us meanwhile: its wake is ours (the `remove` below says so).
+                            break;
+                        }
                     }
-                    h.block(deadline);
                     woken = !self.remove(me);
                 }
             }
@@ -189,6 +254,11 @@ impl WaitQueue {
             self.queued.store(q.len(), Ordering::Relaxed);
         }
         true
+    }
+
+    /// Whether `t` is still on the queue (no waker took it).
+    fn is_queued(&self, t: ThreadRef) -> bool {
+        self.waiters.lock().iter().any(|w| w.0 == t)
     }
 
     /// Takes `t` off the queue; false if it was not on it any more (a waker took it).

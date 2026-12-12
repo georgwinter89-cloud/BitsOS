@@ -12,9 +12,10 @@ const USAGE: &str = "usage: settings [--socket PATH] [--json] [--source NAME] <c
   get KEY | describe KEY
   set KEY VALUE [--confirm]
   reset KEY [--confirm]    back to the default
-                           --confirm says Georg agreed. For a stored secret (a provider's key) and for
-                           taking a provider off ai.providers it counts only as root at the console;
-                           otherwise that is done on the settings page \"KI\"
+                           --confirm says Georg agreed. For a stored secret it counts only as root.
+                           The AI's settings (ai.*) change only on the settings page \"KI\";
+                           the system settings (kernel.*, settings.history_keep, access.*,
+                           journal.*) only as root
   undo [N]                 revert the last N changes (default 1)
   history [N] [PREFIX]     the last N changes (default 5)
   status | watch [PREFIX] | raw JSON";
@@ -28,6 +29,8 @@ pub fn main(args: &[String]) -> i32 {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            // decision for Georg, cleanup-survey.md: an option without its value is the empty text (the socket
+            // "" then fails to connect, the source "" is sent) instead of the usage and exit 2.
             "--socket" => socket = it.next().cloned().unwrap_or_default(),
             "--json" => raw_out = true,
             "--source" => source = it.next().cloned().unwrap_or_default(),
@@ -86,6 +89,7 @@ fn build(a: &[&str], source: &str, confirm: bool) -> Result<String, String> {
         }
         Some("undo") => base("undo").with("n", n(1)?.unwrap_or(1)),
         Some("history") => {
+            // `history PREFIX`: a first argument that is not a number is the prefix.
             let (cnt, prefix) = match n(1) {
                 Ok(c) => (c.unwrap_or(5), arg(2)),
                 Err(_) => (5, arg(1)),
@@ -110,13 +114,18 @@ pub fn talk(s: UnixStream, req: &str, watch: bool, mut out: impl FnMut(&str)) ->
     if line.is_empty() {
         return Err("settingsd closed the connection".into());
     }
+    // An answer that is not JSON is shown as it came and counts as a failure.
     let ok = json::parse(line.trim()).ok().and_then(|j| j.get("ok").and_then(Json::as_bool)).unwrap_or(false);
     out(line.trim_end());
     if watch && ok {
         loop {
             line.clear();
             match rd.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(e) => {
+                    eprintln!("settings: watch ended: {e}");
+                    break;
+                }
                 Ok(_) => out(line.trim_end()),
             }
         }

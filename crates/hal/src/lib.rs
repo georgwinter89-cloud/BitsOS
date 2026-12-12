@@ -8,7 +8,6 @@
 //! Host builds (`cargo test` on CachyOS): privileged code is compiled only for `target_os = "none"`; the host
 //! gets harmless shims so the crates above can be unit-tested.
 #![no_std]
-#![allow(clippy::missing_safety_doc)]
 
 extern crate alloc;
 

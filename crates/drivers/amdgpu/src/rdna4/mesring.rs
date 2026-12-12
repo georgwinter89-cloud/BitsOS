@@ -23,6 +23,7 @@ use rdna4_core::pte12::PAGE;
 /// part is what the stage `mesq` fills (their MQDs) and maps.
 pub mod lay {
     use super::{PAGE, mes12};
+    use rdna4_core::mqd12;
     /// Per MES pipe: its MQD page, its EOP page (2048 bytes used, `mes_v12_0_allocate_eop_buf`), its ring.
     pub const fn mqd(pipe: usize) -> u64 {
         pipe as u64 * PAGE
@@ -43,7 +44,11 @@ pub mod lay {
     pub const fn kq_ring(i: usize) -> u64 {
         KQ_EOP + 2 * PAGE + i as u64 * mes12::KQ_RING_BYTES as u64
     }
-    pub const PIECE: u64 = kq_ring(5);
+    /// The gfx kernel queue's shadow and fence (`mqd12::Prop`), each on pages of its own; its work area lies at a
+    /// GART page of its own (`gart12::WORK_AREA`).
+    pub const KQ_SHADOW: u64 = kq_ring(5);
+    pub const KQ_FENCE: u64 = KQ_SHADOW + mqd12::GFX_SHADOW_BYTES.next_multiple_of(PAGE);
+    pub const PIECE: u64 = KQ_FENCE + PAGE;
 }
 
 /// Slots of the write-back page (32 bytes each).

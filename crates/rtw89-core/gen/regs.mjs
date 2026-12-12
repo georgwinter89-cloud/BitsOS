@@ -49,7 +49,7 @@ export async function regsRs() {
     names.push(`    ("${n}", ${v < 0 ? v : hex(v)}),`);
   }
   const text = [...header('kit/regs.mjs over linux/*.h, names chosen as gen/regs.mjs does'),
-    '#![allow(dead_code, non_upper_case_globals)]', '', ...consts, '',
+    '#![allow(dead_code, non_upper_case_globals, reason = "Linux\'s register list (reg.h) is kept whole, names spelled as in Linux")]', '', ...consts, '',
     '/// Every name above with its value, sorted by name (binary search: `crate::tables::reg_value`).',
     'pub static NAMES: &[(&str, i64)] = &[', ...names, '];', ''].join('\n');
   return { text, count: consts.length, skipped };

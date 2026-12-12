@@ -43,18 +43,18 @@ use devmodel::DevError;
 use ktest::{kassert, ktest, TestResult};
 use vfs::pagecache::SyncKind;
 
-const MS: u64 = 1_000_000;
+pub(crate) const MS: u64 = 1_000_000;
 
-fn e<T: core::fmt::Debug>(x: T) -> String {
+pub(crate) fn e<T: core::fmt::Debug>(x: T) -> String {
     format!("{x:?}")
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     ksync::now_ns().unwrap_or(0)
 }
 
 /// Waits (sleeping) until `f()` or `ms` passed.
-fn until(ms: u64, f: impl Fn() -> bool) -> bool {
+pub(crate) fn until(ms: u64, f: impl Fn() -> bool) -> bool {
     let end = now() + ms * MS;
     while now() < end {
         if f() {

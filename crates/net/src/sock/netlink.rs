@@ -14,6 +14,7 @@
 use super::abi::*;
 use super::nlmsg::*;
 use super::rtnl::{self, Action, Dump, NlErr, ReqCtx};
+use super::unix::SendArgs;
 use super::{Caller, Deadline, Opts, Received, Source, Ucred, wait};
 use crate::ifview;
 use crate::netns::Net;
@@ -362,9 +363,10 @@ impl NetlinkSock {
 
     // ---- sending ----------------------------------------------------------------------------------------
 
-    /// sendmsg (`netlink_sendmsg`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn send(self: &Arc<Self>, src: &mut dyn Source, len: usize, flags: u32, nonblock: bool, to: Option<&[u8]>, c: &Caller, creds: Option<Ucred>) -> Result<usize, Errno> {
+    /// sendmsg (`netlink_sendmsg`). Files passed along (`a.files`) are dropped, as `scm_send` leaves them for
+    /// netlink.
+    pub fn send(self: &Arc<Self>, src: &mut dyn Source, len: usize, a: SendArgs<'_>) -> Result<usize, Errno> {
+        let SendArgs { flags, nonblock, to, creds, caller: c, .. } = a;
         if flags & MSG_OOB != 0 {
             return Err(EOPNOTSUPP);
         }
@@ -379,7 +381,7 @@ impl NetlinkSock {
                 }
                 let pid = u32::from_le_bytes([t[4], t[5], t[6], t[7]]);
                 let group = ffs(u32::from_le_bytes([t[8], t[9], t[10], t[11]]));
-                if (group != 0 || pid != 0) && !Self::admin(c) {
+                if (group != 0 || pid != 0) && !Self::admin(&c) {
                     return Err(EPERM);
                 }
                 (pid, group)
@@ -389,7 +391,7 @@ impl NetlinkSock {
                 (st.dst_portid, st.dst_group)
             }
         };
-        self.ensure_bound(c)?;
+        self.ensure_bound(&c)?;
         if len > self.opts.sndbuf().saturating_sub(32) {
             return Err(EMSGSIZE);
         }
@@ -402,7 +404,7 @@ impl NetlinkSock {
         }
         if dst_portid == 0 {
             REQUESTS.inc();
-            self.kernel_input(&data, c, explicit);
+            self.kernel_input(&data, &c, explicit);
             return Ok(len);
         }
         let target = self.tables().lookup(dst_portid).ok_or(ECONNREFUSED)?;

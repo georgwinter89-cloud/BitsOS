@@ -8,7 +8,7 @@ static JSON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// `--json` was given (set once by main).
 pub fn set_json(on: bool) {
-    let _ = JSON.set(on);
+    JSON.set(on).expect("main sets the output mode once");
 }
 
 pub fn json_mode() -> bool {

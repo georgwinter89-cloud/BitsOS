@@ -1,0 +1,14 @@
+unit	class
+activeds:activeds	both-pass
+adsldp:ldap	gap
+adsldp:sysinfo	gap
+advapi32:cred	gap
+advapi32:crypt_lmhash	flaky-v2
+advapi32:crypt_md4	both-pass
+advapi32:crypt_md5	flaky-cachyos
+advapi32:crypt_sha	skipped-v2
+cmd.exe:batch	gap
+cmd.exe:console	v2-missing
+conhost.exe:tty	cachyos-not-pass
+cryptext:cryptext	cachyos-not-pass
+dnsapi:cache	gap

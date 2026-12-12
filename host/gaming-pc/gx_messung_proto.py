@@ -32,6 +32,8 @@ class Proto:
         self.stages, self.order, self.looks, self.logs, self.ihs = {}, [], [], [], {}
         # Wave 44: the thermal taker's lines, (line no, after which stage or "ende", text).
         self.thermo = []
+        # Wave 47: the start at boot's last step after the chain (runtime, job rungs, proof, node, flip).
+        self.ups = []
         self.end = None
         self.stops = []
         # What was started and not closed when the file ends: ("stage", name, line), ("look", look, after, line).
@@ -109,6 +111,8 @@ class Proto:
                 self.thermo.append((i, who, t))
             elif key == "LOG":
                 self.logs.append((i, rest))
+            elif key == "OBEN":
+                self.ups.append((i, rest))
             elif key == "ENDE":
                 self.end = (i, rest)
 
@@ -235,6 +239,7 @@ def say(a):
 class Rules:
     def __init__(self, lines):
         self.address, self.hdp, self.bind, self.bind_both, self.bind_mes, self.untraced, self.args, self.pairs = set(), set(), set(), set(), set(), [], [], []
+        self.updates = {}
         for _, t in lines:
             p = t.split(" ")
             kind, names = p[0], (p[1].split(",") if len(p) > 1 else [])
@@ -255,6 +260,8 @@ class Rules:
                 self.args.append((names[0], names[1], int(f["hi"], 16), int(f["lo"], 16)))
             elif kind == "pair-poll":
                 self.pairs.append((names[0], names[1]))
+            elif kind == "update":
+                self.updates[names[0]] = (int(f["mask"], 16), int(f["set"], 16))
 
 
 def apply_rules(root, card, rules):
@@ -300,6 +307,14 @@ def apply_rules(root, card, rules):
         c = out
     for i, a in enumerate(c):
         if a["k"] == "W" and a["name"] in rules.address:
+            a["free"] = True
+        # Linux's REG_UPDATE: the card's own read of the register right before, with the field set.
+        prev = c[i - 1] if i > 0 else None
+        if a["k"] == "W" and a["name"] in rules.updates and prev and prev["k"] == "R" and prev.get("name") == a["name"] and prev.get("value") is not None:
+            mask, put = rules.updates[a["name"]]
+            want = (prev["value"] & ~mask & 0xffffffff) | (put & mask)
+            if a["value"] != want:
+                return c, notes, f"{a['name']}: the stage read {prev['value']:#010x} and writes {a['value']:#010x}, not that read with the bits {mask:#x} set to {put & mask:#x} (Linux's update)"
             a["free"] = True
         for arg, msg, hi, lo in rules.args:
             nxt = c[i + 1] if i + 1 < len(c) else None

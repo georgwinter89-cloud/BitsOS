@@ -59,7 +59,8 @@ done
 /// The uid the program runs as when bitspkg runs as root (Brave's, BR-2).
 pub const PROGRAM_UID: u32 = 1000;
 
-/// A stand-in for permd (rules) or MC-7 (actions): what install registered, per package.
+/// A stand-in for permd's rules (its own tests and host/tests/pm/20-permd.sh show the real one) or MC-7's actions:
+/// what install registered, per package.
 pub struct Ledger {
     pub what: &'static str,
     pub table: Arc<Mutex<BTreeMap<String, Vec<String>>>>,
@@ -112,7 +113,11 @@ impl SockDir {
 
 impl Drop for SockDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Err(e) = fs::remove_dir_all(&self.0)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            fsx::io_event("selftest.left", &self.0, &e);
+        }
     }
 }
 
@@ -126,7 +131,7 @@ pub fn start_settingsd(dir: &Path, sock: &Path) -> Result<(), String> {
         fs::create_dir_all(dir.join(d)).map_err(|e| fsx::err(&dir.join(d), e))?;
     }
     let paths = Paths { stick: dir.join("stick"), fallback: dir.join("fallback"), sys: dir.join("sys"), socket: sock.to_path_buf() };
-    let reg = Registry::open(paths, Events::capture().0, Duration::from_secs(5));
+    let reg = Registry::open(paths, Events::capture("settingsd").0, Duration::from_secs(5));
     let l = server::bind(sock, &reg)?;
     let shared = Arc::new(server::Shared::new(reg));
     std::thread::Builder::new().name("settingsd".into()).spawn(move || server::serve(l, shared)).map_err(|e| e.to_string())?;
@@ -175,7 +180,7 @@ pub fn round_trip(work: &Path) -> Result<Vec<String>, String> {
     };
     let mut st = Store::new(&top.join("root"));
     st.hooks = hooks("boot1.sock");
-    let s1 = Settings { socket: run.join("boot1.sock") };
+    let s1 = Settings::new(run.join("boot1.sock"));
     // A system with a history: a value and a journal entry of its own (with an empty journal settingsd leaves an
     // empty journal.log behind after a forget: a change request to CL).
     ask(&s1, Json::obj().with("op", "set").with("key", "theme.accent").with("value", "#123456").with("source", "bitspkg-selftest"))?;
@@ -209,7 +214,7 @@ pub fn round_trip(work: &Path) -> Result<Vec<String>, String> {
     // A reboot: the new settingsd knows no package key, the value waits as an orphan in its file.
     start_settingsd(&top.join("settings"), &run.join("boot2.sock"))?;
     st.hooks = hooks("boot2.sock");
-    let s2 = Settings { socket: run.join("boot2.sock") };
+    let s2 = Settings::new(run.join("boot2.sock"));
     need(!keys(&s2)?.contains("app.clean.color"), "after a settingsd restart the key is not registered".into())?;
     remove::remove(&st, "clean", false)?;
     let d = snapshot::diff(&before, &snapshot::take(&top)?, &["root/apps/.next-id"]);

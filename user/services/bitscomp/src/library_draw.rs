@@ -25,7 +25,7 @@ use crate::theme::{Motion, Style, Theme, alpha};
 
 pub const PLACEHOLDER: &str = "Programm suchen …";
 pub const ESC: &str = "Esc · Schließen";
-pub const HINTS: [&str; 4] = ["↑ ↓ ← → wählen", "Tab nächste Reihe", "Enter starten", "Rechtsklick Menü"];
+pub const HINTS: [&str; 5] = ["↑ ↓ ← → wählen", "Tab nächste Reihe", "Enter starten", "Rechtsklick · Menütaste Menü", "Ziehen in die Favoritenleiste heftet an"];
 
 #[derive(Clone, Debug, PartialEq)]
 struct PanelLook {
@@ -75,9 +75,23 @@ struct BodyLook {
     theme: u64,
 }
 
+/// A tile being dragged: its icon under the pointer.
+#[derive(Clone, Debug, PartialEq)]
+struct DragLook {
+    name: String,
+    icon: Icon,
+    theme: u64,
+}
+
+/// The dragged icon's side in logical px: about half a tile, so the bar under it stays readable.
+const DRAG_ICON: i32 = 48;
+
 #[derive(Default)]
 pub struct Images {
     dim: Option<SolidColorBuffer>,
+    /// The bar's marker while a tile is dragged over it, and the dragged icon.
+    mark: Option<SolidColorBuffer>,
+    drag: Option<(DragLook, MemoryRenderBuffer)>,
     panel: Option<(PanelLook, MemoryRenderBuffer)>,
     body: Option<(BodyLook, MemoryRenderBuffer)>,
 }
@@ -115,11 +129,11 @@ fn draw_panel(l: &PanelLook, t: &Theme) -> Canvas {
     c.rrect_line(Box2::of(esc), 14.0 * k, k.max(1.0), t.line);
     c.text_mid(&label(t), esc, &Theme::label(Style::Label, ESC), t.muted);
     let on = |b: Button| (l.button == Some(b), l.hover_button == Some(b));
-    let (f, h) = on(Button::Add);
-    head_button(&mut c, &p, t, l.head.add, view::ADD, true, f, h, None);
+    let (focus, hover) = on(Button::Add);
+    head_button(&mut c, &p, t, l.head.add, view::ADD, HeadLook { primary: true, focus, hover, count: None });
     if let Some(r) = l.head.updates {
-        let (f, h) = on(Button::Updates);
-        head_button(&mut c, &p, t, r, view::UPDATES, false, f, h, l.count);
+        let (focus, hover) = on(Button::Updates);
+        head_button(&mut c, &p, t, r, view::UPDATES, HeadLook { primary: false, focus, hover, count: l.count });
     }
     // The foot: the note (a failed start, a pin) or the key hints.
     let f = p.r(l.hints);
@@ -133,10 +147,18 @@ fn draw_panel(l: &PanelLook, t: &Theme) -> Canvas {
     c
 }
 
-/// A button of the head or the empty search: `primary` filled in the accent (the way to add programs), else a
-/// quiet outline like the Esc chip; a count as a small accent badge; the keys' focus as the tiles' ring.
-#[allow(clippy::too_many_arguments)]
-fn head_button(c: &mut Canvas, p: &Px, t: &Theme, r: Rect, text: &str, primary: bool, focus: bool, hover: bool, count: Option<usize>) {
+/// How a button of the head shows: `primary` filled in the accent (the way to add programs), else a quiet outline
+/// like the Esc chip; a count as a small accent badge; the keys' focus as the tiles' ring.
+struct HeadLook {
+    primary: bool,
+    focus: bool,
+    hover: bool,
+    count: Option<usize>,
+}
+
+/// A button of the head or the empty search.
+fn head_button(c: &mut Canvas, p: &Px, t: &Theme, r: Rect, text: &str, look: HeadLook) {
+    let HeadLook { primary, focus, hover, count } = look;
     let k = t.board as f32;
     let b = p.b(r);
     let rad = 14.0 * k;
@@ -176,25 +198,50 @@ fn head_button(c: &mut Canvas, p: &Px, t: &Theme, r: Rect, text: &str, primary: 
 fn draw_empty(c: &mut Canvas, p: &Px, e: &Empty, t: &Theme) {
     let q: String = e.query.chars().take(40).collect();
     c.text_mid(&t.bfont(Family::Display, 26.0, Weight::Medium), p.r(e.line), &format!("Kein Programm passt zu „{q}“."), t.text);
-    head_button(c, p, t, e.link, view::ADD_SEARCH, true, e.focus, e.hover, None);
+    head_button(c, p, t, e.link, view::ADD_SEARCH, HeadLook { primary: true, focus: e.focus, hover: e.hover, count: None });
     c.text_mid(&t.bfont(Family::Ui, 15.0, Weight::Medium), p.r(e.hint), &format!("Dort wird gleich nach „{q}“ gesucht."), t.muted);
 }
 
-/// An icon scaled into `b` (nearest pixel: the tile size is fixed, so this runs once per look).
-fn blit(c: &mut Canvas, a: &Argb, b: Rect) {
+/// An icon scaled into `b`: a smaller copy (the favourites bar's) takes for each target pixel the mean of the
+/// (premultiplied) source pixels it covers, so it keeps the icon's lines; a copy as large or larger the nearest pixel.
+pub fn blit(c: &mut Canvas, a: &Argb, b: Rect) {
     if a.w == 0 || a.h == 0 || b.w <= 0 || b.h <= 0 {
         return;
     }
+    // The source pixels target pixel `i` covers; a copy as large or larger takes the nearest one, as before.
+    let span = |i: i32, src: u32, dst: i32| {
+        let lo = (i as u64 * src as u64 / dst as u64) as u32;
+        let hi = if dst as u32 >= src { lo + 1 } else { (((i + 1) as u64 * src as u64).div_ceil(dst as u64) as u32).clamp(lo + 1, src) };
+        lo..hi
+    };
     for y in 0..b.h {
-        let sy = (y as u64 * a.h as u64 / b.h as u64) as u32;
+        let ys = span(y, a.h, b.h);
         for x in 0..b.w {
-            let sx = (x as u64 * a.w as u64 / b.w as u64) as u32;
-            let px = a.px[(sy * a.w + sx) as usize];
-            let cov = (px >> 24) as u8;
-            if cov > 0 {
-                c.put_cov(b.x + x, b.y + y, px, 255);
+            let xs = span(x, a.w, b.w);
+            let (mut sum, mut n) = ([0u32; 4], 0u32);
+            for sy in ys.clone() {
+                for sx in xs.clone() {
+                    let px = a.px[(sy * a.w + sx) as usize];
+                    for (k, v) in sum.iter_mut().enumerate() {
+                        *v += (px >> (24 - 8 * k)) & 255;
+                    }
+                    n += 1;
+                }
+            }
+            let m = |k: usize| (sum[k] + n / 2) / n;
+            if m(0) > 0 {
+                c.put_cov(b.x + x, b.y + y, m(0) << 24 | m(1) << 16 | m(2) << 8 | m(3), 255);
             }
         }
+    }
+}
+
+/// A program's icon in `b`: its image, else the fallback square with its letter (also while the image is read).
+pub fn icon(c: &mut Canvas, icon: &Icon, name: &str, b: Rect, letter: &crate::text::Font, t: &Theme) {
+    match icon {
+        Icon::Image(_, a) => blit(c, a, b),
+        Icon::Fallback(ch) => fallback(c, Box2::of(b), *ch, letter, t),
+        Icon::Pending(_) => fallback(c, Box2::of(b), crate::library::letter(name), letter, t),
     }
 }
 
@@ -217,21 +264,16 @@ fn draw_tile(c: &mut Canvas, p: &Px, tile: &Tile, lift: bool, t: &Theme) {
     }
     let side = t.bl(96.0);
     let icon = Rect { x: r.x + (r.w - side) / 2, y: r.y + t.bl(10.0), w: side, h: side };
-    let ib = p.r(icon);
-    match &tile.icon {
-        Icon::Image(_, a) => blit(c, a, ib),
-        Icon::Fallback(ch) => fallback(c, Box2::of(ib), *ch, t),
-        Icon::Pending(_) => fallback(c, Box2::of(ib), crate::library::letter(&tile.name), t),
-    }
+    self::icon(c, &tile.icon, &tile.name, p.r(icon), &t.bfont(Family::Display, 52.0, Weight::SemiBold), t);
     let name = Rect { x: r.x + t.bl(4.0), y: icon.y + icon.h + t.bl(8.0), w: r.w - t.bl(8.0), h: t.bl(24.0) };
     c.text_mid(&t.bfont(Family::Ui, 15.0, Weight::Medium), p.r(name), &tile.name, t.text);
 }
 
-/// The fallback icon: the name's first letter on an accent-coloured rounded square (plan/spec/program-library.md section 5).
-fn fallback(c: &mut Canvas, b: Box2, ch: char, t: &Theme) {
+/// The fallback icon: the name's first letter in `f` on an accent-coloured rounded square (plan/spec/program-library.md
+/// section 5).
+fn fallback(c: &mut Canvas, b: Box2, ch: char, f: &crate::text::Font, t: &Theme) {
     c.rrect(b, b.w * 0.22, t.accent);
-    let f = t.bfont(Family::Display, 52.0, Weight::SemiBold);
-    c.text_mid(&f, Rect { x: b.x as i32, y: b.y as i32, w: b.w as i32, h: b.h as i32 }, &ch.to_string(), t.on_accent);
+    c.text_mid(f, Rect { x: b.x as i32, y: b.y as i32, w: b.w as i32, h: b.h as i32 }, &ch.to_string(), t.on_accent);
 }
 
 fn draw_body(l: &BodyLook, t: &Theme) -> Canvas {
@@ -269,7 +311,7 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
     let s = t.scale;
     let tg = app.theme_gen;
     let g = app.library_geo();
-    let (rows, heads, placed) = app.library_tiles();
+    let (_, heads, placed) = app.library_tiles();
     let focus = app.lib.focus.clone();
     let tiles = placed
         .iter()
@@ -277,14 +319,13 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
             let e = app.library.entries.iter().find(|e| e.id == pl.id)?;
             Some(Tile {
                 rect: pl.rect,
-                name: e.name.clone(),
+                name: crate::library::name_in(e, app.room()),
                 icon: e.icon.clone(),
                 focus: !app.lib.search_focus && app.lib.button.is_none() && focus.as_ref().is_some_and(|(r, id)| *r == pl.row && *id == pl.id),
                 hover: app.lib.hover.as_ref().is_some_and(|(r, id)| *r == pl.row && *id == pl.id),
             })
         })
         .collect();
-    let _ = rows;
     let m = t.bl(10.0);
     let empty = app.library_empty().then(|| {
         let (line, link, hint) = view::empty(&g, &t);
@@ -306,6 +347,12 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
         hover_button: app.lib.hover_button,
         theme: tg,
     };
+    // A dragged tile: its look, where it is, and the bar's marker (Georg 27.11.: the bar shows where it will land).
+    let drag = app.library_drag_shown().and_then(|(id, at, mark)| {
+        let e = app.library.entries.iter().find(|e| e.id == id)?;
+        Some((DragLook { name: e.name.clone(), icon: e.icon.clone(), theme: tg }, at, mark))
+    });
+    let c = app.chrome();
     let im = &mut app.lib.images;
     if im.body.as_ref().is_none_or(|(l, _)| *l != body) {
         im.body = Some((body.clone(), draw_body(&body, &t).into_buffer()));
@@ -317,9 +364,40 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
         let p = px_rect(r, s);
         out.extend(crate::deco::image(renderer, buf, r, (p.w, p.h), s));
     }
+    let mut dimmed = g.dim;
+    if let Some((look, at, mark)) = drag {
+        // The drawn icon is kept while its look stays; a new look draws it again.
+        let kept = im.drag.take().filter(|(l, _)| *l == look);
+        let (_, buf) = im.drag.insert(kept.unwrap_or_else(|| (look.clone(), draw_drag(&look, &t).into_buffer())));
+        let r = Rect { x: at.0 as i32 - DRAG_ICON / 2, y: at.1 as i32 - DRAG_ICON / 2, w: DRAG_ICON, h: DRAG_ICON };
+        let p = px_rect(r, s);
+        let mut top: Vec<CompElement<R>> = crate::deco::image_a(renderer, buf, r, (p.w, p.h), s, 0.85).into_iter().collect();
+        // As high as a favourite, centred on the first one's row or, with none yet, on the bar.
+        if let (Some(x), Some(row)) = (mark, c.fav_items.first().or(c.favs.as_ref())) {
+            let m = im.mark.get_or_insert_with(|| SolidColorBuffer::new((1, 1), t.accent));
+            let h = crate::chrome::FAV_ITEM_H;
+            top.push(solid(m, Rect { x: x - crate::library_drag::MARK_W / 2, y: row.y + (row.h - h) / 2, w: crate::library_drag::MARK_W, h }, s, t.accent));
+        }
+        out.splice(0..0, top);
+        // While dragging, the favourites bar is not dimmed: it is where the tile goes.
+        if let Some(bar) = c.favs {
+            dimmed = Rect { y: bar.y + bar.h, h: (g.dim.y + g.dim.h - bar.y - bar.h).max(1), ..g.dim };
+        }
+    } else {
+        im.drag = None;
+    }
     let dim = im.dim.get_or_insert_with(|| SolidColorBuffer::new((1, 1), t.bg));
-    out.push(solid(dim, g.dim, s, alpha(t.bg, 0.62)));
+    out.push(solid(dim, dimmed, s, alpha(t.bg, 0.62)));
     out
+}
+
+/// The dragged tile's icon (drawn a little transparent, so the bar shows through it).
+fn draw_drag(l: &DragLook, t: &Theme) -> Canvas {
+    let side = (DRAG_ICON as f64 * t.scale).round() as i32;
+    let mut c = Canvas::new(side, side);
+    let letter = t.font(Family::Display, 26.0, Weight::SemiBold);
+    icon(&mut c, &l.icon, &l.name, Rect { x: 0, y: 0, w: side, h: side }, &letter, t);
+    c
 }
 
 #[cfg(test)]
@@ -329,7 +407,7 @@ mod tests {
     #[test]
     fn every_text_of_the_overlay_has_its_glyphs() {
         let t = Theme::default();
-        let mut texts: Vec<&str> = vec![PLACEHOLDER, ESC, view::ADD, view::UPDATES, view::ADD_SEARCH, "Dort wird gleich nach „foot“ gesucht.", "0123456789", "„Brave“ ist an der Startseite angeheftet.", "ließ sich nicht starten", "gelöst", "Kein Programm passt"];
+        let mut texts: Vec<&str> = vec![PLACEHOLDER, ESC, view::ADD, view::UPDATES, view::ADD_SEARCH, "Dort wird gleich nach „foot“ gesucht.", "0123456789", crate::library_ui::PINNED, crate::library_ui::UNPINNED, "„Brave“", "ließ sich nicht starten", "Kein Programm passt"];
         texts.extend(HINTS);
         let (big, ui, lab) = (t.bfont(Family::Display, 34.0, Weight::Medium), t.bfont(Family::Ui, 15.0, Weight::Medium), label(&t));
         for s in [PLACEHOLDER, "wri", "Kein Programm passt zu „wri“."] {
@@ -341,6 +419,31 @@ mod tests {
         for s in [ESC].iter().chain(HINTS.iter()) {
             assert!(Theme::label(Style::Label, s).chars().all(|c| c == ' ' || lab.draws(c)), "{s}");
         }
+        // The foot's hints, with the Menu key and the drag, still fit the panel's foot at 2560x1440.
+        let g = view::geo(Rect { x: 0, y: 0, w: 2048, h: 1152 }, 56, &t);
+        let line: Vec<String> = HINTS.iter().map(|h| Theme::label(Style::Label, h)).collect();
+        let w = lab.width(&line.join("    "));
+        assert!(w <= (g.hints.w as f64 * t.scale) as i32, "the hints are {w} px, the foot {}", g.hints.w);
+        let note = format!("„Brave“ {}", crate::library_ui::PINNED);
+        assert!(ui.width(&note) <= (g.hints.w as f64 * t.scale) as i32, "the pin note fits the foot");
+    }
+
+    /// A smaller copy of an icon averages the pixels each target pixel covers (premultiplied); one as large or larger
+    /// takes the nearest
+    #[test]
+    fn a_small_icon_is_the_mean_of_its_pixels() {
+        let a = Argb { w: 2, h: 2, px: vec![0xff00_00ff, 0xffff_ffff, 0x0000_0000, 0x8080_8080] };
+        let mut c = Canvas::new(3, 3);
+        blit(&mut c, &a, Rect { x: 1, y: 1, w: 1, h: 1 });
+        // (ff+ff+0+80)/4, (0+ff+0+80)/4, (0+ff+0+80)/4, (ff+ff+0+80)/4, rounded.
+        assert_eq!(c.pixel(1, 1), 0xa060_60a0);
+        assert_eq!(c.pixel(0, 0), 0, "nothing outside the box");
+        let mut same = Canvas::new(2, 2);
+        blit(&mut same, &a, Rect { x: 0, y: 0, w: 2, h: 2 });
+        assert_eq!((same.pixel(0, 0), same.pixel(1, 0), same.pixel(1, 1)), (0xff00_00ff, 0xffff_ffff, 0x8080_8080));
+        let mut big = Canvas::new(3, 3);
+        blit(&mut big, &a, Rect { x: 0, y: 0, w: 3, h: 3 });
+        assert_eq!((big.pixel(0, 0), big.pixel(1, 0), big.pixel(2, 2)), (0xff00_00ff, 0xff00_00ff, 0x8080_8080), "larger: the nearest pixel");
     }
 
     #[test]

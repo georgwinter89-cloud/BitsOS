@@ -124,10 +124,18 @@ impl Bell {
         let closed = self.closed.clone();
         std::thread::Builder::new().name("helper-bell".into()).spawn(move || {
             let open = Arc::new(AtomicUsize::new(0));
+            let mut failing = false;
             while !closed.load(Ordering::SeqCst) {
                 let s = match listener.accept() {
-                    Ok((s, _)) => s,
-                    Err(_) => {
+                    Ok((s, _)) => {
+                        failing = false;
+                        s
+                    }
+                    // The listener is non-blocking: no one knocking is no news; a real error is said once.
+                    Err(e) => {
+                        if e.kind() != std::io::ErrorKind::WouldBlock && !std::mem::replace(&mut failing, true) {
+                            crate::report::failed("bell.accept_failed", "helper bell", e);
+                        }
                         std::thread::sleep(TICK);
                         continue;
                     }
@@ -166,9 +174,24 @@ impl Bell {
 impl Drop for Bell {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir(&self.dir);
+        tidy(std::fs::remove_file(&self.path), &self.path);
+        tidy(std::fs::remove_dir(&self.dir), &self.dir);
     }
+}
+
+/// A removal at the end: not there is fine, anything else is said (it stays behind).
+pub(super) fn tidy(r: std::io::Result<()>, p: &std::path::Path) {
+    if let Err(e) = r
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::report::failed("helper.left_behind", &p.display().to_string(), e);
+    }
+}
+
+/// A peer that went (reset, hung up) or stayed silent past the timeout: no news.
+pub(super) fn gone(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, TimedOut, WouldBlock};
+    matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected | TimedOut | WouldBlock)
 }
 
 /// One line of at most [`LINE_MAX`] bytes. None: none came in time, or it was longer.
@@ -177,7 +200,13 @@ fn read_line(s: &mut UnixStream) -> Option<String> {
     let mut chunk = [0u8; 4096];
     loop {
         match s.read(&mut chunk) {
-            Ok(0) | Err(_) => return (!line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned()),
+            Ok(0) => return (!line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned()),
+            Err(e) => {
+                if !gone(&e) {
+                    crate::report::failed("bell.read_failed", "helper's question", e);
+                }
+                return (!line.is_empty()).then(|| String::from_utf8_lossy(&line).into_owned());
+            }
             Ok(n) => {
                 if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
                     line.extend_from_slice(&chunk[..end]);
@@ -193,9 +222,15 @@ fn read_line(s: &mut UnixStream) -> Option<String> {
 }
 
 fn say(s: &mut UnixStream, reply: Reply, id: &str) {
-    let _ = s.set_nonblocking(false);
-    let _ = s.set_write_timeout(Some(ANSWER_WAIT));
-    let _ = s.write_all(format!("{}\n", reply.line(id)).as_bytes());
+    // fcntl and SO_SNDTIMEO on an open socket with a non-zero time cannot fail.
+    s.set_nonblocking(false).expect("an open socket");
+    s.set_write_timeout(Some(ANSWER_WAIT)).expect("a non-zero time on an open socket");
+    // An answer that does not arrive leaves the helper waiting until its own timeout.
+    if let Err(e) = s.write_all(format!("{}\n", reply.line(id)).as_bytes())
+        && !gone(&e)
+    {
+        crate::report::failed("bell.reply_failed", "helper's answer", e);
+    }
 }
 
 /// Waits for the answer loop's word while watching whether the ringer is still there. None: it left. A
@@ -219,7 +254,7 @@ fn wait(s: &UnixStream, answer: &Receiver<Reply>, closed: &AtomicBool) -> Option
 }
 
 fn one(mut s: UnixStream, tx: &SyncSender<Msg>, closed: &AtomicBool) {
-    let _ = s.set_read_timeout(Some(ASK_WAIT));
+    s.set_read_timeout(Some(ASK_WAIT)).expect("a non-zero time on an open socket");
     let Some(ask) = read_line(&mut s).as_deref().and_then(Ask::parse) else {
         say(&mut s, Reply::No(Why::Stopped), "");
         return;

@@ -2,7 +2,8 @@
 //! truncate, rename, link, unlink, mode, owner, times) of
 //! - the guarded files: the boot stick's `CONFIG.TXT` and `STICK.ID`, the MCP service's keys and pairings
 //!   (`/boot/BITSOS2/mcp`, bitsmcp `keys::DIR`), the installer's full-access grants (`/data/bitsos-access`,
-//!   bitsinstall `access_store`) and settingsd's stores (`/boot/BITSOS2/settings`, the fallback
+//!   bitsinstall `access_store`), the sudo password's hash (`/boot/BITSOS2/auth`, bitsinstall `auth`; STB: the
+//!   tree keeps this rule as root too, under Georg's sudo grant) and settingsd's stores (`/boot/BITSOS2/settings`, the fallback
 //!   `/var/lib/bitsos/settings`; settings go through settingsd and its own rules);
 //! - the trash (`<fs>/.papierkorb` and everything in it): it is emptied by Georg, restored by the kernel.
 //!
@@ -23,10 +24,11 @@ use alloc::vec::Vec;
 use uapi::errno::EPERM;
 
 /// The guarded places as the boot view names them; true: everything below too.
-pub const GUARDED: [(&str, bool); 6] = [
+pub const GUARDED: [(&str, bool); 7] = [
     ("/boot/BITSOS2/CONFIG.TXT", false),
     ("/boot/BITSOS2/STICK.ID", false),
     ("/boot/BITSOS2/mcp", true),
+    ("/boot/BITSOS2/auth", true),
     ("/boot/BITSOS2/settings", true),
     ("/data/bitsos-access", true),
     ("/var/lib/bitsos/settings", true),

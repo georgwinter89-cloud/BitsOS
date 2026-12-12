@@ -3,7 +3,8 @@
 //!
 //! - `fs.tree.enter`: a program writes `enter` to /proc/self/bitsos_tree and forks: both are in one fresh tree,
 //!   /proc says so to anyone, a process outside says `none`; nobody else may write the file.
-//! - `fs.tree.stays`: enter once only, never out; the chat label; set*id keeps the tree.
+//! - `fs.tree.stays`: enter once only, never out; the chat label and the origin (once, by the root only); set*id
+//!   keeps the tree.
 //! - `fs.tree.guard`: the Subject of every file call carries it: a root process of the tree may not open the
 //!   stick's CONFIG.TXT for writing (EPERM before anything changes); reading stays.
 //! - `fs.tree.clone`: fork, vfork (CLONE_VM|CLONE_VFORK), CLONE_PARENT (the sibling still comes from the tree),
@@ -78,6 +79,7 @@ fn enter() -> TestResult {
     own.0.extend(kids.iter().cloned());
     let id = p.group().tree_id();
     kassert!(kids.len() == 1 && kids[0].group().tree_id() == id, "the child is not in tree {id}");
+    kassert!(kids[0].group().set_origin(kids[0].pid, "Dateiansicht") == Err(EPERM), "a child of the tree's root set an origin");
     let text = tree_text(p.pid)?;
     kassert!(text.starts_with(&format!("tree={id} root={} since=", p.pid)) && text.ends_with(" chat=-\n"), "{text:?}");
     kassert!(tree_text(kids[0].pid)? == text, "the child's file differs");
@@ -104,8 +106,14 @@ fn stays() -> TestResult {
     kassert!(g.set_chat("chat-17").is_ok() && g.chat().as_deref() == Some("chat-17"), "the chat label");
     kassert!(g.set_chat("not ok!") == Err(EINVAL), "a bad label was taken");
     kassert!(tree_text(t.p.pid)?.ends_with(" chat=chat-17\n"), "{:?}", tree_text(t.p.pid));
+    kassert!(g.set_origin(t.p.pid + 1, "Dateiansicht") == Err(EPERM) && g.origin().is_none(), "an origin by another pid than the root's");
+    kassert!(g.origin().is_none() && g.set_origin(t.p.pid, "Dateiansicht").is_ok() && g.origin().as_deref() == Some("Dateiansicht"), "the origin");
+    kassert!(g.set_origin(t.p.pid, "Datei ansicht") == Err(EINVAL), "a bad origin was taken");
+    kassert!(g.set_origin(t.p.pid, "rm") == Err(EPERM) && g.origin().as_deref() == Some("Dateiansicht"), "a second origin was taken");
+    kassert!(tree_text(t.p.pid)?.ends_with(" chat=chat-17\n"), "the line names no origin: {:?}", tree_text(t.p.pid));
     let outside = T::new("fs-tree-stays-out")?;
     kassert!(outside.p.group().set_chat("c") == Err(EPERM), "a label outside a tree");
+    kassert!(outside.p.group().set_origin(outside.p.pid, "c") == Err(EPERM), "an origin outside a tree");
     // set*id: root gives up its ids, the tree stays
     kassert!(t.call(uapi::ab::nr_more::SETRESUID, &[1000, 1000, 1000]) == 0, "setresuid");
     kassert!(t.p.group().tree_id() == id && t.p.subject().tree == id && t.p.subject().uid == 1000, "set*id lost the tree");

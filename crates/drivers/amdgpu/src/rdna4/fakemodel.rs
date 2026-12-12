@@ -62,6 +62,8 @@ pub struct Model {
     pub card: FakeCard,
     pub regs: Regs14,
     pages: BTreeMap<u64, Box<[u8; 4096]>>,
+    /// VRAM a program maps: those pages live in the object's RAM, not in `pages`.
+    prog: super::fakeprogpages::ProgPages,
     /// The firmware's picture (VRAM offsets): never written.
     pub picture: Range<u64>,
     /// What Linux would not have done, in words.
@@ -135,6 +137,14 @@ pub struct Model {
     pub mes: Box<super::fakemes::FakeMes>,
     /// Wave 44: the rings' registers (`fakering`).
     pub rings: Box<super::fakering::FakeRing>,
+    /// Wave 45: the display as the firmware lit it (`fakedcn`); it takes no write.
+    pub dcn: Box<super::fakedcn::FakeDcn>,
+    /// Wave 46: the display's microcontroller (`fakedmub`), the one part of the display that takes writes.
+    pub dmub: Box<super::fakedmub::FakeDmub>,
+    /// Wave 50: Linux's late init and GFXOFF (`fakelate`).
+    pub late: Box<super::fakelate::FakeLate>,
+    /// Wave 58: the PMFW's side of the display's mailbox and the hub's watermarks (`fakedal`).
+    pub dal: Box<super::fakedal::FakeDal>,
     /// The lowest stack address (`stack_at`) at which a register or memory access reached the model: how deep the
     /// driver's frames were when it touched the card. A stage runs on MCP's 64 KiB thread on the real machine.
     pub deepest: usize,
@@ -148,9 +158,7 @@ pub const STAGE_STACK: usize = 24 << 10;
 
 pub use super::depth::stack_at;
 
-pub(super) fn same(a: Reg, b: Reg) -> bool {
-    a.hw_id == b.hw_id && a.base_index == b.base_index && a.offset == b.offset
-}
+pub(super) use rdna4_core::regmap::same;
 
 impl Model {
     /// The measured card as Linux meets it at a cold start: no secure OS, the bootloader ready, the HDP flush not
@@ -164,11 +172,19 @@ impl Model {
         let n = super::nbregs::NbRegs::from(&d, &regs).expect("the measured table names every register");
         let gc = Box::new(super::fakegc::FakeGc::new(&n));
         let cp = Box::new(super::fakecp::FakeCp::new(&n, super::cpstage::config(&d).expect("the measured table has GC info")));
+        let late = Box::new(super::fakelate::FakeLate::new(&n));
         let nb = Box::new(super::fakenb::FakeNb::new(n));
         let sdma = Box::new(super::fakesdma::FakeSdma::new(super::sdmaregs::SdmaRegs::from(&d).expect("the measured table names every register")));
         let mes = Box::new(super::fakemes::FakeMes::new(&d));
+        let dcn = Box::new(super::fakedcn::FakeDcn::measured(&d));
+        let dmub = Box::new(super::fakedmub::FakeDmub::new(super::dmubregs::DmubRegs::from(&d).expect("the measured table has a display"), super::fakefiles::vbios()));
+        let dal = Box::new(super::fakedal::FakeDal::new(&regs));
         Model {
+            late,
+            dal,
             mes,
+            dcn,
+            dmub,
             rings: Box::default(),
             deepest: usize::MAX,
             sdma,
@@ -178,6 +194,7 @@ impl Model {
             card,
             regs,
             pages: BTreeMap::new(),
+            prog: Default::default(),
             picture: 0..2560 * 1440 * 4,
             refused: Vec::new(),
             writes: Vec::new(),
@@ -229,6 +246,17 @@ impl Model {
         self
     }
 
+    /// Both IH rings on and no secure OS: a kernel before ran to `ih` and was not Reloaded through its hooks.
+    pub fn ih_left_on(mut self) -> Model {
+        use rdna4_core::ih7::{self, Ring};
+        for (i, (ring, r)) in [(Ring::Ring0, ih7::RB_CNTL), (Ring::Ring1, ih7::RB_CNTL_RING1)].into_iter().enumerate() {
+            let (b, v) = (self.nb.b(r), self.nb.val(r));
+            self.nb.vals.insert(b, ih7::toggled(ring, v, true));
+            self.nb.ih_on[i] = true;
+        }
+        self
+    }
+
     /// A ring an earlier kernel left (its registers still set), on a secure OS that runs.
     pub fn stale_ring(self) -> Model {
         let mut m = self.warm();
@@ -261,11 +289,33 @@ impl Model {
         self.nb.table_flushed();
         self.gc.table_flushed();
         self.sdma_hdp_flushed();
+        self.vm_hdp_flushed();
     }
 
     /// A 4 KiB page of VRAM as it stands (`None`: never written, all zero).
     pub(super) fn vram_page(&self, page: u64) -> Option<&[u8; 4096]> {
         self.pages.get(&page).map(|p| &**p)
+    }
+
+    /// VRAM `start..start + len` (whole pages) lives in `mem` from now on, a program-visible object's pages, until
+    /// the object goes; what the model held there moves into it. Refused (the model's pages stay, no route) when
+    /// `mem` does not take them.
+    pub fn adopt_prog(&mut self, start: u64, len: u64, mem: &alloc::sync::Arc<dyn crate::hw::heap::Window>) -> bool {
+        use crate::bo::PAGE;
+        let (first, end) = (start / PAGE, (start + len) / PAGE);
+        if !self.pages.range(first..end).all(|(p, b)| mem.write((p - first) * PAGE, &b[..])) {
+            return false;
+        }
+        let mut moved = self.pages.split_off(&first);
+        self.pages.append(&mut moved.split_off(&end));
+        drop(moved);
+        self.prog.route(first, end, mem);
+        true
+    }
+
+    /// A program's GTT object the model reaches through the object (`fakenb::FakeNb::adopt_sys`).
+    pub fn adopt_sys(&mut self, mem: &alloc::sync::Arc<dyn drm::dma_buf::Exporter>) -> bool {
+        self.nb.adopt_sys(mem)
     }
 
     /// Page by page: megabytes are read and written here (the firmware buffer).
@@ -275,6 +325,10 @@ impl Model {
             let a = off + done as u64;
             let (page, at) = (a >> 12, (a & 0xFFF) as usize);
             let n = (4096 - at).min(buf.len() - done);
+            if self.prog.read(page, at as u64, &mut buf[done..done + n], &self.nb.prog_refused) {
+                done += n;
+                continue;
+            }
             match self.pages.get(&page) {
                 Some(p) => buf[done..done + n].copy_from_slice(&p[at..at + n]),
                 None => buf[done..done + n].fill(0),
@@ -290,6 +344,10 @@ impl Model {
             let (page, at) = (a >> 12, (a & 0xFFF) as usize);
             let n = (4096 - at).min(data.len() - done);
             let src = &data[done..done + n];
+            if self.prog.write(page, at as u64, src, &self.nb.prog_refused) {
+                done += n;
+                continue;
+            }
             // A page of zeros that was never written stays unwritten (a megabyte of zeros costs nothing).
             if self.pages.contains_key(&page) || src.iter().any(|b| *b != 0) {
                 self.pages.entry(page).or_insert_with(|| Box::new([0; 4096]))[at..at + n].copy_from_slice(src);

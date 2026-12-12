@@ -1,4 +1,4 @@
-//! DR-8: what CS (and DR-9's BO_LIST ioctl) copy from the program: user memory in pieces with kvmalloc's limit, records
+//! DR-8: what CS (and DR-9's BO_LIST ioctl) copy from the program (`user_alloc`): records
 //! out of chunk data, and BO lists (`amdgpu_bo_list.c`). DR-9: `DRM_IOCTL_AMDGPU_BO_LIST` (create, destroy, update;
 //! linux-7.3.1/drivers/gpu/drm/amd/amdgpu/amdgpu_bo_list.c:179) and the per-file table a CS names a list from
 //! (`amdgpu_bo_list_get`, :142).
@@ -8,6 +8,7 @@ use crate::file::DrmFile;
 use crate::gem::Bo;
 use crate::handles::Handles;
 use crate::uapi::*;
+use crate::user_alloc::{copy_in, reserve, Alloc};
 use crate::wire::Wire;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -105,42 +106,6 @@ pub fn release_file(file: &DrmFile) {
 
 /// `AMDGPU_BO_LIST_MAX_PRIORITY` (amdgpu_bo_list.h).
 const BO_MAX_PRIORITY: u32 = 32;
-/// `kvmalloc` refuses more than `INT_MAX` bytes (mm/util.c): Linux then answers ENOMEM.
-const KVMALLOC_MAX: u64 = i32::MAX as u64;
-/// User memory is copied in pieces of this size, so a refused range costs no more than the piece before it.
-const COPY_PIECE: usize = 1 << 16;
-
-/// `n` bytes from the program at `addr` (copy_from_user after kvmalloc): ENOMEM above kvmalloc's limit or
-/// without memory, EFAULT for an address the program does not have.
-pub(crate) fn copy_in(ctx: &Ctx, addr: u64, n: u64) -> Result<Vec<u8>, Errno> {
-    if n > KVMALLOC_MAX {
-        return Err(ENOMEM);
-    }
-    let n = n as usize;
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| ENOMEM)?;
-    let mut piece = [0u8; 256];
-    let mut big = Vec::new();
-    while v.len() < n {
-        let k = (n - v.len()).min(COPY_PIECE);
-        let at = addr.checked_add(v.len() as u64).ok_or(EFAULT)?;
-        let buf: &mut [u8] = if k <= piece.len() {
-            &mut piece[..k]
-        } else {
-            if big.is_empty() {
-                big.try_reserve_exact(COPY_PIECE).map_err(|_| ENOMEM)?;
-                big.resize(COPY_PIECE, 0);
-            }
-            &mut big[..k]
-        };
-        if !ctx.mem.read(at, buf) {
-            return Err(EFAULT);
-        }
-        v.extend_from_slice(buf);
-    }
-    Ok(v)
-}
-
 /// The `i`-th record of `size` bytes in `b` (zero-extended when the chunk is shorter).
 pub(crate) fn rec<T: Wire>(b: &[u8], i: usize) -> T {
     let s = i * T::SIZE;
@@ -162,9 +127,9 @@ pub(crate) fn bo_list_entries(ctx: &Ctx, li: &drm_amdgpu_bo_list_in) -> Result<V
         return Err(EINVAL);
     }
     let n = li.bo_number as u64;
-    let b = copy_in(ctx, li.bo_info_ptr, n * es)?;
+    let b = copy_in(ctx, li.bo_info_ptr, n * es, Alloc::Kvmalloc)?;
     let mut out = Vec::new();
-    out.try_reserve_exact(n as usize).map_err(|_| ENOMEM)?;
+    reserve(&mut out, n as usize)?;
     out.extend((0..n as usize).map(|i| rec::<drm_amdgpu_bo_list_entry>(&b, i)));
     Ok(out)
 }
@@ -173,7 +138,7 @@ pub(crate) fn bo_list_entries(ctx: &Ctx, li: &drm_amdgpu_bo_list_in) -> Result<V
 /// belongs to the caller's address space (EPERM, :116), priorities clamp at 32.
 pub(crate) fn bo_list_create(ctx: &Ctx, es: &[drm_amdgpu_bo_list_entry]) -> Result<Vec<(Arc<Bo>, u32)>, Errno> {
     let mut v = Vec::new();
-    v.try_reserve_exact(es.len()).map_err(|_| ENOMEM)?;
+    reserve(&mut v, es.len())?;
     for e in es {
         let bo = ctx.file.bo(e.bo_handle).ok_or(ENOENT)?;
         crate::userptr::check_mm(ctx, &bo)?;

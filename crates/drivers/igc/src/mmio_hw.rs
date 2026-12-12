@@ -63,7 +63,7 @@ impl MmioHw {
         Some((set.mode(), (0..set.len()).filter_map(|i| set.stats(i)).collect(), set.is_released()))
     }
     /// (MSI enabled, MSI-X enabled) as config space says now.
-    pub fn msi_enabled(&self) -> (bool, bool) {
+    pub(crate) fn msi_enabled(&self) -> (bool, bool) {
         let ctl = |off: u8| if off == 0 { 0 } else { self.pci.read32(off) >> 16 };
         (ctl(self.msi) & 1 != 0, ctl(self.msix) & 0x8000 != 0)
     }

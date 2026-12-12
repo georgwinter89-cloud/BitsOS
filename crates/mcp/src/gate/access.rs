@@ -69,8 +69,8 @@ impl Table {
     }
 
     /// The end last told to the NVMe sink (0: closed).
-    #[allow(dead_code)]
-    pub fn nvme_told(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn nvme_told(&self) -> u64 {
         *self.nvme_ns.lock()
     }
 

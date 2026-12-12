@@ -4,7 +4,7 @@
 //! (`linux`), pages filled on the first touch through `AddressSpace::handle_user_fault` (`fault`) or at map
 //! time for callers that do not route user faults yet, and user copies that fill what they touch. `abi` runs
 //! the memory-call scripts that are compared with CachyOS (`abi/`). MM-5b: copy-on-write for fork (`share`
-//! counts), strict commit (`commit`, R2), shared anonymous memory, device VMAs with a fault hook and WC/UC pages
+//! counts), committed memory and Linux's overcommit policy (`commit`, `overcommit`), shared anonymous memory, device VMAs with a fault hook and WC/UC pages
 //! (`device`, GX-D7), `madvise`/`mremap`/`mincore`, per-process numbers (`MemStats`). MM-6: the TLB shootdown (`hal::paging::tlb`, set up and
 //! reported by `tlb`): unmaps and protection changes reach every CPU that has the root loaded before frames
 //! and tables are freed, PCID per CPU, lazy TLB; the leak paths of MM-5a (`as.drop_leaked`, vmap's
@@ -24,10 +24,13 @@ mod as_ktest;
 mod atomic3_ktest;
 mod aspace;
 pub mod commit;
+// They write the overcommit sysctls through `overcommit_ktest::Sysctl`, which other crates' ktests use too.
+#[cfg(not(bitsos_no_ktests))]
 mod commit_ktest;
 pub mod compact;
 mod compact_ktest;
 mod counters_ktest;
+#[cfg(not(bitsos_no_ktests))]
 mod cow_ktest;
 pub mod device;
 mod device_ktest;
@@ -48,7 +51,11 @@ mod highatomic;
 mod highatomic_load_ktest;
 mod heap_ktest;
 mod highatomic_ktest;
+// RV-15: it reads the lock statistics, which only the test kernel keeps.
+#[cfg(feature = "lockstat")]
 mod load_ktest;
+// RV-15: it reads the lock statistics, which only the test kernel keeps.
+#[cfg(feature = "lockstat")]
 mod memcrash_ktest;
 pub mod migrate;
 mod migrate_ktest;
@@ -58,8 +65,12 @@ mod migrate_wb_ktest;
 mod mlock_ktest;
 pub mod kernel_tables;
 pub mod kmap;
+pub mod limits;
 pub mod linux;
 pub mod mtrr;
+pub mod overcommit;
+#[cfg(not(bitsos_no_ktests))]
+pub mod overcommit_ktest;
 mod paging_ktest;
 pub mod reclaim;
 mod order_ktest;
@@ -85,6 +96,7 @@ pub mod vmap;
 
 pub use aspace::{AddressSpace, AsCore, Fill, LockLimit, MemStats, PageUsage, PSS_SHIFT};
 pub use fault::FaultReason;
+pub use limits::Caller;
 pub use vma::{FileRef, Prot, Vma, VmaKind};
 
 use hal::paging;
@@ -93,7 +105,7 @@ pub const PAGE: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmError {
-    /// No memory for the mapping (ENOMEM to the asker; never kill a running program, R2).
+    /// No memory for the mapping (ENOMEM to the asker).
     NoMemory,
     /// Address range invalid or outside user space (EINVAL).
     Invalid,
@@ -103,7 +115,9 @@ pub enum MmError {
     Fault,
 }
 
-/// Where `mmap` without a usable hint places mappings (top-down below this, like Linux's `mmap_base`).
+/// Where `mmap` without a usable hint places mappings in a space nobody exec'd into (the kernel's own test and
+/// helper spaces; top-down below this, aligned for every block size the tests of fault-around and THP assume).
+/// An exec sets Linux's mmap base instead (`AddressSpace::set_mmap_top`, proc's `aslr`).
 pub const MMAP_TOP: u64 = 0x0000_7F00_0000_0000;
 
 /// The kernel root as recorded at the first init level (the loader's PML4 if the switch had not happened

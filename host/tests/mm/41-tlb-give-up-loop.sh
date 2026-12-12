@@ -3,6 +3,10 @@
 # MM-10: mm.tlb.give_up alone, ROUNDS times (default 2, MM_GIVE_UP_ROUNDS=30 for the stability proof) with
 # 16 CPUs while LOAD busy loops (default: one per host CPU, MM_GIVE_UP_LOAD) compete with QEMU's vCPUs. The test
 # holds its AP until the unmap gave up, so host load must not make it fail. Functional checks only.
+# proves: mm.tlb.give_up passes in every round with 16 CPUs while host busy loops compete with QEMU's vCPUs
+# run: fullrun
+# vcpus: 16
+# mem: 4G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mm-41-tlb-give-up-loop}"

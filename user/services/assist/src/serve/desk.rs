@@ -62,7 +62,7 @@ impl Desk for ServeDesk<'_> {
             }
         };
         self.ctx.state.call_done(n);
-        self.ctx.parts.events.emit(Ev::Info, "desk", &format!("chat={} id={} call_id={n} name={} error={}", self.chat, self.id, q(name), answer.is_error));
+        self.ctx.parts.events.emit(Ev::Info, "serve.desk", &format!("chat={} id={} call_id={n} name={} error={}", self.chat, self.id, q(name), answer.is_error));
         answer
     }
 }

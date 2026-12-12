@@ -43,6 +43,7 @@ fn first_page(b: &mut Browser, end: Instant, stop: &dyn Fn() -> bool) -> Result<
         }
         // Each ask is short: a Brave that does not answer yet is asked again, input is looked for between.
         let r = b.call("Target.getTargets", Json::obj(vec![]), None, end.min(Instant::now() + Duration::from_secs(2)), stop);
+        // No answer yet is what a starting Brave gives; the end below says when it never comes.
         let id = r.ok().and_then(|r| {
             r.get("targetInfos").and_then(Json::as_array).and_then(|a| {
                 a.iter().find(|t| t.get("type").and_then(Json::as_str) == Some("page")).and_then(|t| t.get("targetId")?.as_str().map(String::from))
@@ -59,7 +60,8 @@ fn first_page(b: &mut Browser, end: Instant, stop: &dyn Fn() -> bool) -> Result<
 }
 
 fn frames(ctx: &Ctx) -> Option<f64> {
-    ctx.comp.and_then(|c| c.stats(false).ok()).and_then(|s| crate::comp::get(&s, "frames"))
+    let stats = ctx.comp?.stats(false).map_err(|e| crate::events::failed("brave.stats_failed", "the compositor's frames", e)).ok()?;
+    crate::comp::get(&stats, "frames")
 }
 
 /// ms per frame of the scroll: its wall time over the frames the compositor counted meanwhile. Without readable

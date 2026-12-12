@@ -5,8 +5,14 @@
 # bus master left), the new kernel must find no running DMA (no hda.stale_dma), read the codec again and play
 # (sn.hda.play over MCP). SN-3: the second reload runs with the mixer playing through hda0
 # (sn.mix.leave_running), after it the new kernel's mixer plays (sn.mix.resample).
+# proves: a Reload with an HD Audio stream or the mixer running quiesces hda0, and the new kernel finds no stale DMA and plays again
+# run: fullrun
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN="$BITSOS_RUN_DIR"
 HERE="$BITSOS_ROOT/host/tests/sn"
 LO="${BITSOS_PORT_LO:-27500}"
@@ -20,7 +26,7 @@ if ! grep -q "kexec::set_boot_info" kernel/src/main.rs || ! grep -q "net::init" 
     echo "SKIP: kernel/src/main.rs lacks kexec::set_boot_info or net::init"
     exit 0
 fi
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 B="$RUN/bundles/base"
 mkdir -p "$B"
 cp "target/xtask/esp-$NAME/BITSOS2/SYS/1/KERNEL" "target/xtask/esp-$NAME/BITSOS2/SYS/1/INITRD" "$B/"

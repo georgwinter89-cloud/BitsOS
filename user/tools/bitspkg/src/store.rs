@@ -38,7 +38,10 @@ pub struct Store {
     pub hooks: Hooks,
 }
 
-pub struct Lock(#[allow(dead_code)] File);
+/// The store's lock: held while its open file lives.
+pub struct Lock {
+    _held: File,
+}
 
 impl Store {
     pub fn new(root: &Path) -> Store {
@@ -82,7 +85,15 @@ impl Store {
     /// init's line for `apps/` (PK-0: `data: ...`, `tmpfs: ...`, `waiting: ...`); None without one (a scratch
     /// root, or an init before PK-0).
     pub fn apps_state(&self) -> Option<String> {
-        let t = fs::read(&self.apps_state).ok()?;
+        let t = match fs::read(&self.apps_state) {
+            Ok(t) => t,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    fsx::io_event("apps_state.unreadable", &self.apps_state, &e);
+                }
+                return None;
+            }
+        };
         let t = String::from_utf8_lossy(&t[..t.len().min(4096)]).into_owned();
         Some(t.lines().next().unwrap_or("").trim().to_string())
     }
@@ -129,7 +140,7 @@ impl Store {
             }
         }
         self.recover()?;
-        Ok(Lock(f))
+        Ok(Lock { _held: f })
     }
 
     /// Package names in the store (folders with a legal package name; a stray folder is not a package), sorted.
@@ -146,29 +157,81 @@ impl Store {
     pub fn current(&self, name: &str) -> Option<String> {
         fsx::read_link(&self.pkg(name).join("current")).filter(|v| check_version(v).is_ok())
     }
+
+    /// [`Store::current`] for a decision that needs it: only no `current` at all is none. A link that cannot be
+    /// read, or a `current` that names no legal version (not a link, tampered), is the error.
+    pub fn current_read(&self, name: &str) -> Result<Option<String>, String> {
+        self.link_read(name, "current")
+    }
+
+    /// [`Store::previous`] for a decision that needs it, as [`Store::current_read`].
+    pub fn previous_read(&self, name: &str) -> Result<Option<String>, String> {
+        self.link_read(name, "previous")
+    }
+
+    fn link_read(&self, name: &str, link: &str) -> Result<Option<String>, String> {
+        let p = self.pkg(name).join(link);
+        let t = match fs::read_link(&p) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(err(&p, e)),
+        };
+        match t.to_str().filter(|v| check_version(v).is_ok()) {
+            Some(v) => Ok(Some(v.to_string())),
+            None => Err(err(&p, format!("names no installed version ({})", t.display()))),
+        }
+    }
+
     pub fn previous(&self, name: &str) -> Option<String> {
         fsx::read_link(&self.pkg(name).join("previous")).filter(|v| check_version(v).is_ok())
     }
 
     /// A version's manifest; name and version are checked first, so command-line words cannot leave `apps/`.
     pub fn manifest(&self, name: &str, v: &str) -> Result<Manifest, String> {
-        check_name(name)?;
-        check_version(v)?;
-        let p = self.version_dir(name, v).join(FILE_NAME);
+        let p = self.manifest_path(name, v)?;
         Manifest::from_text(&read_manifest_text(&p)?).map_err(|e| err(&p, e))
     }
 
-    pub fn program_id(&self, name: &str) -> Option<u64> {
-        fs::read_to_string(self.pkg(name).join("id")).ok().and_then(|s| s.trim().parse().ok())
+    /// [`Store::manifest`] where only "not there" is None (a `current` that names a version without one).
+    pub fn manifest_if_there(&self, name: &str, v: &str) -> Result<Option<Manifest>, String> {
+        let p = self.manifest_path(name, v)?;
+        let Some(md) = fsx::try_look(&p).map_err(|e| err(&p, e))? else { return Ok(None) };
+        Manifest::from_text(&manifest_body(&p, &md)?).map(Some).map_err(|e| err(&p, e))
+    }
+
+    fn manifest_path(&self, name: &str, v: &str) -> Result<PathBuf, String> {
+        check_name(name)?;
+        check_version(v)?;
+        Ok(self.version_dir(name, v).join(FILE_NAME))
+    }
+
+    /// The package's ProgramId; None when it has none yet (no `id` file). An `id` that cannot be read or holds
+    /// no number is the error: an id handed out again would make two programs one.
+    pub fn program_id(&self, name: &str) -> Result<Option<u64>, String> {
+        number_in(&self.pkg(name).join("id"), "the program id")
+    }
+
+    /// The id the counter hands out next (FIRST_ID before the first install, when there is no counter yet).
+    fn next_id(&self) -> Result<u64, String> {
+        Ok(number_in(&self.apps.join(".next-id"), "the program id counter")?.unwrap_or(FIRST_ID).max(FIRST_ID))
+    }
+
+    /// Reads what [`Store::ensure_id`] reads and writes nothing: an install asks it before its first change, so an
+    /// unreadable id or counter stops it with nothing changed.
+    pub fn id_readable(&self, name: &str) -> Result<(), String> {
+        if self.program_id(name)?.is_none() {
+            self.next_id()?;
+        }
+        Ok(())
     }
 
     /// The package's ProgramId, given once at its first install and never reused (the counter only grows).
     pub fn ensure_id(&self, name: &str) -> Result<u64, String> {
-        if let Some(id) = self.program_id(name) {
+        if let Some(id) = self.program_id(name)? {
             return Ok(id);
         }
         let next_p = self.apps.join(".next-id");
-        let next = fs::read_to_string(&next_p).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(FIRST_ID).max(FIRST_ID);
+        let next = self.next_id()?;
         fsx::write_atomic(&next_p, format!("{}\n", next + 1).as_bytes(), 0o644)?;
         fsx::write_atomic(&self.pkg(name).join("id"), format!("{next}\n").as_bytes(), 0o444)?;
         Ok(next)
@@ -251,7 +314,7 @@ impl Store {
 
     /// A unique trash name `<nonce>-<kind>-<name>` (kind: drop, keep, ver).
     pub fn trash_name(&self, kind: &str, name: &str) -> PathBuf {
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let nonce = crate::unix_now().as_nanos();
         self.trash().join(format!("{}{nonce}-{kind}-{name}", std::process::id()))
     }
 
@@ -364,7 +427,10 @@ impl Store {
 /// cannot be read is logged and left out.
 pub fn manifests_in(pkg: &Path) -> Vec<Manifest> {
     let cur = fsx::read_link(&pkg.join("current"));
-    let mut vs = list_names(pkg, |n, ft| ft.is_dir() && check_version(n).is_ok()).unwrap_or_default();
+    let mut vs = list_names(pkg, |n, ft| ft.is_dir() && check_version(n).is_ok()).unwrap_or_else(|e| {
+        fsx::io_event("store.versions_unreadable", pkg, &e);
+        Vec::new()
+    });
     vs.sort_by_key(|v| Some(v) != cur.as_ref());
     let mut out = Vec::new();
     for v in vs {
@@ -381,9 +447,25 @@ pub fn content_name(sha: &str, exec: bool) -> String {
     if exec { format!("{sha}.x") } else { sha.to_string() }
 }
 
+/// The number in the small file `p` (`what` names it in the error); None when the file is not there. Any other
+/// failed read, or text that is no number, is the error.
+fn number_in(p: &Path, what: &str) -> Result<Option<u64>, String> {
+    let t = match fs::read_to_string(p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(err(p, format!("{what} cannot be read ({e})"))),
+    };
+    let shown: String = t.trim().chars().take(40).collect();
+    t.trim().parse().map(Some).map_err(|_| err(p, format!("{what} is no number ({shown:?})")))
+}
+
 /// A manifest file, refused before reading when it is larger than the parser's bound.
 pub fn read_manifest_text(p: &Path) -> Result<String, String> {
-    let md = fs::symlink_metadata(p).map_err(|e| err(p, e))?;
+    manifest_body(p, &fs::symlink_metadata(p).map_err(|e| err(p, e))?)
+}
+
+/// The manifest `p` whose look gave `md`.
+fn manifest_body(p: &Path, md: &fs::Metadata) -> Result<String, String> {
     if !md.is_file() {
         return Err(err(p, "manifest is not a regular file"));
     }

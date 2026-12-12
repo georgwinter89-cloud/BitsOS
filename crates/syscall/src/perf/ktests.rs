@@ -52,12 +52,7 @@ impl T {
         Ok(T { p, th, ctx: UserContext::new(0x40_0078, hal::USER_TOP - 4096), mem, _pin })
     }
     pub(super) fn call(&mut self, n: usize, args: &[u64]) -> i64 {
-        let mut a = [0u64; 6];
-        a[..args.len()].copy_from_slice(args);
-        let r = &mut self.ctx.regs;
-        (r.rax, r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9) = (n as u64, a[0], a[1], a[2], a[3], a[4], a[5]);
-        crate::dispatch(&self.p, &self.th, &mut self.ctx);
-        self.ctx.regs.rax as i64
+        crate::ktest_kit::play(&self.p, &self.th, &mut self.ctx, n, args)
     }
     pub(super) fn put(&self, at: u64, b: &[u8]) {
         let _ = self.p.mm.copy_to_user(self.mem + at, b);

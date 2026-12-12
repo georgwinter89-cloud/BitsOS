@@ -1117,7 +1117,7 @@ fn take_for_pid(pid: u32) -> bool {
 /// B3: a program reaching the display device.
 fn allowed(p: Option<&Arc<Process>>) -> Result<(), Errno> {
     match p {
-        Some(p) => policy::check(&p.subject(), &policy::Access::Device { class: policy::DeviceClass::Gpu, name: NODE }).map_err(|_| EACCES),
+        Some(p) => policy::check(&p.subject(), &policy::Access::Device { class: policy::DeviceClass::Gpu, name: NODE }).map_err(|d| d.errno(EACCES)),
         None => Ok(()),
     }
 }

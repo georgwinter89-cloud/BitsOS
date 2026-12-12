@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 
-use rtw89_core::bus::{BusResult, MemWidth, Width};
+use rtw89_core::bus::{BusResult, Width};
 use rtw89_core::drv::{DevConfig, Runner};
 use rtw89_core::pci::intr::{self, R_AX_HIMR0, R_AX_PCIE_HIMR00, R_AX_PCIE_HIMR10};
 use rtw89_core::pci::intr::{R_AX_HISR0, R_AX_PCIE_HISR00, R_AX_PCIE_HISR10};
@@ -94,48 +94,7 @@ impl Bus for IrqBus<'_, '_> {
         }
         self.refresh()
     }
-    fn rmw(&mut self, w: Width, addr: u32, clear: u32, set: u32) -> BusResult<()> {
-        self.inner.rmw(w, addr, clear, set)
-    }
-    fn poll(&mut self, w: Width, addr: u32, mask: u32, want: u32, ms: u16) -> BusResult<()> {
-        self.inner.poll(w, addr, mask, want, ms)
-    }
-    fn delay_us(&mut self, us: u32) -> BusResult<()> {
-        self.inner.delay_us(us)
-    }
-    fn cfg_read(&mut self, off: u16) -> BusResult<u32> {
-        self.inner.cfg_read(off)
-    }
-    fn cfg_write(&mut self, off: u16, val: u32) -> BusResult<()> {
-        self.inner.cfg_write(off, val)
-    }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.inner.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.inner.dma_free(addr, size)
-    }
-    fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
-        self.inner.mem_write(w, addr, val)
-    }
-    fn mem_read32(&mut self, addr: u32) -> BusResult<u32> {
-        self.inner.mem_read32(addr)
-    }
-    fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> BusResult<()> {
-        self.inner.mem_write_bytes(addr, data)
-    }
-    fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> BusResult<()> {
-        self.inner.mem_read_bytes(addr, out)
-    }
-    fn now_ms(&mut self) -> u64 {
-        self.inner.now_ms()
-    }
-    fn note(&mut self, text: &str) -> BusResult<()> {
-        self.inner.note(text)
-    }
-    fn flush(&mut self) -> BusResult<()> {
-        self.inner.flush()
-    }
+    rtw89_core::forward_bus!(inner: rmw, poll, delay_us, cfg_read, cfg_write, dma_alloc, dma_free, mem_write, mem_read32, mem_write_bytes, mem_read_bytes, now_ms, note, flush);
 }
 
 /// GoldenEnv's virtual clock and fake settings through the model

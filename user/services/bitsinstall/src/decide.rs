@@ -14,7 +14,7 @@
 //! (`store`), so a Reload in a night round keeps them.
 
 use crate::access::{Access, Client};
-use crate::confirm::Input;
+use crate::confirm::{Input, PermChoice};
 use crate::grant::{Ended, Grant, Grants};
 use crate::log;
 use mcp_wire::installer::{Asked, Decision, Kind};
@@ -32,6 +32,8 @@ pub enum Outcome {
     Ended,
     /// MC-10: the access dialog's choice.
     Access { hours: i64, nvme: bool, input: Input },
+    /// PM-3: the answer to a program's question (permd's).
+    Perm { choice: PermChoice, input: Input },
 }
 
 /// Shows a dialog and waits for its answer (bounded by `timeout`).
@@ -44,6 +46,10 @@ pub trait Confirmer {
     }
     /// MC-10: full access changed (the confirmer's chip).
     fn access_changed(&self) {}
+    /// PM-3: a program's question (einmal / immer / nie), permd's.
+    fn ask_perm(&self, _id: u64, _title: &str, _text: &str, _timeout: Duration) -> Outcome {
+        Outcome::NoSession
+    }
 }
 
 /// Where grants are kept between starts.
@@ -178,7 +184,7 @@ impl State {
             Outcome::Timeout => d(false, "timeout", format!("no answer within {} s", self.dialog.as_secs())),
             Outcome::NoSession => d(false, "no_session", String::new()),
             Outcome::Ended => d(false, "no_session", String::from("the desktop session ended while asking")),
-            Outcome::Access { .. } => d(false, "refused", String::from("an access choice is no answer to this question")),
+            Outcome::Access { .. } | Outcome::Perm { .. } => d(false, "refused", String::from("an access choice is no answer to this question")),
         };
         log::info(&format!("{what}: {} by {}{}", if dec.yes { "yes" } else { "no" }, dec.by, if dec.reason.is_empty() { String::new() } else { format!(" ({})", dec.reason) }));
         // MC-10: a pairing Georg confirmed at the keyboard is what lets that key ask for full access.
@@ -227,7 +233,7 @@ impl State {
                 }
                 Err(why) => d(false, "refused", why),
             },
-            Outcome::Access { input, .. } | Outcome::Answer { yes: true, input } => {
+            Outcome::Access { input, .. } | Outcome::Answer { yes: true, input } | Outcome::Perm { input, .. } => {
                 cool_down();
                 d(false, "refused", format!("the choice came from {} input, which never grants", input.name()))
             }

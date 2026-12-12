@@ -519,9 +519,12 @@ Code: `user/services/ctxd/` (own cargo workspace; `src/` modules match the secti
   a file hashed within 2 s of a write is re-hashed next time ("racy"). Windows/EFI refusal also covers FAT
   (`vfat`/`msdos`), the ntfs-3g FUSE names, partitions typed EFI/Microsoft/LDM (udev data via sysfs), `/boot` and
   `/efi`. Extraction workers run under `nice 10` (B4 on CachyOS), limit their address space, CPU time per file,
-  open files and file writes (RLIMIT_AS/CPU/NOFILE/FSIZE), and end themselves when ctxd dies. **Network
-  isolation of the workers is not done on the prototype** (no namespace/seccomp without unsafe code or
-  privileges); CX-5 gives the V2 worker no network capability at spawn.
+  open files and file writes (RLIMIT_AS/CPU/NOFILE/FSIZE), and end themselves when ctxd dies. A worker that
+  cannot set one of these limits, its seccomp filter or start its watch of ctxd extracts nothing: it answers every file with
+  `no_limits: <which>`, which the document keeps as `failed:no_limits: ...` (in `status`'s `failed`); so does
+  every file when ctxd cannot name its own program to start a worker from. RV-8 (wave 64): after its limits
+  the worker puts itself under a seccomp filter (`extract/filter.rs`, on CachyOS and V2): no socket call, no
+  program start (the process ends), files only read-only (no write mode, O_CREAT, O_TRUNC, removal, renaming).
 - **Ranking** (7.1): `C` is never present (usage log is CX-3), so the cold-start weights apply; `dismiss` has
   only `scope: workspace` (hides in that workspace, undo); `query`/`everywhere` come with CX-3.
 - **MCP** (2, 9.3): `Host` must name the loopback listener (DNS rebinding), `Origin` is refused, the bearer

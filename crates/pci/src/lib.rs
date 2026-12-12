@@ -216,16 +216,8 @@ impl PciFunction {
         let status = access::read16(&c, self.loc(), 6);
         caps::walk_std(&c, self.loc(), status, &mut Vec::new())
     }
-    /// Extended capability list (offset, id); empty without ECAM or for a conventional function.
-    pub fn ext_capabilities(&self) -> Vec<(u16, u16)> {
-        let space = self.config_size();
-        caps::walk_ext(&PerAccess(access()), self.loc(), space, &mut Vec::new()).into_iter().map(|(o, i, _)| (o, i)).collect()
-    }
     pub fn find_capability(&self, id: u8) -> Option<u8> {
         self.capabilities().into_iter().find(|&(_, i)| i == id).map(|(o, _)| o)
-    }
-    pub fn find_ext_capability(&self, id: u16) -> Option<u16> {
-        self.ext_capabilities().into_iter().find(|&(_, i)| i == id).map(|(o, _)| o)
     }
 
     /// BAR `i` with its size, as sized at scan time (sizing switches decoding off; it is not repeated while

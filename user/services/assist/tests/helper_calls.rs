@@ -46,7 +46,7 @@ fn a_helper_gets_the_chat_s_tools_and_calls_one() {
     let r = session.ask("Wie groß ist alles?", &mut ui);
     assert_eq!((r, ui.text.as_str()), (Ok(Stop::End), "Gelesen."), "{:?}", ui.logs);
     let req = request(&s);
-    assert_eq!((req.get("bitsos_helper").and_then(Json::as_i64), req.str("level")), (Some(5), Some("ask")), "version 5 names the level");
+    assert_eq!((req.get("bitsos_helper").and_then(Json::as_i64), req.str("level")), (Some(6), Some("ask")), "the level, named since version 5");
     let names: Vec<String> = match req.get("tools") {
         Some(Json::Arr(a)) => a.iter().filter_map(|t| t.str("name").map(str::to_string)).collect(),
         other => panic!("no tools in the request: {other:?}"),

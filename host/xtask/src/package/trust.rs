@@ -9,9 +9,8 @@
 //! D2, the mirror lists (`/etc/pacman.d`): only the active servers of the host's lists, because their comments
 //! carry the host's ranking run (time, tool arguments) and the image may be published.
 
-use super::{Origin, missing, origin, pacman};
-use crate::util::xdir;
-use std::collections::BTreeMap;
+use super::{Db, Origin, missing, note, pacman};
+use crate::util::{before, xdir};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -178,7 +177,7 @@ fn remember(last: &Path, files: &[Checked]) -> Result<(), String> {
 fn servers(text: &str) -> (Vec<String>, usize) {
     let (mut keep, mut left_out) = (Vec::new(), 0);
     for l in text.lines() {
-        let l = l.split('#').next().unwrap_or("").trim();
+        let l = before(l, "#").trim();
         let Some(url) = l.split_once('=').filter(|(k, _)| k.trim() == "Server").map(|(_, v)| v.trim()) else { continue };
         let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).map(|r| r.split('/').next().unwrap_or(""));
         let plain = host.is_some_and(|h| !h.is_empty() && !h.contains('@')) && !url.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'?');
@@ -211,36 +210,69 @@ fn mirror_list(at: &Path) -> Result<String, Fail> {
     Ok(list_text(&keep))
 }
 
+/// The host the checks read for the image's own bitspkg: the keyring the last image of this tree shipped judges.
+fn with_host<R>(root: &Path, bitspkg: &Path, f: impl FnOnce(&Host) -> R) -> R {
+    let last = xdir(root).join(LAST);
+    let version = |name: &str| pacman(&["-Q", name]).and_then(|o| q_version(&o, name));
+    f(&Host { keyrings: Path::new(KEYRING_HOST), cache: Path::new(CACHE), last: &last, verifier: bitspkg, bsdtar: "bsdtar", version: &version })
+}
+
+/// What `files` reads, for the image cache's key (a kept initramfs skips the check, so every byte the check judges
+/// is an input): the keyring files, the packages and signatures in pacman's cache, the keyring that judges by its
+/// bytes only (after a first bootstrap the last image's and the host's own are the same bytes), the mirror lists.
+/// The verifier is the image's bitspkg (a program, keyed with the programs) and bsdtar (a package version).
+pub(super) fn key_inputs(root: &Path, programs: &[(String, PathBuf)], k: &mut crate::image::cache::Inputs) {
+    let Some((_, bitspkg)) = programs.iter().find(|(n, _)| n == "bitspkg") else { return };
+    with_host(root, bitspkg, |h| {
+        let (judge, _) = judge(h);
+        for (package, files) in RINGS {
+            let version = (h.version)(package);
+            k.value(&format!("keyring {package}"), version.as_deref().unwrap_or("-"));
+            if let Some(name) = version.and_then(|v| pkg_file(package, &v)) {
+                k.file("keyring package", &h.cache.join(&name));
+                k.file("keyring signature", &h.cache.join(format!("{name}.sig")));
+            }
+            for f in files {
+                k.file("keyring", &h.keyrings.join(f));
+                k.content(format!("keyring judge {f}"), &judge.join(f));
+            }
+        }
+    });
+    for name in MIRROR_LISTS {
+        k.file("mirror list", &Path::new("/").join(MIRROR_DIR).join(name));
+    }
+}
+
 /// The keyrings and mirror lists of an image with bitspkg (`programs`); an image without it gets none.
-pub(super) fn files(root: &Path, programs: &[(String, PathBuf)], cache: &mut BTreeMap<String, Origin>) -> Result<Vec<Shipped>, String> {
+pub(super) fn files(root: &Path, programs: &[(String, PathBuf)], db: &Db) -> Result<Vec<Shipped>, String> {
     let Some((_, bitspkg)) = programs.iter().find(|(n, _)| n == "bitspkg") else {
-        eprintln!("xtask: note: no keyrings and mirror lists in the image: it has no bitspkg");
+        note("no keyrings and mirror lists in the image: it has no bitspkg".into());
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
-    let last = xdir(root).join(LAST);
-    let version = |name: &str| pacman(&["-Q", name]).and_then(|o| q_version(&o, name));
-    let h = Host { keyrings: Path::new(KEYRING_HOST), cache: Path::new(CACHE), last: &last, verifier: bitspkg, bsdtar: "bsdtar", version: &version };
-    match keyrings(&h) {
-        Ok(checked) => {
-            for c in &checked {
-                let at = h.keyrings.join(c.file);
-                let o = origin(&at, cache);
-                if o.package != c.package || o.version != c.version {
-                    return Err(format!("keyrings: pacman names {} {} as the owner of {}, the checked package is {} {}", o.package, o.version, at.display(), c.package, c.version));
+    with_host(root, bitspkg, |h| -> Result<(), String> {
+        match keyrings(h) {
+            Ok(checked) => {
+                for c in &checked {
+                    let at = h.keyrings.join(c.file);
+                    let o = db.origin(&at);
+                    if o.package != c.package || o.version != c.version {
+                        return Err(format!("keyrings: pacman names {} {} as the owner of {}, the checked package is {} {}", o.package, o.version, at.display(), c.package, c.version));
+                    }
+                    out.push(Shipped { dest: format!("{KEYRING_DEST}/{}", c.file), data: c.data.clone(), origin: o });
                 }
-                out.push(Shipped { dest: format!("{KEYRING_DEST}/{}", c.file), data: c.data.clone(), origin: o });
+                remember(h.last, &checked)?;
+                eprintln!("xtask: keyrings: {} files -> /{KEYRING_DEST} (0644)", checked.len());
             }
-            remember(&last, &checked)?;
-            eprintln!("xtask: keyrings: {} files -> /{KEYRING_DEST} (0644)", checked.len());
+            Err(Fail::Absent(m)) => missing(format!("no keyrings in the image (bitspkg installs nothing without them): {m}"))?,
+            Err(Fail::Bad(m)) => return Err(format!("keyrings: {m}; no image without the check: they are the trust root of program installation")),
         }
-        Err(Fail::Absent(m)) => missing(format!("no keyrings in the image (bitspkg installs nothing without them): {m}"))?,
-        Err(Fail::Bad(m)) => return Err(format!("keyrings: {m}; no image without the check: they are the trust root of program installation")),
-    }
+        Ok(())
+    })?;
     for name in MIRROR_LISTS {
         let at = Path::new("/").join(MIRROR_DIR).join(name);
         match mirror_list(&at) {
-            Ok(text) => out.push(Shipped { dest: format!("{MIRROR_DIR}/{name}"), data: text.into_bytes(), origin: origin(&at, cache) }),
+            Ok(text) => out.push(Shipped { dest: format!("{MIRROR_DIR}/{name}"), data: text.into_bytes(), origin: db.origin(&at) }),
             Err(Fail::Absent(m)) => missing(format!("no mirror list /{MIRROR_DIR}/{name} in the image: {m}"))?,
             Err(Fail::Bad(m)) => return Err(format!("mirror list: {m}")),
         }

@@ -109,7 +109,8 @@ impl App {
         let hits: Vec<feld::Hit> = if text.trim().is_empty() {
             Vec::new()
         } else {
-            self.library.matches(&text).iter().map(|e| (e.id.clone(), e.name.clone(), e.address.clone())).collect()
+            let room = self.room();
+            self.library.matches(&text).iter().map(|e| (e.id.clone(), crate::library::name_in(e, room), e.address.clone())).collect()
         };
         let name = self.assist_on().then(|| self.assist.name.clone());
         self.feld.rows = feld::rows(&text, self.feld_known(&text), &hits, name.as_deref());

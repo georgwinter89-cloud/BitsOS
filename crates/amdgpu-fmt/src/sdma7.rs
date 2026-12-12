@@ -7,6 +7,8 @@
 //!   the copy reads or writes compressed data);
 //! - CONST_FILL's header carries COMPRESS (bit 16, sdma_v7_0.c:56-60; `sdma_v7_0_emit_fill_buffer` :1797-1808).
 //!
+//! The job frames, with 7.0's register write, are [`frame`]'s (wave 45).
+//!
 //! The decoder here is strict about exactly these: a COPY_LINEAR without CPV is not a packet Linux 7.3.1 sends to
 //! this engine, and its length (seven dwords as on 6.0, or eight) is not known, so it does not decode. Read with
 //! 6.0's decoder, a 7.0 copy's last dword would pass as a NOP.
@@ -14,6 +16,8 @@
 use alloc::vec::Vec;
 
 use crate::encode::{EncodeError, push_addr};
+
+pub mod frame;
 use crate::sdma::{self, DecodeError, Packet, op};
 
 /// `SDMA_PKT_COPY_LINEAR_HEADER_CPV(1)`.

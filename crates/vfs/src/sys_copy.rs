@@ -51,7 +51,11 @@ fn rw_at(s: &Sys<'_>, a: Args, pos: i64, flags: u64, write: bool) -> Result<i64,
     }
     let pos = pos as u64;
     let append = write && flags & RWF_APPEND != 0;
-    let mut allowed = if write && !append { f.seal_clip(pos, total)? } else { total };
+    let mut allowed = match (write, append) {
+        (false, _) => total,
+        (true, true) => crate::fsize::clip(s.mem, &f, None, total)?,
+        (true, false) => crate::fsize::write_clip(s.mem, &f, pos, total)?,
+    };
     let mut done = 0u64;
     for (base, len) in v {
         if len == 0 {
@@ -139,12 +143,18 @@ fn append_current(s: &Sys<'_>, a: Args, f: &OpenFile, flags: u64) -> Result<i64,
     if let Some(p) = &f.path {
         p.dentry.sb.wait_thawed()?;
     }
+    let mut allowed = crate::fsize::clip(s.mem, f, None, v.iter().map(|x| x.1).sum())?;
     let done = f.with_pos(|pos| {
         let mut done = 0u64;
         for (base, len) in v {
             if len == 0 {
                 continue;
             }
+            if allowed == 0 {
+                break;
+            }
+            let len = len.min(allowed);
+            allowed -= len;
             let r = write_from(s, base, len, |_, chunk| {
                 f.pwrite_end(chunk).map(|(n, end)| {
                     *pos = end;
@@ -208,6 +218,19 @@ fn put_out(out: &OpenFile, data: &[u8]) -> Result<usize, Errno> {
         Some(r) => r,
         None => out.file.write_stream(data, out.nonblocking()),
     }
+}
+
+/// One piece of sendfile under the caller's RLIMIT_FSIZE, checked on what was read, as `iter_file_splice_write`
+/// (fs/splice.c:685) writes the pipe: a piece cut at the limit is followed by one more write of the rest, which
+/// at the limit sends SIGXFSZ, and the call keeps the bytes written. Nothing read is never checked.
+fn put_limited(s: &Sys<'_>, out: &OpenFile, data: &[u8]) -> Result<usize, Errno> {
+    let n = crate::fsize::clip(s.mem, out, Some(out.pos()), data.len() as u64)? as usize;
+    let w = put_out(out, &data[..n])?;
+    if w == n && n < data.len() {
+        // That write's EFBIG ends the copy after these bytes; only its signal reaches the caller.
+        s.mem.fsize_exceeded();
+    }
+    Ok(w)
 }
 
 /// Copies up to `count` bytes from `fin` at `pos` to `put`, through one bounce buffer. A failure after some
@@ -274,7 +297,7 @@ pub fn sendfile(s: &Sys<'_>, a: Args) -> i64 {
         if !fin.file.seekable() {
             return Err(EINVAL);
         }
-        let done = copy_loop(&fin, pos as u64, count, |_, d| put_out(&fout, d))?;
+        let done = copy_loop(&fin, pos as u64, count, |_, d| put_limited(s, &fout, d))?;
         let end = pos as u64 + done;
         match a[2] {
             0 => fin.with_pos(|p| *p = end),
@@ -322,6 +345,7 @@ pub fn copy_file_range(s: &Sys<'_>, a: Args) -> i64 {
         let size_in = ii.size() as i64;
         count = if pos_in >= size_in { 0 } else { count.min((size_in as u64).wrapping_sub(pos_in as u64)) };
         if pos_out >= 0 {
+            count = crate::fsize::clip_at(s.mem, pos_out as u64, count)?;
             if pos_out as u64 >= MAX_FILE_SIZE {
                 return Err(EFBIG);
             }

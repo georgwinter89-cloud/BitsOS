@@ -3,6 +3,10 @@
 # host/tests/fs/progs/fs-cases.c for this machine and runs it on a tmpfs (/tmp on CachyOS), as a normal user.
 # The same list runs on BitsOS V2 (ktest fs.calls.linux_cases) and against the VFS on the host (cargo test -p vfs
 # sys_cases), so a green run here means all three agree with Linux.
+# proves: Linux itself gives exactly the answers host/tests/fs/cases.txt holds, which the VFS and V2 are checked against
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "$BITSOS_ROOT"
 RUN="${BITSOS_RUN_DIR:-$(mktemp -d)}"

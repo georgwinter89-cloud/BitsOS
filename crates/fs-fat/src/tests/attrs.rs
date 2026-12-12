@@ -256,3 +256,27 @@ fn rename_across_home_takes_the_new_owner() {
     assert_eq!(st("/boot/BITSOS2/stage/d/g"), (0, 0, 0o755));
     assert_clean(&dir, &dev.image());
 }
+
+/// STB: `\BITSOS2\auth\` (the sudo password's hash, bitsinstall `auth`) is root's with 0700/0600 like `\BITSOS2\mcp\`:
+/// the desktop user neither reads the hash nor puts a file of its own there.
+#[test]
+fn stick_auth_is_root_only() {
+    use vfs::abi::{O_CREAT, O_RDONLY, O_WRONLY};
+    let dir = scratch("attrs-auth");
+    let dev = Arc::new(crate::MemDev::new(stick_image(&dir, true), 512));
+    let vol = mount_stick(&dev);
+    let ns = view(&vol);
+    let root = Ctx::kernel(&ns);
+    root.mkdir(None, b"/boot/BITSOS2/auth", 0o755).unwrap();
+    root.open(None, b"/boot/BITSOS2/auth/shadow", O_CREAT | O_WRONLY, 0o644).unwrap().pwrite(0, b"user:$y$j9T$x$y:1:0:99999:7:::\n").unwrap();
+    let st = |p: &str| {
+        let a = ns.lookup_path(p.as_bytes(), false).unwrap().attr();
+        (a.uid, a.gid, a.mode & 0o7777)
+    };
+    assert_eq!(st("/boot/BITSOS2/auth"), (0, 0, 0o700));
+    assert_eq!(st("/boot/BITSOS2/AUTH/shadow"), (0, 0, 0o600), "by its alias, whatever the case");
+    let user = Ctx { cred: Cred { uid: 1000, gid: 1000 }, ..Ctx::kernel(&ns) };
+    assert_eq!(user.open(None, b"/boot/BITSOS2/auth/shadow", O_RDONLY, 0).err(), Some(EACCES));
+    assert_eq!(user.open(None, b"/boot/BITSOS2/auth/mine", O_CREAT | O_WRONLY, 0o644).err(), Some(EACCES));
+    assert_eq!(set(&root, "/boot/BITSOS2/auth/shadow", |m| setattr::chown(m, Cred::ROOT, 1000, 1000)), Err(EPERM));
+}

@@ -75,6 +75,8 @@ pub trait Stick {
     fn gc_parts(&self) -> Result<u64, String> {
         Ok(0)
     }
+    /// Everything changed so far on stable storage (the volume's queued frees, FSInfo, the device's cache).
+    fn sync(&self) -> Result<(), i64>;
 }
 
 /// The lock every stick operation of `install`/`confirm` holds (sleeping; an install takes seconds).
@@ -169,6 +171,9 @@ impl Stick for FatStick<'_> {
     }
     fn gc_parts(&self) -> Result<u64, String> {
         parts::gc(self.0, &[])
+    }
+    fn sync(&self) -> Result<(), i64> {
+        self.0.vol.sync(true)
     }
 }
 
@@ -458,10 +463,17 @@ pub fn confirm_on(st: &dyn Stick, n: u32) -> Result<Confirmed, String> {
             pruned.push(g);
         }
     }
-    if !pruned.is_empty()
-        && let Err(t) = st.gc_parts()
-    {
-        klog::event!(Warn, "kexec", "boot.parts_left", error = t.as_str(); "the next install removes them");
+    if !pruned.is_empty() {
+        if let Err(t) = st.gc_parts() {
+            klog::event!(Warn, "kexec", "boot.parts_left", error = t.as_str(); "the next install removes them");
+        }
+        // A removed file's clusters go back when its last reference goes, which may come after the removal's own
+        // sync; a power-off right after the answer then left them lost (fsck.fat: "Reclaimed unused clusters",
+        // FSInfo unset). Linux's unlink is not durable without a sync either. The marker is durable already, so a
+        // failed sync costs only space, which fsck gives back: said, not an error of the confirmation.
+        if let Err(e) = st.sync() {
+            klog::event!(Warn, "kexec", "boot.prune_unsynced", error = errno_name(e).as_str(); "the removed generations' space may stay lost after a power-off");
+        }
     }
     Ok(if now { Confirmed::Now { pruned } } else { Confirmed::Already { pruned } })
 }

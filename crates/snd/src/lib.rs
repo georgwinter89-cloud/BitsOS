@@ -29,7 +29,7 @@ mod ktests_cap;
 pub mod mixer;
 pub mod resample;
 pub mod ring;
-pub mod testsig;
+pub(crate) mod testsig;
 mod thread;
 mod usbback;
 #[cfg(test)]

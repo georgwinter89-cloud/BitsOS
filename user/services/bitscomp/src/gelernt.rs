@@ -69,13 +69,11 @@ pub fn sub_of(l: &Learned, key: &str) -> Option<String> {
 }
 
 pub fn set_now(rows: Vec<Row>) {
-    if let Ok(mut r) = ROWS.lock() {
-        *r = rows;
-    }
+    *crate::report::lock(&ROWS) = rows;
 }
 
 pub fn rows_now() -> Vec<Row> {
-    ROWS.lock().map(|r| r.clone()).unwrap_or_default()
+    crate::report::lock(&ROWS).clone()
 }
 
 /// Where the learned rows go among a section's `rows`: after the master switch (else at the end).

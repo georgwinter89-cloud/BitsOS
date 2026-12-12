@@ -29,20 +29,23 @@ fn desktop_entries(script: &Path) -> Result<Vec<PathBuf>, String> {
     use std::os::unix::fs::PermissionsExt;
     let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
     mode(script, 0o755).map_err(|e| format!("{}: {e}", script.display()))?;
-    let env = |k: &str| std::env::var(k).ok();
+    let env = |k: &str| ui::env_var(k);
     let entry = args::desktop_entry(script);
     let mut made = Vec::new();
     let apps = files::data_home(OS, &env).map(|d| d.join("applications"));
     let desk = files::desktop_dir(&env);
     for d in apps.iter().chain(desk.iter()) {
         let p = d.join("bitsos.desktop");
-        if std::fs::create_dir_all(d).and_then(|_| std::fs::write(&p, &entry)).and_then(|_| mode(&p, 0o755)).is_ok() {
+        // A launcher that cannot be written is left out of the list, as always, and noted.
+        if ui::report(std::fs::create_dir_all(d).and_then(|_| std::fs::write(&p, &entry)).and_then(|_| mode(&p, 0o755)), || format!("cannot write the launcher {}", p.display())).is_some() {
             made.push(p);
         }
     }
     // GNOME starts a launcher on the desktop only once it is marked trusted; elsewhere this does nothing.
     if let Some(p) = desk.map(|d| d.join("bitsos.desktop")).filter(|p| made.contains(p)) {
-        let _ = std::process::Command::new("gio").arg("set").arg(&p).args(["metadata::trusted", "true"]).stderr(std::process::Stdio::null()).status();
+        // No gio, or a gio that says no (not GNOME), is the "nothing" above; one that cannot start otherwise is noted.
+        let st = std::process::Command::new("gio").arg("set").arg(&p).args(["metadata::trusted", "true"]).stderr(std::process::Stdio::null()).status();
+        ui::report(ui::absent(st), || "cannot start gio".into());
     }
     Ok(made)
 }
@@ -73,7 +76,12 @@ pub fn uninstall(l: &Layout, yes: bool, dry_run: bool) -> Result<(), String> {
     for p in &list {
         std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    let _ = std::fs::remove_dir(&l.dir);
+    // The folder goes only when nothing else is left in it.
+    if let Err(e) = std::fs::remove_dir(&l.dir)
+        && e.kind() != std::io::ErrorKind::DirectoryNotEmpty
+    {
+        ui::note_err(&format!("cannot remove {}", l.dir.display()), &e);
+    }
     println!("Removed {} files. The release downloads stay in bitsos-install's cache folder (default {}).", list.len(), crate::fetch::default_cache().display());
     Ok(())
 }

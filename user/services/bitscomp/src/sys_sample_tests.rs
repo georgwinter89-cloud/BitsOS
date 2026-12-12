@@ -109,3 +109,22 @@ fn k1_files_appear_without_a_restart() {
     assert_eq!(b.mounts, vec![crate::sys_snap::Mount { dev: "/dev/nvme0n1p3".into(), path: "/data".into(), used: 100, total: 1000 }]);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn an_unreadable_source_shows_as_missing_and_is_reported() {
+    let c = crate::report::tests::capture();
+    let root = tree("unreadable");
+    // A directory where /proc/loadavg should be: EISDIR on the read, not a missing file.
+    std::fs::create_dir_all(root.join("proc/loadavg")).unwrap();
+    put(&root, "/proc/uptime", "not a number\n");
+    let mut s = Sampler::new(Root(root.clone()));
+    let a = s.sample(Want::default(), 1.0, 0);
+    assert_eq!(a.cpu.load, None, "the same as a missing file");
+    assert_eq!(a.kernel.uptime, None);
+    let said = crate::report::tests::lines(&c);
+    let path = root.join("proc/loadavg").display().to_string();
+    assert!(said.iter().any(|l| l.starts_with("bitscomp file.read_failed") && l.contains(&path)), "{said:?}");
+    assert!(said.iter().any(|l| l.starts_with("bitscomp file.bad_shape file=/proc/uptime")), "{said:?}");
+    assert!(!said.iter().any(|l| l.contains("meminfo")), "a missing file is no event: {said:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}

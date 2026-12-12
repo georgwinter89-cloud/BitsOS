@@ -109,7 +109,7 @@ pub fn dialog(row: Option<&Row>, now: &str, ask: Ask) -> Dialog {
 
 /// PK-7a: a dialog of the programme page (its action is kept by the page; `ask` is unused there).
 pub fn plain(title: String, lines: Vec<String>, ok: &str) -> Dialog {
-    let ask = Ask { req: Req::UNDO, key: String::new(), to: Json::Null };
+    let ask = Ask { req: Req::UNDO, key: String::new(), to: Json::Null, root: false };
     Dialog { ask, short: title.clone(), title, lines, ok: ok.into(), on_ok: false }
 }
 
@@ -147,7 +147,7 @@ pub fn draw(c: &mut Canvas, p: &Px, t: &Theme, content: Rect, d: &Dialog, hover:
     }
     let ctl = font(t, 14.0, Weight::Medium);
     for (part, b, text, focus) in [(Part::DialogCancel, cancel, "Abbrechen", !d.on_ok), (Part::DialogOk, ok, d.ok.as_str(), d.on_ok)] {
-        crate::page_draw::button(c, p, t, b, text, hover == Some(part) || focus, true, &ctl);
+        crate::page_draw::button(c, &crate::page_draw::Pen { p, t, font: &ctl }, b, text, hover == Some(part) || focus, true);
         if focus {
             c.rrect_line(p.b(b).inset(-p.v(3.0)), p.v(10.0), p.v(1.5), t.accent);
         }
@@ -199,8 +199,9 @@ impl App {
         }
         // The same for a removal on the page "Programme" (D6): an injected Tab must not put the pick on
         // "Entfernen" for an Enter of Georg's that was meant for something else.
-        // SYS-A: the same for the System window's questions (ending a service, Vorrang Hoch).
-        if !self.pages.real && step == Step::Stay && self.pages.by_pid.get(&pid).is_some_and(|s| matches!(s.kind, PageKind::Programme | PageKind::System)) {
+        // SYS-A: the same for the System window's questions (ending a service, Vorrang Hoch); FP-1: and for a
+        // program window's.
+        if !self.pages.real && step == Step::Stay && self.pages.by_pid.get(&pid).is_some_and(|s| matches!(s.kind, PageKind::Programme | PageKind::System | PageKind::Program)) {
             if let Some(d) = self.pages.by_pid.get_mut(&pid).and_then(|s| s.confirm.as_mut()) {
                 d.on_ok = false;
             }
@@ -218,16 +219,20 @@ impl App {
     pub fn page_dialog_close(&mut self, pid: u32, confirm: bool) {
         // CL-5: a yes that comes right after the page "KI"'s own question appeared was not meant for it.
         // SYS-A: the same for the System window's questions ("Sofort beenden" appears by itself).
-        if confirm && (self.ki_yes_early(pid) || self.sys_yes_early(pid)) {
+        if confirm && (self.ki_yes_early(pid) || self.sys_yes_early(pid) || self.pwin_yes_early(pid)) {
             eprintln!("bitscomp: settings page {pid}: a yes too soon after its question appeared does not count");
             return;
         }
         let Some(s) = self.pages.by_pid.get_mut(&pid) else { return };
-        let (programme, ki) = (s.kind == PageKind::Programme, s.kind == PageKind::Ki);
+        let (programme, ki, program) = (s.kind == PageKind::Programme, s.kind == PageKind::Ki, s.kind == PageKind::Program);
         let Some(d) = s.confirm.take() else { return };
         self.needs_frame = true;
         if programme {
             return self.prog_confirmed(pid, confirm);
+        }
+        // FP-1: a program window's question: the answer goes to its program, nowhere else.
+        if program {
+            return self.pwin_confirmed(pid, confirm);
         }
         if self.sys_asks(pid) {
             return self.sys_confirmed(pid, confirm);
@@ -286,7 +291,7 @@ impl crate::page_app::Pages {
         for (pid, s) in self.by_pid.iter_mut() {
             // PK-7a: the programme page's dialogs are its own (settingsd has no part in them); CL-5: so are the
             // page "KI"'s questions (no key of settingsd in them).
-            let settings = !matches!(s.kind, PageKind::Programme | PageKind::System);
+            let settings = !matches!(s.kind, PageKind::Programme | PageKind::System | PageKind::Program);
             let gone = settings && s.confirm.as_ref().is_some_and(|d| !d.ask.key.is_empty() && keys.is_none_or(|k| !k.contains(&d.ask.key)));
             if gone && let Some(d) = s.confirm.take() {
                 eprintln!("bitscomp: settings page {pid}: dialog for {} closed ({why}), nothing sent", d.ask.key);
@@ -311,7 +316,7 @@ mod tests {
     }
 
     fn ask(v: i64) -> Ask {
-        Ask { req: Req::Set { key: "test.risky".into(), value: Json::Num(v as f64), confirmed: true }, key: "test.risky".into(), to: Json::Num(v as f64) }
+        Ask { req: Req::Set { key: "test.risky".into(), value: Json::Num(v as f64), confirmed: true }, key: "test.risky".into(), to: Json::Num(v as f64), root: false }
     }
 
     #[test]
@@ -341,7 +346,7 @@ mod tests {
         assert_eq!(d.lines[0], "Riskanter Testwert");
         assert_eq!(d.lines[1], "Jetzt: 1 · Neu: 3");
         assert_eq!(d.lines.last().unwrap(), "Wirkt nach dem nächsten Start.");
-        let u = Ask { req: Req::Undo { confirmed: Some(crate::settings_write::Sure { key: "test.risky".into(), seq: Some(4) }) }, key: "test.risky".into(), to: Json::Null };
+        let u = Ask { req: Req::Undo { confirmed: Some(crate::settings_write::Sure { key: "test.risky".into(), seq: Some(4) }) }, key: "test.risky".into(), to: Json::Null, root: false };
         let d = dialog(Some(&r), "3", u);
         assert_eq!((d.title.as_str(), d.ok.as_str()), ("Wirklich rückgängig machen?", "Rückgängig"));
         assert_eq!(d.lines[1], "Jetzt: 3 · Zurück auf: 1 (Standard)");

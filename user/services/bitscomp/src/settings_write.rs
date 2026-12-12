@@ -10,6 +10,11 @@
 //! (`history`, the same rule as settingsd's journal: not an undo, not undone) and undoes it only when its source
 //! is the page; else the page names the key and who changed it. A request that waited in the queue longer than
 //! the limit (settingsd hung) is dropped, not applied late.
+//!
+//! RV-4: settingsd takes a change of the AI's settings (`ai.*`) from this program alone, by the kernel's identity
+//! of the compositor; it cannot see input. So every such change, an undo that would revert one included, is sent
+//! only when the click or key that made it was Georg's own (`real`): one check here for every caller, and an
+//! injected `ui-act` click never makes bitscomp the writer.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -42,7 +47,7 @@ pub enum Req {
     Defs { keys: Vec<Json> },
     /// CL-5: a provider's key Georg typed on the page "KI". It goes as a confirmed change (INT-CL3T: a secret is
     /// written by its owner's program or confirmed) and only while `whilst` (address, kind, place as the page
-    /// showed them when he began to type) still holds: settingsd's `while`, as `assist --key` sends it.
+    /// showed them when he began to type) still holds: settingsd's `while`.
     Secret { key: String, value: Hidden, whilst: Vec<(String, Json)> },
     /// CL-5: a key back to its default (a stored provider key removed); `confirmed` as for `Set`.
     Reset { key: String, confirmed: bool },
@@ -52,6 +57,8 @@ pub enum Req {
     Guarded { key: String, value: Json, whilst: Vec<(String, Json)> },
     /// EINS-B (PLAN K8): bitscomp's keys below `prefix` unregistered and their stored values dropped.
     Unregister { prefix: String },
+    /// AS-3: settingsd's list of the usable animation sets (`page_anim::offer`, its op `choices`).
+    Choices(Json),
 }
 
 /// A secret on its way to settingsd: no Debug output, no log line and no page text ever shows it, and its bytes
@@ -66,6 +73,30 @@ impl Hidden {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// STB: the sudo password dialog types into one (room reserved, so a typed password is not copied around).
+    pub fn typed() -> Hidden {
+        Hidden(String::with_capacity(256))
+    }
+    /// False (nothing added) when `c` does not fit the room `typed` reserved: the dialog says so.
+    #[must_use]
+    pub fn push(&mut self, c: char) -> bool {
+        let fits = self.0.len() + c.len_utf8() <= self.0.capacity();
+        if fits {
+            self.0.push(c);
+        }
+        fits
+    }
+    pub fn pop(&mut self) {
+        self.0.pop();
+    }
+    pub fn chars(&self) -> usize {
+        self.0.chars().count()
+    }
+    /// The text itself, only for the one place it goes (sudo's standard input, bitsinstall's first password).
+    pub fn secret(&self) -> &str {
+        &self.0
     }
 
     fn is_in(&self, text: &str) -> bool {
@@ -87,9 +118,13 @@ impl Drop for Hidden {
 
 /// Overwrites a text that held a secret before its memory goes back.
 pub fn wipe(s: String) {
-    let mut b = s.into_bytes();
+    wipe_bytes(&mut s.into_bytes());
+}
+
+/// Overwrites bytes that held a secret or a clipboard's text (the write is kept: `black_box`).
+pub fn wipe_bytes(b: &mut [u8]) {
     b.fill(0);
-    std::hint::black_box(&b);
+    std::hint::black_box(&*b);
 }
 
 /// The change an undo dialog was confirmed for.
@@ -115,6 +150,9 @@ pub struct Ask {
     pub req: Req,
     pub key: String,
     pub to: Json,
+    /// STB: settingsd answered `needs_root`: the page asks for the sudo password and the root helper sends `req`
+    /// (`sudo_app`), not a confirmation.
+    pub root: bool,
 }
 
 /// settingsd's answer for the page of `pid`.
@@ -129,21 +167,28 @@ pub struct Done {
     pub ask: Option<Ask>,
 }
 
-type Queued = (u32, Req, Instant);
+/// The page, the request, when it was queued, and whether the input that made it was Georg's own.
+type Queued = (u32, Req, Instant, bool);
 
 pub struct Writer {
     tx: mpsc::Sender<Queued>,
 }
 
 impl Writer {
-    /// Queues a change; false when the thread has ended.
+    /// Queues a change that no input of Georg's made (bitscomp's own keys, its folds and registrations): it never
+    /// reaches the AI's settings. False when the thread has ended.
     pub fn send(&self, pid: u32, r: Req) -> bool {
-        self.tx.send((pid, r, Instant::now())).is_ok()
+        self.send_by_hand(pid, r, false)
+    }
+
+    /// Queues a change made by the click or key being handled; `real`: that input was Georg's own.
+    pub fn send_by_hand(&self, pid: u32, r: Req, real: bool) -> bool {
+        self.tx.send((pid, r, Instant::now(), real)).is_ok()
     }
 
     /// A writer whose queue a test reads (no thread, no socket).
     #[cfg(test)]
-    pub fn for_test() -> (Writer, mpsc::Receiver<(u32, Req, Instant)>) {
+    pub fn for_test() -> (Writer, mpsc::Receiver<Queued>) {
         let (tx, rx) = mpsc::channel();
         (Writer { tx }, rx)
     }
@@ -167,13 +212,13 @@ pub fn start(handle: &LoopHandle<'static, App>, socket: String) -> Result<Writer
 }
 
 fn run(socket: &str, rx: &mpsc::Receiver<Queued>, tx: &Sender<Done>) {
-    while let Ok((pid, r, queued)) = rx.recv() {
+    while let Ok((pid, r, queued, real)) = rx.recv() {
         let waited = queued.elapsed();
         let d = if waited > LIMIT {
             eprintln!("bitscomp: settings change dropped after {} ms in the queue: {}", waited.as_millis(), logged_line(&r));
             Done { pid, ok: false, key: key_of(&r), text: "Nicht geändert: der Einstellungsdienst war zu langsam.".into(), ask: None }
         } else {
-            one(socket, pid, &r)
+            one(socket, pid, &r, real)
         };
         if tx.send(d).is_err() {
             return;
@@ -188,16 +233,57 @@ fn key_of(r: &Req) -> Option<String> {
         Req::Register { keys } => keys.first().map(|(k, _)| k.clone()),
         Req::Defs { keys } => keys.first().and_then(|d| d.get("key")).and_then(Json::as_str).map(String::from),
         Req::Unregister { prefix } => Some(prefix.clone()),
+        Req::Choices(_) => Some(crate::page_anim::KEY.into()),
     }
 }
 
-fn one(socket: &str, pid: u32, r: &Req) -> Done {
+/// A key of the AI's settings (`ai.*`, settingsd's `rules::desk_only`).
+fn is_ai(key: &str) -> bool {
+    key == "ai" || key.starts_with("ai.")
+}
+
+/// The key of the AI's settings `r` would change (an undo's is known only from the history).
+fn ai_key(r: &Req) -> Option<String> {
+    let all: Vec<String> = match r {
+        Req::Register { keys } => keys.iter().map(|(k, _)| k.clone()).collect(),
+        Req::Defs { keys } => keys.iter().filter_map(|d| d.get("key").and_then(Json::as_str).map(String::from)).collect(),
+        Req::Undo { .. } => Vec::new(),
+        other => key_of(other).into_iter().collect(),
+    };
+    all.into_iter().find(|k| is_ai(k))
+}
+
+/// The Sofa's line for a change of the AI's settings: they are the desktop page's, whatever the pad pressed.
+pub const ONLY_ON_THE_PAGE: &str = "Nicht geändert: die Einstellungen der KI änderst du nur auf der Seite „KI“ der Oberfläche.";
+
+/// The refusal of a change of the AI's settings that no input of Georg's on the page „KI“ made (RV-4). The
+/// Sofa's requests are never that, whoever pressed: it says where instead of doubting his hand.
+fn not_by_hand(pid: u32, key: &str) -> Done {
+    let sofa = pid == crate::sofa_settings::SOFA_PID;
+    let why = if sofa { "from the Sofa (the AI's settings are the page KI's)" } else { "from input that is not Georg's own" };
+    eprintln!("bitscomp: settings: {key} {why} refused (only his own hand on the page KI changes the AI's settings)");
+    let text = if sofa { ONLY_ON_THE_PAGE } else { crate::ki_ask::REAL_INPUT };
+    Done { pid, ok: false, key: Some(key.to_string()), text: text.into(), ask: None }
+}
+
+fn one(socket: &str, pid: u32, r: &Req, real: bool) -> Done {
+    if let Some(k) = ai_key(r).filter(|_| !real) {
+        return not_by_hand(pid, &k);
+    }
     let mut undoing = None;
     if let Req::Undo { confirmed } = r {
         match newest_undoable(socket) {
             Ok(e) => {
                 if let Some(no) = undo_refused(pid, confirmed.as_ref(), e.as_ref()) {
                     return no;
+                }
+                if let Some(e) = e.as_ref().filter(|e| !real && is_ai(&e.key)) {
+                    return not_by_hand(pid, &e.key);
+                }
+                // Nothing the history names: an undo sent blind could take a change settingsd made meanwhile
+                // (a provider's roles, a migration at the stick's return), an AI setting among them.
+                if e.is_none() && !real {
+                    return Done { pid, ok: false, key: None, text: NOTHING_TO_UNDO.into(), ask: None };
                 }
                 undoing = e;
             }
@@ -207,7 +293,11 @@ fn one(socket: &str, pid: u32, r: &Req) -> Done {
             }
         }
     }
-    let line = request_line(r);
+    // The undo names the change checked above: one written meanwhile is `changed_meanwhile`, not undone.
+    let line = match (r, &undoing) {
+        (Req::Undo { confirmed }, Some(e)) => undo_line(confirmed.is_some(), e.seq),
+        _ => request_line(r),
+    };
     let mut d = match request(socket, &line) {
         Ok(j) => answer(pid, r, &j),
         Err(e) => {
@@ -253,8 +343,18 @@ pub fn undo_refused(pid: u32, confirmed: Option<&Sure>, newest: Option<&Entry>) 
     }
 }
 
+/// The page's line when there is no change left to undo.
+pub const NOTHING_TO_UNDO: &str = "Nichts mehr rückgängig zu machen.";
+
 /// The answer line of a `Reset` settingsd took.
 pub const DONE_RESET: &str = "Zurückgesetzt";
+
+/// The page's line when settingsd does not take this bitscomp as the screen's for the AI's settings (a second
+/// bitscomp, or the kernel's word on the screen could not be read).
+pub const NOT_THE_SCREENS: &str = "Nicht geändert: der Einstellungsdienst nimmt die Einstellungen der KI nur von der Oberfläche, die gerade den Bildschirm hat.";
+
+/// The page's line for a system setting (kernel, logs): settingsd takes it from root alone.
+pub const NEEDS_ROOT: &str = "Nicht geändert: das ist eine Systemeinstellung, die nur root ändert (mit dem sudo-Passwort).";
 
 /// The page's line when a confirmed undo no longer matches the newest change.
 pub const MEANWHILE: &str = "inzwischen neu geändert: nichts rückgängig gemacht.";
@@ -340,22 +440,14 @@ pub fn request_line(r: &Req) -> String {
             }
             Json::obj(v)
         }
-        Req::Undo { confirmed } => {
-            let mut v = vec![("op", Json::str("undo")), ("n", Json::Num(1.0)), ("source", Json::str(SOURCE))];
-            if let Some(c) = confirmed {
-                v.push(("confirmed", Json::Bool(true)));
-                if let Some(q) = c.seq {
-                    v.push(("expect_seq", Json::Num(q as f64)));
-                }
-            }
-            Json::obj(v)
-        }
+        Req::Undo { confirmed } => return undo_line(confirmed.is_some(), confirmed.as_ref().and_then(|c| c.seq)),
         Req::Register { keys } => {
             let defs = keys.iter().map(|(k, name)| absicht_def(k, name)).collect();
             Json::obj(vec![("op", Json::str("register")), ("owner", Json::str(OWNER)), ("keys", Json::Arr(defs))])
         }
         Req::Defs { keys } => Json::obj(vec![("op", Json::str("register")), ("owner", Json::str(OWNER)), ("keys", Json::Arr(keys.clone()))]),
         Req::Unregister { prefix } => Json::obj(vec![("op", Json::str("unregister")), ("owner", Json::str(OWNER)), ("prefix", Json::str(prefix)), ("forget", Json::Bool(true))]),
+        Req::Choices(line) => line.clone(),
         Req::Secret { key, value, whilst } => Json::obj(vec![
             ("op", Json::str("set")),
             ("key", Json::str(key)),
@@ -381,6 +473,18 @@ pub fn request_line(r: &Req) -> String {
         ]),
     }
     .to_string()
+}
+
+/// An undo of the newest change, `expect`: the journal number it must be (settingsd's `expect_seq`).
+fn undo_line(confirmed: bool, expect: Option<u64>) -> String {
+    let mut v = vec![("op", Json::str("undo")), ("n", Json::Num(1.0)), ("source", Json::str(SOURCE))];
+    if confirmed {
+        v.push(("confirmed", Json::Bool(true)));
+    }
+    if let Some(q) = expect {
+        v.push(("expect_seq", Json::Num(q as f64)));
+    }
+    Json::obj(v).to_string()
 }
 
 /// The owner bitscomp registers its keys as (settingsd checks it against the key's applier).
@@ -424,7 +528,7 @@ pub fn answer(pid: u32, r: &Req, j: &Json) -> Done {
             _ => msg,
         };
         let text = match code {
-            "nothing_to_undo" => "Nichts mehr rückgängig zu machen.".to_string(),
+            "nothing_to_undo" => NOTHING_TO_UNDO.to_string(),
             "changed_meanwhile" if matches!(r, Req::Secret { .. }) => {
                 "Nicht gespeichert: Adresse, Art oder Ort haben sich geändert, während du getippt hast. Bitte ansehen und neu eingeben.".to_string()
             }
@@ -436,8 +540,12 @@ pub fn answer(pid: u32, r: &Req, j: &Json) -> Done {
             // CL-5: settingsd's own German sentence, as it is (INT-CL-4: this bitscomp's yes does not count, it
             // does not hold the screen).
             "not_confirmer" => msg.to_string(),
+            // RV-4: settingsd did not take this bitscomp for the one that holds the screen.
+            "not_desktop" => NOT_THE_SCREENS.to_string(),
+            // A system setting (settingsd's rules.rs): root's alone.
+            "needs_root" => NEEDS_ROOT.to_string(),
             "changed_meanwhile" => MEANWHILE.to_string(),
-            "not_undoable" if msg.is_empty() => "Nichts mehr rückgängig zu machen.".to_string(),
+            "not_undoable" if msg.is_empty() => NOTHING_TO_UNDO.to_string(),
             "not_undoable" => format!("Nicht rückgängig zu machen: {msg}"),
             "bad_value" | "bad_request" => format!("Abgelehnt: {msg}"),
             "" => "Der Einstellungsdienst hat nicht geantwortet.".to_string(),
@@ -448,14 +556,18 @@ pub fn answer(pid: u32, r: &Req, j: &Json) -> Done {
         // Asked again only when this request was not confirmed yet (a confirmed one refused stays refused).
         let ask = match r {
             Req::Set { key, value, confirmed: false } if code == "needs_confirm" => {
-                Some(Ask { req: Req::Set { key: key.clone(), value: value.clone(), confirmed: true }, key: key.clone(), to: value.clone() })
+                Some(Ask { req: Req::Set { key: key.clone(), value: value.clone(), confirmed: true }, key: key.clone(), to: value.clone(), root: false })
             }
             // A reset back to a default that gives the assistant more freedom (settingsd's leash): asked like a set.
             Req::Reset { key, confirmed: false } if code == "needs_confirm" => {
-                Some(Ask { req: Req::Reset { key: key.clone(), confirmed: true }, key: key.clone(), to: Json::Null })
+                Some(Ask { req: Req::Reset { key: key.clone(), confirmed: true }, key: key.clone(), to: Json::Null, root: false })
             }
             // The thread fills in the key and its old value from the history it read.
-            Req::Undo { confirmed: None } if code == "needs_confirm" => Some(Ask { req: Req::UNDO, key: String::new(), to: Json::Null }),
+            Req::Undo { confirmed: None } if code == "needs_confirm" => Some(Ask { req: Req::UNDO, key: String::new(), to: Json::Null, root: false }),
+            // STB: a system setting goes again through sudo (the page's password dialog, then the root helper).
+            Req::Set { key, value, .. } if code == "needs_root" => Some(Ask { req: r.clone(), key: key.clone(), to: value.clone(), root: true }),
+            Req::Reset { key, .. } if code == "needs_root" => Some(Ask { req: r.clone(), key: key.clone(), to: Json::Null, root: true }),
+            Req::Undo { confirmed: Some(c) } if code == "needs_root" => Some(Ask { req: r.clone(), key: c.key.clone(), to: Json::Null, root: true }),
             _ => None,
         };
         let key = match r {
@@ -470,6 +582,7 @@ pub fn answer(pid: u32, r: &Req, j: &Json) -> Done {
         Req::Reset { key, .. } => Done { pid, ok, key: Some(key.clone()), text: DONE_RESET.into(), ask: None },
         Req::Register { .. } | Req::Defs { .. } => Done { pid, ok, key: key_of(r), text: "Angemeldet".into(), ask: None },
         Req::Unregister { .. } => Done { pid, ok, key: key_of(r), text: "Abgemeldet".into(), ask: None },
+        Req::Choices(_) => Done { pid, ok, key: key_of(r), text: "Gemeldet".into(), ask: None },
         Req::Undo { .. } => {
             let key = j
                 .get("undone")
@@ -491,125 +604,5 @@ pub fn answer(pid: u32, r: &Req, j: &Json) -> Done {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn requests_are_settingsd_lines() {
-        let s = request_line(&Req::set("theme.accent", Json::str("#ffb020")));
-        assert_eq!(s, r##"{"op":"set","key":"theme.accent","value":"#ffb020","source":"einstellungen"}"##);
-        let b = request_line(&Req::set("theme.layout.statusbar", Json::Bool(false)));
-        assert!(b.contains(r#""value":false"#), "{b}");
-        assert_eq!(request_line(&Req::UNDO), r#"{"op":"undo","n":1,"source":"einstellungen"}"#);
-        let reg = Req::Register { keys: vec![("desktop.absicht.arbeitsraum-1".into(), "Arbeitsraum 1".into())] };
-        let j = Json::parse(&request_line(&reg)).unwrap();
-        assert_eq!(j.get("op").and_then(Json::as_str), Some("register"));
-        assert_eq!(j.get("owner").and_then(Json::as_str), Some("bitscomp"));
-        let k = &j.get("keys").and_then(Json::as_array).unwrap()[0];
-        assert_eq!(k.get("key").and_then(Json::as_str), Some("desktop.absicht.arbeitsraum-1"));
-        assert_eq!(k.get("default").and_then(Json::as_str), Some(""));
-        let de = k.get("text").and_then(|t| t.get("de")).and_then(Json::as_str).unwrap();
-        assert!(de.contains("„Arbeitsraum 1“"), "{de}");
-        let sure = Req::Undo { confirmed: Some(Sure { key: "test.risky".into(), seq: Some(42) }) };
-        assert_eq!(request_line(&sure), r#"{"op":"undo","n":1,"source":"einstellungen","confirmed":true,"expect_seq":42}"#);
-        let d = answer(1, &sure, &Json::parse(r#"{"ok":false,"error":"changed_meanwhile","message":"x"}"#).unwrap());
-        assert!(!d.ok && d.text == MEANWHILE && d.key.as_deref() == Some("test.risky") && d.ask.is_none(), "{d:?}");
-    }
-
-    #[test]
-    fn a_secret_never_reaches_a_log_line_and_other_values_do() {
-        let psk = logged_line(&Req::set("net.wifi.psk", Json::str("geheim")));
-        assert!(!psk.contains("geheim") && psk.contains(r#""value":"***""#) && psk.contains("net.wifi.psk"), "{psk}");
-        let sure = logged_line(&Req::Set { key: "net.wifi.psk".into(), value: Json::str("geheim"), confirmed: true });
-        assert!(!sure.contains("geheim") && sure.contains(r#""confirmed":true"#), "{sure}");
-        let ssid = logged_line(&Req::set("net.wifi.ssid", Json::str("Flur")));
-        assert!(ssid.contains(r#""value":"Flur""#), "{ssid}");
-        // The request settingsd gets carries the value itself.
-        assert!(request_line(&Req::set("net.wifi.psk", Json::str("geheim"))).contains("geheim"));
-    }
-
-    #[test]
-    fn the_newest_undoable_change_is_found_in_the_history() {
-        let j = Json::parse(
-            r##"{"ok":true,"entries":[
-              {"seq":5,"key":"theme.mode","op":"undo","source":"einstellungen","undone":false},
-              {"seq":4,"key":"theme.mode","op":"set","source":"socket","undone":true},
-              {"seq":3,"key":"theme.accent","op":"set","source":"claude","undone":false},
-              {"seq":2,"key":"theme.scale","op":"set","source":"einstellungen","undone":false}]}"##,
-        )
-        .unwrap();
-        let (e, more) = undoable_in(&j, 4).unwrap();
-        assert_eq!(e, Some(Entry { key: "theme.accent".into(), source: "claude".into(), old: Json::Null, seq: Some(3) }));
-        assert!(more);
-        let j = Json::parse(r#"{"ok":true,"entries":[{"seq":1,"key":"a","op":"undo","source":"x"}]}"#).unwrap();
-        assert_eq!(undoable_in(&j, 32).unwrap(), (None, false));
-        assert!(undoable_in(&Json::Null, 32).is_err());
-        assert!(foreign("claude").contains("„claude“") && foreign("socket").contains("anderen Programm"));
-    }
-
-    #[test]
-    fn answers_become_german_lines() {
-        let set = Req::set("theme.accent", Json::str("x"));
-        let j = Json::parse(r#"{"ok":false,"error":"bad_value","message":"theme.accent: want #rrggbb"}"#).unwrap();
-        let d = answer(7, &set, &j);
-        assert!(!d.ok && d.text.starts_with("Abgelehnt: ") && d.key.as_deref() == Some("theme.accent"), "{d:?}");
-        let j = Json::parse(r#"{"ok":false,"error":"not_undoable","message":""}"#).unwrap();
-        assert_eq!(answer(7, &Req::UNDO, &j).text, "Nichts mehr rückgängig zu machen.");
-        let j = Json::parse(r##"{"ok":true,"undone":[{"key":"theme.accent","value":"#00e5ff"}]}"##).unwrap();
-        let d = answer(7, &Req::UNDO, &j);
-        assert!(d.ok && d.key.as_deref() == Some("theme.accent"), "{d:?}");
-        assert!(!answer(7, &Req::UNDO, &Json::Null).ok);
-    }
-
-    #[test]
-    fn only_a_confirmed_request_carries_confirmed_and_needs_confirm_asks_once() {
-        let plain = Req::set("test.risky", Json::Num(3.0));
-        assert!(!request_line(&plain).contains("confirmed"));
-        let sure = Req::Set { key: "test.risky".into(), value: Json::Num(3.0), confirmed: true };
-        assert!(request_line(&sure).ends_with(r#","confirmed":true}"#), "{}", request_line(&sure));
-        let undo = Req::Undo { confirmed: Some(Sure { key: "test.risky".into(), seq: Some(9) }) };
-        assert_eq!(request_line(&undo), r#"{"op":"undo","n":1,"source":"einstellungen","confirmed":true,"expect_seq":9}"#);
-        let j = Json::parse(r#"{"ok":false,"error":"needs_confirm","message":"test.risky: ask Georg first"}"#).unwrap();
-        let d = answer(7, &plain, &j);
-        assert_eq!(d.ask, Some(Ask { req: sure.clone(), key: "test.risky".into(), to: Json::Num(3.0) }), "{d:?}");
-        // A confirmed request refused again is not asked again (no loop of dialogs).
-        assert_eq!(answer(7, &sure, &j).ask, None);
-        assert!(answer(7, &Req::UNDO, &j).ask.is_some() && answer(7, &undo, &j).ask.is_none());
-        // WY-SET fixer: a reset the leash refuses is asked too (to the default), a confirmed one is not.
-        let reset = Req::Reset { key: "ai.helper.write.allow".into(), confirmed: false };
-        let sure_reset = Req::Reset { key: "ai.helper.write.allow".into(), confirmed: true };
-        assert_eq!(answer(7, &reset, &j).ask, Some(Ask { req: sure_reset.clone(), key: "ai.helper.write.allow".into(), to: Json::Null }));
-        assert_eq!(answer(7, &sure_reset, &j).ask, None);
-        assert!(request_line(&sure_reset).ends_with(r#","confirmed":true}"#));
-        let other = Json::parse(r#"{"ok":false,"error":"bad_value","message":"x"}"#).unwrap();
-        assert_eq!(answer(7, &plain, &other).ask, None);
-        let h = Json::parse(r#"{"ok":true,"entries":[{"key":"test.risky","op":"set","source":"einstellungen","old":1}]}"#).unwrap();
-        assert_eq!(undoable_in(&h, 32).unwrap().0.map(|e| e.old), Some(Json::Num(1.0)));
-    }
-
-    #[test]
-    fn a_confirmed_undo_that_undid_another_change_says_so() {
-        let sure = Req::Undo { confirmed: Some(Sure { key: "test.risky".into(), seq: Some(9) }) };
-        let j = Json::parse(r#"{"ok":true,"undone":[{"key":"test.risky","value":1}]}"#).unwrap();
-        assert_eq!(answer(7, &sure, &j).text, "Rückgängig gemacht");
-        let j = Json::parse(r#"{"ok":true,"undone":[{"key":"theme.mode","value":"dark"}]}"#).unwrap();
-        let d = answer(7, &sure, &j);
-        assert!(d.ok && d.text.starts_with("Achtung: inzwischen geändert") && d.key.as_deref() == Some("theme.mode"), "{d:?}");
-    }
-
-    #[test]
-    fn a_confirmed_undo_is_sent_only_for_the_change_it_was_confirmed_for() {
-        let e = |key: &str, seq, source: &str| Entry { key: key.into(), source: source.into(), old: Json::Null, seq };
-        let c = Sure { key: "test.risky".into(), seq: Some(9) };
-        assert_eq!(undo_refused(7, Some(&c), Some(&e("test.risky", Some(9), SOURCE))), None);
-        assert_eq!(undo_refused(7, None, Some(&e("theme.mode", Some(2), SOURCE))), None);
-        assert_eq!(undo_refused(7, None, None), None, "settingsd says nothing_to_undo itself");
-        // Another change of the same key, another key, an empty history: not sent.
-        for newest in [Some(e("test.risky", Some(10), SOURCE)), Some(e("theme.mode", Some(9), SOURCE)), None] {
-            let d = undo_refused(7, Some(&c), newest.as_ref()).expect("sent although it was not confirmed for it");
-            assert!(!d.ok && d.text == MEANWHILE, "{d:?}");
-        }
-        let d = undo_refused(7, Some(&c), Some(&e("test.risky", Some(9), "claude"))).unwrap();
-        assert!(d.text.contains("„claude“"), "{d:?}");
-    }
-}
+#[path = "settings_write_tests.rs"]
+mod tests;

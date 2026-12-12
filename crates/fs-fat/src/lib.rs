@@ -12,6 +12,7 @@
 //! - `protect`: the boot stick's rules (R8b), enforced inside every change.
 //! - `file`, `glue`: the VFS side (page-cache backend, `vfs::FsOps`, mount).
 //! - `stick`: finding the boot stick among the block disks, its identity, the block-layer write gate, `/boot`.
+//! - `media`, `blkid`: every other USB stick at `/media/<label>` (the person's), its label and id, ejecting it.
 //! - `sysapi`: the narrow API for system generations (RB-6, install).
 #![no_std]
 #![forbid(unsafe_code)]
@@ -20,6 +21,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod blkid;
 pub mod bpb;
 pub mod crash_area;
 mod crash_alone;
@@ -35,6 +37,7 @@ mod ktests_gp;
 mod prio_ktests;
 mod cold_ktests;
 pub mod listing;
+pub mod media;
 pub mod name;
 pub mod protect;
 pub mod stick;
@@ -43,9 +46,11 @@ pub mod sysapi;
 pub mod store;
 pub mod binds;
 pub mod vol;
+mod vol_config;
 mod vol_dir;
 pub mod vol_file;
 mod vol_ops;
+mod vol_shrink;
 
 pub use dev::{Dev, MemDev};
 pub use vol::{Child, Clock, Options, Volume};

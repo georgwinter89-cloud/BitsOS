@@ -29,7 +29,7 @@ pub trait Desk {
 }
 
 fn spec(name: &str, class: Class, description: &str, schema: &str) -> ToolSpec {
-    ToolSpec { name: name.into(), description: description.into(), schema: json::parse(schema).unwrap_or_else(|_| Json::obj()), class }
+    ToolSpec { name: name.into(), description: description.into(), schema: json::parse(schema).expect("the schema texts are constants of this file, and JSON"), class }
 }
 
 pub fn specs() -> Vec<ToolSpec> {

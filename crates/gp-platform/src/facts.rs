@@ -2,7 +2,8 @@
 //! the running CachyOS (`plan/hw/gaming-pc-265k-2026-11-05/`, sysfs and the journal on 14.11.2026). No serial number,
 //! no MAC address, no BAR address: addresses moved between the two looks, so nothing may depend on them.
 //!
-//! The table is a fixture for tests and the "expected" side of the report page. Kernel behaviour is never keyed by a
+//! The table is a fixture for tests and the "expected" side of the report page. It is a record of the machine and
+//! kept whole: a fact without a reader stays. Kernel behaviour is never keyed by a
 //! bus number from here: the CPU side renumbers when a card or the BIOS setup changes (5.11.: two graphics cards on
 //! buses 02-04 and 05-07, Thunderbolt ports on 08 and 09, no Intel graphics; 14.11.: one card, the Thunderbolt ports
 //! on 05-2e and 2f-58, Intel graphics on). The chipset side (80-86) was the same both times.

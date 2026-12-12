@@ -179,8 +179,24 @@ fn room<T>(v: &mut VecDeque<T>, spare: &mut Option<VecDeque<T>>, limit: usize) -
     Err(limit.min(v.capacity().max(8) * 2))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn new_conn(subject: Subject, proto: NetProto, accepted: bool, local_port: u16, remote: IpAddr, remote_port: u16, t: u64, bytes: Arc<ConnCounters>, handled: bool) -> Arc<Conn> {
+/// Whose connection it is and between which ports and address.
+#[derive(Clone, Copy)]
+struct Ends {
+    subject: Subject,
+    proto: NetProto,
+    local_port: u16,
+    remote: IpAddr,
+    remote_port: u16,
+}
+
+impl Ends {
+    fn of(r: &ConnRecord) -> Ends {
+        Ends { subject: r.subject, proto: r.proto, local_port: r.local_port, remote: r.remote, remote_port: r.remote_port }
+    }
+}
+
+fn new_conn(ends: Ends, accepted: bool, t: u64, bytes: Arc<ConnCounters>, handled: bool) -> Arc<Conn> {
+    let Ends { subject, proto, local_port, remote, remote_port } = ends;
     let name = dns::name_of(&subject, remote);
     // A live open is the running owner's own (no time check: CPUs' clocks may differ by a little); a record's
     // time may be long past, when the pid may have been reused since.
@@ -299,7 +315,7 @@ pub fn open(subject: Subject, proto: NetProto, accepted: bool, local_port: u16, 
 /// `open` with the socket's own counters (bytes it counted before are the connection's).
 pub fn open_counted(subject: Subject, proto: NetProto, accepted: bool, local_port: u16, remote: IpAddr, remote_port: u16, bytes: Arc<ConnCounters>) -> ConnHandle {
     let t = now();
-    let c = new_conn(subject, proto, accepted, local_port, remote, remote_port, t, bytes, true);
+    let c = new_conn(Ends { subject, proto, local_port, remote, remote_port }, accepted, t, bytes, true);
     insert_live(&c);
     let kind = if accepted { ConnKind::Accepted } else { ConnKind::Opened };
     push_event(ConnRecord { subject, kind, proto, local_port, remote, remote_port, bytes_in: 0, bytes_out: 0, time_ns: t });
@@ -318,7 +334,7 @@ pub(crate) fn from_record(r: &ConnRecord) {
     match r.kind {
         ConnKind::Opened | ConnKind::Accepted => {
             sweep_lost(r.time_ns);
-            let c = new_conn(r.subject, r.proto, accepted, r.local_port, r.remote, r.remote_port, r.time_ns, ConnCounters::new(), false);
+            let c = new_conn(Ends::of(r), accepted, r.time_ns, ConnCounters::new(), false);
             if r.proto == NetProto::Udp {
                 finish(&c, r);
             } else {
@@ -327,7 +343,7 @@ pub(crate) fn from_record(r: &ConnRecord) {
         }
         ConnKind::Closed => {
             let found = STORE.lock().live.iter().rev().find(|c| !c.handled && same(c, r)).cloned();
-            let c = found.unwrap_or_else(|| new_conn(r.subject, r.proto, false, r.local_port, r.remote, r.remote_port, r.time_ns, ConnCounters::new(), false));
+            let c = found.unwrap_or_else(|| new_conn(Ends::of(r), false, r.time_ns, ConnCounters::new(), false));
             finish(&c, r);
         }
     }

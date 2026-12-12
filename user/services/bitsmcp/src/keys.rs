@@ -61,38 +61,31 @@ fn write_synced(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// Why the keys could not be read or made. `unpaired`: it is certain that no client is paired on this stick (no
-/// paired directory, or one without any certificate), so plain HTTP with the token is the service's state before
-/// the pairing anyway; otherwise a pairing may exist and the service must not fall back to plain HTTP.
+/// Why the keys could not be read or made: no TLS this start, so the service ends (it serves TLS only; init
+/// starts it again).
 #[derive(Debug)]
 pub struct OpenError {
     pub text: String,
-    pub unpaired: bool,
 }
 
 struct Fail {
     text: String,
     read_only: bool,
-    unpaired: bool,
 }
 
 impl Fail {
-    fn unpaired(mut self, yes: bool) -> Fail {
-        self.unpaired = yes;
-        self
-    }
     fn public(self) -> OpenError {
-        OpenError { text: self.text, unpaired: self.unpaired }
+        OpenError { text: self.text }
     }
 }
 
 fn fail(p: &Path, e: std::io::Error) -> Fail {
-    Fail { text: format!("{}: {e}", p.display()), read_only: e.raw_os_error() == Some(EROFS), unpaired: false }
+    Fail { text: format!("{}: {e}", p.display()), read_only: e.raw_os_error() == Some(EROFS) }
 }
 
 impl From<String> for Fail {
     fn from(text: String) -> Fail {
-        Fail { text, read_only: false, unpaired: false }
+        Fail { text, read_only: false }
     }
 }
 
@@ -108,10 +101,17 @@ fn server_pair(dir: &Path, rng: &dyn ring::rand::SecureRandom) -> Result<(Vec<u8
     }
     if key.is_ok() || crt.is_ok() {
         // B6: the old key is not taken; whoever pinned it is refused until paired again.
-        let old = crt.as_ref().ok().filter(|c| cert::is_certificate(c)).map(|c| cert::fingerprint(c)).unwrap_or_else(|| String::from("unreadable"));
+        let old = match &crt {
+            Ok(c) if cert::is_certificate(c) => cert::fingerprint(c),
+            Ok(_) => String::from("unreadable: no certificate"),
+            Err(e) => format!("unreadable: {e}"),
+        };
         crate::log::warn(&format!("{}: {SERVER_KEY} and {SERVER_CERT} do not fit together (old certificate {old}); making a new key", dir.display()));
-        if let Ok(c) = &crt {
-            let _ = write_synced(&dir.join(SERVER_BAD), c, CERT_MODE);
+        // Kept aside for whoever wants to see what was there; the new key does not depend on it.
+        if let Ok(c) = &crt
+            && let Err(e) = write_synced(&dir.join(SERVER_BAD), c, CERT_MODE)
+        {
+            crate::log::warn(&format!("{}: the old certificate is not kept aside: {e}", dir.join(SERVER_BAD).display()));
         }
     }
     let (k, c) = cert::generate(rng, SERVER_CN)?;
@@ -122,8 +122,7 @@ fn server_pair(dir: &Path, rng: &dyn ring::rand::SecureRandom) -> Result<(Vec<u8
     Ok((k, c, true))
 }
 
-/// Reads the keys below `dir` (making the server's key at the first start). Err: no TLS this start; the service
-/// serves plain HTTP with the token (as MC-8a) only when `unpaired` says no client can be paired.
+/// Reads the keys below `dir` (making the server's key at the first start). Err: no TLS this start.
 pub fn open(dir: &Path) -> Result<Keys, OpenError> {
     open_with(dir, false).map_err(Fail::public)
 }
@@ -131,14 +130,24 @@ pub fn open(dir: &Path) -> Result<Keys, OpenError> {
 /// `open` for the stick at `mount`: waits until it is mounted (the service may start before) and, while it is
 /// still read-only, until it can be written, both within `budget`; then takes what it can (an existing key and
 /// pairing are read from a read-only stick; the first start's key and the one-time pairing need it writable).
-/// A stick that is not mounted within `budget` may hold a pairing: that error is not `unpaired`.
 pub fn open_on_stick(dir: &Path, mount: &Path, budget: Duration) -> Result<Keys, OpenError> {
     use std::os::unix::fs::MetadataExt;
     let until = Instant::now() + budget;
-    let dev = |p: &Path| fs::metadata(p).map(|m| m.dev()).ok();
+    // Not there yet is the wait's absence; another error is said once and waited out like it.
+    let mut said = false;
+    let mut dev = |p: &Path| match fs::metadata(p) {
+        Ok(m) => Some(m.dev()),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound && !said {
+                crate::log::warn(&format!("{}: {e}; waiting for the stick", p.display()));
+                said = true;
+            }
+            None
+        }
+    };
     while dev(mount).is_none() || dev(mount) == dev(Path::new("/")) {
         if Instant::now() >= until {
-            return Err(OpenError { text: format!("the stick is not mounted at {} after {} s", mount.display(), budget.as_secs()), unpaired: false });
+            return Err(OpenError { text: format!("the stick is not mounted at {} after {} s", mount.display(), budget.as_secs()) });
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -165,13 +174,11 @@ fn open_with(dir: &Path, strict: bool) -> Result<Keys, Fail> {
     let rng = ring::rand::SystemRandom::new();
     let pdir: PathBuf = dir.join(PAIRED);
     if let Err(e) = fs::DirBuilder::new().recursive(true).mode(DIR_MODE).create(&pdir) {
-        // No paired directory: no client can be paired (a read-only stick before the first start, say).
-        let none = matches!(fs::metadata(&pdir), Err(m) if m.kind() == std::io::ErrorKind::NotFound);
-        return Err(fail(&pdir, e).unpaired(none));
+        return Err(fail(&pdir, e));
     }
     let mut names: Vec<(String, PathBuf)> = fs::read_dir(&pdir)
         .map_err(|e| fail(&pdir, e))?
-        .filter_map(|e| e.ok())
+        .filter_map(|e| e.map_err(|err| crate::log::warn(&format!("{}: an entry cannot be read: {err}; left out", pdir.display()))).ok())
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
         .filter(|(n, _)| n.to_ascii_lowercase().ends_with(".der"))
         .collect();
@@ -180,22 +187,19 @@ fn open_with(dir: &Path, strict: bool) -> Result<Keys, Fail> {
     let mut junk_first = false;
     for (n, p) in names {
         match fs::read(&p) {
-            Ok(d) if cert::is_certificate(&d) => {
-                if !found.contains(&d) {
-                    found.push(d);
-                }
-            }
+            Ok(d) if cert::is_certificate(&d) => found.push(d),
             Ok(d) if d.is_empty() && n.eq_ignore_ascii_case(FIRST) => {}
             Ok(_) => {
                 crate::log::warn(&format!("{}: no certificate; not paired", p.display()));
                 junk_first |= n.eq_ignore_ascii_case(FIRST);
             }
-            // A file that cannot be read may be a pairing: no plain fallback, no slot over it.
+            // A file that cannot be read may be a pairing: no slot over it.
             Err(e) => return Err(fail(&p, e)),
         }
     }
-    let (key, cert, made) = server_pair(dir, &rng).map_err(|f| f.unpaired(found.is_empty()))?;
-    let paired: Vec<Vec<u8>> = found.into_iter().filter(|d| *d != cert).collect();
+    let (key, cert, made) = server_pair(dir, &rng)?;
+    // The kernel's report counts the same way (`mcp_wire::der::shaped_clients`).
+    let paired = mcp_wire::der::paired_clients(found, &cert);
     let slot = if paired.is_empty() {
         let p = pdir.join(FIRST);
         // B6: a first.der that holds no certificate (a pairing whose write failed) is kept as first.bad, never
@@ -283,18 +287,19 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// Keys that cannot be read or made are no TLS this start (the service then ends, it never serves plain).
     #[test]
-    fn no_key_directory_is_unpaired_an_unreadable_pairing_is_not() {
+    fn unreadable_keys_are_an_error() {
         use std::os::unix::fs::PermissionsExt;
-        let d = tmp("unpaired");
+        let d = tmp("unreadable");
         fs::write(&d, b"a file where the directory should be").unwrap();
-        assert!(!open(&d).err().unwrap().unpaired, "a path that is no directory proves nothing");
+        assert!(open(&d).is_err(), "a path that is no directory");
         fs::remove_file(&d).unwrap();
-        // A directory that cannot be written and has no paired directory: no client can be paired.
+        // A directory that cannot be written and has no paired directory.
         fs::create_dir(&d).unwrap();
         fs::set_permissions(&d, fs::Permissions::from_mode(0o500)).unwrap();
         if fs::create_dir(d.join("probe")).is_err() {
-            assert!(open(&d).err().unwrap().unpaired);
+            assert!(open(&d).is_err(), "no paired directory can be made");
         }
         fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
         // A paired file that cannot be read may be a pairing (as root every file can be read: checked otherwise).
@@ -303,7 +308,7 @@ mod tests {
         fs::write(&f, b"x").unwrap();
         fs::set_permissions(&f, fs::Permissions::from_mode(0)).unwrap();
         if fs::read(&f).is_err() {
-            assert!(!open(&d).err().unwrap().unpaired);
+            assert!(open(&d).is_err(), "an unreadable pairing");
         }
         let _ = fs::remove_dir_all(&d);
     }

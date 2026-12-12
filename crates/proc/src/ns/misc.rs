@@ -75,6 +75,10 @@ pub struct IpcNs {
     _charge: Option<Charge>,
     /// SX-IPC: its semaphores, segments, queues and limits.
     pub tables: crate::ipc::Tables,
+    /// Its mqueue file system, made at its first mount and kept mounted in no view while it lives (Linux's
+    /// internal mount `ipc_ns->mq_mnt`: the queues stay when every mount of it is gone; the last mount's going,
+    /// the namespace's own, frees them). `vfs::sys_mount::MountPerms::mqueue_instance`.
+    pub mqueue: ksync::Mutex<Option<Arc<vfs::Mount>>>,
 }
 
 impl Drop for IpcNs {
@@ -120,7 +124,7 @@ pub fn init_uts() -> &'static Arc<UtsNs> {
 }
 
 pub fn init_ipc() -> &'static Arc<IpcNs> {
-    INIT_IPC.get_or_init(|| Arc::new(IpcNs { inum: super::INIT_IPC_INUM, user_ns: super::user::init_user_ns().clone(), init: true, _charge: None, tables: crate::ipc::Tables::new() }))
+    INIT_IPC.get_or_init(|| Arc::new(IpcNs { inum: super::INIT_IPC_INUM, user_ns: super::user::init_user_ns().clone(), init: true, _charge: None, tables: crate::ipc::Tables::new(), mqueue: ksync::Mutex::named("proc.ipc.mqueue", None) }))
 }
 
 pub fn init_net() -> &'static Arc<NetNs> {
@@ -139,7 +143,7 @@ pub(crate) fn new_uts(from: &UtsNs, user_ns: &Arc<UserNs>, euid: u32) -> Result<
 pub(crate) fn new_ipc(user_ns: &Arc<UserNs>, euid: u32) -> Result<Arc<IpcNs>, Errno> {
     let c = count::charge(Counted::Ipc, user_ns, euid)?;
     LIVE_IPC.fetch_add(1, Ordering::Relaxed);
-    Ok(Arc::new(IpcNs { inum: super::alloc_inum(), user_ns: user_ns.clone(), init: false, _charge: Some(c), tables: crate::ipc::Tables::new() }))
+    Ok(Arc::new(IpcNs { inum: super::alloc_inum(), user_ns: user_ns.clone(), init: false, _charge: Some(c), tables: crate::ipc::Tables::new(), mqueue: ksync::Mutex::named("proc.ipc.mqueue", None) }))
 }
 
 /// `copy_net_ns` (ENOSPC past `max_net_namespaces`).

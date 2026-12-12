@@ -66,16 +66,16 @@ fn the_stick_rule() {
     for p in ["/boot/BITSOS2/home", "/boot/bitsos2/HOME/a", "/boot/BITSOS2/home./x", "/boot/BITSOS2/Home /x"] {
         assert!(in_stick_home(p), "{p}");
     }
-    for p in ["/boot/BITSOS2", "/boot/BITSOS2/homes", "/boot/BITSOS2/cobalt/home", "/tmp/home", "/boot/home"] {
+    for p in ["/boot/BITSOS2", "/boot/BITSOS2/homes", "/boot/BITSOS2/brave/home", "/tmp/home", "/boot/home"] {
         assert!(!in_stick_home(p), "{p}");
     }
     for p in ["/boot/BITSOS2/home", "/boot/bitsos2/HOME.", "/boot/BITSOS2/Home /", "/boot//BITSOS2/home/"] {
         assert!(is_stick_home(p), "{p}");
     }
-    for p in ["/boot/BITSOS2/home/a", "/boot/BITSOS2", "/boot/BITSOS2/homes", "/boot/BITSOS2/cobalt/home", "/tmp/home"] {
+    for p in ["/boot/BITSOS2/home/a", "/boot/BITSOS2", "/boot/BITSOS2/homes", "/boot/BITSOS2/brave/home", "/tmp/home"] {
         assert!(!is_stick_home(p), "{p}");
     }
-    for (dir, name) in [("/boot/BITSOS2", "cobalt"), ("/boot/BITSOS2", ".push-cobalt"), ("/boot/bitsos2/cobalt/lib", "x.so"), ("/boot/BITSOS2/home/user", "a")] {
+    for (dir, name) in [("/boot/BITSOS2", "brave"), ("/boot/BITSOS2", ".push-brave"), ("/boot/bitsos2/brave/lib", "x.so"), ("/boot/BITSOS2/home/user", "a")] {
         assert!(stick_refusal(dir, name.as_bytes()).is_none(), "{dir} {name}");
     }
     for (dir, name) in [
@@ -96,7 +96,7 @@ fn the_stick_rule() {
     for r in ["", "/a", "a//b", "a/./b", "../x", "a/..", "a\0b"] {
         assert!(!rel_ok(r), "{r:?}");
     }
-    assert!(within("/boot/BITSOS2/cobalt/x", "/boot/bitsos2/COBALT") && within("/a", "/a/") && !within("/ab", "/a") && !within("/a", "/a/b"));
+    assert!(within("/boot/BITSOS2/brave/x", "/boot/bitsos2/BRAVE") && within("/a", "/a/") && !within("/ab", "/a") && !within("/a", "/a/b"));
     assert!(overlaps("/a/b", "/a") && overlaps("/a", "/a/b") && !overlaps("/a/b", "/a/c"));
 }
 
@@ -331,5 +331,16 @@ fn the_access_store_is_never_reached() {
     }
     for p in ["/data/bitsos", "/data/bitsos-accessories", "/data", "/tmp/data/bitsos-access", "/", "/boot/BITSOS2/mcp/confirmedx", "/boot/BITSOS2/mcp"] {
         assert!(super::access_store_refusal(p).is_none(), "{p}");
+    }
+}
+
+/// STB: the sudo password's folder on the stick is out of every file tool's reach (root's MC-10 access included).
+#[test]
+fn the_password_store_is_never_reached() {
+    for p in ["/boot/BITSOS2/auth", "/boot/BITSOS2/auth/shadow", "/boot/bitsos2/AUTH/shadow.new", "/boot/BITSOS2/auth. /x"] {
+        assert!(super::kept_refusal(p).is_some_and(|w| w.contains("sudo password")), "{p}");
+    }
+    for p in ["/boot/BITSOS2/authx", "/boot/BITSOS2/bin/auth", "/data/auth", "/boot/BITSOS2"] {
+        assert!(super::auth_refusal(p).is_none(), "{p}");
     }
 }

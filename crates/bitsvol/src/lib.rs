@@ -32,6 +32,7 @@ pub mod layout;
 pub mod memdev;
 pub mod model;
 pub mod pool;
+mod prefetch;
 mod refs;
 mod scan;
 mod tree;

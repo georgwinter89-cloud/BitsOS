@@ -73,7 +73,6 @@ fn op_record_round_trip_and_hostile_bytes() {
         Op::new(OpKind::Delay, 0, 0, 1000, 0, 0).line(),
         "delay 0x000003E8 0x00000000 0x00000000"
     );
-    assert!(!Op::new(OpKind::Sync, 0, 0, 0, 0, 0).traced());
 }
 
 #[test]

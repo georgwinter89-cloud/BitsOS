@@ -1,9 +1,6 @@
 //! Georg's JBL Quantum 800 dongle (0ecb:203e), its configuration descriptor byte for byte as
 //! plan/hw/jbl-quantum-800-lsusb.txt prints it (wTotalLength 0x0147 = 327, checked by the tests).
 
-#[allow(dead_code)] // the device descriptor, for a fake device later
-pub const DEVICE: [u8; 18] = [18, 1, 0x10, 0x01, 0, 0, 0, 64, 0xCB, 0x0E, 0x3E, 0x20, 0x00, 0x01, 4, 5, 0, 1];
-
 pub fn config() -> std::vec::Vec<u8> {
     let parts: &[&[u8]] = &[
         &[9, 2, 0x47, 0x01, 6, 1, 0, 0x80, 50],

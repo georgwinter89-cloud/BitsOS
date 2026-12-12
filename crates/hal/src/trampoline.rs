@@ -20,7 +20,8 @@ use crate::paging::MapError;
 use crate::paging::{self, PageFlags};
 
 /// Bytes `alive` takes: 1 once the 16-bit code runs (a sign of life after SIPI), 2 once the 64-bit code has
-/// read its parameters and leaves the page.
+/// read its parameters and leaves the page. Both name the values the code below writes (`movb $1`, `movb $2`);
+/// `smp` tells only the first apart, any other non-zero value means the code left.
 pub const ALIVE_REAL_MODE: u8 = 1;
 pub const ALIVE_LEFT: u8 = 2;
 
@@ -308,7 +309,6 @@ mod imp {
 
 /// Bytes of trampoline code copied into the page.
 pub use imp::code_len;
-#[allow(unused_imports)]
 pub(crate) use imp::{alive, build_low_pml4, entry, install, set_params};
 
 #[cfg(test)]

@@ -74,13 +74,16 @@ fn what_the_stages_leave_behind() {
     };
     assert_eq!(entry(&mut m, 0), 0x1010_1010_1010_1010, "page 0 stays unbound");
     assert_eq!(entry(&mut m, 4000), 0x1010_1010_1010_1010);
-    // ih: both rings and the write-back page bound from page 1 on, 129 pages of one piece of system memory.
+    let wa = g.work_area().expect("the gfx queue's work area");
+    assert_eq!((wa.0, entry(&mut m, 1)), (0x1000, pte12::bound(wa.1).unwrap()), "page 1 holds the gfx queue's work area");
+    // ih: both rings and the write-back page bound from page 2 on, 129 pages of one piece of system memory.
     let ih = s.nb.ih.as_ref().expect("the IH is on");
-    assert_eq!((ih.place.ring_mc, ih.place.wb_mc), ([0x1000, 0x1000 + (256 << 10)], 0x1000 + (512 << 10)));
-    assert_eq!(g.bound.len(), 1);
-    assert_eq!((g.bound[0].0, g.bound[0].1, g.bound[0].2.len()), ("IH rings", 1, 129));
+    assert_eq!((ih.place.ring_mc, ih.place.wb_mc), ([0x2000, 0x2000 + (256 << 10)], 0x2000 + (512 << 10)));
+    // The work area at page 1, then the IH's.
+    assert_eq!(g.bound.len(), 2);
+    assert_eq!((g.bound[1].0, g.bound[1].1, g.bound[1].2.len()), ("IH rings", 2, 129));
     for i in [0u64, 64, 128] {
-        assert_eq!(entry(&mut m, 1 + i), pte12::bound(ih.place.sys + i * 4096).unwrap());
+        assert_eq!(entry(&mut m, 2 + i), pte12::bound(ih.place.sys + i * 4096).unwrap());
     }
     assert_eq!(g.system_of(ih.place.wb_mc + 12), Some(ih.place.sys + (512 << 10) + 12));
     assert_eq!(m.nb.ih_on, [true, true]);
@@ -88,8 +91,8 @@ fn what_the_stages_leave_behind() {
     assert!(m.nb.atomics_req && done[0].lines[0].contains("nbif: AtomicOps to the root port granted"), "{:?}", done[0].lines);
     assert_eq!(m.nb.tlb_flushes, 2, "gmc's first flush and the bind's");
     // Each table write was followed by a store barrier that reached the card through the owner, the guard and
-    // the MC translation: gmc's fill, ih's bind.
-    assert_eq!(m.nb.barriers, 2);
+    // the MC translation: gmc's fill, the work area, ih's bind.
+    assert_eq!(m.nb.barriers, 3);
     // The answers name what Georg's round compares: each wait with its reads.
     assert_eq!(done[1].lines.iter().filter(|l| l.starts_with("WAIT ")).count(), 2);
     assert!(done[1].lines.iter().any(|l| l.contains("# MMVM_INVALIDATE_ENG17_SEM until (value & 0x00000001) == 0x00000001: 1 reads")), "{:?}", done[1].lines);

@@ -10,6 +10,10 @@
 #     format_pool (ktest nv.window.raw); every byte outside the window as it was, GPTs included. Also a boot with no
 #     NVMe controller at all (nv.window.no_controller) and bitsdisk refused a second partition (nv.window.busy).
 # The rest: 42-window-setup.sh, 41-window-reload.sh. Ports: NV's range (BITSOS_PORT_LO, default 19000).
+# proves: the NVMe window on a Windows-like disk is refused in every wrong case with the disk read-only, and the raw window writes only inside its edges
+# run: gate
+# vcpus: 4
+# mem: 3G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nv-40-window}"

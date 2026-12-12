@@ -156,7 +156,7 @@ fn the_counted_nop_follows_the_firmwares_feature_version() {
     let (mut s, m) = loaded(&rig);
     stick.0.get_mut(&path).unwrap().truncate(34);
     let (d, m) = rig.run(&mut s, Stage::Sdma, m, &mut stick);
-    assert!(!d.pass && d.trail.is_empty() && m.writes.is_empty() && m.nb.sys_given.len() == 3, "{}", d.line);
+    assert!(!d.pass && d.trail.is_empty() && m.writes.is_empty() && m.nb.sys_given.len() == 4, "{}", d.line);
 }
 
 #[test]
@@ -183,7 +183,7 @@ fn the_stage_refuses_before_any_access_what_is_its_own_to_refuse() {
         // The chain's own order check asks for `ta` only, which stays passed: this is the stage's own.
         let (d, m) = rig.run(&mut s, Stage::Sdma, m, &mut Stick::full());
         untouched(&d, &m, "no firmware");
-        assert!(d.line.contains("zuerst die Steuerprogramme laden") && m.nb.sys_given.len() == 3, "{}", d.line);
+        assert!(d.line.contains("zuerst die Steuerprogramme laden") && m.nb.sys_given.len() == 4, "{}", d.line);
     }
     // No GART.
     let (mut s, m) = loaded(&rig);
@@ -198,7 +198,7 @@ fn the_stage_refuses_before_any_access_what_is_its_own_to_refuse() {
     assert!(crate::rdna4::stage::in_order(&s, Stage::Sdma).is_ok() && m.gc_powered());
     let (d, m) = rig.run(&mut s, Stage::Sdma, m, &mut Stick::full());
     untouched(&d, &m, "no GC power on record");
-    assert!(d.line.contains("zuerst die Energieverwaltung der Karte starten") && !s.sdma.tried && s.sdma.piece.is_none() && m.nb.sys_given.len() == 3, "{}", d.line);
+    assert!(d.line.contains("zuerst die Energieverwaltung der Karte starten") && !s.sdma.tried && s.sdma.piece.is_none() && m.nb.sys_given.len() == 4, "{}", d.line);
     // With the fact the same session's stage passes.
     s.pmfw.facts.enabled = true;
     let (d, m) = rig.run(&mut s, Stage::Sdma, m, &mut Stick::full());
@@ -216,11 +216,11 @@ fn the_stage_refuses_before_any_access_what_is_its_own_to_refuse() {
     m.nb.survey = Err("TranslationOn");
     let (d, mut m) = rig.run(&mut s, Stage::Sdma, m, &mut Stick::full());
     untouched(&d, &m, "the survey");
-    assert!(d.line.contains("lässt die Karte nicht an den Arbeitsspeicher") && m.nb.sys_given.len() == 3, "{}", d.line);
+    assert!(d.line.contains("lässt die Karte nicht an den Arbeitsspeicher") && m.nb.sys_given.len() == 4, "{}", d.line);
     (m.nb.survey, m.nb.pages_refused) = (Ok(()), true);
     let (d, mut m) = rig.run(&mut s, Stage::Sdma, m, &mut Stick::full());
     untouched(&d, &m, "no pages");
-    assert_eq!((s.sdma.piece, s.sdma.tried, s.nb.gart.as_ref().unwrap().bound.len()), (None, false, 2), "the IH's bind and MES's, none of the engines'");
+    assert_eq!((s.sdma.piece, s.sdma.tried, s.nb.gart.as_ref().unwrap().bound.len()), (None, false, 3), "the work area, the IH's bind and MES's, none of the engines'");
     // Neither stop counts as half-way: with memory the same session's stage passes, and equals Linux.
     m.nb.pages_refused = false;
     let (d, m) = rig.run(&mut s, Stage::Sdma, m, &mut Stick::full());

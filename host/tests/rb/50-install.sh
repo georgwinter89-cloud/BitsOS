@@ -18,8 +18,14 @@
 #  2. refused: a clone of the boot stick on a second USB port: the stick is read-only, install_kernel refuses,
 #     neither image changes.
 # The bundles come from a host HTTP server in RB's port range (install_http.py; guest: http://10.0.2.2:<port>/...).
+# proves: install_kernel installs, refuses bad input, falls back from a broken or panicking kernel, confirms a good one only after MCP answered, and leaves a clean stick
+# run: fullrun
+# vcpus: 2
+# mem: 4G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/rb-50-install}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -64,7 +70,7 @@ trap cleanup EXIT
 
 # ---- the bundles ----
 NAME=rb-install
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=1;panic=reboot;panic_delay=1;stick_write=off" | tail -1
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=1;panic=reboot;panic_delay=1;stick_write=off" | tail -1
 ESP="target/xtask/esp-$NAME"
 B="$RUN_DIR/bundles"
 rm -rf "$B"
@@ -158,7 +164,7 @@ echo "ok: on the host: fsck clean, SYS holds only 5 (KERNEL, INITRD = the good b
 
 # ---- 2. refused: a clone of the stick next to it ----
 NAME=rb-install2
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" | tail -1
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" | tail -1
 IMG2="target/xtask/$NAME.img"
 cp "$IMG2" "$RUN_DIR/clone.img"
 S1=$(sum "$IMG2")

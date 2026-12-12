@@ -4,6 +4,10 @@
 # one hot function) runs once before and once after `bitsprof run` started; `bitsprof report` must name
 # profbusy_hot_loop in /bin/profbusy as profbusy's hottest function, meta.json must say BitsOS with kernel names.
 # The report's first lines are in the log (`ktest so.perf.report line=...`).
+# proves: bitsprof samples a running program and its report names the hot function in /bin/profbusy first, with BitsOS kernel names in its meta
+# run: gate
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/so-10-profile}"

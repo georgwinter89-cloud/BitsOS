@@ -13,7 +13,7 @@ impl PciFunction {
     /// untouched function or port (R8d) and for mass storage unless the NVMe driver is bound (R8a).
     /// `enable_device` does this by itself for the I226 family (`aspm::L12_OFF`). May sleep (bounded wait for
     /// `pci.enable`); never call it with a spin lock held.
-    pub fn aspm_l12_off(&self) -> Result<L12Report, AspmError> {
+    pub(crate) fn aspm_l12_off(&self) -> Result<L12Report, AspmError> {
         let f = format!("{}", self.loc());
         let _serial = device::lock_enable(&f).map_err(|_| AspmError::Busy)?;
         l12_off_locked(self.loc())

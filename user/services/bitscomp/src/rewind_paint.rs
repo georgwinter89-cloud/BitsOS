@@ -24,17 +24,6 @@ const BAND: i32 = 160;
 /// What a part's rectangle grows by for what is drawn around it (antialiasing, a focus ring, a glyph's overhang).
 const PAD: i32 = 8;
 
-fn union(a: Rect, b: Rect) -> Rect {
-    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-    Rect { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
-}
-
-fn clip(r: Rect, to: Rect) -> Option<Rect> {
-    let (x, y) = (r.x.max(to.x), r.y.max(to.y));
-    let (x1, y1) = ((r.x + r.w).min(to.x + to.w), (r.y + r.h).min(to.y + to.h));
-    (x1 > x && y1 > y).then_some(Rect { x, y, w: x1 - x, h: y1 - y })
-}
-
 /// Where a hovered part lies (rows and chips carry their hover in their own looks).
 fn hot_rect(l: &Look, h: Hot) -> Option<Rect> {
     let (g, p) = (&l.g, &l.pane);
@@ -73,22 +62,22 @@ pub(super) fn changed(old: &Look, new: &Look) -> Option<Vec<Rect>> {
         }
     };
     add(old.date != new.date, g.date);
-    add((&old.time, &old.ago, &old.kind) != (&new.time, &new.ago, &new.kind), union(g.label, union(g.time, union(g.ago, g.chip))));
+    add((&old.time, &old.ago, &old.kind) != (&new.time, &new.ago, &new.kind), g.label.union(g.time.union(g.ago.union(g.chip))));
     if old.chips.len() != new.chips.len() {
         add(true, g.lower);
     } else {
         for (a, b) in old.chips.iter().zip(&new.chips) {
-            add(a != b, union(a.rect, b.rect));
+            add(a != b, a.rect.union(b.rect));
         }
     }
     if old.rows.len() != new.rows.len() || old.lines != new.lines {
         add(true, g.pane);
     } else {
         for (a, b) in old.rows.iter().zip(&new.rows) {
-            add(a != b, union(a.rect, b.rect));
+            add(a != b, a.rect.union(b.rect));
         }
     }
-    add((&old.head, old.up) != (&new.head, new.up), union(np.up, np.head));
+    add((&old.head, old.up) != (&new.head, new.up), np.up.union(np.head));
     if (&old.says, &old.act) != (&new.says, &new.act) {
         for r in [op.says, op.act, op.act2, np.says, np.act, np.act2] {
             add(true, r);
@@ -97,7 +86,7 @@ pub(super) fn changed(old: &Look, new: &Look) -> Option<Vec<Rect>> {
     add(old.foot != new.foot, g.foot);
     if old.hover != new.hover {
         for h in [old.hover, new.hover].into_iter().flatten() {
-            if let Some(r) = hot_rect(old, h).into_iter().chain(hot_rect(new, h)).reduce(union) {
+            if let Some(r) = hot_rect(old, h).into_iter().chain(hot_rect(new, h)).reduce(Rect::union) {
                 add(true, r);
             }
         }
@@ -109,7 +98,7 @@ pub(super) fn changed(old: &Look, new: &Look) -> Option<Vec<Rect>> {
             }
         }
     }
-    let grown: Vec<Rect> = v.into_iter().filter_map(|r| clip(Rect { x: r.x - PAD, y: r.y - PAD, w: r.w + 2 * PAD, h: r.h + 2 * PAD }, g.full)).collect();
+    let grown: Vec<Rect> = v.into_iter().filter_map(|r| r.grow(PAD).clip(g.full)).collect();
     // Most of the view changed: once, all of it.
     let area: i64 = grown.iter().map(|r| r.w as i64 * r.h as i64).sum();
     (area * 5 < g.full.w as i64 * g.full.h as i64 * 3).then_some(grown)
@@ -128,7 +117,7 @@ fn into(buf: &mut MemoryRenderBuffer, size: (i32, i32), l: &Look, t: &Theme, par
             let c = draw(l, t, band);
             let o = full.r(band);
             let bytes = c.bytes();
-            let _ = ctx.draw(|mem: &mut [u8]| -> Result<Vec<Rectangle<i32, Buffer>>, ()> {
+            let Ok(()) = ctx.draw(|mem: &mut [u8]| -> Result<Vec<Rectangle<i32, Buffer>>, std::convert::Infallible> {
                 let (x0, y0) = (o.x.max(0), o.y.max(0));
                 let (x1, y1) = ((o.x + c.w).min(size.0), (o.y + c.h).min(size.1));
                 if x1 <= x0 || y1 <= y0 {
@@ -183,7 +172,7 @@ pub fn bytes(app: &App) -> Option<Vec<u8>> {
     let (_, buf, _) = app.rewind.images.view.as_ref()?;
     let mut buf = buf.clone();
     let mut out = Vec::new();
-    let _ = buf.render().draw(|mem: &mut [u8]| -> Result<Vec<Rectangle<i32, Buffer>>, ()> {
+    let Ok(()) = buf.render().draw(|mem: &mut [u8]| -> Result<Vec<Rectangle<i32, Buffer>>, std::convert::Infallible> {
         out = mem.to_vec();
         Ok(Vec::new())
     });

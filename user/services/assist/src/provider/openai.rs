@@ -1,7 +1,8 @@
 //! OpenAI chat completions with streaming and tool calls. The same adapter serves `openai_compatible`
 //! (llama-server, Ollama, LM Studio, Strata), so it reads leniently: a missing call id gets one, a stream that
 //! closes after its `finish_reason` without `[DONE]` is complete, `finish_reason: "stop"` with tool calls is a
-//! tool turn. Arguments arrive as pieces of one JSON text per call, keyed by `index`.
+//! tool turn. Arguments arrive as pieces of one JSON text per call, keyed by `index`. A program's form goes as
+//! `response_format`; a model that declines it streams `delta.refusal` instead of content, which is a refusal.
 
 use super::{Adapter, ApiError, ErrKind, Event, HttpRequest, Parser, Provider, bad_event, brief, cut, error_object, kind_of_status};
 use crate::conv::{Conversation, Message, Part, Role, Stop, ToolCall, Turn};
@@ -74,6 +75,12 @@ impl Adapter for OpenAi {
                 .collect();
             body = body.with("tools", list);
         }
+        // A program's form: `response_format` `json_schema` (Chat Completions reference, read 08.12.2026). `strict`
+        // only where the strict mode takes the schema (every property required); assist checks the fit either way.
+        if let Some(schema) = &conv.schema {
+            let format = Json::obj().with("name", "answer").with("schema", schema.clone()).with("strict", crate::form::strict_ready(schema));
+            body = body.with("response_format", Json::obj().with("type", "json_schema").with("json_schema", format));
+        }
         let mut headers = vec![("Content-Type".to_string(), "application/json".to_string()), ("Accept".to_string(), "text/event-stream".to_string())];
         // A local engine usually has no key; an empty bearer would be refused by some.
         if !p.key.is_empty() {
@@ -83,7 +90,7 @@ impl Adapter for OpenAi {
     }
 
     fn parser(&self, _p: &Provider) -> Box<dyn Parser> {
-        Box::new(Stream { text: String::new(), calls: BTreeMap::new(), finish: None, done: false, emitted: false })
+        Box::new(Stream { text: String::new(), calls: BTreeMap::new(), finish: None, done: false, emitted: false, refused: false })
     }
 
     fn error(&self, status: u16, body: &str) -> ApiError {
@@ -133,6 +140,8 @@ struct Stream {
     finish: Option<String>,
     done: bool,
     emitted: bool,
+    /// The model sent a refusal (structured outputs) instead of the answer.
+    refused: bool,
 }
 
 impl Stream {
@@ -179,6 +188,10 @@ impl Parser for Stream {
                 self.text.push_str(t);
                 out(Event::Text(t));
             }
+            // The refusal's words are the provider's, not the answer: they go nowhere, the stop says it.
+            if d.str("refusal").is_some_and(|r| !r.is_empty()) {
+                self.refused = true;
+            }
             if let Some(Json::Arr(calls)) = d.get("tool_calls") {
                 for c in calls {
                     let index = c.get("index").and_then(Json::as_i64).unwrap_or_else(|| self.unnumbered(c));
@@ -218,6 +231,7 @@ impl Parser for Stream {
         let stop = match finish.as_str() {
             "length" => Stop::MaxTokens,
             "content_filter" => Stop::Refusal,
+            _ if self.refused => Stop::Refusal,
             _ if !calls.is_empty() => Stop::ToolUse,
             "stop" => Stop::End,
             other => Stop::Other(other.to_string()),

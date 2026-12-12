@@ -33,12 +33,14 @@ pub(crate) const ROW_H: i32 = 44;
 
 pub const TAB_TEXT: &str = "BitsOS fragt · nur die echte Tastatur und Maus zählen";
 const ASK_LABEL: &str = "Ein Programm möchte etwas am System ändern";
+/// PM-3: the label above a program's question.
+const PERM_LABEL: &str = "Ein Programm möchte etwas benutzen";
 const GRANT_TITLE: &str = "Erlaubnis für Claude";
 const MORE: &str = "Weiter unten steht mehr: Mausrad oder Bild ab. Erlauben geht erst, wenn du alles gesehen hast.";
 const NONE_RUNNING: &str = "Zur Zeit darf Claude nichts ohne Rückfrage.";
 /// The fixed texts (the glyph test of install_dialog checks every character).
 #[cfg(test)]
-pub const TEXTS: [&str; 10] = [TAB_TEXT, ASK_LABEL, GRANT_TITLE, MORE, NONE_RUNNING, "Ablehnen", "Erlauben", "Abbrechen", "Alle zurücknehmen", "Wie lange"];
+pub const TEXTS: [&str; 14] = [TAB_TEXT, ASK_LABEL, PERM_LABEL, GRANT_TITLE, MORE, NONE_RUNNING, "Ablehnen", "Erlauben", "Abbrechen", "Alle zurücknehmen", "Wie lange", "Nie", "Einmal", "Immer"];
 
 fn note(secs: u64) -> String {
     format!("Noch {secs} s. Esc oder keine Antwort heißt Nein.")
@@ -58,28 +60,38 @@ fn room(full: Rect) -> usize {
     ((full.h - 2 * (EDGE + TAB.1 + 16) - fixed) / LINE_H).max(3) as usize
 }
 
-/// The dialog's frame and its two buttons (Ablehnen, Erlauben) for the lines it shows.
-fn ask_boxes(full: Rect, shown: usize) -> (Rect, Rect, Rect) {
+/// The dialog's frame and its buttons for the lines it shows: Ablehnen, Erlauben; for a program's question
+/// (`perm`) Nie, Einmal and Immer (the last one rightmost).
+fn ask_boxes(full: Rect, shown: usize, perm: bool) -> (Rect, Rect, Rect, Option<Rect>) {
     let w = ask_w(full);
     let h = 2 * PAD + LABEL_H + 8 + TITLE_H + 12 + shown as i32 * LINE_H + 12 + NOTE_H + 16 + BTN.1;
     let f = centred(full, w, h);
-    let bw = BTN.0.min((w - 2 * PAD - 12) / 2).max(1);
-    let yes = Rect { x: f.x + w - PAD - bw, y: f.y + h - PAD - BTN.1, w: bw, h: BTN.1 };
-    (f, Rect { x: yes.x - 12 - bw, ..yes }, yes)
+    let n = if perm { 3 } else { 2 };
+    let bw = BTN.0.min((w - 2 * PAD - 12 * (n - 1)) / n).max(1);
+    let last = Rect { x: f.x + w - PAD - bw, y: f.y + h - PAD - BTN.1, w: bw, h: BTN.1 };
+    let left_of = |r: Rect| Rect { x: r.x - 12 - bw, ..r };
+    if perm {
+        let yes = left_of(last);
+        (f, left_of(yes), yes, Some(last))
+    } else {
+        (f, left_of(last), last, None)
+    }
 }
 
 fn shown_lines(a: &AskDialog) -> usize {
     a.visible.min(a.lines).max(1)
 }
 
-pub fn ask_buttons(full: Rect, a: &AskDialog) -> (Rect, Rect) {
-    let (_, no, yes) = ask_boxes(full, shown_lines(a));
-    (no, yes)
+pub fn ask_buttons(full: Rect, a: &AskDialog) -> (Rect, Rect, Option<Rect>) {
+    let (_, no, yes, always) = ask_boxes(full, shown_lines(a), a.perm);
+    (no, yes, always)
 }
 
 pub fn ask_hit(full: Rect, a: &AskDialog, x: f64, y: f64) -> Option<Btn> {
-    let (no, yes) = ask_buttons(full, a);
-    if yes.contains(x, y) {
+    let (no, yes, always) = ask_buttons(full, a);
+    if always.is_some_and(|r| r.contains(x, y)) {
+        Some(Btn::Always)
+    } else if yes.contains(x, y) {
         Some(Btn::Yes)
     } else if no.contains(x, y) {
         Some(Btn::No)
@@ -133,10 +145,12 @@ struct AskLook {
     frame: Rect,
     no: Rect,
     yes: Rect,
+    /// PM-3: Immer, in a program's question.
+    always: Option<Rect>,
     title: String,
     lines: Vec<String>,
     note: String,
-    on_yes: bool,
+    focus: Btn,
     hover: Option<Btn>,
     armed: bool,
     theme: u64,
@@ -161,6 +175,8 @@ enum Look {
     Grant(GrantLook),
     /// MC-10.
     Access(crate::access_dialog::AccessLook),
+    /// STB: the sudo password.
+    Pw(crate::sudo_dialog::PwLook),
 }
 
 #[derive(Default)]
@@ -174,10 +190,19 @@ pub struct Images {
     marker: Option<((String, Rect, u64), MemoryRenderBuffer)>,
 }
 
-/// A button: `focus` gets the ring (where Enter acts), `hover` only the fill (where the pointer is).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn button(c: &mut Canvas, p: &Px, t: &Theme, r: Rect, text: &str, focus: bool, hover: bool, live: bool) {
-    crate::page_draw::button(c, p, t, r, text, focus || hover, live, &font(t, 14.0, Weight::Medium));
+/// How a dialog's button shows: `focus` gets the ring (where Enter acts), `hover` only the fill (where the pointer
+/// is), `live`: pressing it acts.
+#[derive(Clone, Copy)]
+pub(crate) struct Press {
+    pub(crate) focus: bool,
+    pub(crate) hover: bool,
+    pub(crate) live: bool,
+}
+
+pub(crate) fn button(c: &mut Canvas, p: &Px, t: &Theme, r: Rect, text: &str, press: Press) {
+    let Press { focus, hover, live } = press;
+    let pen = crate::page_draw::Pen { p, t, font: &font(t, 14.0, Weight::Medium) };
+    crate::page_draw::button(c, &pen, r, text, focus || hover, live);
     if focus {
         c.rrect_line(p.b(r).inset(-p.v(3.0)), p.v(10.0), p.v(1.5), t.accent);
     }
@@ -198,7 +223,7 @@ fn draw_ask(l: &AskLook, t: &Theme) -> Canvas {
     let (mut c, p) = frame_canvas(f, t);
     let band = |y: i32, h: i32| Rect { x: f.x + PAD, y, w: f.w - 2 * PAD, h };
     let mut y = f.y + PAD;
-    c.text_fit(&font(t, 13.0, Weight::Medium), p.r(band(y, LABEL_H)), ASK_LABEL, t.warm);
+    c.text_fit(&font(t, 13.0, Weight::Medium), p.r(band(y, LABEL_H)), if l.always.is_some() { PERM_LABEL } else { ASK_LABEL }, t.warm);
     y += LABEL_H + 8;
     c.text_fit(&font(t, 22.0, Weight::SemiBold), p.r(band(y, TITLE_H)), &l.title, t.text);
     y += TITLE_H + 12;
@@ -209,9 +234,13 @@ fn draw_ask(l: &AskLook, t: &Theme) -> Canvas {
     }
     y += 12;
     c.text_fit(&font(t, 13.0, Weight::Regular), p.r(band(y, NOTE_H)), &l.note, t.muted);
-    let (no, yes) = (l.no, l.yes);
-    button(&mut c, &p, t, no, Btn::No.label(), !l.on_yes, l.hover == Some(Btn::No), true);
-    button(&mut c, &p, t, yes, Btn::Yes.label(), l.on_yes, l.hover == Some(Btn::Yes), l.armed);
+    let perm = l.always.is_some();
+    let mut put = |r: Rect, b: Btn, live: bool| button(&mut c, &p, t, r, b.label(perm), Press { focus: l.focus == b, hover: l.hover == Some(b), live });
+    put(l.no, Btn::No, true);
+    put(l.yes, Btn::Yes, l.armed);
+    if let Some(r) = l.always {
+        put(r, Btn::Always, l.armed);
+    }
     c
 }
 
@@ -229,9 +258,9 @@ fn draw_grant(l: &GrantLook, t: &Theme) -> Canvas {
                 let lr = Rect { x: f.x + PAD, w: r.x - f.x - PAD, ..*r };
                 c.text_mid(&label, p.r(Rect { w: lr.w, ..lr }), stop.label(), t.muted);
                 let value = if *stop == Stop::Kind { &l.kind } else { &l.dur };
-                button(&mut c, &p, t, *r, &format!("{value}  ·  ändern"), focus, hover, true);
+                button(&mut c, &p, t, *r, &format!("{value}  ·  ändern"), Press { focus, hover, live: true });
             }
-            b => button(&mut c, &p, t, *r, b.label(), focus, hover, true),
+            b => button(&mut c, &p, t, *r, b.label(), Press { focus, hover, live: true }),
         }
     }
     let ry = l.parts.get(1).map_or(f.y, |(_, r)| r.y + r.h + 12);
@@ -270,66 +299,12 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
     let mut out = Vec::new();
     if !app.install.shown() {
         app.install.images.dialog = None;
-        if app.chrome().status.is_none()
-            && let Some(m) = app.install_marker()
-        {
-            let f = font(&t, 13.0, Weight::Medium);
-            let w = (crate::chrome::logical_width(&f, &m, s) + 24).min(full.w);
-            let r = Rect { x: full.x + full.w - w - 8, y: full.y + full.h - 38, w, h: 30 };
-            let key = (m.clone(), r, app.theme_gen);
-            let im = &mut app.install.images;
-            if im.marker.as_ref().is_none_or(|(k, _)| *k != key) {
-                im.marker = Some((key, crate::chrome_draw::notice(&m, r, &t).into_buffer()));
-            }
-            if let Some((_, buf)) = &im.marker {
-                let p = px_rect(r, s);
-                out.extend(crate::deco::image(renderer, buf, r, (p.w, p.h), s));
-            }
-        }
+        marker(app, renderer, &t, full, &mut out);
         return out;
     }
     app.install_fit();
-    let now = crate::pacer::now();
     let tg = app.theme_gen;
-    let look = if let Some(a) = &app.install.ask {
-        let all = app.install.images.lines.as_ref().map(|(_, l)| l.as_slice()).unwrap_or(&[]);
-        let shown = shown_lines(a);
-        let lines: Vec<String> = all.iter().skip(a.scroll).take(shown).cloned().collect();
-        let more = a.scroll + shown < a.lines;
-        let (frame, no, yes) = ask_boxes(full, shown);
-        Look::Ask(AskLook {
-            frame,
-            no,
-            yes,
-            title: a.title.clone(),
-            lines,
-            note: if more { MORE.to_string() } else { note(a.secs_left(now)) },
-            on_yes: a.on_yes,
-            hover: a.hover,
-            armed: a.armed(now),
-            theme: tg,
-        })
-    } else if let Some(a) = &app.install.access {
-        let lines = app.access_lines();
-        let note = a.deadline.map(|d| format!("Noch {} s. Nur die echte Tastatur und Maus zählen. Esc heißt Ablehnen.", d.saturating_sub(now).as_millis().div_ceil(1000)));
-        Look::Access(crate::access_dialog::AccessLook::of(full, a, app.access_title(a), lines, note, a.armed(now), tg))
-    } else if let Some(g) = &app.install.grant {
-        let d = g.durs[g.dur.min(g.durs.len() - 1)];
-        let until = app.install_hm(app.install_until(d));
-        Look::Grant(GrantLook {
-            frame: grant_frame(full),
-            parts: grant_parts(full, g),
-            kind: crate::install_dialog::KINDS[g.kind].1.to_string(),
-            dur: format!("{} (bis {until})", dur_label(d)),
-            sentence: g.sentence(&until),
-            running: app.install_grant_marker().map_or(NONE_RUNNING.to_string(), |m| format!("Läuft schon: {}", m.trim_start_matches("Claude darf: "))),
-            focus: g.focus,
-            hover: g.hover,
-            theme: tg,
-        })
-    } else {
-        return out;
-    };
+    let Some(look) = dialog_look(app, full, tg) else { return out };
     let im = &mut app.install.images;
     // The tab on the frame's top edge.
     let tab = Rect { x: full.x + (full.w - TAB.0.min(full.w - 32)) / 2, y: full.y, w: TAB.0.min(full.w - 32).max(1), h: TAB.1 };
@@ -362,6 +337,7 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
             Look::Ask(l) => draw_ask(l, &t),
             Look::Grant(l) => draw_grant(l, &t),
             Look::Access(l) => crate::access_dialog::draw(l, &t),
+            Look::Pw(l) => crate::sudo_dialog::draw(l, &t),
         };
         im.dialog = Some((look.clone(), c.into_buffer()));
     }
@@ -369,6 +345,7 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
         Look::Ask(l) => l.frame,
         Look::Grant(l) => l.frame,
         Look::Access(l) => l.frame,
+        Look::Pw(l) => l.frame,
     };
     if let Some((_, buf)) = &im.dialog {
         let p = px_rect(frame, s);
@@ -377,6 +354,76 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
     let dim = im.dim.get_or_insert_with(|| SolidColorBuffer::new((1, 1), t.bg));
     out.push(solid(dim, full, s, alpha(t.bg, 0.82)));
     out
+}
+
+
+/// The grant marker in the corner while no dialog is up and the status bar is hidden.
+fn marker<R: CompRenderer>(app: &mut App, renderer: &mut R, t: &Theme, full: Rect, out: &mut Vec<CompElement<R>>) {
+    let s = t.scale;
+    if app.chrome().status.is_none()
+        && let Some(m) = app.install_marker()
+    {
+        let f = font(t, 13.0, Weight::Medium);
+        let w = (crate::chrome::logical_width(&f, &m, s) + 24).min(full.w);
+        let r = Rect { x: full.x + full.w - w - 8, y: full.y + full.h - 38, w, h: 30 };
+        let key = (m.clone(), r, app.theme_gen);
+        let im = &mut app.install.images;
+        if im.marker.as_ref().is_none_or(|(k, _)| *k != key) {
+            im.marker = Some((key, crate::chrome_draw::notice(&m, r, t).into_buffer()));
+        }
+        if let Some((_, buf)) = &im.marker {
+            let p = px_rect(r, s);
+            out.extend(crate::deco::image(renderer, buf, r, (p.w, p.h), s));
+        }
+    }
+}
+
+/// The dialog that is up: an installer's question, Claude's full access, or a grant; None for none.
+fn dialog_look(app: &App, full: Rect, tg: u64) -> Option<Look> {
+    let now = crate::pacer::now();
+    let look = if let Some(d) = &app.install.pw {
+        Look::Pw(crate::sudo_dialog::PwLook::of(full, d, tg))
+    } else if let Some(a) = &app.install.ask {
+        let all = app.install.images.lines.as_ref().map(|(_, l)| l.as_slice()).unwrap_or(&[]);
+        let shown = shown_lines(a);
+        let lines: Vec<String> = all.iter().skip(a.scroll).take(shown).cloned().collect();
+        let more = a.scroll + shown < a.lines;
+        let (frame, no, yes, always) = ask_boxes(full, shown, a.perm);
+        Look::Ask(AskLook {
+            frame,
+            no,
+            yes,
+            always,
+            title: a.title.clone(),
+            lines,
+            note: if more { MORE.to_string() } else { note(a.secs_left(now)) },
+            focus: a.focus,
+            hover: a.hover,
+            armed: a.armed(now),
+            theme: tg,
+        })
+    } else if let Some(a) = &app.install.access {
+        let lines = app.access_lines();
+        let note = a.deadline.map(|d| format!("Noch {} s. Nur die echte Tastatur und Maus zählen. Esc heißt Ablehnen.", d.saturating_sub(now).as_millis().div_ceil(1000)));
+        Look::Access(crate::access_dialog::AccessLook::of(full, a, app.access_title(a), lines, note, a.armed(now), tg))
+    } else if let Some(g) = &app.install.grant {
+        let d = g.durs[g.dur.min(g.durs.len() - 1)];
+        let until = app.install_hm(app.install_until(d));
+        Look::Grant(GrantLook {
+            frame: grant_frame(full),
+            parts: grant_parts(full, g),
+            kind: crate::install_dialog::KINDS[g.kind].1.to_string(),
+            dur: format!("{} (bis {until})", dur_label(d)),
+            sentence: g.sentence(&until),
+            running: app.install_grant_marker().map_or(NONE_RUNNING.to_string(), |m| format!("Läuft schon: {}", m.trim_start_matches("Claude darf: "))),
+            focus: g.focus,
+            hover: g.hover,
+            theme: tg,
+        })
+    } else {
+        return None;
+    };
+    Some(look)
 }
 
 #[cfg(test)]
@@ -394,7 +441,8 @@ mod tests {
     fn the_dialog_and_its_buttons_lie_inside_the_frame_on_any_screen() {
         for full in [Rect { x: 0, y: 0, w: 2048, h: 1152 }, Rect { x: 0, y: 0, w: 1280, h: 720 }, Rect { x: 0, y: 0, w: 400, h: 300 }] {
             let a = ask(200, room(full));
-            let (f, no, yes) = ask_boxes(full, shown_lines(&a));
+            let (f, no, yes, always) = ask_boxes(full, shown_lines(&a), false);
+            assert_eq!(always, None, "the installer's question has two buttons");
             assert!(f.x >= full.x + EDGE && f.x + f.w <= full.x + full.w - EDGE, "{full:?}");
             assert!(f.y >= EDGE + TAB.1, "below the tab {full:?}");
             assert!(no.x + no.w < yes.x && yes.x + yes.w <= f.x + f.w && no.x >= f.x, "{full:?}");
@@ -404,6 +452,15 @@ mod tests {
             assert_eq!(ask_hit(full, &a, (yes.x + 2) as f64, (yes.y + 2) as f64), Some(Btn::Yes));
             assert_eq!(ask_hit(full, &a, (no.x + 2) as f64, (no.y + 2) as f64), Some(Btn::No));
             assert_eq!(ask_hit(full, &a, f.x as f64 + 1.0, f.y as f64 + 1.0), None);
+            // PM-3: a program's question: Nie, Einmal, Immer from left to right, inside the frame.
+            let mut p = AskDialog::for_perm(2, "t".into(), String::new(), Duration::ZERO, Duration::from_secs(5));
+            p.fit(1, room(full));
+            let (pf, pno, pyes, palways) = ask_boxes(full, shown_lines(&p), true);
+            let palways = palways.expect("Immer");
+            assert!(pf.x <= pno.x && pno.x + pno.w < pyes.x && pyes.x + pyes.w < palways.x && palways.x + palways.w <= pf.x + pf.w, "{full:?}");
+            for (r, b) in [(pno, Btn::No), (pyes, Btn::Yes), (palways, Btn::Always)] {
+                assert_eq!(ask_hit(full, &p, (r.x + 2) as f64, (r.y + 2) as f64), Some(b), "{full:?}");
+            }
             for revoke in [false, true] {
                 let g = GrantDialog::new(crate::install_dialog::DURS.to_vec(), revoke);
                 let gf = grant_frame(full);
@@ -416,7 +473,8 @@ mod tests {
             }
         }
         // A tiny output: no overflow, no panic.
-        let _ = ask_boxes(Rect { x: 0, y: 0, w: 10, h: 10 }, usize::MAX / 64);
+        let _ = ask_boxes(Rect { x: 0, y: 0, w: 10, h: 10 }, usize::MAX / 64, false);
+        let _ = ask_boxes(Rect { x: 0, y: 0, w: 10, h: 10 }, usize::MAX / 64, true);
         let _ = grant_parts(Rect { x: 0, y: 0, w: 10, h: 10 }, &GrantDialog::new(vec![crate::install_dialog::Dur::Secs(5)], true));
     }
 

@@ -325,7 +325,7 @@ pub fn rt_priority(id: u64) -> Option<u8> {
 }
 
 /// Whether thread `id`'s group holds an Interactive grant (it may ask for SCHED_FIFO/RR).
-pub fn rt_granted(id: u64) -> bool {
+pub(crate) fn rt_granted(id: u64) -> bool {
     thread(id).ok().is_some_and(|t| crate::interactive::granted(t.group()))
 }
 

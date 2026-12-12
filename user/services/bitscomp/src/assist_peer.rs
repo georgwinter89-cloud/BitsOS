@@ -15,9 +15,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// What every label of BitsOS's kernel starts with, with its version (kernel: `proc::peer::LABEL`).
-const LABEL: &str = "bitsos:program:1:";
-
 pub struct Guard {
     /// The helper's program and bitscomp's own uid.
     exe: PathBuf,
@@ -62,28 +59,13 @@ impl Guard {
         if helper != 0 && i64::from(pid) == i64::from(helper) {
             return Ok(format!("pid {pid} is the helper bitscomp started"));
         }
-        match label.and_then(recorded) {
-            Some(Some((path, file))) if Path::new(&path) == self.exe && at(&self.exe) == Some(file) => Ok(format!("pid {pid}: the kernel recorded {path} as the listening program")),
-            Some(Some((path, _))) => Err(format!("pid {pid}: the kernel recorded {path:?} as the listening program, not {}", self.exe.display())),
-            Some(None) => Err(format!("pid {pid}: the kernel's record names no program of this system (a namespace of its own, or no file)")),
+        match label.and_then(usys::label::recorded) {
+            Some(Some(r)) if Path::new(&r.path) == self.exe && at(&self.exe) == Some((r.dev, r.ino)) => Ok(format!("pid {pid}: the kernel recorded {} as the listening program", r.path)),
+            Some(Some(usys::label::Runs { path, .. })) => Err(format!("pid {pid}: the kernel recorded {path:?} as the listening program, not {}", self.exe.display())),
+            Some(None) => Err(format!("pid {pid}: the kernel's record names no program of this system (a namespace of its own, no file, or a label of another version)")),
             None => Err(format!("pid {pid} is not the helper bitscomp started (pid {helper}), and this kernel keeps no record of the listening program")),
         }
     }
-}
-
-/// The kernel's record `bitsos:program:1:<init|own>:<st_dev>:<st_ino>:<path>` as (path, (dev, ino)). None: not
-/// such a label. Some(None): a label that names nobody to trust (a program in a user or mount namespace of its
-/// own, one without a file). The path is last and may hold any byte.
-fn recorded(label: &[u8]) -> Option<Option<(String, (u64, u64))>> {
-    let rest = label.strip_prefix(LABEL.as_bytes())?;
-    let parts = || {
-        let mut f = rest.splitn(4, |&b| b == b':');
-        let (ns, dev, ino, path) = (f.next()?, f.next()?, f.next()?, f.next()?);
-        let num = |b: &[u8]| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
-        let path = std::str::from_utf8(path).ok()?;
-        (ns == b"init" && path.starts_with('/')).then_some((path.to_string(), (num(dev)?, num(ino)?)))
-    };
-    Some(parts())
 }
 
 #[cfg(test)]
@@ -108,13 +90,13 @@ mod tests {
         // The helper of a bitscomp before this one: the kernel's record of who called listen decides.
         g.set_helper(0);
         let label = |s: &str| s.as_bytes().to_vec();
-        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:1:init:8:77:/bin/assist")), file).is_ok());
-        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:1:init:8:78:/bin/assist")), file).is_err(), "another file under the path");
-        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:1:own:8:77:/bin/assist")), file).is_err(), "a namespace of its own");
-        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:1:init:8:77:/home/user/assist")), file).is_err());
-        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:2:init:8:77:/bin/assist")), file).is_err(), "a version this bitscomp does not read");
+        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:2:0:init:8:77:/bin/assist")), file).is_ok());
+        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:2:0:init:8:78:/bin/assist")), file).is_err(), "another file under the path");
+        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:2:0:own:8:77:/bin/assist")), file).is_err(), "a namespace of its own");
+        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:2:0:init:8:77:/home/user/assist")), file).is_err());
+        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:1:init:8:77:/bin/assist")), file).is_err(), "a version this bitscomp does not read");
         assert!(g.judge(Some((300, 1000)), Some(&label("unconfined")), file).is_err(), "another kernel's label");
-        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:1:init:8:77:/bin/assist")), |_| None).is_err(), "no file at the path here");
+        assert!(g.judge(Some((300, 1000)), Some(&label("bitsos:program:2:0:init:8:77:/bin/assist")), |_| None).is_err(), "no file at the path here");
     }
 
     #[test]

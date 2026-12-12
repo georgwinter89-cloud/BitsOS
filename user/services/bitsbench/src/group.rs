@@ -25,16 +25,19 @@ impl Kids {
 
     fn note(&self, pid: u32) {
         let Some(p) = &self.0 else { return };
+        // Gone already: nothing left to end after a crash.
         let Some(start) = start_ticks(pid) else { return };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-            let _ = writeln!(f, "{pid} {start} {}", boot_s().unwrap_or(0));
+        // A child missing here is not ended after a crash of the runner: said.
+        let noted = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| writeln!(f, "{pid} {start} {}", boot_s().unwrap_or(0)));
+        if let Err(e) = noted {
+            crate::events::failed("group.note_failed", &p.display().to_string(), e);
         }
     }
 
     /// The run is over and every group it started has been ended.
     pub fn clear(&self) {
         if let Some(p) = &self.0 {
-            let _ = std::fs::remove_file(p);
+            crate::events::tidy_file(p);
         }
     }
 }
@@ -125,8 +128,13 @@ pub fn reap(file: &Path, grace: Duration) -> usize {
         std::thread::sleep(Duration::from_millis(100));
     }
     for g in &groups {
-        let _ = usys::kill(-(*g as isize), 9);
+        // ESRCH: the group ended in the grace time.
+        if let Err(e) = usys::kill(-(*g as isize), 9)
+            && e != usys::ESRCH
+        {
+            crate::events::failed("group.kill_failed", &format!("group {g}"), e);
+        }
     }
-    let _ = std::fs::remove_file(file);
+    crate::events::tidy_file(file);
     hit
 }

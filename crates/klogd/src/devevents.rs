@@ -43,7 +43,7 @@ use klog::trace::{Entry, Kind};
 use klog::{Filter, Level, Record};
 use ksync::SpinLock;
 use uapi::errno::*;
-use vfs::{Cred, Errno, File};
+use vfs::{Errno, File};
 
 /// Log records copied per ring read (klog copies at most 32 per lock hold anyway).
 const PAGE: usize = 64;
@@ -455,37 +455,13 @@ fn rdev_number() -> u64 {
     vfs::abi::encode_dev(10, 240)
 }
 
-/// The node itself: every open gets its own `Reader`.
-struct Node;
-
 fn new_reader() -> Arc<dyn File> {
     Arc::new(Reader { cur: SpinLock::named("rb.devevents", Some(Cursor::default())), attached: AtomicBool::new(false) })
 }
 
-impl File for Node {
-    fn read_at(&self, _pos: u64, _buf: &mut [u8]) -> Result<usize, Errno> {
-        Err(EINVAL)
-    }
-    fn write_at(&self, _pos: u64, _buf: &[u8]) -> Result<usize, Errno> {
-        Err(EINVAL)
-    }
-    fn mode(&self) -> u32 {
-        uapi::S_IFCHR | 0o600
-    }
-    fn rdev(&self) -> u64 {
-        rdev_number()
-    }
-    fn open_node(&self, _flags: u64, who: Cred) -> Option<Result<Arc<dyn File>, Errno>> {
-        // The node is 0600 root:root; refused here too, whatever its mode was changed to.
-        if who.uid != 0 {
-            return Some(Err(EACCES));
-        }
-        Some(Ok(new_reader()))
-    }
-}
-
+/// The node itself: every open gets its own `Reader`.
 fn make() -> Arc<dyn File> {
-    Arc::new(Node)
+    Arc::new(vfs::node::RootCharNode { rdev: rdev_number(), open: new_reader })
 }
 vfs::devnode!("/dev/bitsos/events", make);
 

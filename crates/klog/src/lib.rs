@@ -565,8 +565,11 @@ pub fn resize(bytes: usize) -> Result<usize, RingError> {
     };
     // Freed after the ring lock is gone, so freeing never stretches the hold time.
     drop(old);
+    RING_SIZE.set(size as u64);
     Ok(size)
 }
+
+crate::gauge!(RING_SIZE, "klog.ring_bytes", Count);
 
 /// Kernel init: the heap exists. Moves the early records into the heap ring.
 pub fn heap_ready() {
@@ -605,7 +608,7 @@ pub struct EarlyMove {
 
 static EARLY_MOVE: ksync::Once<EarlyMove> = ksync::Once::new();
 
-pub fn early_move() -> Option<EarlyMove> {
+pub(crate) fn early_move() -> Option<EarlyMove> {
     EARLY_MOVE.get().copied()
 }
 

@@ -15,7 +15,7 @@ use crate::gpucore::vmring::{VmAddrs, VmInputs};
 use crate::gpucore::psp::{Hw, Until};
 use crate::gpucore::pspfake::{self, Hostile, MapSource};
 use crate::gpucore::ucode::ListOpts;
-use crate::hw::chain::{Chain, ChainOwner};
+use crate::hw::chain::Chain;
 use crate::hw::chip::{self, Started};
 use crate::hw::jobs::JobCfg;
 use crate::hw::bo::WIPE_CHUNK;
@@ -35,7 +35,7 @@ use amdgpu_fmt::pte::{Mtype, Target};
 use amdgpu_fmt::vm::Level;
 use amdgpu_fmt::walk::{Leaf, Walk};
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use drm::device::{self, Driver, PciIdentity, Place};
 use drm::dispatch::Caller;
 use drm::dma_buf::Exporter;
@@ -57,8 +57,8 @@ const V: u64 = 1 << 34;
 const RW: u32 = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE;
 const MC_BASE: u64 = 0x80_0000_0000;
 const PHYS_BASE: u64 = 0x8_4000_0000;
-const KERNEL: Caller = Caller { pid: 0, sys_admin: true, sys_nice: true };
-const BASE: u64 = 0x1000_0000;
+pub(crate) const KERNEL: Caller = Caller { pid: 0, sys_admin: true, sys_nice: true };
+pub(crate) const BASE: u64 = 0x1000_0000;
 /// GB_ADDR_CONFIG as a chip answers it (the fake's register reads 0).
 const GB: u32 = 0x242;
 
@@ -68,6 +68,7 @@ fn pci() -> PciIdentity {
 
 // ---- the fake chain's memory and registers
 
+use crate::ktests_hw_chain::{ChainKnobs, FakeChain};
 use crate::ktests_hw_reset::{FakeReset, Shared};
 
 /// The carve-out through the fake chain's owner, so the scanout watcher and the fake's TMR check see every store.
@@ -142,8 +143,8 @@ pub(crate) struct Rig {
     slabs: Arc<SpinLock<Vec<Range<u64>>>>,
     /// GX-8b: what the job half needs of the chain.
     pub(crate) vmi: VmInputs,
-    /// GX-8b: this many looks at the chain find its lock taken.
-    pub(crate) chain_busy: Arc<AtomicU32>,
+    /// GX-8b: how the chain's lock answers the job half's looks (`ktests_hw_chain`).
+    pub(crate) chain: Arc<ChainKnobs>,
     /// GX-7n: the IH ring's buffers come from here, as the chip's from its manager.
     bos: Arc<SpinLock<BoManager>>,
     carve: Carveout,
@@ -180,38 +181,6 @@ impl crate::hw::ih::IhIo for FakeIhIo {
     }
     fn set_rptr(&self, v: u32) -> bool {
         self.0.lock().hw().hw().doorbell_write64(crate::ipmod::ih6::DOORBELL_DW, u64::from(v))
-    }
-}
-
-/// GX-8b: the fake chain as the job half sees it. GX-9a: its full reset.
-struct FakeChain(Shared, Arc<AtomicU32>, Arc<FakeReset>);
-
-impl Chain for FakeChain {
-    fn with(&self, f: &mut dyn FnMut(&mut dyn ChainOwner)) -> bool {
-        // Only the job thread looks while a test has this set.
-        let busy = self.1.load(Ordering::Acquire);
-        if busy > 0 {
-            self.1.store(busy - 1, Ordering::Release);
-            return false;
-        }
-        let mut o = self.0.lock();
-        f(&mut **o);
-        true
-    }
-    fn suspend_gc(&self, lines: &mut Vec<String>) -> bool {
-        self.2.suspend(&self.0, lines)
-    }
-    fn mode2_reset(&self, lines: &mut Vec<String>) -> Option<bool> {
-        self.2.mode2(&self.0, lines)
-    }
-    fn reinit_gc(&self, lines: &mut Vec<String>) -> Option<crate::hw::chain::Reinit> {
-        self.2.reinit(&self.0, lines)
-    }
-    fn reset_abandoned(&self, gone: bool) {
-        self.2.knobs.abandoned.store(gone, Ordering::Release);
-    }
-    fn proven_halted(&self) {
-        self.2.knobs.proven.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -286,7 +255,7 @@ impl Rig {
         let heaps = Heaps::new(carve, Arc::new(ChainIo { owner: owner.clone(), carve, slabs: slabs.clone() }), Box::new(bos.clone()));
         let gpu = HardwareGpu::new(Inputs { heaps, regs: Arc::new(ChainRegs(owner.clone())), tsc: chip::tsc_regs(d), profile, facts, pci: pci(), gtt_total: 4 * G, sys_note: Some(frames) })?;
         let reset = Arc::new(FakeReset::new(d, size, bos.clone(), slabs.clone(), vmi));
-        Ok(Rig { gpu, owner, kernel, slabs, vmi, chain_busy: Arc::new(AtomicU32::new(0)), bos, carve, reset })
+        Ok(Rig { gpu, owner, kernel, slabs, vmi, chain: Arc::default(), bos, carve, reset })
     }
 
     /// GX-8b: the job half on the fake chain, with GR-2's interpreters as the engines.
@@ -296,7 +265,7 @@ impl Rig {
 
     /// GX-8b's chain, for a test that starts the job half itself.
     pub(crate) fn fake_chain(&self) -> Arc<dyn Chain> {
-        Arc::new(FakeChain(self.owner.clone(), self.chain_busy.clone(), self.reset.clone()))
+        Arc::new(FakeChain(self.owner.clone(), self.chain.clone(), self.reset.clone()))
     }
 
     /// GX-7n: the IH ring, as `psplive::ih_up` starts it.
@@ -578,18 +547,18 @@ fn meets(r: &Range<u64>, others: &[Range<u64>]) -> bool {
 
 // ---- the uAPI, as a program calls it
 
-struct KMem(SpinLock<Vec<u8>>);
+pub(crate) struct KMem(pub(crate) SpinLock<Vec<u8>>);
 
 impl KMem {
-    fn new() -> KMem {
+    pub(crate) fn new() -> KMem {
         KMem(SpinLock::named("gx.ktest.umem", alloc::vec![0; 4096]))
     }
-    fn put<T: Wire>(&self, v: &T) {
+    pub(crate) fn put<T: Wire>(&self, v: &T) {
         let mut b = alloc::vec![0u8; T::SIZE];
         let _ = v.encode(&mut b);
         self.0.lock()[..b.len()].copy_from_slice(&b);
     }
-    fn take<T: Wire>(&self) -> Option<T> {
+    pub(crate) fn take<T: Wire>(&self) -> Option<T> {
         T::decode(&self.0.lock()[..T::SIZE])
     }
 }
@@ -614,7 +583,7 @@ impl vfs::sys::UserMem for KMem {
     }
 }
 
-fn gem(f: &OpenDrm, m: &KMem, size: u64, domains: u32, flags: u32) -> Result<u32, String> {
+pub(crate) fn gem(f: &OpenDrm, m: &KMem, size: u64, domains: u32, flags: u32) -> Result<u32, String> {
     let mut c = drm_amdgpu_gem_create::ZERO;
     c.set_in(&drm_amdgpu_gem_create_in { bo_size: size, alignment: 0, domains: u64::from(domains), domain_flags: u64::from(flags) });
     m.put(&c);
@@ -623,7 +592,7 @@ fn gem(f: &OpenDrm, m: &KMem, size: u64, domains: u32, flags: u32) -> Result<u32
 }
 
 #[allow(clippy::too_many_arguments)]
-fn va(f: &OpenDrm, m: &KMem, h: u32, op: u32, flags: u32, addr: u64, off: u64, size: u64) -> Result<(), String> {
+pub(crate) fn va(f: &OpenDrm, m: &KMem, h: u32, op: u32, flags: u32, addr: u64, off: u64, size: u64) -> Result<(), String> {
     m.put(&drm_amdgpu_gem_va { handle: h, operation: op, flags, va_address: addr, offset_in_bo: off, map_size: size, ..drm_amdgpu_gem_va::ZERO });
     f.ioctl_as(DRM_IOCTL_AMDGPU_GEM_VA, BASE, m, KERNEL).map(|_| ()).map_err(|e| format!("GEM_VA op {op} at {addr:#x}: errno {e}"))
 }
@@ -813,7 +782,7 @@ pub(crate) fn check_vram() -> ktest::TestResult {
         // Full of objects, and a program's next mapping still gets tables (no eviction to make room).
         let vm = s.gpu.new_vm(1).map_err(|e| format!("{what}: VM: errno {e}"))?;
         let scattered = s.gpu.bo_memory(BoPlace::Gtt, 4096, 1, false, &owner).map_err(|e| format!("{what}: GTT: errno {e}"))?;
-        let op = PtOp::Map { va: V, pages: 4096, mem: scattered.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+        let op = PtOp::Map { va: V, pages: 4096, mem: scattered.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
         kassert!(vm.update(core::slice::from_ref(&op)).error.is_none(), "{what}: no tables with the carve-out full of objects");
         kassert!(matches!(vm.walk(V + 4095 * P), Ok(Walk::Page(_))), "{what}: the last page does not walk");
         let m = s.gpu.memory();
@@ -1004,7 +973,7 @@ pub(crate) fn check_vmid() -> ktest::TestResult {
     let j2 = a.begin_job().map_err(e)?.ok_or("no VMID")?;
     kassert!(j2.vmid == vmid && !j2.needs_flush, "second job: VMID {} flush {}", j2.vmid, j2.needs_flush);
     drop((j, j2));
-    let op = PtOp::Map { va: V, pages: 4, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+    let op = PtOp::Map { va: V, pages: 4, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
     kassert!(a.update(core::slice::from_ref(&op)).error.is_none(), "map");
     let j = a.begin_job().map_err(e)?.ok_or("no VMID")?;
     kassert!(j.vmid == vmid && j.needs_flush, "changed tables: VMID {} flush {}", j.vmid, j.needs_flush);
@@ -1112,7 +1081,7 @@ pub(crate) fn check_pt_memory() -> ktest::TestResult {
     let weak = Arc::downgrade(&mem);
     let vm = s.gpu.new_vm(1).map_err(e)?;
     let at = 1u64 << 40;
-    let op = PtOp::Map { va: at, pages: 8, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+    let op = PtOp::Map { va: at, pages: 8, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
     kassert!(vm.update(core::slice::from_ref(&op)).error.is_none(), "map");
     drop(op);
     drop(mem);
@@ -1138,7 +1107,7 @@ pub(crate) fn check_pt_memory() -> ktest::TestResult {
     // Nothing running: at once.
     let mem = s.gpu.bo_memory(BoPlace::Gtt, 1, 1, false, &owner).map_err(e)?;
     let weak = Arc::downgrade(&mem);
-    let op = PtOp::Map { va: at, pages: 1, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+    let op = PtOp::Map { va: at, pages: 1, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
     kassert!(vm.update(core::slice::from_ref(&op)).error.is_none(), "map");
     drop((op, mem));
     kassert!(vm.update(&[PtOp::Clear { va: at, pages: 1 }]).error.is_none(), "clear");
@@ -1162,7 +1131,7 @@ pub(crate) fn check_order() -> ktest::TestResult {
     let e = |x: i64| format!("errno {x}");
     let mem = s.gpu.bo_memory(BoPlace::Gtt, 8, 1, false, &owner).map_err(e)?;
     let vm = s.gpu.new_vm(1).map_err(e)?;
-    let m = |va| PtOp::Map { va, pages: 1, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+    let m = |va| PtOp::Map { va, pages: 1, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
     kassert!(vm.update(&[m(V)]).error.is_none(), "map");
     let gate = Fence::new(fence::context_alloc(1), 1, "gx", "ktest");
     let c = vm.update_after(&[PtOp::Clear { va: V, pages: 1 }], core::slice::from_ref(&gate));
@@ -1202,7 +1171,7 @@ pub(crate) fn check_store_failure() -> ktest::TestResult {
     let e = |x: i64| format!("errno {x}");
     let mem = s.gpu.bo_memory(BoPlace::Gtt, 1, 1, false, &owner).map_err(e)?;
     let vm = s.gpu.new_vm(1).map_err(e)?;
-    let op = PtOp::Map { va: V, pages: 1, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+    let op = PtOp::Map { va: V, pages: 1, mem: mem.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
     s.watch.fail.store(true, Ordering::Release);
     let r = vm.update(core::slice::from_ref(&op));
     s.watch.fail.store(false, Ordering::Release);
@@ -1214,10 +1183,10 @@ pub(crate) fn check_store_failure() -> ktest::TestResult {
     kassert!(vm2.update(core::slice::from_ref(&op)).error.is_none(), "another VM");
     // Memory without frames, and VRAM that is not contiguous: refused, no local PTE over foreign memory.
     let foreign = Arc::new(Scattered);
-    let op = PtOp::Map { va: V + P, pages: 2, mem: foreign, first: 0, place: Some(BoPlace::Vram), uswc: false, flags: RW };
+    let op = PtOp::Map { va: V + P, pages: 2, mem: foreign, first: 0, place: Some(BoPlace::Vram), uswc: false, flags: RW, bo_flags: 0 };
     kassert!(vm2.update(core::slice::from_ref(&op)).error == Some(linux::errno::EINVAL), "a scattered range in the carve-out");
     let none = Arc::new(NoFrames);
-    let op = PtOp::Map { va: V + P, pages: 1, mem: none, first: 0, place: None, uswc: false, flags: RW };
+    let op = PtOp::Map { va: V + P, pages: 1, mem: none, first: 0, place: None, uswc: false, flags: RW, bo_flags: 0 };
     kassert!(vm2.update(core::slice::from_ref(&op)).error == Some(linux::errno::EFAULT), "memory without frames");
     Ok(())
 }
@@ -1311,7 +1280,7 @@ pub(crate) fn check_table_reserve() -> ktest::TestResult {
     }
     let one = s.gpu.bo_memory(BoPlace::Gtt, 1, 1, false, &owner).map_err(e)?;
     let vm = s.gpu.new_vm(1).map_err(e)?;
-    let map = |n: u64| PtOp::Map { va: V + n * (2 * M), pages: 1, mem: one.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+    let map = |n: u64| PtOp::Map { va: V + n * (2 * M), pages: 1, mem: one.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
     // One table per mapping: each lies in a 2 MiB block of its own.
     let mut n = 0u64;
     let refused = loop {
@@ -1333,7 +1302,7 @@ pub(crate) fn check_table_reserve() -> ktest::TestResult {
         }
     }
     // Not stuck: a map that needs no new table goes, and one whose table came back too.
-    let near = PtOp::Map { va: V + P, pages: 1, mem: one.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+    let near = PtOp::Map { va: V + P, pages: 1, mem: one.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
     kassert!(vm.update(core::slice::from_ref(&near)).error.is_none(), "a map into an existing table");
     kassert!(vm.update(&[PtOp::Clear { va: V + (n - 1) * (2 * M), pages: 1 }]).error.is_none(), "clear");
     kassert!(vm.update(core::slice::from_ref(&map(n))).error.is_none(), "a table that came back");
@@ -1370,7 +1339,7 @@ pub(crate) fn check_slabs_back() -> ktest::TestResult {
     let vm = s.gpu.new_vm(1).map_err(e)?;
     let n = 5000u64;
     for k in 0..n {
-        let op = PtOp::Map { va: V + k * (2 * M), pages: 1, mem: one.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+        let op = PtOp::Map { va: V + k * (2 * M), pages: 1, mem: one.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
         kassert!(vm.update(core::slice::from_ref(&op)).error.is_none(), "map {k}");
     }
     let grown = s.gpu.heaps().bytes().table_slabs;
@@ -1443,7 +1412,7 @@ pub(crate) fn check_revalidate() -> ktest::TestResult {
     let mem = Arc::new(Revalidated(SpinLock::named("gx.ktest.revalidated", old.clone())));
     drop(old);
     let vm = s.gpu.new_vm(1).map_err(e)?;
-    let map = PtOp::Map { va: V, pages: 4, mem: mem.clone(), first: 0, place: None, uswc: false, flags: RW };
+    let map = PtOp::Map { va: V, pages: 4, mem: mem.clone(), first: 0, place: None, uswc: false, flags: RW, bo_flags: 0 };
     kassert!(vm.update(core::slice::from_ref(&map)).error.is_none(), "map");
     let replaced = core::mem::replace(&mut *mem.0.lock(), new.clone());
     drop(replaced);

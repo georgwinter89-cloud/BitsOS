@@ -21,6 +21,11 @@ const LEGACY: &[(u32, usize)] = &[
     // c_line, c_cc[19]: 36 bytes), to read a secret without echo.
     (0x5401, 36), // TCGETS
     (0x5402, 36), // TCSETS
+    // PM-3 (bitsinstall's console_tty, shared with permd): whether a program has the screen (an int).
+    (0x4B3B, 4), // KDGETMODE
+    // Wave 65 (bitsinstall's console_tty): TIOCLINUX with TIOCL_UNBLANKSCREEN and TIOCL_BLANKSCREEN, whose argument
+    // is its one subcode byte (linux-7.3.1/drivers/tty/vt/vt.c:3586). Subcodes that read more need their own size.
+    (0x541C, 1), // TIOCLINUX
 ];
 
 /// Requests whose argument is a plain value, not a pointer (evdev.c `evdev_do_ioctl`: EVIOCGRAB and EVIOCREVOKE
@@ -134,7 +139,7 @@ impl SharedMap {
 impl Drop for SharedMap {
     fn drop(&mut self) {
         // SAFETY: our own range.
-        let _ = unsafe { raw(nr::MUNMAP, [self.addr, self.len, 0, 0, 0, 0]) };
+        unsafe { super::unmap_own(self.addr, self.len) }
     }
 }
 
@@ -177,7 +182,7 @@ mod tests {
         for (req, size) in evdev {
             assert_eq!(ioctl_size(req), Some(size), "{req:#x}");
         }
-        for (req, size) in [(0x4600u32, 160usize), (0x4601, 160), (0x4602, 80), (0x4606, 160), (0x460f, 8), (0x5401, 36), (0x5402, 36)] {
+        for (req, size) in [(0x4600u32, 160usize), (0x4601, 160), (0x4602, 80), (0x4606, 160), (0x460f, 8), (0x5401, 36), (0x5402, 36), (0x541c, 1)] {
             assert_eq!(ioctl_size(req), Some(size), "{req:#x}");
         }
         // EVIOCGRAB, EVIOCREVOKE, FBIOBLANK take their value itself.

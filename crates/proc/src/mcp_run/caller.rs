@@ -52,7 +52,7 @@ fn identity_test() -> TestResult {
     kassert!(identity::judge(Some(&m), Some(real)) == Ok(pid), "the boot's installer as root is refused");
     let user = started(identity::EXE, &probe, 1000)?;
     kassert!(identity::judge(Some(&m), Some(user)).is_err_and(|e| e.contains("not root")), "uid 1000 passed");
-    if let Ok(other) = started("/bin/bitsmcp", &["bitsmcp", "mode"], 0) {
+    if let Ok(other) = started(identity::SERVICE_EXE, &["bitsmcp", "mode"], 0) {
         kassert!(identity::judge(Some(&m), Some(other)).is_err_and(|e| e.contains("does not run")), "bitsmcp passed");
     }
     kassert!(identity::judge(Some(&m), Some(Caller { pid: 9, euid: 0, exe: None })).is_err(), "no executable passed");

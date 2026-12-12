@@ -44,6 +44,10 @@ stick  ninja    host:/usr/bin/ninja
 # loader is its PT_INTERP, so no host libraries are added for it): it draws only on the GPU, so it lives and updates
 # with the tree, not with the kernel's initramfs. Without the tree (or a render node) there is no desktop.
 stick bitscomp cargo:user/services/bitscomp
+# AS-1: the desktop's animation sets (plan/spec/animation-sets.md), one folder per set (set.json, its shaders; AB's
+# boot.png): data, never code, a few KB each. In the initramfs, so the kernel's boot screen (before any disk) and
+# bitscomp read the same folder, and every image has them (a stick tree would be in no QEMU image).
+data /bitsos/share/animsets file:user/services/bitscomp/animsets
 # GM-1d: milestone 1 (spec/gpu.md, plan/spec/programs.md §4): the Mesa tree in \BITSOS2\mesa\ (Arch's unmodified Mesa with
 # RADV and radeonsi, the Vulkan loader, vulkan-tools, mesa-utils, VA-API (libva, vainfo, radeonsi_drv_video; every codec,
 # Georg's stick only: plan/spec/programs.md §4.1), and what they load, its own glibc among them; ~320 MB)
@@ -77,6 +81,9 @@ tree  xwayland host:/var/tmp/claude-v2/stage/xwayland
 # The German keymap's xkeyboard-config files (what `xkbcli compile-keymap --layout de` opens, about 330 KB), at
 # CachyOS's path, which libxkbcommon has built in (no XKB_CONFIG_ROOT needed).
 data /usr/share/xkeyboard-config-2/rules/evdev   host:/usr/share/xkeyboard-config-2/rules/evdev
+# The layout registry (260 KB): Wine's Wayland driver reads it with libxkbregistry at start and gives up the
+# keyboard altogether when it is missing ("Failed to parse default Xkb ruleset"; Notepad took no keys, 28.11.).
+data /usr/share/xkeyboard-config-2/rules/evdev.xml host:/usr/share/xkeyboard-config-2/rules/evdev.xml
 data /usr/share/xkeyboard-config-2/keycodes      host:/usr/share/xkeyboard-config-2/keycodes
 data /usr/share/xkeyboard-config-2/types         host:/usr/share/xkeyboard-config-2/types
 data /usr/share/xkeyboard-config-2/compat        host:/usr/share/xkeyboard-config-2/compat
@@ -131,12 +138,6 @@ data /usr/share/X11/locale/en_US.UTF-8/Compose   host:/usr/share/X11/locale/en_U
 # (YT-4a CR 1).
 data /usr/share/zoneinfo/Europe/Berlin           host:/usr/share/zoneinfo/Europe/Berlin
 
-# YT-2: YouTube TV (Cobalt with YT-1's framebuffer/evdev back end, ~155 MB) in \BITSOS2\cobalt\: the tree is
-# made from YT-1's build by user/ports/cobalt-launcher/scripts/stage-v2.sh (run it again after a Cobalt rebuild);
-# libX11 & co. and libasound come into cobalt\lib\ by ldd. `cobalt` starts it from the shell (`cobalt --check`).
-tree  cobalt host:/var/tmp/claude-v2/yt/cobalt/v2-stick/cobalt
-stick cobalt file:user/ports/cobalt-launcher/bitsos/cobalt
-
 # BR-2: Brave (CachyOS's brave-bin, ~480 MB, plus its libraries by ldd) in \BITSOS2\brave\: the tree is made from
 # /opt/brave-bin, GTK 3/NSS (dlopened), fonts with a prebuilt fontconfig cache, cursors and GTK's schemas by
 # user/ports/brave-launcher/scripts/stage-v2.sh (run it again after a Brave update). `brave` starts it in the
@@ -150,6 +151,15 @@ stick brave file:user/ports/brave-launcher/bitsos/brave
 # programm/writer, programm/calc and programm/libreoffice do the same.
 tree  libreoffice host:/var/tmp/claude-v2/stage/libreoffice
 stick libreoffice file:user/ports/libreoffice-launcher/bitsos/libreoffice
+# WN-1: Wine (CachyOS's signed wine package from pacman's cache, the WoW64 build; ~410 MB plus its libraries by ldd)
+# in \BITSOS2\wine\: made by user/ports/wine-launcher/scripts/stage-v2.sh (run it again after an update). `wine`
+# starts Windows programs in the desktop through Wine's Wayland driver (`wine notepad`, `wine --console cmd /c ver`,
+# `wine --check`); its Windows folder (C:) is /data/windows on the data volume. W63: the tree also holds wine-mono,
+# wine-gecko, Carlito and Caladea (Arch extra, signature checked by bitspkg), DXVK 3.2 and vkd3d-proton 3.1 (their
+# GitHub release pages); source URL, version, size, licence and SHA-256 of each file are in
+# user/ports/wine-launcher/parts.lock (stage-parts.sh --fetch, then stage-v2.sh); ~960 MB in all.
+tree  wine host:/var/tmp/claude-v2/stage/wine
+stick wine file:user/ports/wine-launcher/bitsos/wine
 # liblangtag's language-tag registry (2.2 MB), at the path liblangtag has built in (no variable moves it): without it
 # every LibreOffice start warns "Unable to read the xml file" and BCP 47 tags (de-DE) are not checked.
 data /usr/share/liblangtag host:/usr/share/liblangtag
@@ -186,7 +196,7 @@ data /usr/share/alsa/ctl                host:/usr/share/alsa/ctl
 # PK-L1a (lane WY, granted these lines only): the program library's entries beside the stick launchers
 # (\BITSOS2\bin\<id>.desktop; bitscomp's library.rs reads them, an entry only while its launcher is there). Brave's
 # icon is its tree's own product_logo_256.png, taken from the same stage as `tree brave`; LibreOffice's .desktop files
-# name the tree's own hicolor icons; Steam, vkQuake and Cobalt have none (trademarks: the fallback until lane DS
+# name the tree's own hicolor icons; Steam and vkQuake have none (trademarks: the fallback until lane DS
 # draws neutral ones).
 stick brave.desktop       file:user/ports/brave-launcher/bitsos/brave.desktop
 stick brave.png           host:/var/tmp/claude-v2/stage/brave-w41/product_logo_256.png
@@ -197,4 +207,3 @@ stick impress.desktop     file:user/ports/libreoffice-launcher/bitsos/impress.de
 stick draw.desktop        file:user/ports/libreoffice-launcher/bitsos/draw.desktop
 stick steam.desktop       file:user/ports/steam/bitsos/steam.desktop
 stick vkquake.desktop     file:user/ports/vkquake/bitsos/vkquake.desktop
-stick cobalt.desktop      file:user/ports/cobalt-launcher/bitsos/cobalt.desktop

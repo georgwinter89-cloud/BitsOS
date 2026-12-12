@@ -123,18 +123,26 @@ pub fn compare(stick: &Path, data: &Path, start: i64) -> io::Result<Outcome> {
     Ok(o)
 }
 
-/// Why the move does not start.
-pub fn refuse(window_armed: bool, stick_mounted: bool, marker: bool) -> Option<&'static str> {
-    if !window_armed {
-        return Some("/data liegt nicht auf der SSD (kein Fenster offen). Erst bitsdisk, dann neu starten.");
+/// Whether the move was done already (its marker in `data`); only "not there" means not yet. A marker that
+/// cannot be looked at is the error: the move would copy the old stick data over /data again.
+fn moved_already(data: &Path) -> io::Result<bool> {
+    data.join(MARKER).try_exists()
+}
+
+/// Why the move does not start, from the data window's state (`/proc/bitsos/data-window`), the mount table
+/// (`/proc/mounts`) and `data` (where the marker is).
+pub fn refuse(window: &str, mounts: &str, data: &Path) -> Option<String> {
+    if !window.contains("window=armed") {
+        return Some("/data liegt nicht auf der SSD (kein Fenster offen). Erst bitsdisk, dann neu starten.".into());
     }
-    if !stick_mounted {
-        return Some("Die alten Daten vom Stick sind nicht da (/stickdata fehlt). Vom Stick starten, nicht von der SSD.");
+    if !mounts.lines().any(|l| l.split(' ').nth(1) == Some("/stickdata")) {
+        return Some("Die alten Daten vom Stick sind nicht da (/stickdata fehlt). Vom Stick starten, nicht von der SSD.".into());
     }
-    if marker {
-        return Some("Die Daten vom Stick wurden schon uebernommen. Es wurde nichts kopiert.");
+    match moved_already(data) {
+        Ok(true) => Some("Die Daten vom Stick wurden schon uebernommen. Es wurde nichts kopiert.".into()),
+        Ok(false) => None,
+        Err(e) => Some(format!("Ob die Daten vom Stick schon uebernommen wurden, laesst sich nicht lesen ({MARKER}: {e}). Es wurde nichts kopiert.")),
     }
-    None
 }
 
 /// The copy, the check, the marker. `copy` runs `cp -a <stick>/. <data>/` (the console: BusyBox's /bin/cp).
@@ -183,6 +191,9 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
 
+    const ARMED: &str = "window=armed\n";
+    const STICK: &str = "/dev/sda1 /data ext4 rw 0 0\n/dev/sdb2 /stickdata vfat rw 0 0\n";
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("bitsdisk-umzug-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -219,7 +230,7 @@ mod tests {
         assert_eq!(fs::read(data.join(MARKER)).unwrap(), MARKER_TEXT);
         assert_eq!(fs::read(data.join("home/1000/move/d/e/big")).unwrap().len(), 300_000);
         assert!(result_text(&r).starts_with("Fertig: "));
-        assert_eq!(refuse(true, true, data.join(MARKER).exists()), Some("Die Daten vom Stick wurden schon uebernommen. Es wurde nichts kopiert."));
+        assert_eq!(refuse(ARMED, STICK, &data).as_deref(), Some("Die Daten vom Stick wurden schon uebernommen. Es wurde nichts kopiert."));
         fs::remove_dir_all(&stick).unwrap();
         fs::remove_dir_all(&data).unwrap();
     }
@@ -273,8 +284,25 @@ mod tests {
 
     #[test]
     fn it_starts_only_with_the_window_and_the_stick() {
-        assert!(refuse(false, true, false).unwrap().contains("bitsdisk"));
-        assert!(refuse(true, false, false).unwrap().contains("Vom Stick starten"));
-        assert_eq!(refuse(true, true, false), None);
+        let data = tmp("data5");
+        assert!(refuse("window=closed", STICK, &data).unwrap().contains("bitsdisk"));
+        assert!(refuse(ARMED, "/dev/sda1 /data ext4 rw 0 0\n", &data).unwrap().contains("Vom Stick starten"));
+        assert_eq!(refuse(ARMED, STICK, &data), None);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// 40: a marker that cannot be looked at refuses the move with the reason (here its folder is a file,
+    /// ENOTDIR, as root too); only a marker that is not there lets it start.
+    #[test]
+    fn an_unreadable_marker_refuses_the_move() {
+        let data = tmp("data4");
+        assert!(!moved_already(&data).unwrap(), "no marker: not moved yet");
+        assert_eq!(refuse(ARMED, STICK, &data), None);
+        let file = data.join("plain");
+        fs::write(&file, b"x").unwrap();
+        let why = refuse(ARMED, STICK, &file).expect("refused");
+        assert!(why.contains("laesst sich nicht lesen") && why.contains(MARKER) && why.ends_with("Es wurde nichts kopiert."), "{why}");
+        assert!(why.is_ascii(), "the console line stays ASCII: {why}");
+        fs::remove_dir_all(&data).unwrap();
     }
 }

@@ -61,7 +61,7 @@ fn run(argv: &[&str]) -> Result<(String, String), String> {
 }
 
 fn have(prog: &str) -> bool {
-    vfs::root_ns().lookup(&format!("/bin/{prog}")).is_ok()
+    crate::ktest_kit::have(&format!("/bin/{prog}"))
 }
 
 /// Every block of `prog` must end and print as on Linux.
@@ -227,7 +227,7 @@ ktest!("nw.sock.k3_lan", Run("nw/60-sockets"), k3_lan);
 /// NW-7 fixer: with CONFIG `net_test_url` (stack_server.py with `/part/N/`): 64 programs run `abi-net fetchcheck`
 /// at once, each fetching 1 MiB by length and chunked through the syscall socket path and checking its SHA-256,
 /// while a kernel probe opens a fresh connection for `/ping` every 50 ms (the way MCP is asked). All program
-/// waiters share `inet::READY`; this is the program side of NW-7's 64 downloads (`nw.stack.fetch_parallel`).
+/// sockets sleep on their own queues (PF); this is the program side of NW-7's 64 downloads (`nw.stack.fetch_parallel`).
 fn fetch_parallel_programs() -> TestResult {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     const PROGRAMS: usize = 64;

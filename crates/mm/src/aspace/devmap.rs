@@ -3,7 +3,8 @@
 
 use super::{AsCore, CACHE_BITS};
 use crate::device::{self, DeviceMap};
-use crate::linux::Errno;
+use crate::limits::Caller;
+use crate::linux::{Errno, MmapArgs};
 use crate::vma::{FileRef, VmaKind};
 use crate::PAGE;
 use alloc::sync::Arc;
@@ -13,9 +14,9 @@ use vfs::OpenFile;
 impl AsCore {
     /// `mmap` of the device file `f` (registered with `device::register`): the address checks as for any file,
     /// then the file checks and the device's own `check`, then a file VMA whose pages come from the device's
-    /// fault hook. Never charged to the commit. Errors are errnos.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sys_mmap_device(&self, addr: u64, len: u64, prot: u64, flags: u64, off: u64, f: &OpenFile, map: &Arc<DeviceMap>) -> Result<u64, i64> {
+    /// fault hook. Never charged to the commit, but held to RLIMIT_AS (`who`). Errors are errnos.
+    pub fn sys_mmap_device_by(&self, who: &Caller, a: MmapArgs, f: &OpenFile, map: &Arc<DeviceMap>) -> Result<u64, i64> {
+        let MmapArgs { addr, len, prot, flags, off } = a;
         let mut g = self.inner.lock();
         let mut plan = g.space.plan_mmap_file(addr, len, prot, flags, off).map_err(|e| e.code())?;
         let m = device::check(f, map, prot, flags, off >> 12, plan.len)?;
@@ -24,7 +25,12 @@ impl AsCore {
         }
         plan.account = false;
         let file = FileRef { backing: m.backing, pgoff: off >> 12, shared: true, may_write: m.may_write, may_exec: true, device: Some(map.clone()) };
-        self.mmap_locked(&mut g, &plan, VmaKind::File, Some(file)).map_err(|e| e.code())
+        self.mmap_locked(&mut g, &plan, VmaKind::File, Some(file), who).map_err(|e| e.code())
+    }
+
+    /// `sys_mmap_device_by` for the kernel's own mappings (the vDSO: no limits).
+    pub fn sys_mmap_device(&self, a: MmapArgs, f: &OpenFile, map: &Arc<DeviceMap>) -> Result<u64, i64> {
+        self.sys_mmap_device_by(&Caller::KERNEL, a, f, map)
     }
 
     /// `DeviceMap::write_protect` for this space: device pages `first..=last` of `map` read-only (keeping their

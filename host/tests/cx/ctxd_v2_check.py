@@ -8,11 +8,14 @@ import http.client
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 
 PORT, TOKEN, RUN_DIR, QMP = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mcp"))
+import root_console  # noqa: E402  (the root console over QMP and sudo, shared with ab/30)
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 SRC = "/boot/BITSOS2/CXTEST"
 HOME = "/data/home/1000/CX-Test"
 DOCS, PRIV, MORE = f"{HOME}/Dokumente", f"{HOME}/Privat", f"{HOME}/Mehr"
@@ -43,7 +46,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=300)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=300)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cx5", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -99,31 +102,9 @@ def setting(c, key, value):
     need(code == 0 and '"ok":true' in out, f"settings set {key}", out + err)
 
 
-ROOT_CALLS = []
-
-
 def as_root(c, command):
-    """`command` in the root console shell (MCP's run is uid 1000): the script goes to /tmp over MCP, its start
-    is typed on the USB keyboard through QMP (as cl/assist_qemu_check.py). What it printed, its exit code last."""
-    ROOT_CALLS.append(command)
-    result = f"/tmp/cxroot.{len(ROOT_CALLS)}.out"
-    script = f"( {command} ) > {result} 2>&1\necho code=$? >> {result}\n"
-    code, out, errt = run(c, "/bin/sh", ["-c", f"/bin/busybox rm -f {result}; /bin/busybox cat > /tmp/cxroot"], stdin=script)
-    need(code == 0, "the script for the root console is in /tmp", out + errt)
-    end = time.time() + 120
-    while "init: started the console shell" not in open(os.path.join(RUN_DIR, "serial.log"), errors="replace").read():
-        need(time.time() < end, "the console shell started")
-        time.sleep(1)
-    here = os.path.dirname(os.path.abspath(__file__))
-    typed = subprocess.run([sys.executable, "-I", os.path.join(here, "..", "mcp", "qmp_type.py"), QMP, "\\nsh /tmp/cxroot\\n"], capture_output=True, text=True)
-    need(typed.returncode == 0, "the command was typed at the console", typed.stdout + typed.stderr)
-    end = time.time() + 60
-    while True:
-        code, out, errt = run(c, "/bin/busybox", ["cat", result])
-        if "code=" in out:
-            return out
-        need(time.time() < end, "the root console ran the command", out + errt)
-        time.sleep(1)
+    """`command` in the root console shell (host/tests/mcp/root_console.py): what it printed, its exit code last."""
+    return root_console.as_root(run, c, QMP, os.path.join(RUN_DIR, "serial.log"), command, "cxroot")
 
 
 def georg_sets(c, key, value):

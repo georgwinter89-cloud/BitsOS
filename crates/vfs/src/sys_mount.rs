@@ -14,6 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use uapi::errno::*;
 
+// mount(2)'s flags as include/uapi/linux/mount.h lists them, kept whole (not every flag has a reader).
 pub const MS_RDONLY: u64 = 1;
 pub const MS_NOSUID: u64 = 2;
 pub const MS_NODEV: u64 = 4;
@@ -67,6 +68,9 @@ pub trait MountPerms {
     fn pid_ns(&self) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
         None
     }
+    /// The caller's IPC namespace's mqueue instance (`mqueue_get_tree` = `get_tree_keyed` on it): the one its
+    /// first mount made, else `make`'s, kept from now on with the namespace (Linux's `ipc_ns->mq_mnt`).
+    fn mqueue_instance(&self, make: &mut dyn FnMut() -> (Arc<SuperBlock>, Arc<crate::Dentry>)) -> (Arc<SuperBlock>, Arc<crate::Dentry>);
 }
 
 /// `strndup_user(s, PATH_MAX)`: None for a null pointer, EFAULT, EINVAL when longer than PATH_MAX.
@@ -129,10 +133,15 @@ pub fn mount(s: &Sys<'_>, a: Args, perms: &dyn MountPerms) -> i64 {
     ret(do_mount(s, a, perms).map(|_| 0))
 }
 
+/// mount(2)'s three strings, read in Linux's order (type, device, options).
+struct MountArgs {
+    fstype: Option<Vec<u8>>,
+    dev: Option<Vec<u8>>,
+    data: Option<Vec<u8>>,
+}
+
 fn do_mount(s: &Sys<'_>, a: Args, perms: &dyn MountPerms) -> Result<(), Errno> {
-    let fstype = string_arg(s, a[2])?;
-    let dev = string_arg(s, a[0])?;
-    let data = options_arg(s, a[4])?;
+    let m = MountArgs { fstype: string_arg(s, a[2])?, dev: string_arg(s, a[0])?, data: options_arg(s, a[4])? };
     let dir = s.path(a[1], false)?;
     let c = s.ctx();
     let path = c.lookup(None, &dir, true)?;
@@ -158,7 +167,7 @@ fn do_mount(s: &Sys<'_>, a: Args, perms: &dyn MountPerms) -> Result<(), Errno> {
         ns.remount_check(&path, mnt_flags)?;
         // do_remount: parse first (EINVAL), then the capability over the super block (EPERM), and only then
         // change anything (reconfigure_super), so a refused call leaves the size as it was.
-        let o = mount_fs::split(data.as_deref().unwrap_or(b""))?;
+        let o = mount_fs::split(m.data.as_deref().unwrap_or(b""))?;
         let size = if path.mnt.sb.fstype == "tmpfs" { tmpfs_new_size(&o, perms)? } else { None };
         if !perms.admin_over(&path.mnt.sb) {
             return Err(EPERM);
@@ -170,7 +179,7 @@ fn do_mount(s: &Sys<'_>, a: Args, perms: &dyn MountPerms) -> Result<(), Errno> {
         return Ok(());
     }
     if flags & MS_BIND != 0 {
-        let from = dev.filter(|d| !d.is_empty()).ok_or(EINVAL)?;
+        let from = m.dev.filter(|d| !d.is_empty()).ok_or(EINVAL)?;
         let old = c.lookup(None, &from, true)?;
         ns.bind(&path, &old, flags & MS_REC != 0)?;
         return Ok(());
@@ -189,11 +198,11 @@ fn do_mount(s: &Sys<'_>, a: Args, perms: &dyn MountPerms) -> Result<(), Errno> {
         return ns.change_type(&path, ty, flags & MS_REC != 0);
     }
     if flags & MS_MOVE != 0 {
-        let from = dev.filter(|d| !d.is_empty()).ok_or(EINVAL)?;
+        let from = m.dev.filter(|d| !d.is_empty()).ok_or(EINVAL)?;
         let old = c.lookup(None, &from, true)?;
         return ns.move_mount(&old, &path);
     }
-    new_mount(s, &path, fstype, dev, data, flags, mnt_flags, perms)
+    new_mount(s, &path, m, flags, mnt_flags, perms)
 }
 
 /// `shmem_reconfigure`'s parse step: the new size in pages, if one is given (the other options are taken as
@@ -210,12 +219,11 @@ fn tmpfs_new_size(o: &mount_fs::Opts, perms: &dyn MountPerms) -> Result<Option<u
 
 /// `do_new_mount`: EINVAL without a type, ENODEV for an unknown one, EINVAL for a bad option, EPERM without
 /// the capability for that type or when proc/sysfs would show more than the view shows already.
-#[allow(clippy::too_many_arguments)]
-fn new_mount(s: &Sys<'_>, at: &Path, fstype: Option<Vec<u8>>, dev: Option<Vec<u8>>, data: Option<Vec<u8>>, flags: u64, mut mnt_flags: u32, perms: &dyn MountPerms) -> Result<(), Errno> {
-    let fstype = fstype.ok_or(EINVAL)?;
+fn new_mount(s: &Sys<'_>, at: &Path, m: MountArgs, flags: u64, mut mnt_flags: u32, perms: &dyn MountPerms) -> Result<(), Errno> {
+    let fstype = m.fstype.ok_or(EINVAL)?;
     let ty = mount_fs::known(&fstype).ok_or(ENODEV)?;
-    let o = mount_fs::split(data.as_deref().unwrap_or(b""))?;
-    let source = o.source.clone().or(dev).unwrap_or_else(|| b"none".to_vec());
+    let o = mount_fs::split(m.data.as_deref().unwrap_or(b""))?;
+    let source = o.source.clone().or(m.dev).unwrap_or_else(|| b"none".to_vec());
     let overlay = if ty == "overlay" { Some(crate::overlay::parse(&o)?) } else { None };
     let mut made = None;
     perms.with_mounter(&mut |who| {
@@ -228,7 +236,12 @@ fn new_mount(s: &Sys<'_>, at: &Path, fstype: Option<Vec<u8>>, dev: Option<Vec<u8
                 let d = mount_fs::devpts_opts(&o, who)?;
                 Some(mount_fs::devpts(&d, who, &|inst| perms.ptmx(inst)))
             }
-            "mqueue" => Some(mount_fs::mqueue(&o, who)?),
+            "mqueue" => {
+                if !o.rest.is_empty() {
+                    return Err(EINVAL);
+                }
+                Some(perms.mqueue_instance(&mut || mount_fs::mqueue(who)))
+            }
             "proc" => {
                 mount_fs::proc_opts(&o, who)?;
                 // SX-3b: a new super block per mount, bound to the mounter's pid namespace (`proc_get_tree`).

@@ -95,7 +95,7 @@ pub fn answer(app: &mut App, n: u64, yes: bool, origin: Origin) -> Result<(), St
     });
     if r.is_ok() {
         eprintln!("bitscomp: bits: question {n} answered {}", if yes { "yes" } else { "no" });
-        if app.desk.notice.as_ref().is_some_and(|(t, _)| t.starts_with(BY_ASSISTANT) || t.starts_with(BY_COMMAND)) {
+        if app.desk.notice.as_ref().is_some_and(|n| n.text.starts_with(BY_ASSISTANT) || n.text.starts_with(BY_COMMAND)) {
             app.desk.notice = None;
             app.chrome_dirty();
         }

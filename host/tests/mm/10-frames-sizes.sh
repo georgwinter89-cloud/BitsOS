@@ -5,6 +5,10 @@
 # MM-2: the same boots check the kernel's own page tables: with 6G the direct map reaches RAM above 4 GiB
 # (`mm.paging.direct_map` translates its top page) and uses 1 GiB pages when the CPU has them.
 # MM-4: the DMA ktests run on both sizes too (UC/WC buffers split the direct map's 1 GiB pages with 6G).
+# proves: the frame allocator, page table and DMA ktests pass with 6G (a NORMAL zone above 4 GiB, direct map with 1 GiB pages) and with 1G
+# run: gate
+# vcpus: 2
+# mem: 6G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mm-10-frames-sizes}"

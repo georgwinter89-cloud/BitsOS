@@ -5,6 +5,10 @@
 #  2. an SMT/cluster topology (-smp 16 as 2 sockets x 2 dies x 2 cores x 2 threads with KVM): placement, steal,
 #     push and the class tests on SMT siblings and several cache clusters.
 #  3. TCG -smp 4 (no KVM timing help): the wake-up, balance, reaper and class tests.
+# proves: every scheduler ktest passes on 16 CPUs, on an SMT and cluster topology, and under TCG with 4 CPUs
+# run: gate
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"
@@ -34,7 +38,13 @@ check "$L" 'KTEST ok sched.cpus.joined' "a pinned thread ran on every CPU"
 check "$L" 'KTEST ok sched.wake.irq' "wake-ups from an interrupt handler"
 check "$L" 'KTEST ok sched.balance.spread' "threads started on one CPU spread over all"
 check "$L" 'KTEST done passed=[0-9]+ failed=0 skipped=0' "every sc./sched. ktest passed"
-if grep -aq "E ksync lock.violation\|reap.stalled\|cpu.join_failed" "$L"; then echo "FAIL lock violation, reaper stall or failed join"; fail=1; fi
+# The lines themselves go with the red (W63 KR: wave 61's gate said only this line, not which of the three or where).
+if grep -aq "E ksync lock.violation\|reap.stalled\|cpu.join_failed" "$L"; then
+    echo "FAIL lock violation, reaper stall or failed join"
+    grep -a "E ksync lock.violation\|reap.stalled\|cpu.join_failed" "$L" | head -20 | sed 's/^/     /'
+    grep -a "KTEST done" "$L" | sed 's/^/     /'
+    fail=1
+fi
 
 # 2. SMT siblings and several cache clusters.
 if [ -e /dev/kvm ]; then

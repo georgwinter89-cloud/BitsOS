@@ -619,7 +619,7 @@ pub fn quiesce_note() -> Option<QuiesceNote> {
 
 /// The endpoint registers and DP/AFMT registers the undo writes, as they read now ((where, value)). For the
 /// Mini-PC's undo check.
-pub fn undo_registers() -> Result<Vec<(dpaudio::Loc, u32)>, String> {
+pub(crate) fn undo_registers() -> Result<Vec<(dpaudio::Loc, u32)>, String> {
     let regs = DcnRegs::attached().ok_or_else(|| OnError::NoEngine.why())?;
     let mut bus = ctx(regs).bus(false);
     dpaudio::UNDO

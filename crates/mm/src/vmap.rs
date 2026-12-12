@@ -136,11 +136,11 @@ impl Vmap {
         self.cache
     }
     /// The guard page right below the window (never mapped).
-    pub fn guard_below(&self) -> u64 {
+    pub(crate) fn guard_below(&self) -> u64 {
         self.body - GUARD
     }
     /// The first page after the window (a neighbour's guard page or free space).
-    pub fn page_after(&self) -> u64 {
+    pub(crate) fn page_after(&self) -> u64 {
         (self.virt + self.len + 0xFFF) & !0xFFF
     }
 }

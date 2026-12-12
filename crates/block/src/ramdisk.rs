@@ -161,7 +161,8 @@ impl RamDisk {
     }
 
     /// (calls waiting in the pause now, the most that ever waited in it at once).
-    pub fn paused_calls(&self) -> (u32, u32) {
+    #[cfg(test)]
+    pub(crate) fn paused_calls(&self) -> (u32, u32) {
         (self.paused_now.load(Ordering::Acquire), self.paused_max.load(Ordering::Acquire))
     }
 

@@ -33,7 +33,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use rdna4_core::ih7::Iv;
-use rdna4_core::metrics14::Temps;
+use rdna4_core::metrics14::{Metrics, Temps};
 use rdna4_core::smu14::ThermalRange;
 use rdna4_core::thm14::{self, Source};
 
@@ -256,16 +256,21 @@ impl Thermal {
 
     /// One read of the temperatures through the handler's gate (`thermalhw::read_temps`).
     pub fn read(&mut self, hw: &mut dyn Hw, now_us: u64) -> Result<Temps, String> {
+        self.read_metrics(hw, now_us).map(|m| m.temps)
+    }
+
+    /// Wave 46 (GD): the same one transfer with the sensors' fields (`thermalhw::read_metrics`).
+    pub fn read_metrics(&mut self, hw: &mut dyn Hw, now_us: u64) -> Result<Metrics, String> {
         let (Some(regs), Some(s)) = (self.regs.as_ref(), self.sensors) else {
             let e = String::from("the power controller's start did not pass in this boot: BitsOS sends no table transfer then, where Linux would read");
             self.read_failed = Some(e.clone());
             return Err(e);
         };
         self.reads += 1;
-        match thermalhw::read_temps(hw, regs, s.driver_at) {
-            Ok(t) => {
-                (self.last, self.read_failed) = (Some((t, now_us)), None);
-                Ok(t)
+        match thermalhw::read_metrics(hw, regs, s.driver_at) {
+            Ok(m) => {
+                (self.last, self.read_failed) = (Some((m.temps, now_us)), None);
+                Ok(m)
             }
             Err(e) => {
                 self.read_failed = Some(e.clone());

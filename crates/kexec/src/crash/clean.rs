@@ -17,19 +17,24 @@
 //!    the waits run on `super::clock` (raw TSC at the boot rate, not the clock's sequence lock);
 //! 3. `step`: each reset path logged and flushed before it is tried, so the mirror shows the one that reset.
 //!
-//! Only for `Action::Reboot`: a halt keeps the machine (and its devices) as the panic found it.
+//! Only for `Action::Reboot`: a halt keeps the machine (and its devices) as the panic found it. R-5's halt of a
+//! kernel whose own code is wrong is the one halt that runs step 1 too (`halt`): the chip, not that code, ends it.
 
 use super::text::Buf;
 use super::Page;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ksync::OnceRef;
 
 /// What the watchdog hook did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Watchdog {
-    /// No hook, or no watchdog chip.
+    /// No watchdog chip.
     Absent,
+    /// This kernel serves no chip, but one may count: no hook yet (a panic before fch-wdt's Subsys initcall), not
+    /// looked for yet (a Reload's new kernel before its Service start, whose kernel before may have left the chip
+    /// running, R-6), found but not usable, or the hook's first call broke off.
+    Unknown,
     /// The chip is there but not armed: nothing to do.
     NotArmed,
     /// The chip counts from `secs` now, without kicks.
@@ -68,35 +73,88 @@ pub fn watchdog_secs(delay_s: u64) -> u32 {
     delay_s.saturating_add(WATCHDOG_MARGIN_S).min(WATCHDOG_MAX_S) as u32
 }
 
-static WATCHDOG_DONE: AtomicBool = AtomicBool::new(false);
+impl super::Action {
+    /// The watchdog chip's count for this end of a stop: the kernel's own reset plus the margin, the margin alone
+    /// for a halt (the panic report, R-5's halt and a hang's panic all give the chip this; host-tested).
+    pub fn chip_grace_s(self) -> u32 {
+        watchdog_secs(self.own_reset_s().unwrap_or(0))
+    }
+}
+
+/// The watchdog step's answer, kept for later calls: 0 not asked, `ASKING` while the first call runs, else
+/// `encode`d.
+static WATCHDOG: AtomicU64 = AtomicU64::new(0);
+const ASKING: u64 = 1;
 static DEVICES_DONE: AtomicBool = AtomicBool::new(false);
 
-/// Step 1: the watchdog on the panic's delay plus the margin.
-pub(super) fn watchdog(delay_s: u64, page: Option<&mut Page>) {
-    if WATCHDOG_DONE.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let secs = watchdog_secs(delay_s);
-    let w = WATCHDOG_HOOK.get().map_or(Watchdog::Absent, |f| f(secs));
-    let mut l = Buf::<120>::new();
+fn encode(w: Watchdog) -> u64 {
     match w {
-        Watchdog::Grace { secs } => {
+        Watchdog::Absent => 2,
+        Watchdog::Unknown => 3,
+        Watchdog::NotArmed => 4,
+        Watchdog::Grace { secs } => 5 | (secs as u64) << 8,
+    }
+}
+
+fn decode(v: u64) -> Watchdog {
+    match v & 0xFF {
+        2 => Watchdog::Absent,
+        4 => Watchdog::NotArmed,
+        5 => Watchdog::Grace { secs: (v >> 8) as u32 },
+        // 3, or `ASKING`: the first call broke off inside the hook (a fault re-entered the report), so what the
+        // chip does is not known.
+        _ => Watchdog::Unknown,
+    }
+}
+
+/// The record's watchdog line for what the chip does, `own_reset_s` of the stop's `Action` (pure; host-tested).
+pub(crate) fn watchdog_line(w: Watchdog, own_reset_s: Option<u64>) -> Buf<120> {
+    let mut l = Buf::new();
+    match (w, own_reset_s) {
+        (Watchdog::Grace { secs }, Some(delay_s)) => l.put(format_args!("watchdog: counts from {secs} s, the panic resets after {delay_s} s")),
+        (Watchdog::Grace { secs }, None) => l.put(format_args!("watchdog: counts from {secs} s, it restarts the halted machine")),
+        (Watchdog::NotArmed, _) => l.put(format_args!("watchdog: not armed")),
+        (Watchdog::Unknown, _) => l.put(format_args!("watchdog: none served here; a chip left running may still count")),
+        (Watchdog::Absent, _) => l.put(format_args!("watchdog: none")),
+    }
+    l
+}
+
+/// Step 1: the watchdog on the stop's grace (`Action::chip_grace_s`: the panic's delay plus the margin; for a halt,
+/// where the chip is what restarts the machine, the margin alone). What the chip does now is returned, so the halt
+/// can say which of the two ends it. The hook runs once; a later call returns the first call's answer and changes
+/// nothing.
+pub(super) fn watchdog(a: super::Action, page: Option<&mut Page>) -> Watchdog {
+    if let Err(v) = WATCHDOG.compare_exchange(0, ASKING, Ordering::AcqRel, Ordering::Acquire) {
+        return decode(v);
+    }
+    let (secs, own_reset_s) = (a.chip_grace_s(), a.own_reset_s());
+    // Without the hook nothing has looked for a chip yet: one may count all the same.
+    let w = WATCHDOG_HOOK.get().map_or(Watchdog::Unknown, |f| f(secs));
+    WATCHDOG.store(encode(w), Ordering::Release);
+    match (w, own_reset_s) {
+        (Watchdog::Grace { secs }, Some(delay_s)) => {
             klog::try_event!(Error, "crash", "watchdog.grace", count_s = secs, reset_in_s = delay_s;
                 "the FCH watchdog counts from {secs} s without kicks: the panic's own reset comes first");
-            let _ = write!(l, "watchdog: counts from {secs} s, the panic resets after {delay_s} s");
         }
-        Watchdog::NotArmed => {
+        (Watchdog::Grace { secs }, None) => {
+            klog::try_event!(Error, "crash", "watchdog.grace", count_s = secs, halt = true;
+                "the FCH watchdog counts from {secs} s without kicks: it restarts the halted machine");
+        }
+        (Watchdog::NotArmed, _) => {
             klog::try_event!(Error, "crash", "watchdog.not_armed");
-            let _ = write!(l, "watchdog: not armed");
         }
-        Watchdog::Absent => {
-            let _ = write!(l, "watchdog: none");
+        (Watchdog::Unknown, _) => {
+            klog::try_event!(Warn, "crash", "watchdog.unknown";
+                "this kernel serves no watchdog chip (not looked for yet, or not usable): one left running may still count");
         }
+        (Watchdog::Absent, _) => {}
     }
     if let Some(p) = page {
-        p.line(l.as_str());
+        p.line(watchdog_line(w, own_reset_s).as_str());
     }
     klog::flush_emergency();
+    w
 }
 
 /// Step 2: every xHCI controller halted and reset, bus master off; the reset order.
@@ -149,4 +207,20 @@ pub(super) fn devices(mut page: Option<&mut Page>) {
 pub(super) fn step(n: usize, method: &str) {
     klog::try_event!(Error, "crash", "reset.step", n = n, method = method);
     klog::flush_emergency();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A later call of the watchdog step returns the first call's answer (never "no chip" for a chip that counts),
+    /// and a first call that broke off reads as unknown.
+    #[test]
+    fn the_watchdog_steps_answer_is_kept_for_later_calls() {
+        for w in [Watchdog::Absent, Watchdog::Unknown, Watchdog::NotArmed, Watchdog::Grace { secs: 1 }, Watchdog::Grace { secs: 0xFFFF }] {
+            assert_eq!(decode(encode(w)), w);
+            assert!(encode(w) > ASKING);
+        }
+        assert_eq!(decode(ASKING), Watchdog::Unknown);
+    }
 }

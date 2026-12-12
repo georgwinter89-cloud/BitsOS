@@ -3,12 +3,14 @@
 //! `cap_last_cap`) and `/proc/sys/vm` (mm/util.c:853, mm/mmap.c:1498, security/min_addr.c:45), a second source
 //! beside FS's `memfd_noexec` on the same directory.
 //!
-//! Knobs V2 cannot carry out (overcommit, ASLR, map and thread ceilings) keep showing what V2 does; a write
+//! The overcommit knobs are Linux's (`overcommit.rs`). Knobs V2 cannot carry out (map and thread ceilings) keep
+//! showing what V2 does; a write
 //! inside Linux's range is accepted so `sysctl -p` and systemd-sysctl do not fail, and leaves a
 //! `sysctl.not_honoured` event. Knobs without an effect in V2 (overflow ids, swappiness, taint) keep what root
 //! wrote, as Linux does.
 
 use super::attr::Live;
+use super::overcommit as oc;
 use crate::uts;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -16,6 +18,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::ops::RangeInclusive;
 use core::sync::atomic::{AtomicU64, Ordering};
+use proc::yama::{PTRACE_SCOPE, YAMA_SCOPE_NO_ATTACH};
 use uapi::errno::*;
 use vfs::synth::{DirSource, SynthEntry};
 use vfs::sysctl::{IntKnob, Knob, non_negative};
@@ -145,15 +148,34 @@ fn set_threads_max(v: i64) -> Result<(), Errno> {
     not_honoured("threads-max", v, 20..=0x3fff_ffff)
 }
 
-/// V2 places programs without randomisation (proc/load.rs, proc/stack.rs): 0.
-fn randomize() -> u64 {
-    0
+/// W53 AS: `kernel.randomize_va_space`, the next exec's layout (proc's `aslr`). Plain `proc_dointvec`
+/// (linux-7.3.1/mm/memory.c:128): every int is taken and shown as written, a negative one too.
+fn randomize_va_space() -> Live {
+    Live::new(0, || Ok(alloc::format!("{}\n", proc::aslr::va_space())))
+        .writable(|_who: Cred, data: &[u8]| {
+            vfs::sysctl::write_int(data, |v| {
+                let v = i32::try_from(v).map_err(|_| EINVAL)?;
+                proc::aslr::set_va_space(v);
+                klog::event!(Info, "syscall", "sysctl.set", knob = "randomize_va_space", value = v);
+                Ok(())
+            })
+        })
 }
 
-/// Plain `proc_dointvec` (linux-7.3.1/mm/memory.c:134): every int is in range, negative ones too.
-fn set_randomize(v: i64) -> Result<(), Errno> {
-    klog::event!(Info, "syscall", "sysctl.not_honoured", knob = "randomize_va_space", asked = v);
-    Ok(())
+/// `vm.mmap_rnd_bits` and `vm.mmap_rnd_compat_bits` (mm/mmap.c:1516-1537): `proc_dointvec_minmax` within the
+/// architecture's range, root only (0600).
+fn rnd_bits(get: fn() -> u32, set: fn(i64) -> bool, knob: &'static str) -> Live {
+    Live::new(0, move || Ok(alloc::format!("{}\n", get())))
+        .writable(move |_who: Cred, data: &[u8]| {
+            vfs::sysctl::write_int(data, |v| {
+                if !set(v) {
+                    klog::event!(Info, "syscall", "sysctl.out_of_range", knob = knob, asked = v);
+                    return Err(EINVAL);
+                }
+                klog::event!(Info, "syscall", "sysctl.set", knob = knob, value = v);
+                Ok(())
+            })
+        })
 }
 
 static OVERFLOW_UID: AtomicU64 = AtomicU64::new(65534);
@@ -200,13 +222,10 @@ impl DirSource for RandomDir {
     }
 }
 
-/// `kernel.yama.ptrace_scope` (linux-7.3.1/security/yama/yama_lsm.c:28,432): default 1 (relational). V2 has no
-/// ptrace(2), so no attach exists; the attach-mode checks that do (pidfd_getfd, process_vm_readv/writev:
-/// `Process::may_ptrace`) do not apply the scope yet (they act as scope 0 would; C1: an AB item, V2-LANES AB-18).
-/// The value answers readers such as Chromium's sandbox check; a write needs CAP_SYS_PTRACE
-/// (checked before the number, :437), takes 0..=3, and once 3 is set nothing lower is accepted (:440-443).
-static PTRACE_SCOPE: AtomicU64 = AtomicU64::new(1);
-const YAMA_SCOPE_NO_ATTACH: u64 = 3;
+/// `kernel.yama.ptrace_scope` (linux-7.3.1/security/yama/yama_lsm.c:28,432): default 1 (relational), enforced by
+/// every attach-mode check (`/proc/<pid>/mem`, process_vm_readv/writev, pidfd_getfd: `proc::yama`, RV-2). A
+/// write needs CAP_SYS_PTRACE (checked before the number, :437), takes 0..=3, and once 3 is set nothing lower is
+/// accepted (:440-443).
 
 fn set_ptrace_scope(data: &[u8]) -> Result<usize, Errno> {
     if proc::current().is_some_and(|me| !me.capable(proc::cred::Cap::SysPtrace)) {
@@ -253,7 +272,7 @@ impl DirSource for KernelDir {
                 SynthEntry::file("pid_max", 0o644, Arc::new(PidMax)).owner(u, g)
             },
             SynthEntry::dir("random", Arc::new(RandomDir)),
-            SynthEntry::file("randomize_va_space", 0o644, int(randomize, set_randomize)),
+            SynthEntry::file("randomize_va_space", 0o644, Arc::new(randomize_va_space())),
             SynthEntry::file("tainted", 0o644, knob(tainted, set_tainted)),
             SynthEntry::file("threads-max", 0o644, int(threads_max, set_threads_max)),
             SynthEntry::file("version", 0o444, fixed(crate::info::VERSION)),
@@ -270,45 +289,6 @@ fn kernel_dir() -> Arc<dyn DirSource> {
     Arc::new(KernelDir)
 }
 vfs::procdir!("/proc/sys/kernel", kernel_dir);
-
-/// V2 always commits strictly (MM-5b): mode 2 (OVERCOMMIT_NEVER) whatever root writes (Linux takes 0..=2).
-fn overcommit() -> u64 {
-    2
-}
-
-fn set_overcommit(v: i64) -> Result<(), Errno> {
-    let v = non_negative(v)?;
-    if v == 2 {
-        return Ok(());
-    }
-    not_honoured("overcommit_memory", v, 0..=2)
-}
-
-/// The share of RAM CommitLimit allows (Linux: `totalram * ratio / 100`); V2's limit is RAM less a reserve
-/// (mm::commit::limit_for), shown as the whole percent it comes to.
-fn overcommit_ratio() -> u64 {
-    let total = mm_core::frames().map_or(0, |f| f.stats().total_bytes / 4096);
-    ratio_of(mm::commit::limit(), total)
-}
-
-pub(super) fn ratio_of(limit_pages: u64, total_pages: u64) -> u64 {
-    if total_pages == 0 { 50 } else { (limit_pages.min(total_pages) as u128 * 100 / total_pages as u128) as u64 }
-}
-
-/// Plain `proc_dointvec` (linux-7.3.1/mm/util.c:795): every int is in range, negative ones too.
-fn set_overcommit_ratio(v: i64) -> Result<(), Errno> {
-    klog::event!(Info, "syscall", "sysctl.not_honoured", knob = "overcommit_ratio", asked = v);
-    Ok(())
-}
-
-/// 0: the ratio decides (V2's limit is not a fixed size).
-fn overcommit_kbytes() -> u64 {
-    0
-}
-
-fn set_overcommit_kbytes(v: u64) -> Result<(), Errno> {
-    not_honoured("overcommit_kbytes", v, 0..=u64::MAX)
-}
 
 /// V2 has no limit on mappings (R1): INT_MAX less MAPCOUNT_ELF_CORE_MARGIN, the largest value core dumps allow
 /// (what SteamOS and gaming distributions set).
@@ -424,6 +404,7 @@ impl DirSource for VmDir {
         let knob = |get: fn() -> u64, set: fn(u64) -> Result<(), Errno>| Arc::new(Knob { get, set });
         let int = |get: fn() -> u64, set: fn(i64) -> Result<(), Errno>| Arc::new(IntKnob { get, set });
         let mut v = alloc::vec![
+            SynthEntry::file("admin_reserve_kbytes", 0o644, knob(mm::overcommit::admin_reserve_kbytes, oc::set_admin_reserve)),
             SynthEntry::file("compact_memory", 0o200, int(compact_memory, set_compact_memory)),
             SynthEntry::file("compact_unevictable_allowed", 0o644, int(compact_unevictable_allowed, set_compact_unevictable_allowed)),
             SynthEntry::file("compaction_proactiveness", 0o644, int(compaction_proactiveness, set_compaction_proactiveness)),
@@ -431,10 +412,13 @@ impl DirSource for VmDir {
             SynthEntry::file("extfrag_threshold", 0o644, int(extfrag_threshold, set_extfrag_threshold)),
             SynthEntry::file("max_map_count", 0o644, int(max_map_count, set_max_map_count)),
             SynthEntry::file("mmap_min_addr", 0o644, knob(mmap_min_addr, set_mmap_min_addr)),
-            SynthEntry::file("overcommit_kbytes", 0o644, knob(overcommit_kbytes, set_overcommit_kbytes)),
-            SynthEntry::file("overcommit_memory", 0o644, int(overcommit, set_overcommit)),
-            SynthEntry::file("overcommit_ratio", 0o644, int(overcommit_ratio, set_overcommit_ratio)),
+            SynthEntry::file("mmap_rnd_bits", 0o600, Arc::new(rnd_bits(proc::aslr::rnd_bits, proc::aslr::set_rnd_bits, "mmap_rnd_bits"))),
+            SynthEntry::file("mmap_rnd_compat_bits", 0o600, Arc::new(rnd_bits(proc::aslr::compat_bits, proc::aslr::set_compat_bits, "mmap_rnd_compat_bits"))),
+            SynthEntry::file("overcommit_kbytes", 0o644, knob(mm::overcommit::kbytes, oc::set_kbytes)),
+            SynthEntry::file("overcommit_memory", 0o644, int(mm::overcommit::mode, oc::set_mode)),
+            SynthEntry::file("overcommit_ratio", 0o644, Arc::new(oc::Ratio)),
             SynthEntry::file("swappiness", 0o644, int(swappiness, set_swappiness)),
+            SynthEntry::file("user_reserve_kbytes", 0o644, knob(mm::overcommit::user_reserve_kbytes, oc::set_user_reserve)),
         ];
         for (i, e) in v.iter_mut().enumerate() {
             e.cookie = i as u64 + 1;

@@ -30,6 +30,8 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
 [target.'cfg(target_os = "none")'.dependencies]
 ktest = { path = "../ktest" }
 mm-core = { path = "../mm-core" }
+# The lifeline ktests read /proc/bitsos/mcp with the gate's own spelling (`mcp_wire::gate`).
+mcp-wire = { path = "../mcp-wire" }
 
 [lints]
 workspace = true

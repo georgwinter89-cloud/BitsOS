@@ -21,8 +21,14 @@
 #  After each: every byte outside the two windows as it was (GPTs, MSR, Windows, the rest), the stick image unchanged,
 #  fsck.fat -n of the ESP clean, its boot sector and backup unchanged, \EFI\ unchanged; after B SYS holds 1 and 2 (OK).
 # Ports: NV's range (BITSOS_PORT_LO, default 19000): MCP LO+400, install.mjs's server LO+450..LO+469.
+# proves: bitsboot boots from the Lexar-like ESP with /boot writable only below \BITSOS2\, installs a generation there, refuses wrong keys and labels, and touches no byte outside its windows
+# run: gate
+# vcpus: 4
+# mem: 4G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nv-43-boot-nvme}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -165,7 +171,7 @@ if grep -aq "PANIC\|lock.violation" "$RUN_DIR/a2.log"; then fail "A2: a failure 
 checks A2
 
 # ---- B. a generation onto the ESP over MCP, its one try, its confirmation
-cargo xtask image --name "$NAME" --config-extra "token=$BITSOS_TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=2;$KEYS" > "$RUN_DIR/image.out" 2>&1 || { tail -20 "$RUN_DIR/image.out"; fail "image"; }
+mcp_image --name "$NAME" --config-extra "token=$BITSOS_TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=2;$KEYS;data_img_mb=0" > "$RUN_DIR/image.out" 2>&1 || { tail -20 "$RUN_DIR/image.out"; fail "image"; }
 B="$RUN_DIR/bundle"
 rm -rf "$B"
 mkdir -p "$B"
@@ -173,6 +179,9 @@ objcopy --strip-debug "target/xtask/esp-$NAME/BITSOS2/SYS/1/KERNEL" "$B/KERNEL"
 cp "target/xtask/esp-$NAME/BITSOS2/SYS/1/INITRD" "$B/"
 touch "target/xtask/esp-$NAME/BITSOS2/SYS/1/OK"
 esp
+# Wave 65: MCP is bitsmcp over TLS; the image carries the pairing only (data_img_mb=0: no data.img on the ESP), the
+# test key's full-access grant goes into the window's pool A made (/data lies there).
+mcp_grant_window "$IMG" "$DATA_FIRST" "$DATA_N" || fail "B: the test grant on the window's pool"
 start "$RUN_DIR/b.log" --net virtio --hostfwd "$FWD:8765"
 CALL() { node host/mcp/mcp-call.mjs "127.0.0.1:$FWD" "$@"; }
 for i in $(seq 180); do

@@ -2,6 +2,7 @@
 //! of /proc/self/stat. Raw x86-64 syscalls, so the same static binary runs on V2 and on CachyOS.
 
 use std::os::fd::AsRawFd;
+use svcevents::q;
 
 const SYS_MMAP: usize = 9;
 const SYS_MUNMAP: usize = 11;
@@ -76,6 +77,11 @@ impl Drop for FileMap {
 }
 
 /// This process's (utime, stime) in clock ticks from /proc/self/stat (fields 14 and 15, after the comm's ')').
+/// A stat that cannot be read gives (0, 0), the first time reported.
 pub fn cpu_ticks() -> (u64, u64) {
-    std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| crate::bench::stat_ticks(&s)).unwrap_or((0, 0))
+    let ticks = std::fs::read_to_string("/proc/self/stat").map_err(|e| e.to_string()).and_then(|s| crate::bench::stat_ticks(&s).ok_or_else(|| "no fields 14 and 15".to_string()));
+    ticks.unwrap_or_else(|why| {
+        crate::report("cpu_ticks.failed", &format!("why={}", q(&why)));
+        (0, 0)
+    })
 }

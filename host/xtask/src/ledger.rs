@@ -18,7 +18,7 @@ pub const GAMINGPC_FILE: &str = "host/tests/gamingpc/ran.txt";
 /// A record older than this is stale: the test may have changed since the machine last ran it.
 const STALE_DAYS: i64 = 30;
 /// Boots of the gate's own table (`Run("gate/...")`), not scripts.
-const GATE_PREFIX: &str = "gate/";
+pub(crate) const GATE_PREFIX: &str = "gate/";
 
 /// Where a test belongs, as far as the ledger cares.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,39 +67,48 @@ fn dir(root: &Path) -> PathBuf {
 /// A fresh ledger for this gate.
 pub fn start(root: &Path) -> Result<(), String> {
     let d = dir(root);
-    let _ = std::fs::remove_dir_all(&d);
+    // An earlier gate's names would count as run by this one.
+    clear_dir(&d)?;
     std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))
 }
 
 /// Remembers the tests that passed in boot `name`, whoever started it (the gate, a scenario, a person by hand).
-/// Nothing depends on this working: a boot whose names did not arrive shows in the ledger as a test that did not run.
+/// Nothing depends on this working: a boot whose names did not arrive shows in the ledger as a test that did not run
+/// (red); a failed write is reported.
 pub fn record_boot(root: &Path, name: &str, log: &str) {
     let s = ktest::parse(log);
     if s.ok.is_empty() {
         return;
     }
     let d = dir(root);
-    let _ = std::fs::create_dir_all(&d);
-    let mut text = s.ok.join("\n");
+    let mut text = s.ok.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join("\n");
     text.push('\n');
+    let file = d.join(format!("{name}.ok"));
     // One write in append mode: two boots of one name in parallel (a script's two QEMUs) must not lose each other's.
-    let f = std::fs::OpenOptions::new().append(true).create(true).open(d.join(format!("{name}.ok")));
-    let _ = f.and_then(|mut f| f.write_all(text.as_bytes()));
+    let written = std::fs::create_dir_all(&d)
+        .and_then(|()| std::fs::OpenOptions::new().append(true).create(true).open(&file))
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    report(written, || format!("ledger: cannot record boot {name} in {}", file.display()));
 }
 
 /// The serial logs a scenario keeps in its own folder: a script that kills `xtask qemu` itself leaves no other trace.
+/// As with `record_boot`, a log that cannot be read leaves its tests in no run (red); the error is reported.
 pub fn scan_run_dir(root: &Path, script: &str, run_dir: &Path) {
     let mut names = String::new();
     let mut todo = vec![run_dir.to_path_buf()];
     while let Some(d) = todo.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
+        // A script may take its run dir away (pk/20, ul/31).
+        for e in entries_reported(&d) {
             let p = e.path();
-            if p.is_dir() {
+            // The entry itself, never a link's target: a Wine prefix in a run dir links z: to / (wn/50-window), and
+            // following it walked the whole host.
+            let Some(t) = report(e.file_type(), || format!("ledger: cannot tell the type of {}", p.display())) else { continue };
+            if t.is_dir() {
                 todo.push(p);
-            } else if p.extension().is_some_and(|x| x == "log" || x == "txt") && p.metadata().is_ok_and(|m| m.len() < 64 << 20) {
-                let log = String::from_utf8_lossy(&std::fs::read(&p).unwrap_or_default()).into_owned();
-                for n in ktest::parse(&log).ok {
+            } else if t.is_file() && p.extension().is_some_and(|x| x == "log" || x == "txt") && p.metadata().is_ok_and(|m| m.len() < 64 << 20) {
+                let bytes = report(std::fs::read(&p), || format!("ledger: cannot read {}", p.display())).unwrap_or_default();
+                let log = String::from_utf8_lossy(&bytes).into_owned();
+                for (n, _) in ktest::parse(&log).ok {
                     names.push_str(&n);
                     names.push('\n');
                 }
@@ -108,8 +117,8 @@ pub fn scan_run_dir(root: &Path, script: &str, run_dir: &Path) {
     }
     if !names.is_empty() {
         let d = dir(root);
-        let _ = std::fs::create_dir_all(&d);
-        let _ = std::fs::write(d.join(format!("scenario-{}.ok", script.replace('/', "-"))), names);
+        let file = d.join(format!("scenario-{}.ok", script.replace('/', "-")));
+        report(std::fs::create_dir_all(&d).and_then(|()| std::fs::write(&file, names)), || format!("ledger: cannot record {}", file.display()));
     }
 }
 
@@ -185,7 +194,7 @@ fn compute_both(universe: &[Summary], ran: &BTreeSet<String>, recorded: &BTreeMa
     let mut r = Report::default();
     let mut all: BTreeMap<&str, Option<Home>> = BTreeMap::new();
     for s in universe {
-        for n in s.ok.iter().chain(s.fails.iter().map(|(n, _)| n)) {
+        for n in s.ok.iter().map(|(n, _)| n).chain(s.fails.iter().map(|(n, _)| n)) {
             all.entry(n).or_insert(None);
         }
         for (n, why) in &s.skips {
@@ -240,17 +249,25 @@ fn compute_both(universe: &[Summary], ran: &BTreeSet<String>, recorded: &BTreeMa
     r
 }
 
-/// Everything recorded by the boots since `start`.
+/// Everything recorded by the boots since `start` (no folder: nothing recorded). What cannot be read is reported and
+/// counts as not run, which is red.
 fn ran_names(root: &Path) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
-    if let Ok(rd) = std::fs::read_dir(dir(root)) {
-        for e in rd.flatten() {
-            if e.path().extension().is_some_and(|x| x == "ok") {
-                set.extend(std::fs::read_to_string(e.path()).unwrap_or_default().lines().map(String::from));
-            }
+    let d = dir(root);
+    for e in entries_reported(&d) {
+        if e.path().extension().is_some_and(|x| x == "ok") {
+            let text = report(std::fs::read_to_string(e.path()), || format!("ledger: cannot read {}", e.path().display()));
+            set.extend(text.unwrap_or_default().lines().map(String::from));
         }
     }
     set
+}
+
+/// A record file of the desk's rounds; none yet is no record. An unreadable one is reported and counts as none: its
+/// tests show as stale, never as run.
+fn read_ran(root: &Path, file: &str) -> BTreeMap<String, String> {
+    let p = root.join(file);
+    parse_ran(&report_absent(std::fs::read_to_string(&p), || format!("ledger: {}", p.display())).unwrap_or_default())
 }
 
 /// The gate's step: prints the report, `Err` when a test ran in no run.
@@ -266,7 +283,7 @@ pub fn check_interim(root: &Path, universe: &[Summary], stable: &BTreeSet<String
 
 /// Moves the stable ones of `nowhere` (`name` or `name (run x)`) to the returned list.
 fn split_left(r: &mut Report, stable: &BTreeSet<String>) -> Vec<String> {
-    let (left, red) = std::mem::take(&mut r.nowhere).into_iter().partition(|n| stable.contains(n.split(' ').next().unwrap_or("")));
+    let (left, red) = std::mem::take(&mut r.nowhere).into_iter().partition(|n| stable.contains(before(n, " ")));
     r.nowhere = red;
     left
 }
@@ -275,8 +292,8 @@ fn check_with(root: &Path, universe: &[Summary], interim: Option<(&BTreeSet<Stri
     if universe.is_empty() {
         return Err("ledger: the plain boot left no result to count".into());
     }
-    let recorded = parse_ran(&std::fs::read_to_string(root.join(MINIPC_FILE)).unwrap_or_default());
-    let gp_recorded = parse_ran(&std::fs::read_to_string(root.join(GAMINGPC_FILE)).unwrap_or_default());
+    let recorded = read_ran(root, MINIPC_FILE);
+    let gp_recorded = read_ran(root, GAMINGPC_FILE);
     let mut r = compute_both(universe, &ran_names(root), &recorded, &gp_recorded, today());
     let left = interim.map(|(st, _)| split_left(&mut r, st)).unwrap_or_default();
     println!(
@@ -312,7 +329,8 @@ fn check_with(root: &Path, universe: &[Summary], interim: Option<(&BTreeSet<Stri
         for n in &r.nowhere {
             println!("ledger: IN NO RUN: {n}");
         }
-        Err(format!("{} test(s) ran in no run", r.nowhere.len()))
+        // The names in the message let `xtask reds` tell a ledger red that follows from a red boot from one of its own.
+        Err(format!("{} test(s) ran in no run: {}", r.nowhere.len(), r.nowhere.join(", ")))
     }
 }
 
@@ -327,6 +345,24 @@ mod tests {
         KTEST skip e.hw: class Hardware belongs to another run\n\
         KTEST skip f.gate: class Run(\"gate/nmi-nested\") belongs to another run\n\
         KTEST done passed=1 failed=0 skipped=5\n";
+
+    /// A run dir's links are not followed: wn/50-window's Wine prefix links z: to /, and a log beyond a link is not
+    /// the run's.
+    #[test]
+    fn a_run_dirs_links_are_not_followed() {
+        let root = std::env::temp_dir().join(format!("xt-ledger-links-{}", std::process::id()));
+        let (run, outside) = (root.join("run"), root.join("outside"));
+        std::fs::create_dir_all(run.join("prefix/dosdevices")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(run.join("serial.log"), "KTEST ok a.inside (1 ms)\n").unwrap();
+        std::fs::write(outside.join("other.log"), "KTEST ok b.outside (1 ms)\n").unwrap();
+        std::os::unix::fs::symlink(&outside, run.join("prefix/dosdevices/z:")).unwrap();
+        std::os::unix::fs::symlink(outside.join("other.log"), run.join("linked.log")).unwrap();
+        scan_run_dir(&root, "wn/50-window", &run);
+        let names = std::fs::read_to_string(dir(&root).join("scenario-wn-50-window.ok")).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(names, "a.inside\n");
+    }
 
     #[test]
     fn classes_are_read_from_the_skip_lines() {
@@ -443,6 +479,24 @@ mod tests {
         }
     }
 
+    /// The register's fixed runs (testreg/runs.rs) and the ledger's homes say the same of every class.
+    #[test]
+    fn the_registers_runs_match_the_ledgers_homes() {
+        use crate::testreg::runs::{FixedRun, class_runs};
+        for &c in ::ktest::Class::ALL {
+            let text = format!("{c:?}");
+            let cr = class_runs(&text).unwrap();
+            let has = |r: FixedRun| cr.runs.contains(&r);
+            let minipc = has(FixedRun::MinipcDesktop) || has(FixedRun::MinipcBare) || has(FixedRun::MinipcHand);
+            match home_of(&format!("class {text} belongs to another run")).unwrap() {
+                Home::Named(n) => assert_eq!(cr.named, Some(n), "{text}"),
+                Home::MiniPc => assert!(!has(FixedRun::Gate) && minipc, "{text}"),
+                Home::GamingPc => assert_eq!(cr.runs, [FixedRun::Gamingpc], "{text}"),
+                Home::Gate => assert!(has(FixedRun::Gate) && cr.named.is_none(), "{text}"),
+            }
+        }
+    }
+
     fn scratch(what: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("xtask-ledger-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -464,6 +518,20 @@ mod tests {
         let r = compute(std::slice::from_ref(&s), &ran_names(&root), &BTreeMap::new(), 0);
         assert_eq!((r.minipc, r.minipc_fresh, r.minipc_never, r.stale.len()), (2, 0, 2, 2));
         assert!(check(&root, &[]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The red's message names each missed test with its run in the form `xtask reds` reads back (a ledger red that
+    /// follows from a red boot is told from one of its own by these names).
+    #[test]
+    fn the_reds_message_names_the_missed_tests_as_xtask_reds_reads_them() {
+        let root = scratch("names");
+        let s = ktest::parse(PLAIN);
+        start(&root).unwrap();
+        record_boot(&root, "nv", "KTEST ok c.nv (1 ms)\n");
+        let e = check(&root, std::slice::from_ref(&s)).unwrap_err();
+        let named = |n: &str, r: Option<&str>| (n.to_string(), r.map(String::from));
+        assert_eq!(crate::reds::derive::ledger_names(&e), Some(vec![named("a.plain", None), named("b.nv", Some("nv/10-nvme")), named("f.gate", Some("gate/nmi-nested"))]));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -503,6 +571,24 @@ mod tests {
             }
         });
         assert_eq!(ran_names(&root).len(), 200);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Made honest: an earlier gate's ledger that cannot be taken away is red, its names never count for this gate.
+    /// Outcome 3: a boot whose names cannot be written is reported, and its tests stay in no run (red).
+    #[test]
+    fn a_stuck_ledger_is_red_and_a_lost_record_is_reported() {
+        let root = scratch("stuck");
+        crate::util::stuck_dir(&dir(&root));
+        assert!(start(&root).unwrap_err().starts_with("cannot clear"));
+        crate::util::unstick(&dir(&root));
+        start(&root).unwrap();
+        std::fs::set_permissions(dir(&root), std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+        crate::util::take_warnings();
+        record_boot(&root, "plain", "KTEST ok a.plain (1 ms)\n");
+        assert!(crate::util::take_warnings()[0].contains("cannot record boot plain"));
+        assert!(ran_names(&root).is_empty());
+        crate::util::unstick(&dir(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 

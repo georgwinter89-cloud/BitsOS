@@ -77,17 +77,19 @@ fn draw(dev: &str, seed: u32, frames: u32, hold_s: u64) {
             f.pan(back).unwrap_or_else(|e| fail("pan", e));
         }
         top = back;
-        let _ = f.vsync();
+        f.pace();
     }
     let (a, band, n) = (seed.wrapping_add(frames), yres / 3, yres / 10);
     let b = a.wrapping_add(1);
     f.fill(&m, top, |x, y| pat(a, x, y));
     f.pwrite_rows(top + band, n, |x, y| pat(b, x, band + y)).unwrap_or_else(|e| fail("pwrite", e));
-    let _ = f.vsync();
-    let _ = usys::fsync(f.fd);
+    f.pace();
+    f.flush_deferred();
     println!("drawn a={a} b={b} band={band}+{n} top={top} double={}", dbl as u8);
     use std::io::Write;
-    let _ = std::io::stdout().flush();
+    if let Err(e) = std::io::stdout().flush() {
+        fb::report("stdout.failed", &format!("err={}", svcevents::q(&e.to_string())));
+    }
     hold(hold_s);
 }
 
@@ -119,7 +121,7 @@ fn demo(dev: &str, seconds: u64) {
             f.pan(back).unwrap_or_else(|e| fail("pan", e));
         }
         top = back;
-        let _ = f.vsync();
+        f.pace();
         frames += 1;
     }
     let secs = (usys::mono_ns() - start) as f64 / 1e9;

@@ -36,7 +36,12 @@ pub(super) fn read_out(mut from: impl Read, tx: SyncSender<Msg>, budget: usize) 
     let mut used = 0usize;
     loop {
         let n = match from.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            // The helper's pipe ends either way.
+            Err(e) => {
+                crate::report::failed("helper.pipe_failed", "helper output", e);
+                break;
+            }
             Ok(n) => n,
         };
         used = used.saturating_add(n);
@@ -80,7 +85,12 @@ pub(super) fn read_err(mut from: impl Read, tx: SyncSender<Msg>) {
     };
     loop {
         let n = match from.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            // The helper's pipe ends either way.
+            Err(e) => {
+                crate::report::failed("helper.pipe_failed", "helper output", e);
+                break;
+            }
             Ok(n) => n,
         };
         for b in &chunk[..n] {

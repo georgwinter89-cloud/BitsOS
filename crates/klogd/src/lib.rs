@@ -53,7 +53,7 @@ const SWEEP_NS: u64 = 1_000_000_000;
 
 static DRAIN_RUNNING: AtomicBool = AtomicBool::new(false);
 
-pub fn drain_running() -> bool {
+pub(crate) fn drain_running() -> bool {
     DRAIN_RUNNING.load(Ordering::Acquire)
 }
 
@@ -68,6 +68,7 @@ kreg::initcall!(Level::Core, "klog.size", size_ring);
 fn drain_loop() {
     DRAIN_RUNNING.store(true, Ordering::Release);
     ksync::set_slow_wait_hook(klog::trace::lock_wait);
+    ksync::set_long_wait_hook(klog::trace::lock_hold);
     klog::event!(Info, "klog", "drain.start", poll_ms = DRAIN_POLL_MS);
     let mut watch = health::Watch::default();
     let mut irqs = irqwatch::Sampler::default();

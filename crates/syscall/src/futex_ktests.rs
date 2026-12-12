@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use ksync::user_word::{self, WordOp};
 use ktest::{TestResult, kassert, ktest};
+use crate::ktest_kit::have;
 use proc::Process;
 use uapi::errno::*;
 
@@ -630,10 +631,6 @@ fn lost_wakeup() -> TestResult {
 
 // ---------------------------------------------------------------------------------------------------------
 // Real programs
-
-fn have(path: &str) -> bool {
-    vfs::root_ns().lookup(path).is_ok()
-}
 
 fn run(path: &str, argv: &[&str], held: bool) -> Result<(Arc<Process>, Arc<proc::stdio::Capture>), String> {
     let out = proc::stdio::Capture::new(1 << 20);

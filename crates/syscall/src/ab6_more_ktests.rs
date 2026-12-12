@@ -5,9 +5,9 @@
 //! program's thread (the held processes here run on the test's kernel thread): `abi-sig2 restart`.
 
 use crate::ab6_ktests::T;
+use crate::ktest_kit::{Reap, spawn_program as run};
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use ktest::{TestResult, kassert, ktest};
 use proc::{ExitStatus, Process};
 use uapi::ab::nr_more;
@@ -17,30 +17,10 @@ use uapi::nr;
 const SEC: u64 = 1_000_000_000;
 const SIGCHLD: u64 = 17;
 
-/// A real (not held) program from machine code; `parent` collects it with wait4.
-fn run(name: &str, code: &[u8], parent: Option<&Arc<Process>>) -> Result<Arc<Process>, String> {
-    let image = crate::ktests::elf(code);
-    let argv = [name];
-    let mut o = proc::SpawnOptions::new(&argv, &[], policy::ProgramId(1));
-    o.parent = parent;
-    proc::spawn_image_with(name, &image, &o).map_err(|e| format!("spawn {name}: {e}"))
-}
-
 /// Waits up to `secs` for `p` to end; its status.
 fn ended(p: &Process, secs: u64) -> Option<ExitStatus> {
     p.wait(Some(secs * SEC))?;
     p.status()
-}
-
-/// Kills a program that is still running at the end of a test.
-struct Reap(Arc<Process>);
-impl Drop for Reap {
-    fn drop(&mut self) {
-        if !self.0.has_exited() {
-            self.0.kill(9);
-        }
-        let _ = self.0.wait(Some(5 * SEC));
-    }
 }
 
 // nanosleep({100, 0}); jmp .

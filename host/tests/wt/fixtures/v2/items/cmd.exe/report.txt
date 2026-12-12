@@ -1,0 +1,40 @@
+Version 4
+Tests from build 23d161d8c6b7b26ffa23666956bace3adc677976
+Tag: gitlab-debian-wow64
+Build info:
+    Compiler: gcc 14.0.0 (14-win32)
+Operating system version:
+    Platform=i386 (WOW64)
+    bRunningUnderWine=1
+    bRunningOnVisibleDesktop=1
+    Account=admin, not elevated
+    URL=https://gitlab.winehq.org/wine/wine/-/jobs/330291
+    dwMajorVersion=10
+    dwMinorVersion=0
+    dwBuildNumber=19045
+    PlatformId=2
+    szCSDVersion=
+    UBR=5796
+    WineBuild=wine-11.23-33-g23d161d8c6b
+    Host system=Linux
+    Host version=6.12.90+deb13.1-amd64
+    wServicePackMajor=0
+    wServicePackMinor=0
+    wSuiteMask=0
+    wProductType=1
+    wReserved=0
+    SystemDefaultLCID=0409
+    UserDefaultLCID=0409
+    ThreadLocale=0409
+    UserDefaultUILanguage=0409
+    ThreadUILanguage=0409
+    KeyboardLayout=04090409
+    Country=244
+    ACP=1252
+Test output:
+cmd.exe:batch start programs/cmd/tests/batch.c
+batch.c:496: running TEST_BUILTINS.BAT test...
+batch.c:390: Test marked todo: unexpected char 0x39 position 11 in line 22 (got 'ERRORLEVEL 9009', wanted 'ERRORLEVEL 3')
+batch.c:390: Test marked todo: unexpected char 0x53 position 0 in line 61 (got 'SUCCESS 1', wanted 'FAILURE 1')
+batch.c:390: Test marked todo: unexpected char 0x30 position 8 in line 64 (got 'SUCCESS 0', wanted 'SUCCESS 666')
+batch.c:382: Test marked todo: excess characters on line 170 (got 'SUCCESS 0', wanted 'SUCCESS@space@')

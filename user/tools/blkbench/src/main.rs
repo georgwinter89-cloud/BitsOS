@@ -23,6 +23,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::exit;
+use svcevents::q;
 use std::time::Instant;
 
 type R<T> = Result<T, String>;
@@ -60,6 +61,12 @@ fn run(cmd: Cmd) -> R<()> {
             mmap(&d.join("seq.bin"), runs)
         }
     }
+}
+
+/// An error the measurement goes on after (B6): one line to stderr and the journal, the first time per name (each
+/// run repeats its reads).
+fn report(name: &str, fields: &str) {
+    svcevents::shared("blkbench").emit_once(svcevents::Level::Warn, name, fields);
 }
 
 fn ctx<T, E: std::fmt::Display>(r: Result<T, E>, what: &dyn std::fmt::Display) -> R<T> {
@@ -104,7 +111,13 @@ fn files(paths: &[PathBuf]) -> R<Vec<PathBuf>> {
     for p in paths {
         let m = ctx(fs::metadata(p), &p.display())?;
         if m.is_dir() {
-            let mut names: Vec<PathBuf> = ctx(fs::read_dir(p), &p.display())?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            let mut names = Vec::new();
+            for e in ctx(fs::read_dir(p), &p.display())? {
+                match e {
+                    Ok(e) => names.push(e.path()),
+                    Err(e) => report("entry.failed", &format!("dir={} err={}", q(&p.display().to_string()), q(&e.to_string()))),
+                }
+            }
             names.sort();
             out.extend(files(&names)?);
         } else if m.is_file() {

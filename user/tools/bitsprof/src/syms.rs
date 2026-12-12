@@ -11,7 +11,8 @@ pub struct Kernel {
 
 impl Kernel {
     pub fn load() -> Kernel {
-        let text = std::fs::read_to_string("/proc/kallsyms").unwrap_or_default();
+        // No kallsyms (another kernel) or none to read: the kernel's samples stay "[Kern]".
+        let text = crate::read_text("/proc/kallsyms", "kallsyms.failed").unwrap_or_default();
         Kernel::parse(&text)
     }
 
@@ -56,7 +57,17 @@ impl Files {
             if !path.starts_with('/') {
                 return None;
             }
-            std::fs::read(path).ok().and_then(|b| ElfSyms::parse(&b)).filter(|s| !s.is_empty())
+            // A file deleted since it was mapped has no symbols to give; another error is reported once.
+            let b = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        crate::warn_once("elf.failed", &svcevents::io_fields(std::path::Path::new(path), &e));
+                    }
+                    return None;
+                }
+            };
+            ElfSyms::parse(&b).filter(|s| !s.is_empty())
         });
         let s = e.as_ref()?;
         let va = s.vaddr_of(off)?;

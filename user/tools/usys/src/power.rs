@@ -1,5 +1,6 @@
-//! UL-7: what init needs to end the system: sync, reboot(2), the signals it waits for (signalfd) and who is on
-//! the other end of its power socket (SO_PEERCRED). linux-7.3.1/kernel/reboot.c, fs/signalfd.c, net/core/sock.c.
+//! UL-7: what init needs to end the system: sync, reboot(2) and the signals it waits for (signalfd); who is on
+//! the other end of its power socket is `crate::peer_cred` and `crate::peer_label`. linux-7.3.1/kernel/reboot.c,
+//! fs/signalfd.c.
 
 use super::{SysResult, ints, raw, ret};
 
@@ -13,8 +14,6 @@ pub const CMD_RESTART: u32 = 0x0123_4567;
 pub const CMD_POWER_OFF: u32 = 0x4321_FEDC;
 pub const SFD_NONBLOCK: usize = 0o4000;
 pub const SFD_CLOEXEC: usize = 0o2000000;
-const SOL_SOCKET: usize = 1;
-const SO_PEERCRED: usize = 17;
 
 pub fn sync() -> SysResult {
     ints(NR_SYNC, &[])
@@ -29,6 +28,12 @@ pub fn reboot(cmd: u32) -> SysResult {
 pub fn signalfd(mask: u64, flags: usize) -> SysResult {
     // SAFETY: the kernel reads the 8-byte mask from a local.
     ret(unsafe { raw(NR_SIGNALFD4, [usize::MAX, &mask as *const u64 as usize, 8, flags, 0, 0]) })
+}
+
+/// KDSIGACCEPT (linux-7.3.1/drivers/tty/vt/vt_ioctl.c): the keyboard's spawn request (Alt+Up) sends `sig` to the
+/// caller (root only). `fd`: a console terminal (/dev/tty0).
+pub fn sigaccept(fd: usize, sig: u32) -> SysResult {
+    ints(super::nr::IOCTL, &[fd, 0x4B4E, sig as usize])
 }
 
 /// The parts of a `struct signalfd_siginfo` init looks at.
@@ -52,15 +57,6 @@ pub fn read_signal(fd: usize) -> SysResult<Option<SigInfo>> {
         Err(super::EAGAIN) => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-/// SO_PEERCRED of a connected Unix socket: (pid, uid, gid).
-pub fn peer_cred(fd: usize) -> SysResult<(u32, u32, u32)> {
-    let mut c = [0u32; 3];
-    let mut len: u32 = 12;
-    // SAFETY: the kernel writes at most 12 bytes (struct ucred) into c and the length into len.
-    ret(unsafe { raw(super::nr::GETSOCKOPT, [fd, SOL_SOCKET, SO_PEERCRED, c.as_mut_ptr() as usize, &mut len as *mut u32 as usize, 0]) })?;
-    Ok((c[0], c[1], c[2]))
 }
 
 /// Makes `cmd`'s child start with the signals in `mask` unblocked. Init blocks its power signals for the

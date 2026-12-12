@@ -368,7 +368,7 @@ fn lost_output_falls_back_to_null_and_comes_back() {
     t.ms(300);
     let st = t.sh.status();
     assert_eq!(st.endpoint, None);
-    assert!(!t.sh.real_output());
+    assert!(!t.sh.status().endpoint.is_some());
     let p = x.position();
     t.ms(200);
     assert!(x.position() > p + 4800, "the null output does not keep time");

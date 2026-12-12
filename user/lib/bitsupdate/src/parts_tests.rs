@@ -193,7 +193,7 @@ fn link_header(name: &str, to: &str) -> Vec<u8> {
 fn a_tree_is_hashed_from_its_files() {
     let one = tmp("t1", &piece(&[("lib/a.so", b"aaa"), ("lib/b.so", b"bb")]));
     let two = tmp("t2", &piece(&[("share/x y.txt", b"x")]));
-    let (hash, files, dirs, bytes) = partsio::scan(&[one.clone(), two]).unwrap();
+    let (hash, files, dirs, bytes) = partsio::scan(&[one.clone(), two], 1 << 20).unwrap();
     assert_eq!((files, dirs, bytes), (3, 2, 6));
     let mut want = String::new();
     for (p, b) in [("lib/a.so", &b"aaa"[..]), ("lib/b.so", b"bb"), ("share/x y.txt", b"x")] {
@@ -202,11 +202,11 @@ fn a_tree_is_hashed_from_its_files() {
     assert_eq!(hash, hex(&verify::sha256(want.as_bytes())));
     // The same files in one piece: the same tree.
     let whole = tmp("t3", &piece(&[("lib/a.so", b"aaa"), ("lib/b.so", b"bb"), ("share/x y.txt", b"x")]));
-    assert_eq!(partsio::scan(&[whole]).unwrap().0, hash);
+    assert_eq!(partsio::scan(&[whole], 1 << 20).unwrap().0, hash);
     // Out of order, twice by FAT's rules, a file where a folder is: refused.
     let bad: [&[(&str, &[u8])]; 3] = [&[("b", b"1"), ("a", b"2")], &[("Lib/a", b"1"), ("lib/a", b"2")], &[("X", b"1"), ("x/y", b"2")]];
     for (i, b) in bad.iter().enumerate() {
-        assert!(partsio::scan(&[tmp(&format!("bad{i}"), &piece(b))]).is_err(), "{b:?}");
+        assert!(partsio::scan(&[tmp(&format!("bad{i}"), &piece(b))], 1 << 20).is_err(), "{b:?}");
     }
     // An escaping name and a link: the tar reader refuses both before anything is handed on.
     let mut esc = tar::Writer::new(Vec::new());
@@ -215,7 +215,7 @@ fn a_tree_is_hashed_from_its_files() {
     let end = raw.len() - 1024;
     raw.splice(end..end, link_header("evil", "../../SYS/OK"));
     let lp = tmp("link", &ruzstd::encoding::compress_to_vec(&raw[..], ruzstd::encoding::CompressionLevel::Fastest));
-    assert!(partsio::scan(&[lp]).is_err_and(|e| e.contains("link")), "a link is refused");
+    assert!(partsio::scan(&[lp], 1 << 20).is_err_and(|e| e.contains("link")), "a link is refused");
     let mut raw = tar::Writer::new(Vec::new()).finish().unwrap();
     let mut h = link_header("../KERNEL", "");
     h[156] = b'0';
@@ -224,10 +224,10 @@ fn a_tree_is_hashed_from_its_files() {
     h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
     raw.splice(0..0, h);
     let ep = tmp("escape", &ruzstd::encoding::compress_to_vec(&raw[..], ruzstd::encoding::CompressionLevel::Fastest));
-    assert!(partsio::scan(&[ep]).is_err_and(|e| e.contains("unsafe")), "a path escape is refused");
+    assert!(partsio::scan(&[ep], 1 << 20).is_err_and(|e| e.contains("unsafe")), "a path escape is refused");
     // A piece cut short or not zstd at all.
-    assert!(partsio::scan(&[tmp("cut", &piece(&[("a", b"123456")])[..20])]).is_err());
-    assert!(partsio::scan(&[tmp("junk", b"no zstd here")]).is_err());
+    assert!(partsio::scan(&[tmp("cut", &piece(&[("a", b"123456")])[..20])], 1 << 20).is_err());
+    assert!(partsio::scan(&[tmp("junk", b"no zstd here")], 1 << 20).is_err());
     let _ = std::fs::remove_dir_all(one.parent().unwrap());
 }
 
@@ -285,4 +285,38 @@ fn work_folders_of_gone_processes_are_swept() {
     want.sort();
     assert_eq!(left, want, "only the folder of the gone process 1 goes");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An asset is taken out of the fetch user's folder as a copy made while it is hashed (audit B4): the copy is
+/// root's own new file (0600) with the checked bytes, a wrong file leaves no copy, a link or a FIFO in that folder
+/// is refused without blocking, and a file that grew past its signed size is not read beyond one byte more.
+#[test]
+fn an_asset_is_taken_as_a_checked_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    // A folder of its own: other tests here remove the shared one when they end.
+    let d = std::env::temp_dir().join(format!("bitsupdate-take-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir(&d).unwrap();
+    let p = d.join("src");
+    std::fs::write(&p, b"hello").unwrap();
+    partsio::take_file(&entry("a", b"hello"), &p, &d.join("a")).unwrap();
+    assert_eq!(std::fs::read(d.join("a")).unwrap(), b"hello");
+    assert_eq!(std::fs::metadata(d.join("a")).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(partsio::take_file(&entry("b", b"hellO"), &p, &d.join("b")).is_err());
+    assert!(!d.join("b").exists(), "a copy that failed its check is gone");
+    let l = d.join("link");
+    std::os::unix::fs::symlink(&p, &l).unwrap();
+    assert!(partsio::take_file(&entry("c", b"hello"), &l, &d.join("c")).is_err(), "a link the fetch user put there");
+    let fifo = d.join("fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    assert!(partsio::take_file(&entry("e", b"hello"), &fifo, &d.join("e")).is_err(), "a FIFO, without waiting for a writer");
+    assert!(partsio::read_plain(&fifo, 5).is_err());
+    assert!(partsio::read_plain(&l, 5).is_err());
+    let big = d.join("big");
+    std::fs::write(&big, vec![7u8; 1 << 20]).unwrap();
+    let e = partsio::take_file(&entry("f", b"hello"), &big, &d.join("f")).unwrap_err();
+    assert!(format!("{e:?}").contains("6 bytes or more"), "{e:?}");
+    assert_eq!(partsio::read_plain(&p, 5).unwrap(), b"hello");
+    assert!(partsio::read_plain(&big, 5).is_err(), "more than asked is refused");
+    std::fs::remove_dir_all(&d).unwrap();
 }

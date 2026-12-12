@@ -14,6 +14,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use hal::entry::UserContext;
 use ktest::{TestResult, kassert, ktest};
+use crate::ktest_kit::{diff, have};
 use proc::Process;
 use proc::ns::user::{MapKind, Opened};
 use proc::ns::{misc, pid, user};
@@ -54,10 +55,15 @@ pub(crate) struct T {
 
 impl T {
     pub(crate) fn new(name: &str) -> Result<T, String> {
+        T::with_uid(name, 1000)
+    }
+    /// A held test process of user `uid`.
+    pub(crate) fn with_uid(name: &str, uid: u32) -> Result<T, String> {
         let image = crate::ktests::elf(&CODE);
         let argv = [name];
         let mut o = proc::SpawnOptions::new(&argv, &[], policy::ProgramId(1));
         o.held = true;
+        o.uid = uid;
         let p = proc::spawn_image_with(name, &image, &o).map_err(|e| format!("spawn {name}: {e}"))?;
         let mem = p.mm.sys_mmap(0, SCRATCH, 3, 0x22, 0).map_err(|e| format!("mmap: {e:?}"))?;
         let th = p.threads().into_iter().next().ok_or("the held process has no main thread")?;
@@ -65,12 +71,7 @@ impl T {
         Ok(T { p, th, ctx: UserContext::new(ENTRY, mem + SCRATCH - 4096), mem, _pin, kids: Vec::new() })
     }
     pub(crate) fn call(&mut self, n: usize, args: &[u64]) -> i64 {
-        let mut a = [0u64; 6];
-        a[..args.len()].copy_from_slice(args);
-        let r = &mut self.ctx.regs;
-        (r.rax, r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9) = (n as u64, a[0], a[1], a[2], a[3], a[4], a[5]);
-        crate::dispatch(&self.p, &self.th, &mut self.ctx);
-        self.ctx.regs.rax as i64
+        crate::ktest_kit::play(&self.p, &self.th, &mut self.ctx, n, args)
     }
     pub(crate) fn a(&self, at: u64) -> u64 {
         self.mem + at
@@ -594,26 +595,6 @@ fn chroot() -> TestResult {
     let st = t.a(0x800);
     expect("stat(/proc) under a dead root", t.call(nr::NEWFSTATAT, &[AT_FDCWD, up, st, 0]), -ESRCH)?;
     Ok(())
-}
-
-pub(crate) fn have(path: &str) -> bool {
-    vfs::root_ns().lookup(path).is_ok()
-}
-
-pub(crate) fn diff(got: &str, want: &str) -> Vec<String> {
-    let g: Vec<&str> = got.lines().collect();
-    let mut d = Vec::new();
-    for (i, w) in want.lines().enumerate() {
-        match g.get(i) {
-            Some(l) if *l == w => {}
-            Some(l) => d.push(format!("line {}: got {l:?}, want {w:?}", i + 1)),
-            None => d.push(format!("line {}: missing, want {w:?}", i + 1)),
-        }
-    }
-    if g.len() > want.lines().count() {
-        d.push(format!("{} extra lines", g.len() - want.lines().count()));
-    }
-    d
 }
 
 ktest!("ab.sx2.programs", Safe, programs);

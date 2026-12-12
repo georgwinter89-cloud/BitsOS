@@ -566,7 +566,6 @@ impl Model {
         if let Some(n) = opt("name").filter(|n| !n.trim().is_empty()) {
             self.name = n.trim().to_string();
         }
-        let busy = s.busy;
         let down = !s.ready && (flag("settings_down") || s.why == UNREACHABLE);
         self.status = Some(s);
         let before = self.retry;
@@ -579,7 +578,6 @@ impl Model {
         }
         // EINS-B: the service is busy with any of its chats; this sidebar shows only its own chat's lines (they
         // come as events of that chat, `assist_route`), so a busy status alone turns no ring.
-        let _ = busy;
         self.poll_at = self.retry.map(|d| now + d);
         Vec::new()
     }

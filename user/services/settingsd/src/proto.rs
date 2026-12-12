@@ -12,6 +12,7 @@
 //! | `history` | `n` (default 5), `prefix` | `entries` newest first |
 //! | `register` | `owner`, `keys: [{key,schema,default,text{de,en},restart,safety}]` | `registered` |
 //! | `unregister` | `owner`, `prefix`, `forget` | `removed` |
+//! | `choices` | `key` (only `desktop.animset`), `choices`, `choices_de`, `refused: [{id,name,reason}]`; from the session's compositor alone (`animset.rs`) | `choices`, `refused` (counts) |
 //! | `watch` | `prefix` | `watching`, then `{"event":"changed",...}` and `registered`/`unregistered` lines |
 //! | `status` | – | `place` (stick/fallback), `reason`, `dir`, counts, `asker` (the asking program as settingsd tells it: `pid`, `uid`, `exe`, `by` kernel/proc) |
 //!
@@ -21,13 +22,21 @@
 //! `peer_unknown` (as `not_owner` or `not_confirmer`, but because settingsd could not
 //! tell the asking program: it left before it was looked at; a client waits for its answer before it goes),
 //! `apply_failed`, `config_refused`, `nothing_to_undo`, `not_undoable`, `changed_meanwhile`, `key_bound` (the
-//! address, kind or place of an AI provider whose key is stored: `redirect.rs`).
+//! address, kind or place of an AI provider whose key is stored: `redirect.rs`), `not_desktop` (an `ai.*` key:
+//! only the desktop's page „KI“ changes it, `rules.rs`), `needs_root` (a system setting: `kernel.*`,
+//! `settings.history_keep`, `access.*`, `journal.*`, and every key that writes the kernel's files; only root
+//! changes it, `rules.rs`), `desk_or_root` (a program's rule `perm.*`: only Georg's own input on the desktop or root
+//! changes it, `rules.rs`).
 //!
-//! The AI providers (`providers.rs`): `set ai.providers` with one more name makes that provider's five keys
-//! `ai.provider.<id>.*` (watchers get `registered`); with a name less it removes that provider, its values and
-//! its stored key (watchers get `unregistered`), and needs `"confirmed": true` from the session's compositor or
-//! from root when anything was stored for it (`needs_confirm` to those two without it, `not_confirmer` to
-//! everybody else, confirmed or not); the roles `ai.role.*` that named it lose the name just before, each as a
+//! An owner name is bound at its first registration to the registering program, and so is each namespace of its
+//! own it registers in (`owners.rs`): `register` and `unregister` under it come only from that program, and from
+//! the assistant's process tree never. A key under `ai.*`, or under a system setting's name by another than root,
+//! is not registered or removed by anyone (`rules.rs`). All of these answer `not_owner`.
+//!
+//! The AI providers (`providers.rs`), changed by the desktop's page „KI“ alone: `set ai.providers` with one more
+//! name makes that provider's five keys `ai.provider.<id>.*` (watchers get `registered`); with a name less it
+//! removes that provider, its values and its stored key (watchers get `unregistered`), and needs
+//! `"confirmed": true` when anything was stored for it (`needs_confirm` without it); the roles `ai.role.*` that named it lose the name just before, each as a
 //! change of its own. A name that cannot be part of a key is `bad_value`.
 //!
 //! Who asks is the kernel's answer for the connection (`peer.rs`), never a field of the request: `owner` is a
@@ -101,6 +110,10 @@ fn change(r: &mut Registry, op: &str, j: &Json, peer: &Peer) -> Result<Json, Err
     Ok(match op {
         "set" => {
             let v = j.get("value").ok_or_else(|| err("bad_request", "value missing"))?;
+            // Asked here as well as in `change`: an unknown key is that, and a key the asker may not change at
+            // all says so before the secret's check could answer `not_confirmer` for a provider's key.
+            r.def(need(j, "key")?)?;
+            r.check_rules("set", need(j, "key")?, Some(peer))?;
             r.check_secret_write(need(j, "key")?, peer, confirmed)?;
             if let Some(cond) = j.get("while") {
                 r.check_while(cond)?;
@@ -108,6 +121,9 @@ fn change(r: &mut Registry, op: &str, j: &Json, peer: &Peer) -> Result<Json, Err
             r.set(need(j, "key")?, v, &who)?
         }
         "reset" => {
+            // As for `set`.
+            r.def(need(j, "key")?)?;
+            r.check_rules("reset", need(j, "key")?, Some(peer))?;
             r.check_secret_write(need(j, "key")?, peer, confirmed)?;
             r.reset(need(j, "key")?, &who)?
         }
@@ -133,6 +149,7 @@ fn change(r: &mut Registry, op: &str, j: &Json, peer: &Peer) -> Result<Json, Err
                 .collect::<Result<Vec<_>, _>>()?;
             r.register(owner, defs, peer)?
         }
+        "choices" => r.set_choices(j, peer)?,
         "unregister" => {
             let forget = j.get("forget").and_then(Json::as_bool).unwrap_or(false);
             r.unregister(need(j, "owner")?, need(j, "prefix")?, forget, peer)?

@@ -37,7 +37,7 @@ impl App {
         }
         let Some(c) = self.install.clients.first().cloned() else {
             self.install_note("Strg+Alt+V: no paired client".into());
-            self.notice("Kein Gaming-PC gekoppelt (host/mcp/pair.mjs).");
+            self.notice("Kein Rechner gekoppelt (host/mcp/pair.mjs).");
             return;
         };
         let live = !self.install.access_live.is_empty();
@@ -50,7 +50,6 @@ impl App {
     }
 
     /// The installer's access question (one question at a time: a second one is answered no).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn access_ask(&mut self, id: u64, text: String, timeout_ms: u64, client: String, name: String, hours: i64) {
         if self.install.ask.is_some() || self.install.access.as_ref().is_some_and(|a| a.id.is_some()) {
             self.install_note(format!("access ask {id} while another question is shown: answered no"));

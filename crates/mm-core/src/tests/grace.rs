@@ -12,6 +12,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
+/// The grace period is one for the whole process: a test's readers hold back every other test's deferred items,
+/// and a test that waits for a grace period to end (within the queue's bounded wait) fails while another test's
+/// readers keep sections open ("frames that only wait for a grace period are no out-of-memory", "the probe is past
+/// its grace period"). So the tests of this file that open sections or wait for their end run one at a time.
+static SECTIONS: Mutex<()> = Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SECTIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Counts its drop.
 struct Probe(Arc<AtomicU64>);
 impl Drop for Probe {
@@ -22,6 +32,7 @@ impl Drop for Probe {
 
 #[test]
 fn an_open_section_holds_back_what_was_deferred_meanwhile() {
+    let _one = serial();
     let dropped = Arc::new(AtomicU64::new(0));
     let (enter_tx, enter_rx) = mpsc::channel();
     let (leave_tx, leave_rx) = mpsc::channel::<()>();
@@ -49,6 +60,7 @@ fn an_open_section_holds_back_what_was_deferred_meanwhile() {
 
 #[test]
 fn nested_sections_take_their_own_slots() {
+    let _one = serial();
     let a = grace::enter().unwrap();
     let b = grace::enter().unwrap();
     assert!(grace::open_sections() >= 2);
@@ -58,9 +70,22 @@ fn nested_sections_take_their_own_slots() {
 
 #[test]
 fn pending_bytes_follow_the_queue() {
+    let _one = serial();
     let before = grace::stats();
     grace::defer_arc(Arc::new(7u64), 3 * PAGE);
-    assert!(grace::stats().pending_bytes >= 3 * PAGE || grace::stats().drained_bytes >= before.drained_bytes + 3 * PAGE);
+    // A parallel test's drain takes each item out of the pending bytes as it frees it and adds the whole batch to
+    // the drained bytes after the last one (queue.rs `drain_with`): while that drain runs, the probe counts in
+    // neither. Read again until it finished; it waits for nothing, so it finishes.
+    let counted = |s: &grace::GraceStats| s.pending_bytes >= 3 * PAGE || s.drained_bytes >= before.drained_bytes + 3 * PAGE;
+    let mut seen = grace::stats();
+    for _ in 0..500 {
+        if counted(&seen) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        seen = grace::stats();
+    }
+    assert!(counted(&seen), "the deferred bytes count nowhere: {before:?} -> {seen:?}");
     // INT-W28: a parallel test may hold a section open longer than one expedite's bound; retry (bounded).
     let mut after = grace::stats();
     for _ in 0..500 {
@@ -76,6 +101,7 @@ fn pending_bytes_follow_the_queue() {
 
 #[test]
 fn rcu_index_against_a_model() {
+    let _one = serial();
     let t: RcuIndex<u64> = RcuIndex::named("test.rcu");
     let mut m: BTreeMap<u64, u64> = BTreeMap::new();
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
@@ -136,6 +162,7 @@ impl Drop for Canary {
 
 #[test]
 fn lockless_readers_never_see_a_value_that_was_freed() {
+    let _one = serial();
     let t: Arc<RcuIndex<Canary>> = Arc::new(RcuIndex::named("test.rcu.race"));
     const N: u64 = 300;
     {
@@ -200,6 +227,7 @@ fn lockless_readers_never_see_a_value_that_was_freed() {
 /// empty root was deferred before it was unpublished.
 #[test]
 fn readers_never_walk_a_node_that_a_growing_root_freed() {
+    let _one = serial();
     let t: Arc<RcuIndex<Canary>> = Arc::new(RcuIndex::named("test.rcu.grow"));
     let stop = Arc::new(AtomicBool::new(false));
     let mut hs: Vec<_> = (0..4u64)
@@ -261,11 +289,9 @@ impl Drop for Frames {
     }
 }
 
-static ALLOC_TEST: Mutex<()> = Mutex::new(());
-
 #[test]
 fn an_allocation_waits_for_frames_that_only_wait_for_a_grace_period() {
-    let _one = ALLOC_TEST.lock().unwrap();
+    let _one = serial();
     let f: &'static BuddyFrames = Box::leak(Box::new(staged(&[free(MIB, 3 * MIB)])));
     let b: &'static Buddy = f;
     let mut all = Vec::new();

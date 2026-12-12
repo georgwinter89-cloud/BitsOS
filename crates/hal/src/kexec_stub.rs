@@ -3,10 +3,11 @@
 //! stopped (`park`: park IPI or NMI, LAPIC quiet, INIT), and the jump. `shutdown` (RB-quiesce) parks the other CPUs
 //! with the same stop before a reboot's or power-off's quiesce.
 //!
-//! Rule for callers (the convention of `dma_buf` and `mm_core::zero_frame`): `write_phys`/`zero_phys` take frames
-//! the frame allocator handed to Reload for the new kernel (image, initramfs, stack, page tables) and nothing
-//! else; `read_phys` reads RAM the BootInfo memory map names (`BITS_MODULE`, `BITS_KEEP`) or frames Reload itself
-//! staged (written only by Reload, on the same thread, before it reads them back). The kexec crate is the only
+//! Rule for callers (the convention of `dma_buf` and `mm_core::zero_frame`): `write_phys`/`zero_phys`/`copy_phys`
+//! take frames the frame allocator handed to Reload for the new kernel (its indirection list, source frames,
+//! stack, page tables, the bridge root) and nothing else; `read_phys` reads RAM the BootInfo memory map names
+//! (`BITS_MODULE`, `BITS_KEEP`, and this kernel's own read-only image for R-4's copy check, `BITS_KERNEL`) or
+//! frames Reload itself staged (written only by Reload, on the same thread, before it reads them back). The kexec crate is the only
 //! caller. The initramfs module counts as `BITS_MODULE` only until the kernel releases it to the frame allocator
 //! after unpacking (INT-A1, `kexec::boot::note_initrd_released`): from then on its range is ordinary allocator
 //! memory and must not be read through `read_phys` (kexec's module readers check `kexec::boot::module_readable`).
@@ -29,14 +30,26 @@
 //!   here (LA57, VMXE, SMXE). PGE and PCIDE go off, which drops every TLB entry of the old kernel, global ones
 //!   and those of every PCID (Intel SDM vol. 3 §4.10.4.1); SMEP, SMAP, UMIP, FSGSBASE, OSXSAVE, PKE and CET go
 //!   off too, so the new kernel's CP-1 set-up starts from a defined state (it writes CR4, XCR0 and EFER whole);
-//! - loads the new CR3 and jumps to the entry with bitsboot's register contract (rdi = BootInfo virt,
-//!   rsi = phys, rsp = stack top, IF = 0, DF = 0).
+//! - loads the new CR3;
+//! - copies the new kernel into place (R-1/R-2): it walks kexec's indirection list (`kexec::kimage`; entries are
+//!   a frame address with flags in the low 12 bits, `LIST_DEST`, `LIST_INDIRECTION`, `LIST_DONE`, `LIST_SOURCE`) and copies every
+//!   SOURCE frame to the next destination page with `rep movsq`, through the new tables' direct map. This runs
+//!   after the new CR3, not before: the destinations may overlap any memory of the stopped kernel, its page
+//!   tables included, which the bridge root still walks; the new tables map every frame the copy touches (all
+//!   RAM through the direct map, the stub page identity) and lie outside every destination, as do the list, the
+//!   source frames, the stack and the GDT in this page (kexec checks it, `Kimage::verify`). Linux copies on an
+//!   identity table of its own (`image->arch.pgd`) for the same reason. Interrupts are off and the IDT is empty,
+//!   so a fault during the copy resets the machine like any other here;
+//! - loads the new CR3 once more (serializing, Intel SDM vol. 3 §8.1.3: the new kernel's code was just written
+//!   through another linear address) and jumps to the entry with bitsboot's register contract (rdi = BootInfo
+//!   virt, rsi = phys, rsp = stack top, IF = 0, DF = 0).
 //!
 //! Not reset by the stub: XCR0 (unreachable with CR4.OSXSAVE off; CP-1 writes it whole), STAR/LSTAR/FMASK and
 //! EFER (written whole by the new kernel's `init_syscall` and CP-1 before any program runs).
 //!
 //! Reference: Linux `arch/x86/kernel/relocate_kernel_64.S` (CR4 to a known value, identity page, own GDT in
-//! purgatory) and `machine_kexec_64.c` (IDT invalidated before the jump).
+//! purgatory, `swap_pages`: the list walk; Linux swaps only for preserve_context and copies otherwise, as here) and
+//! `machine_kexec_64.c` (IDT invalidated before the jump).
 
 use core::convert::Infallible;
 
@@ -74,9 +87,19 @@ pub enum StubError {
     /// stop an AP holding a plain `SpinLock` the boot CPU then waits for in the quiesce (change request to SC:
     /// `set_park_guard` at scheduler start).
     NoParkGuard,
+    /// The list head is no INDIRECTION entry (the stub would copy by garbage).
+    BadList,
     /// Host build: there is nothing to jump to.
     NotBareMetal,
 }
+
+/// The flags of an indirection-list entry (`kexec::kimage` writes the list, the stub walks it), in the low 12 bits
+/// of a frame address. Linux's values (`include/linux/kexec.h`: IND_DESTINATION, IND_INDIRECTION, IND_DONE,
+/// IND_SOURCE); defined here once, because the stub's code below is their other user.
+pub const LIST_DEST: u64 = 1 << 0;
+pub const LIST_INDIRECTION: u64 = 1 << 1;
+pub const LIST_DONE: u64 = 1 << 2;
+pub const LIST_SOURCE: u64 = 1 << 3;
 
 /// Everything the jump needs; all addresses are physical except `stack_top` (direct map, as bitsboot hands over).
 #[derive(Debug, Clone, Copy)]
@@ -96,6 +119,9 @@ pub struct Handoff<'a> {
     /// inside `BITS_KEEP` descriptors of the memory map before it builds a `Handoff` (`stage::stage_with`).
     pub bootinfo_capacity: u64,
     pub bootinfo: &'a [u8],
+    /// The first entry of the indirection list the stub copies by (`kexec::kimage::Kimage::head`): INDIRECTION
+    /// to the first list frame. Every frame the list names is RAM the new tables' direct map covers.
+    pub list_head: u64,
 }
 
 #[cfg(target_os = "none")]
@@ -131,11 +157,11 @@ core::arch::global_asm!(
     "mov gs, ax",
     "xor eax, eax",
     "xor edx, edx",
-    "mov ecx, 0xC0000100",
+    "mov ecx, {fs_base}",
     "wrmsr",
-    "mov ecx, 0xC0000101",
+    "mov ecx, {gs_base}",
     "wrmsr",
-    "mov ecx, 0xC0000102",
+    "mov ecx, {kernel_gs_base}",
     "wrmsr",
     // Keep MCE (bit 6), LA57 (12), VMXE (13), SMXE (14); set PAE (5), OSFXSR (9), OSXMMEXCPT (10).
     "mov rax, cr4",
@@ -143,6 +169,43 @@ core::arch::global_asm!(
     "or eax, 0x620",
     "mov cr4, rax",
     "mov cr3, r9",
+    // The copy (relocate_kernel_64.S `swap_pages` without the swap): rax walks the list, rdi is the next
+    // destination page, every frame is reached at r11 + phys (the new direct map). rdi/rsi are the entry
+    // contract's, kept in r12/r13 meanwhile.
+    "mov r12, rdi",
+    "mov r13, rsi",
+    "mov r11, {direct_map}",
+    "mov rdx, r10",
+    "jmp 6f",
+    "5:",
+    "mov rdx, qword ptr [rax]",
+    "add rax, 8",
+    "6:",
+    "mov rcx, rdx",
+    "and rcx, -4096",
+    "add rcx, r11",
+    "test dl, {dest}",
+    "jz 7f",
+    "mov rdi, rcx",
+    "jmp 5b",
+    "7:",
+    "test dl, {indirection}",
+    "jz 8f",
+    "mov rax, rcx",
+    "jmp 5b",
+    "8:",
+    "test dl, {done}",
+    "jnz 9f",
+    "test dl, {source}",
+    "jz 5b",
+    "mov rsi, rcx",
+    "mov ecx, 512",
+    "rep movsq",
+    "jmp 5b",
+    "9:",
+    "mov cr3, r9",
+    "mov rdi, r12",
+    "mov rsi, r13",
     "xor ebp, ebp",
     "jmp r8",
     ".p2align 3",
@@ -154,6 +217,14 @@ core::arch::global_asm!(
     ".quad 0x00CF93000000FFFF",
     "bits_kexec_stub_end:",
     ".popsection",
+    fs_base = const crate::msr::IA32_FS_BASE,
+    gs_base = const crate::msr::IA32_GS_BASE,
+    kernel_gs_base = const crate::msr::IA32_KERNEL_GS_BASE,
+    direct_map = const crate::DIRECT_MAP_BASE,
+    dest = const LIST_DEST,
+    indirection = const LIST_INDIRECTION,
+    done = const LIST_DONE,
+    source = const LIST_SOURCE,
 );
 
 #[cfg(target_os = "none")]
@@ -300,16 +371,19 @@ pub fn executable(root: u64, virt: u64) -> Option<(u64, bool)> {
 /// Every check `jump` makes except that the other CPUs were stopped, without changing anything: kexec runs it
 /// before it stops the other CPUs and quiesces the devices, so a refusal leaves the running kernel working.
 pub fn check(h: &Handoff<'_>) -> Result<(), StubError> {
-    check_stub_page(h.kernel_root, h.stub_phys)?;
-    for a in [h.new_root, h.bootinfo_phys] {
-        if a & 0xFFF != 0 {
+    // The Handoff's own fields first (pure, so the host tests reach them), then the page and the CPUs.
+    for a in [h.new_root, h.bootinfo_phys, h.list_head & !0xFFF] {
+        if a & 0xFFF != 0 || a == 0 {
             return Err(StubError::NotAligned);
         }
+    }
+    if h.list_head & 0xFFF != LIST_INDIRECTION {
+        return Err(StubError::BadList);
     }
     if h.bootinfo.len() as u64 > h.bootinfo_capacity {
         return Err(StubError::BootInfoTooLarge { len: h.bootinfo.len(), capacity: h.bootinfo_capacity });
     }
-    Ok(())
+    check_stub_page(h.kernel_root, h.stub_phys)
 }
 
 /// What `quiet_local_apic` did.
@@ -393,6 +467,24 @@ pub fn zero_phys(phys: u64, len: u64) -> bool {
     true
 }
 
+/// Copies `len` bytes from physical `from` to physical `to` (both frames Reload owns, see the module rule; never
+/// overlapping: two different frames).
+pub fn copy_phys(from: u64, to: u64, len: u64) -> bool {
+    if from.checked_add(len).is_none() || to.checked_add(len).is_none() || len > usize::MAX as u64 {
+        return false;
+    }
+    if from < to.saturating_add(len) && to < from.saturating_add(len) {
+        return false;
+    }
+    #[cfg(target_os = "none")]
+    // SAFETY: by the module rule both ranges are frames the allocator gave Reload, RAM, direct-mapped, no Rust
+    // object of this kernel lives there; checked above not to overlap.
+    unsafe {
+        core::ptr::copy_nonoverlapping(crate::phys_to_virt(from) as *const u8, crate::phys_to_virt(to) as *mut u8, len as usize)
+    };
+    true
+}
+
 /// RB-18: overwrites `len` bytes at physical `phys` with `byte` (the module rule's range). Volatile: the bytes are
 /// a secret's and nothing may read them afterwards, so the compiler must not drop the write.
 pub fn fill_keep(phys: u64, len: u64, byte: u8) -> bool {
@@ -415,8 +507,8 @@ pub fn fill_keep(phys: u64, len: u64, byte: u8) -> bool {
     true
 }
 
-/// Copies RAM at physical `phys` into `out` (BootInfo `MODULE`/`KEEP` ranges, or frames Reload staged; see the
-/// module rule).
+/// Copies RAM at physical `phys` into `out` (BootInfo `MODULE`/`KEEP` ranges, frames Reload staged, or this
+/// kernel's own read-only image for the copy check; see the module rule).
 pub fn read_phys(phys: u64, out: &mut [u8]) -> bool {
     if phys.checked_add(out.len() as u64).is_none() {
         return false;
@@ -424,8 +516,9 @@ pub fn read_phys(phys: u64, out: &mut [u8]) -> bool {
     #[cfg(target_os = "none")]
     // SAFETY: by the module rule the range is RAM nobody else writes while Reload reads it: modules and KEEP
     // pages from the BootInfo memory map (not handed out by the frame allocator; the initramfs module only until
-    // its release, after which the rule forbids reading it), or frames the allocator gave
-    // Reload, which only Reload writes, on this thread, before reading them back; direct-mapped.
+    // its release, after which the rule forbids reading it), frames the allocator gave
+    // Reload, which only Reload writes, on this thread, before reading them back, or this kernel's own image up
+    // to `copycheck::read_only_len` bytes (code and read-only data, never written at run time); direct-mapped.
     unsafe {
         core::ptr::copy_nonoverlapping(crate::phys_to_virt(phys) as *const u8, out.as_mut_ptr(), out.len())
     };
@@ -466,7 +559,9 @@ pub fn jump(h: &Handoff<'_>) -> Result<Infallible, StubError> {
         let _ = crate::cpu::cpuid(0, 0);
         // SAFETY: the stub page maps identity + executable in the live tables (checked above) and in the new
         // ones (built by kexec); the registers follow the stub's contract (rdx = new CR3, rcx = stack top,
-        // r8 = entry, rdi/rsi = BootInfo virt/phys). It never returns.
+        // r8 = entry, rdi/rsi = BootInfo virt/phys, r10 = list head). kexec checked before building the Handoff
+        // that no destination of the list overlaps the list, a source frame (unless it is its own destination),
+        // the new tables, the stack, the stub page or the KEEP block (`Kimage::verify`). It never returns.
         unsafe {
             core::arch::asm!(
                 "jmp {stub}",
@@ -476,6 +571,7 @@ pub fn jump(h: &Handoff<'_>) -> Result<Infallible, StubError> {
                 in("rdx") h.new_root,
                 in("rcx") h.stack_top,
                 in("r8") h.entry,
+                in("r10") h.list_head,
                 options(noreturn),
             )
         }
@@ -486,6 +582,44 @@ pub fn jump(h: &Handoff<'_>) -> Result<Infallible, StubError> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The stub reads the list kexec writes with Linux's flag values (`include/linux/kexec.h`: IND_DESTINATION
+    /// 1, IND_INDIRECTION 2, IND_DONE 4, IND_SOURCE 8); a changed constant turns this red before a jump misreads.
+    #[test]
+    fn list_flags_are_linuxs() {
+        assert_eq!((LIST_DEST, LIST_INDIRECTION, LIST_DONE, LIST_SOURCE), (1, 2, 4, 8));
+    }
+
+    /// `check` refuses a list head that is not exactly an INDIRECTION entry, one of frame 0, misaligned tables or
+    /// BootInfo, and a BootInfo larger than its block, before it looks at the page and the CPUs (`NotBareMetal`
+    /// on the host).
+    #[test]
+    fn check_refuses_a_bad_list_head() {
+        let bi = [0u8; 64];
+        let with_root = |list_head: u64, capacity: u64, new_root: u64| Handoff {
+            kernel_root: 0x1000,
+            stub_phys: 0x2000,
+            new_root,
+            entry: 0,
+            stack_top: 0,
+            bootinfo_phys: 0x4000,
+            bootinfo_capacity: capacity,
+            bootinfo: &bi,
+            list_head,
+        };
+        let h = |list_head: u64, capacity: u64| with_root(list_head, capacity, 0x3000);
+        assert_eq!(check(&h(0x5000, 64)), Err(StubError::BadList), "a frame without the INDIRECTION flag");
+        assert_eq!(check(&h(0x5000 | LIST_DEST, 64)), Err(StubError::BadList), "DEST is no list start");
+        assert_eq!(check(&h(0x5000 | LIST_INDIRECTION | LIST_DEST, 64)), Err(StubError::BadList), "two flags");
+        assert_eq!(check(&h(0x5010 | LIST_INDIRECTION, 64)), Err(StubError::BadList), "a bit no flag has");
+        assert_eq!(check(&h(LIST_INDIRECTION, 64)), Err(StubError::NotAligned), "frame 0");
+        assert_eq!(check(&with_root(0x5000 | LIST_INDIRECTION, 64, 0x3008)), Err(StubError::NotAligned), "misaligned new tables");
+        assert_eq!(check(&Handoff { bootinfo_phys: 0x4008, ..h(0x5000 | LIST_INDIRECTION, 64) }), Err(StubError::NotAligned), "misaligned BootInfo");
+        assert_eq!(check(&h(0x5000 | LIST_INDIRECTION, 62)), Err(StubError::BootInfoTooLarge { len: 64, capacity: 62 }));
+        assert_eq!(check(&h(0x5000 | LIST_INDIRECTION, 64)), Err(StubError::NotBareMetal), "the fields pass");
+    }
+
     #[test]
     fn park_guard_needed_once_aps_are_handed_over() {
         assert!(!super::park_guard_missing(false, false), "APs idle in smp's loop: no guard needed");

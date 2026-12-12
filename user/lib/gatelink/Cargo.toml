@@ -1,0 +1,8 @@
+[package]
+name = "gatelink"
+version = "0.1.0"
+edition = "2024"
+description = "A session at the gate /dev/bitsos/mcp, as bitsmcp and bitsinstall open it (owner: MC)"
+publish = false
+
+[dependencies]

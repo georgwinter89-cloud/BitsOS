@@ -84,7 +84,9 @@ fn end_group(child: &mut Child) {
         std::thread::sleep(TICK);
     }
     sys::signal_group(group, true);
-    let _ = child.wait();
+    if let Err(e) = child.wait() {
+        crate::report::failed("command.wait_failed", "child", e);
+    }
 }
 
 fn text_of(bytes: &[u8]) -> String {

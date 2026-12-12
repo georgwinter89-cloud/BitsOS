@@ -4,7 +4,9 @@
 //! MMHUB, client GFX source 0 for GFXHUB) to `Faults::take`, which
 //!
 //! - reads the hub's L2_PROTECTION_FAULT_STATUS_LO32, once more first when the entry's `vmid_src` says GFXHUB
-//!   (Linux's "dummy read", :126-127), and writes the hub's fault control back with its clear bit (:130);
+//!   (Linux's "dummy read", :126-127), and writes the hub's fault control back with its clear bit (:130); since
+//!   wave 50 all of it under one GFXOFF hold when it reaches GC (GFXHUB's registers, the CP look): a block that
+//!   may be asleep is not read, the fault is counted with an unread status;
 //! - counts the fault per hub and keeps the last one, whatever the rate limit says;
 //! - says it in plain words and in Linux's own lines, at most ten times in five seconds as Linux's
 //!   `printk_ratelimit()` gates its lines (:136).
@@ -35,18 +37,29 @@ pub struct Faults {
 impl Faults {
     /// One entry of a fault source.
     pub fn take(&mut self, io: &mut dyn IhIo, iv: &Iv, hub: Kind) -> Fault {
-        if fault12::reads(iv).dummy_first {
-            let _ = io.fault_status(hub);
+        let (print, ended) = self.rate.allow(io.now_us());
+        // GFXHUB's registers and the CP look are GC's: one hold for all of them.
+        let held = hub == Kind::Gc || print;
+        let awake = !held || io.gc_hold();
+        // Round 3's debug line: the CP read first, as close to the fault as the entry comes.
+        let cp = if print && awake { io.cp_look() } else { None };
+        let (status, cleared) = if awake || hub == Kind::Mm {
+            if fault12::reads(iv).dummy_first {
+                let _ = io.fault_status(hub);
+            }
+            (io.fault_status(hub).filter(|v| *v != u32::MAX), io.fault_clear(hub))
+        } else {
+            (None, false)
+        };
+        if held {
+            io.gc_release();
         }
-        let status = io.fault_status(hub).filter(|v| *v != u32::MAX);
-        let cleared = io.fault_clear(hub);
         if status.is_none() || !cleared {
             self.unread += 1;
         }
         let f = Fault::new(iv, hub, status.unwrap_or(0));
         self.count[usize::from(hub == Kind::Mm)] += 1;
         self.last = Some(f);
-        let (print, ended) = self.rate.allow(io.now_us());
         if let Some(n) = ended {
             klog::event!(Warn, "gx", "rdna4.fault.suppressed", faults = n; "page faults of the card that were counted but not printed in the last five seconds");
         }
@@ -54,7 +67,11 @@ impl Faults {
             klog::event!(
                 Error, "gx", "rdna4.fault",
                 hub = f.named as u8, addr = klog::Hex(f.addr), status = klog::Hex(u64::from(f.status)), vmid = f.vmid, pasid = f.pasid, retry = f.retry,
-                what = format!("{f}").as_str(), linux = format!("{}", f.linux()).as_str();
+                what = format!("{f}").as_str(), linux = format!("{}", f.linux()).as_str(),
+                // Round 3 (25.11.2026, Georg's yes to a debug line): the entry as it came, so an address of 0 can
+                // be told from a misread one.
+                client = iv.client_id, src = iv.src_id, ring = iv.ring_id, data = format!("{:#010x} {:#010x} {:#010x} {:#010x}", iv.src_data[0], iv.src_data[1], iv.src_data[2], iv.src_data[3]).as_str(),
+                cp = cp.map_or(String::from("not read"), |v| cp_text(&v)).as_str();
                 "a page fault of the card"
             );
         }
@@ -74,4 +91,10 @@ impl Faults {
             self.last.map_or(String::from("-"), |f| format!("{f}"))
         )
     }
+}
+
+/// `CP_LOOK`'s names with their values ("-" for one not read).
+pub(crate) fn cp_text(v: &[Option<u32>]) -> String {
+    let parts: alloc::vec::Vec<String> = rdna4_core::gc12ring::CP_LOOK.iter().zip(v).map(|(r, x)| format!("{}={}", r.name, x.map_or(String::from("-"), |x| format!("{x:#x}")))).collect();
+    parts.join(" ")
 }

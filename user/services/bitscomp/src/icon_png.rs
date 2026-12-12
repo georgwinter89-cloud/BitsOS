@@ -265,10 +265,24 @@ fn expand(h: &Header, raw: &[u8], stride: usize, palette: &[[u8; 3]], trns: &[u8
 /// area-weighted mean of the source pixels it covers (a box filter; upscaling repeats pixels).
 pub fn to_tile(img: &Rgba, side: u32) -> Argb {
     let side = side.max(1);
-    let scale = (side as f32 / img.w as f32).min(side as f32 / img.h as f32);
-    let (tw, th) = (((img.w as f32 * scale).round() as u32).clamp(1, side), ((img.h as f32 * scale).round() as u32).clamp(1, side));
-    let (ox, oy) = ((side - tw) / 2, (side - th) / 2);
+    let fitted = fit(img, side, side);
+    let (ox, oy) = ((side - fitted.w) / 2, (side - fitted.h) / 2);
     let mut px = vec![0u32; (side * side) as usize];
+    for y in 0..fitted.h {
+        let row = &fitted.px[(y * fitted.w) as usize..((y + 1) * fitted.w) as usize];
+        let at = ((oy + y) * side + ox) as usize;
+        px[at..at + fitted.w as usize].copy_from_slice(row);
+    }
+    Argb { w: side, h: side, px }
+}
+
+/// `img` as large as fits into `w` x `h` with its sides' ratio kept (the box filter, premultiplied ARGB): the
+/// library's tiles and the file view's thumbnails (wave 63).
+pub fn fit(img: &Rgba, w: u32, h: u32) -> Argb {
+    let (w, h) = (w.max(1), h.max(1));
+    let scale = (w as f32 / img.w as f32).min(h as f32 / img.h as f32);
+    let (tw, th) = (((img.w as f32 * scale).round() as u32).clamp(1, w), ((img.h as f32 * scale).round() as u32).clamp(1, h));
+    let mut px = vec![0u32; (tw * th) as usize];
     let pre = |i: usize| {
         let p = &img.px[i * 4..i * 4 + 4];
         let a = p[3] as f32;
@@ -298,8 +312,8 @@ pub fn to_tile(img: &Rgba, side: u32) -> Argb {
                 sy += 1;
             }
             let c = |v: f32| (v / area.max(f32::MIN_POSITIVE)).round().clamp(0.0, 255.0) as u32;
-            px[((oy + ty) * side + ox + tx) as usize] = c(acc[3]) << 24 | c(acc[0]) << 16 | c(acc[1]) << 8 | c(acc[2]);
+            px[(ty * tw + tx) as usize] = c(acc[3]) << 24 | c(acc[0]) << 16 | c(acc[1]) << 8 | c(acc[2]);
         }
     }
-    Argb { w: side, h: side, px }
+    Argb { w: tw, h: th, px }
 }

@@ -150,6 +150,18 @@ fn every_captured_answer_is_linuxs() {
     }
 }
 
+/// Wave 47 (MS): HW_IP_COUNT on the RX 9070 XT as Linux 7.3.1 answers it (amdgpu_kms.c:705-776), which Mesa 26
+/// asks for every type at device creation: the block's instances (two SDMA engines), EINVAL for a type the card
+/// has no block of, EINVAL past the types. The 780M keeps its answers (`scalars_mesa_reads`).
+#[test]
+fn rx_9070xt_counts_its_blocks_as_linux_does() {
+    let fx = Fx::with(FakeGpu::radeon_9070xt());
+    let m = Mem::new();
+    let count: Vec<Result<u32, vfs::Errno>> = (0..11).map(|t| fx.info(&m, AMDGPU_INFO_HW_IP_COUNT, [t, 0, 0, 0], 4).map(|_| m.u32(OUT))).collect();
+    let e = Err(EINVAL);
+    assert_eq!(count, [Ok(1), Ok(1), Ok(2), e, e, e, Ok(1), Ok(1), Ok(1), e, e]);
+}
+
 /// GP-GPU1 (plan/spec/gpu-rdna4.md piece 19): the RX 9070 XT's profile answers what Linux 7.3.1 answered on the card, byte for byte,
 /// for every chip-data query of the capture. 0x19 (MEMORY) and 0x14 (VRAM_GTT) are that boot's memory use: their sizes
 /// are checked, their use numbers are not chip data (GTT in use beyond the driver's has no place in the fake).

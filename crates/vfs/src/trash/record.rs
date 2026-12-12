@@ -4,8 +4,9 @@
 //! "pid":412,"command":"rm","chat":"c-17","tree":3}`
 //!
 //! `path` is the common top of everything in `files/` (the removed file itself for an entry of one); `what` is
-//! the first removal's kind; `time` the first removal (seconds since 1970, the kernel's clock); `chat` null when
-//! the process had no chat label. A restore needs none of it (`files/` holds the paths): the record is for the
+//! the first removal's kind; `time` the first removal (seconds since 1970, the kernel's clock); `command` the
+//! remover's name, or the origin it gave itself (the file view's: "Dateiansicht"); `chat` null when the process
+//! had no chat label. A restore needs none of it (`files/` holds the paths): the record is for the
 //! list and the page.
 
 use super::batch::Batch;

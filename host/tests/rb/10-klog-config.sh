@@ -2,8 +2,10 @@
 # RB-1: klog under a real boot with CONFIG `loglevel=` per subsystem and `log_buf=`.
 # Runs the rb ktests (early ring, try_event, levels, deferred sink, filters; the `log` tool and the drain thread
 # once klogd is linked) and checks the CONFIG side: the level settings and the ring size from `log_buf`.
-# Until the kernel calls `klog::configure` the CONFIG part is skipped
-# with a note, the ktests still have to pass.
+# proves: the rb ktests pass in a real boot, and CONFIG loglevel= and log_buf= set the levels and the ring size from the boot on
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/rb-10-klog-config}"
@@ -13,8 +15,10 @@ LOG="$RUN_DIR/serial.log"
 BOOT_LINE="BdsDxe: loading"
 
 cargo xtask image --name rb-klog-config --ktest --config-extra "ktest=rb,-rb.crash.log_tail,-rb.log.ring_sized;loglevel=warn,klog=debug;log_buf=2M"
+# The boot ends on progress, not on a budget (lib-wait.bash).
+. host/tests/lib-wait.bash
 for attempt in 1 2; do
-    if cargo xtask qemu --name rb-klog-config --timeout 120 --serial-log "$LOG" --net virtio; then
+    if cargo xtask qemu --name rb-klog-config --timeout "$CEILING_S" --quiet "$QUIET_S" --serial-log "$LOG" --net virtio; then
         break
     fi
     grep -aq "$BOOT_LINE" "$LOG" && { echo "RED: ktests failed"; grep -a "KTEST" "$LOG"; exit 1; }
@@ -28,10 +32,6 @@ ok=$(grep -ac "KTEST ok rb.klog." "$LOG" || true)
 # Only the boot part counts (the ktests set levels themselves).
 BOOT="$RUN_DIR/boot.log"
 sed -n '1,/KTEST start/p' "$LOG" > "$BOOT"
-if ! grep -aq "klog levels.set" "$BOOT"; then
-    echo "skip (CONFIG part): the kernel does not call klog::configure yet"
-    exit 0
-fi
 grep -aq 'klog levels.set levels="warn,klog=debug"' "$BOOT" || { echo "RED: loglevel= not applied"; exit 1; }
 grep -aq "klog ring.sized bytes=2097152 source=log_buf" "$BOOT" || { echo "RED: log_buf=2M not applied"; exit 1; }
 # warn as default: Info events of other subsystems stay off the serial line, klog's own (debug) appear.

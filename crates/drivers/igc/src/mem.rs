@@ -3,6 +3,9 @@
 //! Georg's machines is the fastest copy without vector registers, R10); host tests use `VecMem`, which the
 //! fake card reads and writes as its DMA. Every access is checked: `None`/`false` means the offset was outside
 //! the buffer, which the ring code treats as an error, never as a panic.
+//!
+//! rtl8126, virtio-net, xhci and nvme carry the same trait for their own rings (rtl8126 without `rd16`: its
+//! descriptors are read as dwords). One shared trait would live beside `mm::dma::DmaBuffer`, outside the drivers.
 
 pub trait DmaMem {
     /// The address the device uses.

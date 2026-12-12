@@ -9,6 +9,7 @@ use bitsdisk::{Dialog, parse_list, refusal_text, render, setup, umzug};
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
+use svcevents::q;
 
 const NODE: &str = "/dev/bitsos/disksetup";
 
@@ -37,7 +38,24 @@ fn line() -> Option<String> {
 
 fn say(t: &str) {
     print!("{t}");
-    let _ = io::stdout().flush();
+    if let Err(e) = io::stdout().flush()
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        report("stdout.failed", &format!("err={}", q(&e.to_string())));
+    }
+}
+
+/// An error the dialog goes on after (B6): one line to stderr and the journal.
+fn report(name: &str, fields: &str) {
+    svcevents::shared("bitsdisk").emit(svcevents::Level::Warn, name, fields);
+}
+
+/// A kernel file the move's checks read; unreadable is reported and reads as empty, which the checks refuse.
+fn proc_text(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| {
+        report("proc.failed", &format!("path={path} err={}", q(&e.to_string())));
+        String::new()
+    })
 }
 
 /// The dialog at the machine: stdin, stdout and the kernel's device.
@@ -92,16 +110,14 @@ fn run() -> io::Result<bool> {
 
 /// `bitsdisk umzug`: the stick's old data onto the SSD's /data, once (`bitsdisk::umzug`).
 fn move_data() -> io::Result<bool> {
-    let window = std::fs::read_to_string("/proc/bitsos/data-window").unwrap_or_default();
-    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
-    let stick = mounts.lines().any(|l| l.split(' ').nth(1) == Some("/stickdata"));
-    let marker = std::path::Path::new("/data").join(umzug::MARKER).exists();
-    if let Some(why) = umzug::refuse(window.contains("window=armed"), stick, marker) {
+    let window = proc_text("/proc/bitsos/data-window");
+    let mounts = proc_text("/proc/mounts");
+    if let Some(why) = umzug::refuse(&window, &mounts, std::path::Path::new("/data")) {
         println!("{why}");
         return Ok(false);
     }
     println!("Die Daten vom Stick werden nach /data kopiert. Das kann ein paar Minuten dauern ...");
-    let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("Linux keeps the clock at or after 1970").as_secs() as i64;
     let mut copy = || -> io::Result<bool> {
         let ok = std::process::Command::new("/bin/cp").args(["-a", "/stickdata/.", "/data/"]).status()?.success();
         Ok(ok && std::process::Command::new("/bin/sync").status()?.success())

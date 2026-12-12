@@ -1,4 +1,5 @@
 #!/bin/bash
+# helper: 95-update-fixture.sh calls it with the mirror fixture-mirror.sh built
 # PK-6e: adds the update states to a fixture mirror that fixture-mirror.sh built in OUT (never in git: third-party
 # packages). The real packagers' keys never sign anything here: three TEST keys (Ed25519, made by the build host's
 # gpg in a scratch home OUT/upd/gnupg, which is removed at the end) sign the rebuilt and the made-up packages.
@@ -8,7 +9,7 @@
 #                      .PKGINFO and .MTREE as makepkg makes them) and signed by test key B, which only the keyring
 #                      package brings; bitstest-keyring 1-1 (keys A and B, both trusted) signed by A;
 #                      bitstest-mirrorlist 1-1 (etc/pacman.d/bitstest-mirrorlist: Server = MIRROR/upd/b/$repo)
-#                      signed by A; fixture.db by repo-add, newer than main's
+#                      signed by A; fixture.db (and its fixture.files) by repo-add, newer than main's
 #   OUT/upd/c/fixture/ b's packages, but bitstest-keyring 2-1 signed by test key C, which no keyring knows: refused
 # Usage: fixture-update.sh OUT [MIRROR] (MIRROR: the URL the guest or the fetch stand-in reaches OUT at).
 # Runs as a user (never root), writes only below OUT.
@@ -103,6 +104,7 @@ sign "$FA" "$U/b/fixture/bitstest-mirrorlist-1-1-any.pkg.tar.zst"
 (cd "$U/b/fixture" && repo-add -q fixture.db.tar.gz ./*.pkg.tar.zst > /dev/null)
 rm -f "$U/b/fixture/fixture.db" "$U/b/fixture/fixture.files"
 cp "$U/b/fixture/fixture.db.tar.gz" "$U/b/fixture/fixture.db"
+cp "$U/b/fixture/fixture.files.tar.gz" "$U/b/fixture/fixture.files"
 
 # c: b, with a newer keyring package signed by C (unknown to every keyring).
 for f in "$U/b/fixture/"*.pkg.tar.zst; do
@@ -117,5 +119,6 @@ sign "$FC" "$U/c/fixture/bitstest-keyring-2-1-any.pkg.tar.zst"
 (cd "$U/c/fixture" && repo-add -q fixture.db.tar.gz ./*.pkg.tar.zst > /dev/null)
 rm -f "$U/c/fixture/fixture.db" "$U/c/fixture/fixture.files"
 cp "$U/c/fixture/fixture.db.tar.gz" "$U/c/fixture/fixture.db"
+cp "$U/c/fixture/fixture.files.tar.gz" "$U/c/fixture/fixture.files"
 rm -rf "$U/work"
 echo "fixture update states in $U: b (oniguruma $old -> $new signed by test key B ${FB:0:16}, bitstest-keyring 1-1 and bitstest-mirrorlist 1-1 signed by A ${FA:0:16}), c (bitstest-keyring 2-1 signed by the unknown C ${FC:0:16})"

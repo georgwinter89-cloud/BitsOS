@@ -2,7 +2,8 @@
 //! wait for the step, unlink and rename do not (the file's blocks go when the step ended), a freeze waits for every
 //! step, and a device that fails under the step costs only the step.
 
-use super::flight::{bounded, free_now, pattern, read_all, settled, slow, step, wait_inside, Opener, BOTH, MIB};
+use super::gate::{bounded, wait_inside, Opener, LIMIT};
+use super::flight::{free_now, pattern, read_all, settled, slow, step, BOTH, MIB};
 use super::util::*;
 use super::write::file;
 use crate::dev::Dev;
@@ -88,7 +89,7 @@ fn an_unlink_and_a_rename_over_a_file_whose_step_is_at_the_device() {
             // Neither waits for the device: the name goes now, the blocks when the step ended.
             let w = v.clone();
             let n = name.as_bytes().to_vec();
-            let r = bounded("an unlink", move || if over { w.rename(ROOT, b"other", other, ROOT, &n, Some(f)) } else { w.remove(ROOT, &n, f) });
+            let r = bounded("an unlink", LIMIT, move || if over { w.rename(ROOT, b"other", other, ROOT, &n, Some(f)) } else { w.remove(ROOT, &n, f) }).unwrap();
             assert_eq!(r, Ok(()), "{what} {name}");
             assert_eq!(dev.inside.load(Ordering::Acquire), 1);
             if over {

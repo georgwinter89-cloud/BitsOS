@@ -23,7 +23,7 @@ use crate::caps::ext;
 use crate::node::Node;
 use alloc::vec::Vec;
 
-/// L1 PM Substates Control 1, relative to the capability.
+/// L1 PM Substates Control 1, relative to the capability, and its four enables (PCIe 6.0 7.8.3.3).
 pub const L1SS_CTL1: u16 = 0x08;
 pub const PCIPM_L1_2: u32 = 1 << 0;
 pub const PCIPM_L1_1: u32 = 1 << 1;

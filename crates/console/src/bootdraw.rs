@@ -3,6 +3,12 @@
 //! on the host (tests compare QEMU's screendump with it) and in the kernel. The scene is the 1920x1080 design at
 //! 4/3, centred on screens of at least 2560x1440 (smaller screens keep the text console).
 //!
+//! AS-4: what lies under the live parts (the step rows, the status line, the progress block, the header's label) is
+//! the scene's `Ground`: the chosen animation set's still picture in the kernel (`bootstill`), or, when the kernel
+//! could not read it, a plain ground with the line that says why. The design's computed scene is the ground only
+//! where the still picture of the set `absicht` is made (the build, `examples/boot_still.rs`, bare of its live parts)
+//! and in the host tests' model: the kernel draws it from that picture, so its screen is today's to the pixel.
+//!
 //! `View::of` prepares every string outside the frame lock; `draw_band` and `draw_changes` only blend.
 
 use crate::bootart::{self, LABEL, MONO, TEXT, TITLE};
@@ -153,23 +159,52 @@ fn alpha_at(stops: &[(u32, u32)], t: u32) -> u32 {
     prev.1
 }
 
-/// The boot screen on one frame size: where the scene lies and its background gradients.
-pub struct Scene {
+/// What lies under the live parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ground<'a> {
+    /// The design's scene computed: its gradients, the ring, the title and the labels.
+    Scene,
+    /// A still picture: 2560x1440 RGB rows (`bitspng::still`), the whole ground with whatever it shows.
+    Picture(&'a [u8]),
+    /// The sunken colour and the labels, with the line that says why no picture could be read (in the title's place).
+    Plain(&'a str),
+}
+
+/// The boot screen on one frame size: where the scene lies, its ground and its background gradients.
+pub struct Scene<'a> {
     pub ox: i32,
     pub oy: i32,
+    ground: Ground<'a>,
+    /// The live parts are drawn over the ground (a still picture of a set whose start screen stands, `list=1`).
+    list: bool,
     glow: Radial,
     vignette: Radial,
     disc: Radial,
     halo: Radial,
 }
 
-impl Scene {
-    /// None when the frame is smaller than the scene.
-    pub fn new(w: u32, h: u32) -> Option<Scene> {
+impl Scene<'static> {
+    /// Today's whole picture: the computed scene with its live parts. None when the frame is smaller than the scene.
+    pub fn new(w: u32, h: u32) -> Option<Scene<'static>> {
+        Scene::with(w, h, Ground::Scene, true)
+    }
+}
+
+impl<'a> Scene<'a> {
+    /// The scene over `ground`, with the live parts when `list`. None when the frame is smaller than the scene, or a
+    /// picture is not 2560x1440 RGB.
+    pub fn with(w: u32, h: u32, ground: Ground<'a>, list: bool) -> Option<Scene<'a>> {
         if w < SCENE_W || h < SCENE_H || !bootart::ready() {
             return None;
         }
+        if let Ground::Picture(rgb) = ground
+            && rgb.len() != (SCENE_W * SCENE_H * 3) as usize
+        {
+            return None;
+        }
         Some(Scene {
+            ground,
+            list,
             ox: ((w - SCENE_W) / 2) as i32,
             oy: ((h - SCENE_H) / 2) as i32,
             // The big green glow (1200x1000 at 360,-60), accent 16 % -> 4 % at 55 % -> 0.
@@ -211,14 +246,25 @@ impl Scene {
         Rect::new((self.ox + x) as u32, (self.oy + y) as u32, w.max(0) as u32, h.max(0) as u32)
     }
 
+    /// The ground under `r` (frame coordinates inside the scene).
     fn fill_bg(&self, f: &mut RamFrame, r: Rect) {
         let stride = f.width as usize;
         let px = f.pixels_mut();
         for y in r.y..r.y + r.h {
             let line = y as usize * stride;
+            let sy = (y as i32 - self.oy) as usize;
             for x in r.x..r.x + r.w {
+                let sx = (x as i32 - self.ox) as usize;
+                let c = match self.ground {
+                    Ground::Scene => self.bg(sx as i32, sy as i32),
+                    Ground::Picture(rgb) => {
+                        let i = (sy * SCENE_W as usize + sx) * 3;
+                        rgb.get(i..i + 3).map_or(SUNKEN, |p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32)
+                    }
+                    Ground::Plain(_) => SUNKEN,
+                };
                 if let Some(p) = px.get_mut(line + x as usize) {
-                    *p = self.bg(x as i32 - self.ox, y as i32 - self.oy);
+                    *p = c;
                 }
             }
         }
@@ -246,26 +292,36 @@ impl Scene {
             f.fill(band, SUNKEN);
         }
         self.fill_bg(f, all);
-        bootart::ring(f, self.ox + RING_X, self.oy + RING_Y, all);
-        let (tw, top) = (TITLE.w as i32, px(TITLE_TOP));
-        let base = top + (px(84) - (TITLE.ascent - TITLE.descent)) / 2;
-        bootart::word(f, &TITLE, self.ox + RING_CENTRE.0 - tw / 2, self.oy + base, INK, all);
-        // Header: the live dot and the screen's name (the design's top-left label).
-        self.dot(f, px(52), px(47), all);
-        self.label(f, px(68), px(40), "BITSOS V2 · START", MUTED, false, all);
-        self.label(f, px(1824), px(1020), "BELIEBIGE TASTE: TEXTKONSOLE", LINE_STRONG, true, all);
-        self.header(f, v, band);
-        for (i, r) in v.rows.iter().enumerate() {
-            self.row(f, i, r, band);
+        if self.ground == Ground::Scene {
+            bootart::ring(f, self.ox + RING_X, self.oy + RING_Y, all);
+            let (tw, top) = (TITLE.w as i32, px(TITLE_TOP));
+            let base = top + (px(84) - (TITLE.ascent - TITLE.descent)) / 2;
+            bootart::word(f, &TITLE, self.ox + RING_CENTRE.0 - tw / 2, self.oy + base, INK, all);
         }
-        self.status(f, v, band);
-        self.progress(f, v, band);
+        if !matches!(self.ground, Ground::Picture(_)) {
+            // Header: the live dot and the screen's name (the design's top-left label).
+            self.dot(f, px(52), px(47), all);
+            self.label(f, px(68), px(40), "BITSOS V2 · START", MUTED, false, all);
+            self.label(f, px(1824), px(1020), "BELIEBIGE TASTE: TEXTKONSOLE", LINE_STRONG, true, all);
+        }
+        if self.list {
+            self.header(f, v, band);
+            for (i, r) in v.rows.iter().enumerate() {
+                self.row(f, i, r, band);
+            }
+            self.status(f, v, band);
+            self.progress(f, v, band);
+        }
+        self.missing(f, band);
         f.mark(band);
     }
 
     /// Only what changed from `old` to `new`.
     pub fn draw_changes(&self, f: &mut RamFrame, old: &View, new: &View) {
         let full = f.full();
+        if !self.list {
+            return;
+        }
         for (i, r) in new.rows.iter().enumerate() {
             if old.rows.get(i) != Some(r) {
                 self.row(f, i, r, full);
@@ -341,6 +397,21 @@ impl Scene {
         let w = TEXT.width(&v.status, 0);
         let base = self.oy + TEXT.baseline(top, line);
         bootart::text(f, &TEXT, self.ox + RING_CENTRE.0 - w / 2, base, &v.status, if v.status_warn { WARN } else { MUTED }, 0, r);
+        f.mark(r);
+    }
+
+    /// AS-4: the line that says why the set's still picture is not there, in the title's place.
+    fn missing(&self, f: &mut RamFrame, band: Rect) {
+        let Ground::Plain(line) = self.ground else { return };
+        let (top, h) = (px(TITLE_TOP), px(84));
+        let r = cut(self.frame_rect(ROWS_LEFT, top, SCENE_W as i32 - 2 * ROWS_LEFT, h), band);
+        if r.is_empty() {
+            return;
+        }
+        self.fill_bg(f, r);
+        let w = TEXT.width(line, 0);
+        let base = self.oy + TEXT.baseline(top, h);
+        bootart::text(f, &TEXT, self.ox + RING_CENTRE.0 - w / 2, base, line, WARN, 0, r);
         f.mark(r);
     }
 

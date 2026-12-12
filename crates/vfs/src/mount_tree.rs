@@ -56,7 +56,7 @@ pub(crate) fn attach(t: &mut Topo, g: &mut Grave, child: &Arc<Mount>, parent: &A
     let old = core::mem::replace(&mut child.st.lock().mp, Some((parent.clone(), d.clone())));
     g.places.extend(old);
     for m in subtree(t, child) {
-        m.st.lock().ns = ns;
+        t.set_view(&m, ns);
     }
     Ok(())
 }
@@ -82,7 +82,7 @@ pub(crate) fn unhash(t: &mut Topo, g: &mut Grave, m: &Arc<Mount>) {
     if t.hash.get(&(0, ns)).is_some_and(|r| Arc::ptr_eq(r, m)) {
         g.mounts.extend(t.take((0, ns)));
     }
-    m.st.lock().ns = 0;
+    t.set_view(m, 0);
 }
 
 /// The members of peer group `group` in the table (none for 0).
@@ -245,9 +245,26 @@ fn owner_of(t: &Topo, ns: u64) -> u32 {
     t.owners.get(&ns).copied().unwrap_or(0)
 }
 
-/// `graft_tree` + `attach_recursive_mnt`: puts the (unattached) tree `src` on `d` of `dest` (the topmost mount
-/// there) and propagates copies when `dest` is shared. ENOTDIR when one is a directory and the other is not.
+/// `count_mounts`: whether view `ns` has room for the mounts of the tree `src` it does not hold yet (a bind's
+/// copies below its top are in the table already, counted there): ENOSPC past `fs.mount-max`.
+pub(crate) fn room(t: &Topo, ns: u64, src: &Arc<Mount>) -> Result<(), Errno> {
+    let new = subtree(t, src).iter().filter(|m| !(t.has(m) && m.ns_id() == ns)).count();
+    if (t.view_count(ns) + new) as u64 > mount_max() {
+        return Err(ENOSPC);
+    }
+    Ok(())
+}
+
+/// `graft_tree` for a new tree (a new mount, a bind): `move_tree` once `dest`'s view has room for it (`room`).
 pub(crate) fn graft(t: &mut Topo, g: &mut Grave, src: &Arc<Mount>, dest: &Arc<Mount>, d: &Arc<Dentry>) -> Result<(), Errno> {
+    room(t, dest.ns_id(), src)?;
+    move_tree(t, g, src, dest, d)
+}
+
+/// `attach_recursive_mnt`: puts the (unattached) tree `src` on `d` of `dest` (the topmost mount there) and
+/// propagates copies when `dest` is shared. ENOTDIR when one is a directory and the other is not. A moved tree is
+/// not counted again (`moving`: no `count_mounts`).
+pub(crate) fn move_tree(t: &mut Topo, g: &mut Grave, src: &Arc<Mount>, dest: &Arc<Mount>, d: &Arc<Dentry>) -> Result<(), Errno> {
     if d.is_dir() != src.root.is_dir() {
         return Err(ENOTDIR);
     }
@@ -269,8 +286,15 @@ pub(crate) fn graft(t: &mut Topo, g: &mut Grave, src: &Arc<Mount>, dest: &Arc<Mo
 }
 
 /// Puts the copy `c` on (`m`, `d`), on top of what is there; a copy into a view of another owner is locked
-/// below its top (`attach_recursive_mnt`'s `lock_mnt_tree`).
+/// below its top (`attach_recursive_mnt`'s `lock_mnt_tree`). A view without room for it (`room`) does not get it:
+/// Linux's `propagate_one` fails the whole mount with ENOSPC there; V2's propagation has no undo once the mount
+/// stands, so the copy is left out and the event says where.
 fn place(t: &mut Topo, g: &mut Grave, c: &Arc<Mount>, m: &Arc<Mount>, d: &Arc<Dentry>, from_owner: u32) {
+    if room(t, m.ns_id(), c).is_err() {
+        klog::event!(Warn, "vfs", "mount.propagation_full", mount = c.id, to = m.id, ns = m.ns_id(), max = mount_max(); "a view at fs.mount-max does not get a propagated copy");
+        umount_tree(t, g, c, false);
+        return;
+    }
     let at = topmost(t, &Path { mnt: m.clone(), dentry: d.clone() });
     if at.dentry.is_dir() != c.root.is_dir() || attach(t, g, c, &at.mnt, &at.dentry).is_err() {
         g.mounts.push(c.clone());

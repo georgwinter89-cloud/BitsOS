@@ -16,6 +16,9 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 MODE, PORT, TOKEN, QMP_PATH, LOG, SERIAL, NUMBER, FIRST, BLOCKS = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8], sys.argv[9]
 CONFIG = "/boot/BITSOS2/CONFIG.TXT"
@@ -48,7 +51,7 @@ def connect(wait_s=180):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=300)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=300)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "nv2p", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -207,7 +210,9 @@ def setup():
     t, err = tool(c, "settings_set", {"key": "kernel.nvme_data", "value": "x"})
     need(err or "refus" in t.lower() or "R8" in t, "settings_set cannot set it", t)
     need(read_text(c, CONFIG) == before, "CONFIG.TXT is what it was")
-    # bitsdisk started at the keyboard, the code typed by MCP: injected, refused, nothing written.
+    # bitsdisk started at the keyboard, the code typed by MCP: injected, refused, nothing written. STB: in root's
+    # console shell (the first start's answer, then Alt+Up and sudo).
+    sudo_console.to_root(lambda: tool(c, "screen", {"format": "text"})[0], lambda t: inject(c, t + "\n"), lambda: tool(c, "send_keys", {"keys": ["alt+up"]}))
     q.type("bitsdisk\n")
     wait_screen(c, "Welche Nummer", "bitsdisk asks which partition")
     screen = wait_screen(c, "[1] Partition " + NUMBER, "the raw partition is the only choice")
@@ -224,8 +229,10 @@ def setup():
     wait_screen(c, "/ #", "back at the shell")
     q.type("bitsdisk\n")
     wait_screen(c, "Welche Nummer", "bitsdisk again")
+    since = log_size()
     q.type("1\n")
-    time.sleep(0.5)
+    # The code counts from bitsdisk's question on (nvme typed.rs): typed before it, its first keys would be lost.
+    wait_log("nvme setup.prepared", since, 30, "bitsdisk asks for the code again")
     since = log_size()
     q.type("000000\n")
     wait_log("nvme setup.refused", since, 30, "a wrong code is refused")
@@ -234,8 +241,9 @@ def setup():
     wait_screen(c, "/ #", "back at the shell")
     q.type("bitsdisk\n")
     wait_screen(c, "Welche Nummer", "bitsdisk a third time")
+    since = log_size()
     q.type("1\n")
-    time.sleep(0.5)
+    wait_log("nvme setup.prepared", since, 30, "bitsdisk asks for the code a third time")
     since = log_size()
     q.type(SERIAL[-6:] + "\n")
     wait_log("nvme setup.done", since, 300, "the typed code opens it: pool and ext4 made")
@@ -280,6 +288,8 @@ def poweroff():
     c = connect()
     t, err = sh(c, "echo 'kept over the power-off' > /data/home/1000/nv-before-poweroff; echo status=$?")
     need("status=0" in t, "a file on /data, no sync", t)
+    # STB: poweroff is root's: root's console shell through Alt+Up and sudo first.
+    sudo_console.to_root(lambda: tool(c, "screen", {"format": "text"})[0], lambda t: inject(c, t + "\n"), lambda: tool(c, "send_keys", {"keys": ["alt+up"]}))
     q.type("poweroff\n")
 
 

@@ -9,6 +9,7 @@ hal = { path = "../hal" }
 ksync = { path = "../ksync" }
 kreg = { path = "../kreg" }
 ktest = { path = "../ktest" }
+fieldfilter = { path = "../fieldfilter" }
 
 [lints]
 workspace = true

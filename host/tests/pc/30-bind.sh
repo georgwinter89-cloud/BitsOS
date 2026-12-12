@@ -3,6 +3,10 @@
 # before class), probe/remove/re-probe with the record freed, a rescan through four bridge levels that keeps
 # every node and sizes nothing, the /sys/bus/pci view with nested bridge directories, R8a on the raw write
 # paths and the untouched functions' command registers unchanged after boot. QEMU-only tests must pass here.
+# proves: the driver registry binds one driver per function in order, re-probes, rescans four bridge levels without resizing, and leaves untouched functions unchanged
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

@@ -1,5 +1,5 @@
 //! DS-5: the step list of `/proc/bitsos/boot` (DS-4's interface, plan/spec/usb.md §4.3) and bitscomp's own steps
-//! that continue it. Pure: parsing, the merge and the picture's `View` are host-tested.
+//! that continue it. Pure: parsing, the merge, the picture's `View` and the boot's progress are host-tested.
 
 use super::boot_draw::{Art, Row, State, View};
 
@@ -20,6 +20,9 @@ pub struct Steps {
     pub screen: String,
     pub generation: u64,
     pub steps: Vec<Step>,
+    /// AS-4: the animation set whose still start picture the kernel's boot screen shows (`set <id> <state>`), and
+    /// what became of it (`shown`, `missing`, `pending`); None from a kernel without the line.
+    pub set: Option<(String, String)>,
 }
 
 /// The word on screen for a step id (crates/console/src/bootsteps.rs `Key::label`); an unknown id shows itself.
@@ -59,6 +62,7 @@ impl Steps {
                 Some("drawn") => st.drawn = w.next()?.parse().ok()?,
                 Some("screen") => st.screen = w.next()?.to_string(),
                 Some("generation") => st.generation = w.next()?.parse().ok()?,
+                Some("set") => st.set = Some((w.next()?.to_string(), w.next()?.to_string())),
                 Some("step") => {
                     let id = w.next()?.to_string();
                     let state = State::parse(w.next()?)?;
@@ -148,6 +152,21 @@ impl Own {
         let state = if self == Own::Ready { State::Done } else { State::Running };
         Step { id: String::from("desktop"), state, t_ms, detail: self.detail(program) }
     }
+}
+
+/// AS-4: `u_progress`, the real progress of the start: each of the kernel's steps but the desktop's (bitscomp's own
+/// replace it) and each of bitscomp's own three parts (it runs; settings and status; the first window) is one fixed
+/// share, counted once it is final (done, failed or skipped: a step that is not there is over too). The desktop
+/// ready is the end, 1. Never below `before` (the value given so far): a step may flap back to running.
+pub fn progress(before: f32, kernel: &Steps, own: Own) -> f32 {
+    let mine = match own {
+        Own::Services => 1,
+        Own::Window => 2,
+        Own::Ready => return 1.0,
+    };
+    let theirs: Vec<&Step> = kernel.steps.iter().filter(|s| s.id != "desktop").collect();
+    let done = theirs.iter().filter(|s| s.state.is_final()).count() + mine;
+    before.max(done as f32 / (theirs.len() + 3) as f32)
 }
 
 /// What the desktop still waits for. `settings`: settingsd answered, or bitscomp has no settings connection, or

@@ -768,27 +768,6 @@ fn ioctls_and_more_options_like_linux() {
     assert_eq!(p.getopt(lone, SOL_SOCKET, SO_PEERGROUPS, 64), Err(-ENODATA));
 }
 
-/// NW-7 fixer: a READY waiter looks at its connection only when its change counter moved, or once per slice (B4);
-/// a "ready" answer is never reused (a wait that ended ready is asked again and must still say ready).
-#[test]
-fn quiet_skips_looks_until_the_counter_moves() {
-    use core::cell::Cell;
-    let q = super::Quiet::new();
-    let looks = Cell::new(0);
-    let look = |r: bool| {
-        looks.set(looks.get() + 1);
-        r
-    };
-    assert!(q.look(None, || look(true)) && q.look(None, || look(true)), "no counter (loopback): always look");
-    assert_eq!(looks.get(), 2);
-    assert!(!q.look(Some(5), || look(false)), "the first look always happens");
-    assert!(!q.look(Some(5), || look(true)), "nothing changed: no look");
-    assert_eq!(looks.get(), 3);
-    assert!(q.look(Some(6), || look(true)), "the counter moved: look");
-    assert!(q.look(Some(6), || look(true)), "a ready answer is asked again, not reused as not-ready");
-    assert_eq!(looks.get(), 5);
-}
-
 /// WY-1a CR1 (Smithay's display epoll inside calloop's): a stream socket in an inner epoll wakes the outer epoll
 /// on every message, also after the inner one was harvested by its own epoll_wait and the socket drained. Before
 /// INT-W4 the socket named no `PollQueue`, so only a sleeper on the inner epoll ever looked at it again.

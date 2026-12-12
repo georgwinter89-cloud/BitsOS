@@ -11,7 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <time.h>
 #include <unistd.h>
 #include <sound/asound.h>
 
@@ -71,7 +70,7 @@ static short sig(unsigned n, int ch) {
  * Mini-PC check list; no amixer on V2). */
 static int usage(void) {
     fprintf(stderr, "usage: alsa-hw state | jack | master [N] | switch [0|1] | cswitch [0|1] | cvolume [N]\n"
-                    "       alsa-hw cobalt [SECONDS [KEEP]] | capture [SECONDS [FILE]] | selftest (plays 1 s)\n");
+                    "       alsa-hw stream [SECONDS [KEEP]] | capture [SECONDS [FILE]] | selftest (plays 1 s)\n");
     return 2;
 }
 
@@ -139,21 +138,13 @@ static int elem(int argc, char **argv) {
     return r != 0;
 }
 
-/* SN-7 "alsa-hw cobalt SECONDS [KEEP]": Cobalt's ALSA sink (starboard/shared/alsa) with raw ioctls: FLOAT_LE
- * 48 kHz stereo, period 256, buffer 8192, start 1024, stop 8192, avail_min 512, silence threshold 256; it writes 512 frames
- * whenever DELAY < KEEP (2048) and sleeps 5333 us otherwise; an XRUN (EPIPE) is counted and prepared away as
- * AlsaGetBufferedFrames does. It plays the "hw" sawtooth without a break, so the WAV shows any gap
- * (mixcheck.py cobalt). Prints "cobalt xruns X frames N delay MIN..MAX stalls S maxgap G ms", then one line
- * "xrun T ms gap G ms" per XRUN (T = CLOCK_MONOTONIC, as the kernel log; G = the longest the writer itself was
- * away within the 100 ms before it): a writer kept away for longer than its queue lasts (a QEMU guest stalled
- * under host load) starves on any system; 40-cobalt.sh tells those apart from logic XRUNs. */
-static long mono_us(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000000L + t.tv_nsec / 1000;
-}
-
-static int cobalt(int argc, char **argv) {
+/* SN-7 "alsa-hw stream SECONDS [KEEP]": a client that keeps playing for SECONDS, so sn/70-output can move a running
+ * stream from the jack to the headset. Its raw ioctls are the fixed-period sink of the YouTube TV client
+ * (starboard/shared/alsa), which SN-7 copied: FLOAT_LE 48 kHz stereo, period 256, buffer 8192, start
+ * 1024, stop 8192, avail_min 512, silence threshold 256; it writes 512 frames of the "hw" sawtooth whenever
+ * DELAY < KEEP (2048) and sleeps 5333 us otherwise; an XRUN (EPIPE) is prepared away as starboard/shared/alsa's
+ * AlsaGetBufferedFrames does. Prints "stream frames N drain R". */
+static int stream(int argc, char **argv) {
     long secs = argc > 2 ? atol(argv[2]) : 120, keep = argc > 3 ? atol(argv[3]) : 2048;
     int fd = open("/dev/snd/pcmC0D0p", O_RDWR | O_CLOEXEC);
     if (fd < 0) {
@@ -166,7 +157,9 @@ static int cobalt(int argc, char **argv) {
     mask1(&p, SNDRV_PCM_HW_PARAM_FORMAT, SNDRV_PCM_FORMAT_FLOAT_LE);
     fix(&p, SNDRV_PCM_HW_PARAM_CHANNELS, 2);
     fix(&p, SNDRV_PCM_HW_PARAM_RATE, 48000);
-    fix(&p, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 256); /* what libasound chose for Cobalt */
+    /* The period libasound chose for the YouTube TV client's request (starboard/shared/alsa), not a libasound
+     * default: snd_pcm_hw_params_choose alone would take the smallest period the driver allows. */
+    fix(&p, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 256);
     fix(&p, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 8192);
     int r = xi(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &p);
     if (r) {
@@ -186,26 +179,10 @@ static int cobalt(int argc, char **argv) {
     }
     float buf[512 * 2];
     unsigned long n = 0, total = (unsigned long)secs * 48000;
-    long xruns = 0, dmin = 1L << 40, dmax = 0, stalls = 0, maxgap = 0, last = mono_us(), big_at = 0, big = 0;
-    static long xat[256], xgap[256];
     while (n < total) {
-        long now = mono_us(), gap = now - last, d = 0;
-        last = now;
-        /* Away longer than one 5333 us sleep plus 10 ms. */
-        if (gap > 15333) {
-            stalls++;
-            big = now - big_at > 100000 || gap > big ? gap : big;
-            big_at = now;
-        }
-        if (gap > maxgap)
-            maxgap = gap;
+        long d = 0;
         r = xi(fd, SNDRV_PCM_IOCTL_DELAY, &d);
         if (r == -EPIPE) {
-            if (xruns < 256) {
-                xat[xruns] = now / 1000;
-                xgap[xruns] = now - big_at <= 100000 ? big / 1000 : 0;
-            }
-            xruns++;
             xi(fd, SNDRV_PCM_IOCTL_PREPARE, NULL);
             continue;
         }
@@ -213,10 +190,6 @@ static int cobalt(int argc, char **argv) {
             printf("delay %d\n", r);
             return 1;
         }
-        if (n > 48000 && d < dmin)
-            dmin = d;
-        if (d > dmax)
-            dmax = d;
         if (d >= keep) {
             usleep(5333);
             continue;
@@ -227,11 +200,6 @@ static int cobalt(int argc, char **argv) {
         struct snd_xferi x = {.buf = buf, .frames = 512};
         r = xi(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &x);
         if (r == -EPIPE) {
-            if (xruns < 256) {
-                xat[xruns] = mono_us() / 1000;
-                xgap[xruns] = mono_us() - big_at <= 100000 ? big / 1000 : 0;
-            }
-            xruns++;
             xi(fd, SNDRV_PCM_IOCTL_PREPARE, NULL);
             continue;
         }
@@ -242,12 +210,9 @@ static int cobalt(int argc, char **argv) {
         n += 512;
     }
     r = xi(fd, SNDRV_PCM_IOCTL_DRAIN, NULL);
-    printf("cobalt xruns %ld frames %lu delay %ld..%ld stalls %ld maxgap %ld ms drain %d\n", xruns, n, dmin, dmax, stalls,
-           maxgap / 1000, r);
-    for (long i = 0; i < xruns && i < 256; i++)
-        printf("xrun %ld ms gap %ld ms\n", xat[i], xgap[i]);
+    printf("stream frames %lu drain %d\n", n, r);
     close(fd);
-    return xruns || r ? 1 : 0;
+    return r != 0;
 }
 
 /* SN-9 "alsa-hw capture SECONDS [FILE]": the capture substream with raw ioctls, as arecord -D hw:0,0 drives
@@ -378,8 +343,8 @@ static int selftest(void);
 int main(int argc, char **argv) {
     if (argc < 2)
         return usage();
-    if (strcmp(argv[1], "cobalt") == 0)
-        return cobalt(argc, argv);
+    if (strcmp(argv[1], "stream") == 0)
+        return stream(argc, argv);
     if (strcmp(argv[1], "capture") == 0)
         return capture(argc, argv);
     if (strcmp(argv[1], "state") == 0)

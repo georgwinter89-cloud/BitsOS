@@ -2,12 +2,16 @@
 # AB-14: the vDSO image crates/proc builds, run on this host with a hand-filled vvar page
 # (host/tests/ab/progs/vdso_host.c): exact answers on a made-up clock line, the syscall fallbacks, getcpu,
 # a TSC behind the base, and a seqlock torture with 8 reader threads. No QEMU, a few seconds.
+# proves: the kernel's vDSO image gives exact times on a made-up clock, falls back to the syscall, answers getcpu and keeps its seqlock under 8 readers, on this host
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/ab-20-vdso-host}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
-command -v gcc >/dev/null || { echo "SKIP: no gcc on this host"; exit 0; }
+command -v gcc >/dev/null || { echo "RED: gcc missing (install gcc)"; exit 1; }
 # The build script's output directory (cargo prints it for proc's build script).
 OUT=$(cargo build -q -p proc --message-format=json 2>/dev/null | python3 -I -c '
 import json, sys

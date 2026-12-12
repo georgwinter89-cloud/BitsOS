@@ -157,10 +157,14 @@ fn attach_stable() -> ktest::TestResult {
 }
 ktest::ktest!("gx.attach.stable", Hardware, attach_stable);
 
-/// GX-3: the flip engine is installed into gopfb's fbdev, `dcn_flip` is GX's (safety Change) and checks its
-/// arguments before anything else; without an AMD display (QEMU) nothing flips and fbdev copies.
+/// GX-3: the flip engine is installed into gopfb's fbdev where the 780M's display was taken over (wave 47: by the
+/// take-over itself, for the GPU that shows the console, `consoleslot`; before, an initcall installed it on every
+/// machine, so QEMU's slot held an engine that never flipped and now holds none), `dcn_flip` is GX's (safety Change)
+/// and checks its arguments before anything else; without an AMD display (QEMU) nothing flips and fbdev copies.
 fn flip_installed() -> ktest::TestResult {
-    kassert!(gopfb::fbdev::flip::get().is_some(), "amdgpu's flip engine is not installed in fbdev");
+    if crate::live::get().is_some() {
+        kassert!(gopfb::fbdev::flip::get().is_some(), "amdgpu's flip engine is not installed in fbdev");
+    }
     let t = mcp::find("dcn_flip").ok_or("dcn_flip not registered")?;
     kassert!(t.owner == "GX" && t.safety == mcp::Safety::Change, "dcn_flip: owner {} safety {:?}", t.owner, t.safety);
     for bad in [r#"{"test":"warp"}"#, r#"{"test":3}"#, r#"{"flips":-1}"#, r#"{"copy":"yes"}"#] {
@@ -171,6 +175,7 @@ fn flip_installed() -> ktest::TestResult {
     kassert!(s.starts_with("flip: "), "state answer: {s}");
     if DcnRegs::attached().is_none() {
         kassert!(crate::live::get().is_none(), "a scanout without a display engine");
+        kassert!(gopfb::fbdev::flip::get().is_none(), "a flip engine in gopfb's slot on a machine no GPU of which shows the console");
         kassert!(gopfb::fbdev::flip::active().is_none(), "fbdev would flip without an engine");
         kassert!(s.starts_with("flip: off"), "state answer: {s}");
         let e = call("dcn_flip", r#"{"test":"pace","flips":1}"#);

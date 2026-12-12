@@ -186,8 +186,8 @@ pub fn hero_buttons(game: bool, m: Measure) -> Vec<(&'static str, Rect)> {
 pub const EMPTY_HERO: &str = "Bibliothek öffnen";
 
 /// The start screen's body (§2.1): the hero tile (A on it plays) with its Details button on it (a nested element:
-/// sofa_focus reaches it by Right from the hero), the YouTube and music cards, "Alle ansehen", the tiles of
-/// Zuletzt gespielt (one row: at most 4) and the dashed "Steam öffnen".
+/// sofa_focus reaches it by Right from the hero), the music card (the lower place of the right column), "Alle
+/// ansehen", the tiles of Zuletzt gespielt (one row: at most 4) and the dashed "Steam öffnen".
 pub fn start(bw: i32, shape: StartShape, m: Measure) -> Vec<Item> {
     let top = HERO.y;
     let cx = HERO.x + HERO.w + 32;
@@ -197,7 +197,6 @@ pub fn start(bw: i32, shape: StartShape, m: Measure) -> Vec<Item> {
     if let Some((_, r)) = hero_buttons(shape.game, m).get(1) {
         v.push(Item::new("hero:details", *r, Area::Content));
     }
-    v.push(Item::new("card:youtube", Rect { x: cx, y: top, w: cw, h: ch }, Area::Content));
     if shape.music {
         v.push(Item::new("card:musik", Rect { x: cx, y: top + ch + 32, w: cw, h: ch }, Area::Content));
     }
@@ -410,20 +409,40 @@ pub fn hit_w(bw: i32) -> i32 {
     (bw - 2 * SEARCH_SIDE - 2 * HIT_GAP) / 3
 }
 
-/// The search screen's focus elements: with a text, the three hit cards (`hit:0` the best program, `hit:1`
-/// YouTube, `hit:2` Brave) and the further program matches `hit:3..` in a second row (`more` of them, shown from
-/// `first`: the ones before it lie left of the screen, so the focus walks on and the row follows it); then the
-/// keys, each row centred (`key:<label>`, the second level's labels on it).
+/// The hit cards of the first row: the best program and Brave's search (YouTube is a web page in Brave, W67-3).
+pub const TOP_HITS: usize = 2;
+
+/// What hit card `n` shows: the best program (`hits[0]`), Brave's search, then the second row's further matches.
+/// `More(i)` is the index into the hits: card `TOP_HITS + k` shows `hits[k + 1]`, since `hits[0]` is the Best card.
+#[derive(Clone, Copy)]
+pub enum HitCard {
+    Best,
+    Brave,
+    More(usize),
+}
+
+pub fn hit_card(n: usize) -> HitCard {
+    match n {
+        0 => HitCard::Best,
+        1 => HitCard::Brave,
+        n => HitCard::More(n - TOP_HITS + 1),
+    }
+}
+
+/// The search screen's focus elements: with a text, the first row's hit cards (`hit:0` the best program, `hit:1`
+/// Brave, each a third of the row wide) and the further program matches `hit:2..` in a second row (`more` of them,
+/// shown from `first`: the ones before it lie left of the screen, so the focus walks on and the row follows it);
+/// then the keys, each row centred (`key:<label>`, the second level's labels on it).
 pub fn search(bw: i32, bh: i32, hits: bool, more: usize, first: usize, level: Level, enter: &'static str) -> Vec<Item> {
     let mut v = Vec::new();
     let hw = hit_w(bw);
     if hits {
-        for i in 0..3 {
+        for i in 0..TOP_HITS as i32 {
             v.push(Item::new(format!("hit:{i}"), Rect { x: SEARCH_SIDE + i * (hw + HIT_GAP), y: HIT_Y, w: hw, h: HIT_H }, Area::Keys));
         }
         for i in 0..more {
             let x = SEARCH_SIDE + (i as i32 - first as i32) * (hw + HIT_GAP);
-            v.push(Item::new(format!("hit:{}", i + 3), Rect { x, y: HIT_Y + HIT_H + HIT_GAP, w: hw, h: HIT_H }, Area::Keys));
+            v.push(Item::new(format!("hit:{}", i + TOP_HITS), Rect { x, y: HIT_Y + HIT_H + HIT_GAP, w: hw, h: HIT_H }, Area::Keys));
         }
     }
     let top = keys_top(bh) + 36;

@@ -94,13 +94,8 @@ impl App {
         let (name, to_name, windows) = (self.desk.names[i].clone(), self.desk.names[to].clone(), self.ws_counts(i).1);
         // Show the neighbour first: then `i` is a parked workspace whose windows are unmapped.
         self.ws_switch(to);
-        let moved = std::mem::take(&mut self.desk.parked[i]);
+        let moved = self.room_take(i, to);
         self.ws.absorb(moved);
-        self.desk.names.remove(i);
-        self.desk.parked.remove(i);
-        if self.desk.active > i {
-            self.desk.active -= 1;
-        }
         self.layout_dirty = true;
         self.chrome_dirty();
         self.session_dirty();

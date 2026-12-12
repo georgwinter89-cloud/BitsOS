@@ -95,14 +95,17 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 fn unhex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    unhex(s)
+}
+
+/// `N` bytes from exactly `2 N` lowercase hex digits (the form `hex` writes), else None.
+pub(crate) fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let b = s.as_bytes();
+    if b.len() != 2 * N || !b.iter().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c)) {
         return None;
     }
-    let mut out = [0u8; 32];
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
-    }
-    Some(out)
+    let nib = |c: u8| if c.is_ascii_digit() { c - b'0' } else { c - b'a' + 10 };
+    Some(std::array::from_fn(|i| nib(b[2 * i]) << 4 | nib(b[2 * i + 1])))
 }
 
 fn number(s: &str, max: u64) -> Option<u64> {
@@ -146,96 +149,128 @@ impl Manifest {
     }
 
     pub fn parse(b: &[u8]) -> Result<Manifest, String> {
-        let form2 = b.starts_with(HEAD2.as_bytes());
-        let max = if form2 { MANIFEST2_MAX } else { MANIFEST_MAX };
-        if b.len() > max {
-            return Err(format!("the manifest has {} bytes, more than {max}", b.len()));
-        }
-        let t = std::str::from_utf8(b).map_err(|_| String::from("the manifest is no UTF-8 text"))?;
-        if !t.ends_with('\n') || t.contains('\r') {
-            return Err(String::from("the manifest's lines end in a single newline each"));
-        }
-        let mut lines = t.lines();
-        let head = lines.next();
-        if head != Some(HEAD) && head != Some(HEAD2) {
-            return Err(format!("the manifest does not start with \"{HEAD}\" or \"{HEAD2}\""));
-        }
-        let (mut version, mut date, mut min_previous, mut files) = (None, None, None, Vec::<Entry>::new());
-        let (mut bins, mut trees) = (Vec::<Entry>::new(), Vec::<Tree>::new());
-        let mut pending_pieces = 0u64;
+        let (form2, lines) = header(b)?;
+        let mut p = Reading { form2, ..Reading::default() };
         for l in lines {
-            let w: Vec<&str> = l.split(' ').collect();
-            if pending_pieces > 0 && w.first() != Some(&"piece") {
-                return Err(String::from("a tree has fewer pieces than announced"));
-            }
-            match w.as_slice() {
-                ["version", v] if version.is_none() => version = Some(number(v, 99_999_999).filter(|&n| n > 0).ok_or("bad version line")? as u32),
-                ["date", d] if date.is_none() && date_ok(d) => date = Some(d.to_string()),
-                ["min_previous", v] if min_previous.is_none() => min_previous = Some(number(v, 99_999_999).ok_or("bad min_previous line")? as u32),
-                ["file", name, size, sha] if bins.is_empty() && trees.is_empty() => {
-                    let Some(&(_, max)) = FILES.iter().find(|(n, _)| n == name) else { return Err(format!("unknown file {name}")) };
-                    if files.iter().any(|e| e.name == *name) {
-                        return Err(format!("{name} named twice"));
-                    }
-                    let size = number(size, max).ok_or_else(|| format!("{name}: bad size (at most {max} bytes)"))?;
-                    let sha256 = unhex32(sha).ok_or_else(|| format!("{name}: bad SHA-256"))?;
-                    files.push(Entry { name: name.to_string(), size, sha256 });
-                }
-                ["bin", name, size, sha] if form2 && trees.is_empty() => {
-                    if !bin_name_ok(name) {
-                        return Err(format!("bin {name:?}: not a plain file name"));
-                    }
-                    if bins.last().is_some_and(|e| e.name.as_str() >= *name) || bins.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
-                        return Err(format!("bin {name}: out of order or named twice"));
-                    }
-                    let size = number(size, BIN_MAX).ok_or_else(|| format!("bin {name}: bad size"))?;
-                    let sha256 = unhex32(sha).ok_or_else(|| format!("bin {name}: bad SHA-256"))?;
-                    bins.push(Entry { name: name.to_string(), size, sha256 });
-                }
-                ["tree", name, hash, f, d, by, n] if form2 => {
-                    crate::parts_rules::name_ok(name)?;
-                    if *name == crate::parts_rules::BIN || !crate::parts_rules::hex_ok(hash) {
-                        return Err(format!("tree {name}: a tree's own name and a 64-digit hash"));
-                    }
-                    if trees.last().is_some_and(|last| last.name.as_str() >= *name) {
-                        return Err(format!("tree {name}: out of order or named twice"));
-                    }
-                    let (Some(files), Some(dirs), Some(bytes), Some(pieces)) = (number(f, u64::MAX), number(d, u64::MAX), number(by, u64::MAX), number(n, u64::MAX)) else {
-                        return Err(format!("tree {name}: bad counts"));
-                    };
-                    if pieces == 0 || files == 0 {
-                        return Err(format!("tree {name}: no files or no piece"));
-                    }
-                    // `pieces` is checked against the piece lines that follow (bounded by the manifest's size).
-                    trees.push(Tree { name: name.to_string(), hash: hash.to_string(), files, dirs, bytes, pieces: Vec::with_capacity(pieces.min(64) as usize) });
-                    pending_pieces = pieces;
-                }
-                ["piece", name, k, size, sha] if form2 => {
-                    let Some(tr) = trees.last_mut().filter(|t| t.name == *name) else { return Err(format!("piece {name}: not right after its tree")) };
-                    if pending_pieces == 0 || number(k, u64::MAX) != Some(tr.pieces.len() as u64 + 1) {
-                        return Err(format!("piece {name} {k}: out of order or more than announced"));
-                    }
-                    let size = number(size, ASSET_MAX).filter(|&s| s > 0).ok_or_else(|| format!("piece {name} {k}: bad size (at most {ASSET_MAX})"))?;
-                    let sha256 = unhex32(sha).ok_or_else(|| format!("piece {name} {k}: bad SHA-256"))?;
-                    let asset = piece_asset(name, &tr.hash, tr.pieces.len() + 1);
-                    tr.pieces.push(Entry { name: asset, size, sha256 });
-                    pending_pieces -= 1;
-                }
-                _ => return Err(format!("unknown or repeated line {l:?}")),
-            }
+            p.line(l)?;
         }
-        if pending_pieces > 0 {
+        p.finish(b)
+    }
+}
+
+/// Whether the manifest is form 2, and its lines after the head; the size, the text and the head checked.
+fn header(b: &[u8]) -> Result<(bool, std::str::Lines<'_>), String> {
+    let form2 = b.starts_with(HEAD2.as_bytes());
+    let max = if form2 { MANIFEST2_MAX } else { MANIFEST_MAX };
+    if b.len() > max {
+        return Err(format!("the manifest has {} bytes, more than {max}", b.len()));
+    }
+    let t = std::str::from_utf8(b).map_err(|_| String::from("the manifest is no UTF-8 text"))?;
+    if !t.ends_with('\n') || t.contains('\r') {
+        return Err(String::from("the manifest's lines end in a single newline each"));
+    }
+    let mut lines = t.lines();
+    let head = lines.next();
+    if head != Some(HEAD) && head != Some(HEAD2) {
+        return Err(format!("the manifest does not start with \"{HEAD}\" or \"{HEAD2}\""));
+    }
+    Ok((form2, lines))
+}
+
+/// A manifest being read line by line; `pending_pieces`: the piece lines the last tree still announces.
+#[derive(Default)]
+struct Reading {
+    form2: bool,
+    version: Option<u32>,
+    date: Option<String>,
+    min_previous: Option<u32>,
+    files: Vec<Entry>,
+    bins: Vec<Entry>,
+    trees: Vec<Tree>,
+    pending_pieces: u64,
+}
+
+impl Reading {
+    // One match over the manifest's line kinds: a flat table (each arm one kind of line), kept whole.
+    fn line(&mut self, l: &str) -> Result<(), String> {
+        let form2 = self.form2;
+        let w: Vec<&str> = l.split(' ').collect();
+        if self.pending_pieces > 0 && w.first() != Some(&"piece") {
+            return Err(String::from("a tree has fewer pieces than announced"));
+        }
+        match w.as_slice() {
+            ["version", v] if self.version.is_none() => self.version = Some(number(v, 99_999_999).filter(|&n| n > 0).ok_or("bad version line")? as u32),
+            ["date", d] if self.date.is_none() && date_ok(d) => self.date = Some(d.to_string()),
+            ["min_previous", v] if self.min_previous.is_none() => self.min_previous = Some(number(v, 99_999_999).ok_or("bad min_previous line")? as u32),
+            ["file", name, size, sha] if self.bins.is_empty() && self.trees.is_empty() => {
+                let Some(&(_, max)) = FILES.iter().find(|(n, _)| n == name) else { return Err(format!("unknown file {name}")) };
+                if self.files.iter().any(|e| e.name == *name) {
+                    return Err(format!("{name} named twice"));
+                }
+                let size = number(size, max).ok_or_else(|| format!("{name}: bad size (at most {max} bytes)"))?;
+                let sha256 = unhex32(sha).ok_or_else(|| format!("{name}: bad SHA-256"))?;
+                self.files.push(Entry { name: name.to_string(), size, sha256 });
+            }
+            ["bin", name, size, sha] if form2 && self.trees.is_empty() => {
+                if !bin_name_ok(name) {
+                    return Err(format!("bin {name:?}: not a plain file name"));
+                }
+                if self.bins.last().is_some_and(|e| e.name.as_str() >= *name) || self.bins.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
+                    return Err(format!("bin {name}: out of order or named twice"));
+                }
+                let size = number(size, BIN_MAX).ok_or_else(|| format!("bin {name}: bad size"))?;
+                let sha256 = unhex32(sha).ok_or_else(|| format!("bin {name}: bad SHA-256"))?;
+                self.bins.push(Entry { name: name.to_string(), size, sha256 });
+            }
+            ["tree", name, hash, f, d, by, n] if form2 => {
+                crate::parts_rules::name_ok(name)?;
+                if *name == crate::parts_rules::BIN || !crate::parts_rules::hex_ok(hash) {
+                    return Err(format!("tree {name}: a tree's own name and a 64-digit hash"));
+                }
+                if self.trees.last().is_some_and(|last| last.name.as_str() >= *name) {
+                    return Err(format!("tree {name}: out of order or named twice"));
+                }
+                let (Some(files), Some(dirs), Some(bytes), Some(pieces)) = (number(f, u64::MAX), number(d, u64::MAX), number(by, u64::MAX), number(n, u64::MAX)) else {
+                    return Err(format!("tree {name}: bad counts"));
+                };
+                if pieces == 0 || files == 0 {
+                    return Err(format!("tree {name}: no files or no piece"));
+                }
+                // `pieces` is checked against the piece lines that follow (bounded by the manifest's size).
+                self.trees.push(Tree { name: name.to_string(), hash: hash.to_string(), files, dirs, bytes, pieces: Vec::with_capacity(pieces.min(64) as usize) });
+                self.pending_pieces = pieces;
+            }
+            ["piece", name, k, size, sha] if form2 => {
+                let Some(tr) = self.trees.last_mut().filter(|t| t.name == *name) else { return Err(format!("piece {name}: not right after its tree")) };
+                if self.pending_pieces == 0 || number(k, u64::MAX) != Some(tr.pieces.len() as u64 + 1) {
+                    return Err(format!("piece {name} {k}: out of order or more than announced"));
+                }
+                let size = number(size, ASSET_MAX).filter(|&s| s > 0).ok_or_else(|| format!("piece {name} {k}: bad size (at most {ASSET_MAX})"))?;
+                let sha256 = unhex32(sha).ok_or_else(|| format!("piece {name} {k}: bad SHA-256"))?;
+                let asset = piece_asset(name, &tr.hash, tr.pieces.len() + 1);
+                tr.pieces.push(Entry { name: asset, size, sha256 });
+                self.pending_pieces -= 1;
+            }
+            _ => return Err(format!("unknown or repeated line {l:?}")),
+        }
+        Ok(())
+    }
+
+    /// The manifest after its last line: complete (every piece, a version and a date, form 2's bins, KERNEL and
+    /// INITRD) and in its one written form, which is the safety net for everything above.
+    fn finish(self, b: &[u8]) -> Result<Manifest, String> {
+        if self.pending_pieces > 0 {
             return Err(String::from("a tree has fewer pieces than announced"));
         }
         let m = Manifest {
-            version: version.ok_or("no version line")?,
-            date: date.ok_or("no date line")?,
-            min_previous,
-            files,
-            bins,
-            trees,
+            version: self.version.ok_or("no version line")?,
+            date: self.date.ok_or("no date line")?,
+            min_previous: self.min_previous,
+            files: self.files,
+            bins: self.bins,
+            trees: self.trees,
         };
-        if form2 && m.bins.is_empty() {
+        if self.form2 && m.bins.is_empty() {
             return Err(String::from("form 2 without the files of \\BITSOS2\\bin"));
         }
         for need in ["KERNEL", "INITRD"] {

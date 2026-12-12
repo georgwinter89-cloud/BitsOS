@@ -438,8 +438,8 @@ enum AgcStep {
 }
 
 // Linux: _dpk_agc (rtw8852b_rfk.c:2208): the TX AGC for DPK, DPK_TXAGC_INVAL when the sync
-// failed. At most 6 AGC steps (and Linux's `limit` of 200 loops).
-#[allow(clippy::too_many_arguments)]
+// failed. At most 6 AGC steps (and Linux's `limit` of 200 loops). Linux's `loss_only` is false at
+// its one call (_dpk_main), so it is left out.
 pub fn dpk_agc<B: Bus + ?Sized>(
     bus: &mut B,
     st: &mut Rfk2State,
@@ -447,7 +447,6 @@ pub fn dpk_agc<B: Bus + ?Sized>(
     path: u32,
     kidx: usize,
     init_txagc: u32,
-    loss_only: bool,
     c: &RfkChan,
 ) -> Rtw89Result<u32> {
     let mut step = AgcStep::SyncDgain;
@@ -466,7 +465,7 @@ pub fn dpk_agc<B: Bus + ?Sized>(
                     goout = true;
                 } else {
                     dgain = dpk_dgain_read(bus)?;
-                    step = if loss_only || limited_rxbb {
+                    step = if limited_rxbb {
                         AgcStep::GainLossIdx
                     } else {
                         AgcStep::GainAdj

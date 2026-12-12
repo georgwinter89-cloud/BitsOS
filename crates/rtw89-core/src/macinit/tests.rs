@@ -14,7 +14,6 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use std::path::PathBuf;
 
 use super::*;
 use crate::bringup::{Bringup, RingConfig, power};
@@ -26,20 +25,14 @@ use crate::pci::{self, PciRings};
 use crate::tables::regs::*;
 use crate::trace::{self, Op, OpKind, TraceEntry};
 
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::test_desk::desk("werkzeuge/plattform/wlan"))
-}
-
 pub(super) fn fw_file() -> Firmware {
-    let p = wlan_dir().join("firmware/rtw8852b_fw-2.bin");
+    let p = crate::test_desk::wlan_dir().join("firmware/rtw8852b_fw-2.bin");
     let f = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     Firmware::parse(f, 1, false).expect("the real file")
 }
 
 fn golden() -> Vec<String> {
-    let p = wlan_dir().join("bringup-golden.txt");
+    let p = crate::test_desk::wlan_dir().join("bringup-golden.txt");
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     text.lines()
         .filter(|l| !l.is_empty())
@@ -1031,7 +1024,7 @@ fn the_waits_default_short_and_the_probe_takes_linuxs() {
 #[test]
 fn undrained_events_are_capped_and_counted() {
     let mut m = MacState::new();
-    m.set_event_cap(3);
+    m.events.set_cap(3);
     for ms in 0..5 {
         m.push(MacEvent::WaitClamped {
             what: "t",
@@ -1048,9 +1041,9 @@ fn undrained_events_are_capped_and_counted() {
         })
         .collect();
     assert_eq!(kept, [2, 3, 4], "the oldest go");
-    assert_eq!(m.events_dropped(), 2);
+    assert_eq!(m.events.dropped(), 2);
     assert_eq!(m.take_events().len(), 3);
-    assert_eq!(m.events_dropped(), 2, "never reset");
+    assert_eq!(m.events.dropped(), 2, "never reset");
     // the default cap holds a sch TX stop that keeps failing
     let (mut b, mut m, mut fw) = sch_fake(0x55, B_AX_CMAC_EN);
     m.waits.sch_tx_c2h_us = 1;
@@ -1058,7 +1051,7 @@ fn undrained_events_are_capped_and_counted() {
         stop_sch_tx(&mut b, &mut m, &mut fw, SchTxSel::All).unwrap();
     }
     assert_eq!(m.events().len(), crate::events::DEFAULT_EVENT_CAP);
-    assert_eq!(m.events_dropped(), 10);
+    assert_eq!(m.events.dropped(), 10);
 }
 
 #[test]

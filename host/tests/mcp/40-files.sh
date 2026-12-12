@@ -4,8 +4,14 @@
 # MC port range): the echt suite's file checks (write/read/list/stat/delete, refusals, upload + run, fetch from
 # a host HTTP server the guest reaches at 10.0.2.2), host/mcp/echt.mjs uploading and running the image's own
 # static hello, host/mcp/mcp-call.mjs (--save of a read_file answer equals the local file; exit codes 0/1/2).
+# proves: MCP's file tools write, read, list, stat, delete, refuse, upload and run, fetch from the host, and mcp-call.mjs saves answers equal to the file with its exit codes
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-40-files}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -22,7 +28,7 @@ NAME=mc-files-scn
 HOST="127.0.0.1:$FWD"
 export BITSOS_TOKEN="$TOKEN"
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 stop_qemu "$NAME"
 rm -f "$LOG"
 cargo xtask qemu --name "$NAME" --net virtio --smp 4 --hostfwd "$FWD:8765" --timeout 300 --serial-log "$LOG" > "$RUN_DIR/qemu.out" 2>&1 &

@@ -40,6 +40,12 @@ pub enum Rule {
     /// Linux polls two registers together in a loop of its own, which is no single register's wait: the trace
     /// shows the round that ended it as two plain reads, and a stage may need more rounds than Linux did.
     PairPoll(PairPoll),
+    /// Linux's `REG_UPDATE` right after its read of `reg`: one field set to `set` (`mask`), the other bits as read.
+    /// What the register held before is the card's (the firmware's, the boot's), so the stage's write is held
+    /// against its own read of `reg` right before it, not against Linux's value. Linux's own pairs in the section
+    /// must follow the same form (`Compare::new`); a write of `reg` with no read of it right before is compared as
+    /// any other.
+    Update { reg: &'static str, mask: u32, set: u32, why: &'static str },
 }
 
 /// A 64-bit address in two messages: the write of `arg` right before the message `hi` (the next write of `msg`
@@ -117,7 +123,7 @@ impl Rule {
         match self {
             Rule::Address(a) => a.why,
             Rule::Argument(a) => a.why,
-            Rule::HdpBefore { why, .. } | Rule::BindBefore { why, .. } | Rule::BindBothBefore { why, .. } | Rule::BindMesBefore { why, .. } | Rule::Untraced { why, .. } => why,
+            Rule::HdpBefore { why, .. } | Rule::BindBefore { why, .. } | Rule::BindBothBefore { why, .. } | Rule::BindMesBefore { why, .. } | Rule::Untraced { why, .. } | Rule::Update { why, .. } => why,
             Rule::PairPoll(p) => p.why,
         }
     }
@@ -127,7 +133,7 @@ impl Rule {
         let (a, b) = match self {
             Rule::Address(a) => (a.lo, a.hi),
             Rule::Argument(a) => (a.arg, Some(a.msg)),
-            Rule::HdpBefore { reg, .. } | Rule::BindBefore { reg, .. } | Rule::BindBothBefore { reg, .. } | Rule::BindMesBefore { reg, .. } | Rule::Untraced { first: reg, .. } => (*reg, None),
+            Rule::HdpBefore { reg, .. } | Rule::BindBefore { reg, .. } | Rule::BindBothBefore { reg, .. } | Rule::BindMesBefore { reg, .. } | Rule::Untraced { first: reg, .. } | Rule::Update { reg, .. } => (*reg, None),
             Rule::PairPoll(p) => (p.first, Some(p.second)),
         };
         core::iter::once(a).chain(b)
@@ -160,6 +166,11 @@ impl Address {
             _ => Err(format!("the address {addr:#x} with its {:#x} bytes is not inside {:#x}..{:#x}", self.bytes, self.within.start, self.within.end)),
         }
     }
+}
+
+/// The value Linux's `REG_UPDATE` writes after reading `read` (`Rule::Update`).
+pub fn updated(read: u32, mask: u32, set: u32) -> u32 {
+    (read & !mask) | (set & mask)
 }
 
 impl PairPoll {

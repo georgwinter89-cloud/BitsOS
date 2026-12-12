@@ -355,6 +355,8 @@ impl State {
 
 impl Volume {
     pub fn create(&self, dir: u32, name: &[u8], mode: u16, uid: u32, gid: u32, kind: Kind) -> Result<DiskInode, i64> {
+        // W67: its metadata read before the lock (`create_probe`), not under it and the VFS's names lock.
+        self.preread(|st| st.create_probe(dir))?;
         let mut st = self.lock_rw()?;
         st.migrate(dir)?;
         st.with_tx(|st, tx| st.create_in(tx, dir, name, mode, uid, gid, kind))

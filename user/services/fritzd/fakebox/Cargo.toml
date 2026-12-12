@@ -1,0 +1,11 @@
+[package]
+name = "fritz-fakebox"
+version = "0.1.0"
+edition = "2024"
+description = "Wave 70 (FZ): a fake FRITZ!Box for fritzd's tests and its scenario (TR-064 over HTTPS with digest); a library only, so nothing of it reaches an image"
+publish = false
+
+# The same pins as httpc (rustls with ring) and its md-5 (spec/rust-ecosystem.md 2.11).
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+md-5 = { version = "=0.10.6", default-features = false }

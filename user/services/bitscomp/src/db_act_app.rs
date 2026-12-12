@@ -13,7 +13,7 @@ use serde_json::Value;
 use uilist::{Element, Window};
 
 use crate::assist_level::{self as lv, Level};
-use crate::db_act::{self as act, Next, Risk, Step, Task};
+use crate::db_act::{self as act, Next, Risk, Step, Target, Task};
 use crate::db_question as q;
 use crate::db_worker::Msg;
 use crate::input::Origin;
@@ -226,7 +226,7 @@ impl App {
         let hidden = w.as_ref().is_some_and(|w| lv::never_sees(&self.settings, &w.app));
         let level = Level::of(&self.settings);
         let Some(task) = self.act.task.as_mut() else { return };
-        let (next, risk) = task.decide(Instant::now(), w.as_ref(), e.as_ref(), own, hidden, &step, level);
+        let (next, risk) = task.decide(Instant::now(), Target { window: w.as_ref(), element: e.as_ref(), own: own, hidden: hidden }, &step, level);
         let word = match &next {
             Next::Run => "auto",
             Next::Ask => "asked",
@@ -292,9 +292,10 @@ impl App {
     fn db_act_later(&self) {
         let (Some(tx), Some(t)) = (self.db.tx.clone(), self.act.task.as_ref()) else { return };
         let n = t.steps as u64;
-        let _ = std::thread::Builder::new().name("bitscomp-db-pause".into()).spawn(move || {
+        // Without the thread the step never comes (decision for Georg, cleanup-survey.md); it is said.
+        crate::report::spawn("bitscomp-db-pause", move || {
             std::thread::sleep(act::AUTO_PAUSE);
-            let _ = tx.send((crate::db_app::ACT_GEN, Msg::ActGo(n)));
+            crate::report::receiver_may_be_gone(tx.send((crate::db_app::ACT_GEN, Msg::ActGo(n))));
         });
     }
 
@@ -350,7 +351,7 @@ impl App {
         self.act.stepping = true;
         self.ui_fetch.pending = Some(crate::ui_fetch::To::Db(g));
         let r = self.ui_act_by(&p.step.element, crate::ui_act::words(p.step.action), p.step.text.as_deref(), crate::ui_act::By::Mcp);
-        let _ = self.ui_fetch.pending.take();
+        self.ui_fetch.pending = None;
         self.act.stepping = false;
         self.ctl_origin = origin;
         match r {
@@ -408,9 +409,9 @@ impl App {
     /// bitscomp's own window: read it a moment later, when a changed setting is back from settingsd.
     fn db_act_read_soon(&mut self) {
         let Some(tx) = self.db.tx.clone() else { return self.db_act_read() };
-        let _ = std::thread::Builder::new().name("bitscomp-db-read-again".into()).spawn(move || {
+        crate::report::spawn("bitscomp-db-read-again", move || {
             std::thread::sleep(READ_AGAIN);
-            let _ = tx.send((crate::db_app::ACT_GEN, Msg::ActRead));
+            crate::report::receiver_may_be_gone(tx.send((crate::db_app::ACT_GEN, Msg::ActRead)));
         });
     }
 

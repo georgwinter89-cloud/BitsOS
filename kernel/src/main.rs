@@ -45,7 +45,6 @@ use amdgpu as _;
 use block as _;
 use klogd as _;
 use sched_mcp as _;
-use policy_mcp as _;
 // FS-1: the file syscalls, devfs/proc/sys content (vfs-sys sits above proc and syscall).
 use vfs_sys as _;
 // IN-3: the console monitor's `ps`/`run` (above proc).
@@ -222,54 +221,60 @@ extern "C" fn kernel_entry(bootinfo_virt: u64, bootinfo_phys: u64) -> ! {
     sched::init();
     stage("scheduler ready");
 
-    // Picture: the GOP framebuffer as the first display (DP-1 replaces the G0 back end).
-    if let Some(fb) = bi.framebuffer()
-        && let Some(dev) = gopfb::GopFb::from_bootinfo(&fb)
-    {
-        let dev: &'static gopfb::GopFb = Box::leak(Box::new(dev));
-        // DP-3 CR2: the monitor's EDID rate first (when the loader handed one on), then CONFIG display_refresh=,
-        // which wins (apply_edid keeps a CONFIG rate either way).
-        if let Some(edid) = bi.edid() {
-            dev.apply_edid(edid);
-        }
-        dev.apply_config(&config::get);
-        display::set_device(dev);
-        stage("display device ready; console takes over the screen");
-        earlycon::stop();
-        // D1: without a port in use nothing reads klog's serial lines any more (the console has the screen).
-        klog::set_serial(hal::serial::has_output());
-        console::init();
-        // GX-4 CR 1: the console, fbdev and the GopFb follow a display mode switch.
-        follow::install();
-        // IN-3/IN-quiet: CONFIG console_font, console_scrollback, console_log; attaches the console's log sink
-        // (boot lines replayed at that level).
-        // GP-ROUND: under the Gaming-PC's profile the screen is the report page and then the shell (no GPU driver
-        // there yet: the console starts no desktop), and the profile's own short list of lines reaches the quiet screen.
-        console::set_profile_lines(gpreport::on());
-        console::configure(&config::get);
-        console::console().write_str("BitsOS V2 (G0 scaffold)\n", console::FG);
-    }
-
-    for level in [kreg::Level::Core, kreg::Level::Subsys, kreg::Level::Device, kreg::Level::Service, kreg::Level::Late] {
-        kreg::run_level(level, |name, r| {
-            if let Err(e) = r {
-                klog::event!(Error, "kernel", "initcall.failed", name = name, error = e);
-            }
-        });
-    }
-
-    // FS-1 change request 5 (CONTRACTS 6a): vfs::init copies every byte of the initramfs into tmpfs, so the module's
-    // frames go back to the allocator right after it. kexec's hand-over facts and RB-2's symbol table were read by
-    // their initcalls above; a Reload then must bring its own initramfs (kexec refuses "keep the running one").
-    // File times from CP-5's wall clock (the same clock as CLOCK_REALTIME).
-    vfs::inode::set_clock(wall_ns);
+    // The initramfs module's bytes, read by the boot screen (AS-4, `console::configure`) and by vfs::init at the end
+    // of the block below; its frames are released after the block, so nothing outside it can name the bytes.
     let initramfs_mod = bi.modules().find(|m| m.kind == bootinfo::module_kind::INITRAMFS);
     let unpacked = {
         let initramfs = initramfs_mod.map(|m| {
-            // SAFETY: MODULE pages from bitsboot, direct-mapped RAM; the slice lives only inside this block,
-            // released below after vfs::init copied it into tmpfs.
+            // SAFETY: MODULE pages from bitsboot, direct-mapped RAM. The slice's last use is vfs::init; the module is
+            // released only after it, and neither reader keeps a reference (both copy what they keep).
             unsafe { core::slice::from_raw_parts(hal::phys_to_virt(m.phys) as *const u8, m.size as usize) }
         });
+
+        // Picture: the GOP framebuffer as the first display (DP-1 replaces the G0 back end).
+        if let Some(fb) = bi.framebuffer()
+            && let Some(dev) = gopfb::GopFb::from_bootinfo(&fb)
+        {
+            let dev: &'static gopfb::GopFb = Box::leak(Box::new(dev));
+            // DP-3 CR2: the monitor's EDID rate first (when the loader handed one on), then CONFIG display_refresh=,
+            // which wins (apply_edid keeps a CONFIG rate either way).
+            if let Some(edid) = bi.edid() {
+                dev.apply_edid(edid);
+            }
+            dev.apply_config(&config::get);
+            display::set_device(dev);
+            stage("display device ready; console takes over the screen");
+            earlycon::stop();
+            // D1: without a port in use nothing reads klog's serial lines any more (the console has the screen).
+            klog::set_serial(hal::serial::has_output());
+            console::init();
+            // GX-4 CR 1: the console, fbdev and the GopFb follow a display mode switch.
+            follow::install();
+            // IN-3/IN-quiet: CONFIG console_font, console_scrollback, console_log; attaches the console's log sink
+            // (boot lines replayed at that level).
+            // GP-ROUND: under the Gaming-PC's profile the profile's own short list of lines reaches the quiet
+            // screen; since wave 47 its card comes up at boot and the desktop starts there too (the report page takes
+            // the screen only where no desktop comes).
+            console::set_profile_lines(gpreport::on());
+            // AS-4: the boot screen copies the chosen animation set's still picture out of the initramfs now.
+            console::configure(&config::get, initramfs);
+            console::console().write_str("BitsOS V2 (G0 scaffold)\n", console::FG);
+        }
+
+        for level in [kreg::Level::Core, kreg::Level::Subsys, kreg::Level::Device, kreg::Level::Service, kreg::Level::Late] {
+            kreg::run_level(level, |name, r| {
+                if let Err(e) = r {
+                    klog::event!(Error, "kernel", "initcall.failed", name = name, error = e);
+                }
+            });
+        }
+
+        // FS-1 change request 5 (CONTRACTS 6a): vfs::init copies every byte of the initramfs into tmpfs, so the
+        // module's frames go back to the allocator right after it. kexec's hand-over facts and RB-2's symbol table
+        // were read by their initcalls above; a Reload then must bring its own initramfs (kexec refuses "keep the
+        // running one").
+        // File times from CP-5's wall clock (the same clock as CLOCK_REALTIME).
+        vfs::inode::set_clock(wall_ns);
         vfs::init(initramfs)
     };
     match unpacked {
@@ -280,11 +285,7 @@ extern "C" fn kernel_entry(bootinfo_virt: u64, bootinfo_phys: u64) -> ! {
                 // The flag first: from it on kexec no longer reads the module (`kexec::boot::module_readable`).
                 kexec::boot::note_initrd_released();
                 match buddy.release_module(m.phys, m.phys + m.size) {
-                    Ok(bytes) => {
-                        klog::event!(Info, "kernel", "initramfs.released", bytes = bytes);
-                        // The tmpfs pool was measured while vfs::init unpacked: RAM minus POOL_KEEP again (D4).
-                        vfs::pool::frames_grew();
-                    }
+                    Ok(bytes) => klog::event!(Info, "kernel", "initramfs.released", bytes = bytes),
                     Err(e) => klog::event!(Warn, "kernel", "initramfs.kept", error = alloc::format!("{e:?}"); "kept, but treated as released: a Reload needs an initrd URL"),
                 }
             }
@@ -293,6 +294,8 @@ extern "C" fn kernel_entry(bootinfo_virt: u64, bootinfo_phys: u64) -> ! {
         // error is in tmpfs.
         Err(e) => klog::event!(Error, "kernel", "vfs.failed", error = e),
     }
+    // PM-3: permd's executable is measured now, with the initramfs in place and before any program runs.
+    policy_mcp::node::measure();
     syscall::init();
     static CFG_FN: fn(&str) -> Option<alloc::string::String> = config::get;
     pci::set_config(&CFG_FN);
@@ -328,13 +331,16 @@ extern "C" fn kernel_entry(bootinfo_virt: u64, bootinfo_phys: u64) -> ! {
         run_ktests();
     }
     // GX-8c: the chip comes up by itself at every boot, in a bounded thread of its own; the desktop's start waits for its
-    // end (no GPU: no desktop, the text console says so).
+    // end (no GPU: no desktop, the text console says so). Wave 47: the RX 9070 XT whose firmware picture is the console
+    // too (its chain, its node, its flip).
     amdgpu::hw::boot::start(&config::get);
     // Not an initcall: the init levels run before the network stack is installed above.
     mcp::set_boot_info(&bi, env!("CARGO_PKG_VERSION"));
+    // Wave 65: remote access is bitsmcp's (init starts it once the gate is armed); Ok is its port.
     match mcp::start_kernel(&config::get) {
-        // the handle may drop; the server keeps running
-        Ok(_running) => gpreport::note_mcp(Ok(config::get("mcp_port").and_then(|p| p.trim().parse().ok()).unwrap_or(8765))),
+        Ok(port) => gpreport::note_mcp(Ok(port)),
+        // Said by `mcp remote.off` already (the boot screen's row): Georg's choice, no error.
+        Err(e @ (mcp::StartError::NoServiceLine | mcp::StartError::OtherValue)) => gpreport::note_mcp(Err(gpreport::mcp_down(e))),
         Err(e) => {
             klog::event!(Error, "kernel", "mcp.not_started", error = alloc::format!("{e:?}"));
             gpreport::note_mcp(Err(gpreport::mcp_down(e)));
@@ -374,6 +380,10 @@ fn configure_serial() {
 fn run_ktests() -> ! {
     // A ktest boot starts no user program: the step list (and the desktop's start, which waits for init) learn it here.
     klog::event!(Info, "ul", "init.off"; "a ktest boot: no user program is started");
+    // No desktop follows, so the boot screen ends to the text console before the first test: a Screen test owns the
+    // screen and compares the text console's pixels. The desktop's start would end it only once klogd has carried
+    // the line above into the step list, and a test run alone started before that (it read the boot picture).
+    console::bootscreen::end_quietly("ktest");
     let filter = config::get("ktest").unwrap_or_default();
     // CONFIG `ktest_hw=on`: as on the Mini-PC over MCP (QemuOnly ones belong to another run). `ktest_run=` names this
     // boot, so the tests of class Run/RunHw that belong to it run (TS-1). The class decides, never the test.

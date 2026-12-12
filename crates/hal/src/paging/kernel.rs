@@ -150,6 +150,27 @@ pub fn kernel_root() -> Option<u64> {
     }
 }
 
+/// Makes `frame` (a fresh 4 KiB frame nobody else uses) a root: an empty lower half and the kernel half copied
+/// from `kernel_root`, whose upper-half PDPTs every root shares (MM-2), so code, stacks and the direct map
+/// translate as in the live tables. A process root (`new_user_root`) and Reload's bridge root
+/// (`kexec::stage::bridge_root`, no TLB context: the jump loads it with PCID 0) both start so. False for a zero or
+/// misaligned address.
+pub fn init_root(kernel_root: u64, frame: u64) -> bool {
+    if frame & 0xFFF != 0 || frame == 0 || kernel_root & 0xFFF != 0 || kernel_root == 0 {
+        return false;
+    }
+    if crate::BARE_METAL {
+        // SAFETY: `frame` is the caller's fresh frame, `kernel_root` the live kernel root; both PML4 frames,
+        // direct-mapped; 256 entries each half.
+        unsafe {
+            let dst = super::table(frame);
+            core::ptr::write_bytes(dst, 0, 256);
+            core::ptr::copy_nonoverlapping(super::table(kernel_root).add(256), dst.add(256), 256);
+        }
+    }
+    true
+}
+
 /// Where kernel page-table frames come from and go back to (mm-core, kind PageTable). One-shot: the first
 /// call installs the pair, later calls change nothing and return false (a second source could hand out frames
 /// the first still owns, and `with_frames` must always see a matching pair).

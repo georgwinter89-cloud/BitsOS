@@ -77,7 +77,7 @@ pub fn model(status: &Json, library: &Json) -> Result<Music, String> {
     })
 }
 
-fn line(r: &mut impl BufRead) -> Result<Json, String> {
+pub(crate) fn line(r: &mut impl BufRead) -> Result<Json, String> {
     let mut v = Vec::new();
     r.take(MAX_REPLY).read_until(b'\n', &mut v).map_err(|e| e.to_string())?;
     if v.last() != Some(&b'\n') {
@@ -87,9 +87,9 @@ fn line(r: &mut impl BufRead) -> Result<Json, String> {
 }
 
 /// The socket read with one deadline for the whole answer (a player that trickles bytes cannot hold the thread).
-struct Until<'a> {
-    s: &'a UnixStream,
-    end: Instant,
+pub(crate) struct Until<'a> {
+    pub(crate) s: &'a UnixStream,
+    pub(crate) end: Instant,
 }
 
 impl Read for Until<'_> {

@@ -267,7 +267,9 @@ mod tests {
     /// MODE is process-wide: every host test that reads or writes it holds this lock and leaves `always` behind.
     static MODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    struct Always<'a>(#[allow(dead_code)] std::sync::MutexGuard<'a, ()>);
+    struct Always<'a> {
+        _held: std::sync::MutexGuard<'a, ()>,
+    }
 
     impl Drop for Always<'_> {
         fn drop(&mut self) {
@@ -279,7 +281,7 @@ mod tests {
     fn locked() -> Always<'static> {
         let g = MODE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         set_mode(Mode::Always);
-        Always(g)
+        Always { _held: g }
     }
 
     #[test]

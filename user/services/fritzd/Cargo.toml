@@ -1,0 +1,30 @@
+[package]
+name = "fritzd"
+version = "0.1.0"
+edition = "2024"
+description = "Wave 70 (FZ): the FRITZ!Box service: blocks and frees the TV's internet over TR-064 for the top bar (plan/spec/tv-block.md)"
+publish = false
+
+[dependencies]
+# HTTP, digest login and the pinned certificate (the one HTTP client of BitsOS's programs).
+httpc = { path = "../../lib/httpc" }
+# The socket's and settingsd's JSON (no serde in the user workspace).
+mcpreg = { path = "../../lib/mcpreg" }
+# Events, the socket file, fritz.state written whole.
+svcevents = { path = "../../lib/svcevents" }
+# Peer credentials and the SIGTERM signalfd without unsafe code here.
+usys = { path = "../../tools/usys" }
+# The box's XML answers; the pin ctxd has (spec/rust-ecosystem.md 2.11).
+quick-xml = "=0.42.0"
+
+[dev-dependencies]
+# The fake box of the tests and of the scenario's example.
+fritz-fakebox = { path = "fakebox" }
+# The tests' certificate hash (PEM to DER), the version httpc pins.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# settingsd's key parser: the registration is read as settingsd reads it.
+settingsd = { path = "../settingsd" }
+
+[[bin]]
+name = "fritzd"
+path = "src/main.rs"

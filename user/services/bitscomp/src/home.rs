@@ -72,7 +72,7 @@ mod tests {
         assert!(app.buehne().is_none());
         app.desk.notice = None;
         app.home_press();
-        assert_eq!(app.desk.notice.as_ref().map(|(t, _)| t.as_str()), Some(HOME_NOTE));
+        assert_eq!(app.desk.notice.as_ref().map(|n| n.text.as_str()), Some(HOME_NOTE));
         assert!(app.drawn_placements().is_empty());
     }
 }

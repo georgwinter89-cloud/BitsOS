@@ -61,7 +61,7 @@ fn read_only_file() -> Result<std::fs::File, String> {
     let path = format!("/dev/shm/.memstress-rules.{}", std::process::id());
     let w = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| format!("create {path}: {e}"));
     let r = w.as_ref().ok().map(|_| std::fs::File::open(&path));
-    let _ = std::fs::remove_file(&path);
+    crate::remove_name(&path);
     let w = w?;
     w.set_len(2 * PAGE as u64).map_err(|e| format!("ftruncate: {e}"))?;
     r.ok_or("no reader")?.map_err(|e| format!("open {path}: {e}"))
@@ -118,7 +118,7 @@ fn seals(c: &mut Checks) {
         "F_ADD_SEALS(SEAL), then F_ADD_SEALS(FUTURE_WRITE): EPERM",
         ok(usys::fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL)).and_then(|_| errno_is(usys::fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE), usys::EPERM)),
     );
-    let _ = usys::close(fd);
+    usys::close(fd).expect("closing our own memfd cannot fail");
 }
 
 fn anon(c: &mut Checks) {
@@ -154,7 +154,7 @@ fn anon(c: &mut Checks) {
 /// second. Returns only when no signal came.
 pub fn sigbus_child() -> i32 {
     // No core file for the expected fault (RLIMIT_CORE 0).
-    let _ = usys::prlimit64(0, 4, Some((0, 0)));
+    usys::prlimit64(0, 4, Some((0, 0))).expect("lowering our own RLIMIT_CORE to 0 cannot fail");
     let fd = match usys::memfd_create("memstress-bus", MFD_CLOEXEC) {
         Ok(fd) => fd,
         Err(e) => {
@@ -162,10 +162,12 @@ pub fn sigbus_child() -> i32 {
             return 1;
         }
     };
-    let m = usys::ftruncate(fd, 2 * PAGE as i64).and_then(|_| SharedMap::new(fd, 2 * PAGE, PROT_READ | PROT_WRITE, 0));
-    let Ok(m) = m else {
-        println!("setup: {}", m.err().map(|e| e.name()).unwrap_or_default());
-        return 1;
+    let m = match usys::ftruncate(fd, 2 * PAGE as i64).and_then(|_| SharedMap::new(fd, 2 * PAGE, PROT_READ | PROT_WRITE, 0)) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("setup: {}", e.name());
+            return 1;
+        }
     };
     m.write_at(PAGE, &[1]);
     if let Err(e) = usys::ftruncate(fd, PAGE as i64) {

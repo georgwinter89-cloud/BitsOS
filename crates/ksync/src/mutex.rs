@@ -10,15 +10,23 @@
 //! SeqCst load. Owner word and `pi` are SeqCst on both sides: a waiter that reads the owner after counting itself
 //! either sees a new holder's store, or that holder sees the count and reports itself. A release wakes the most
 //! urgent sleeper (`WaitQueue::wake_best`).
+//!
+//! W67 (the Steam jam): a waiter still sleeping after `HOLD_SLICE_NS` names the holder once per slice (`hold`):
+//! its thread, what it does now (the scheduler's `holder_state`), where it took the lock (`site`, the caller of
+//! `lock`, kept by `#[track_caller]`) and how long it has held it at least (since this waiter first saw it as the
+//! owner; no clock is read on any acquisition, RV-15). The waiter stays queued in its place across the slices
+//! (`WaitQueue::wait_sliced`): a slice ends no wait and makes none longer.
 
 use crate::lockdep::LockKind;
 use crate::raw::{Acq, Meta, wait_since, wait_start};
 use crate::spin::NotSend;
 use crate::wait::WaitQueue;
+use crate::raw::{Holder, LongWait};
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::panic::Location;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 /// Spins before sleeping (the holder is likely to be done soon; a sleep costs two switches).
 const SPINS_BEFORE_SLEEP: u32 = 64;
@@ -26,6 +34,9 @@ const NO_OWNER: u64 = u64::MAX;
 /// INT-W7: the longest a waiter spins on a running owner before it sleeps (B4 bound; Linux has only
 /// need_resched). Short holds (an address space's lock handed between a program's threads) end well within it.
 const OWNER_SPIN_NS: u64 = 20_000;
+/// W67: how long a waiter sleeps before it names the holder, and again after each further slice. A measuring
+/// aid, not a bound: the wait goes on until the lock is free (or `lock_timeout`'s own end).
+pub const HOLD_SLICE_NS: u64 = 250_000_000;
 
 /// A lock class a mutex is taken as instead of its own (Linux's `lockdep_set_class`): for a lock whose place in
 /// the lock order follows from what its owner is used for, not from its type. A page cache's write-back lock is
@@ -43,6 +54,9 @@ pub struct Mutex<T: ?Sized> {
     meta: Meta,
     locked: AtomicBool,
     owner: AtomicU64,
+    /// Where the holder took it (the caller of `lock`; null before the first acquisition). Stored on every
+    /// acquisition (one relaxed store beside the owner word's), read only by a waiter that slept a slice.
+    site: AtomicPtr<Location<'static>>,
     /// Waiters recorded for priority passing (SC-7b).
     pi: AtomicU32,
     wq: WaitQueue,
@@ -73,6 +87,7 @@ impl<T> Mutex<T> {
             meta: Meta::new(name),
             locked: AtomicBool::new(false),
             owner: AtomicU64::new(NO_OWNER),
+            site: AtomicPtr::new(core::ptr::null_mut()),
             pi: AtomicU32::new(0),
             wq: WaitQueue::new(),
             val: UnsafeCell::new(v),
@@ -94,8 +109,12 @@ impl<T: ?Sized> Mutex<T> {
         self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
     }
     /// `reported`: the caller already told the scheduler (`pi_acquired` as a recorded waiter).
-    fn guard_from(&self, c: &'static crate::class::LockClass, wait: Option<u64>, reported: bool) -> MutexGuard<'_, T> {
+    fn guard_from(&self, c: &'static crate::class::LockClass, wait: Option<u64>, reported: bool, site: &'static Location<'static>) -> MutexGuard<'_, T> {
         self.owner.store(crate::thread_id(), Ordering::SeqCst);
+        // After the owner word, not before: a store ahead of that SeqCst store waits for it to drain. The cost of a
+        // free lock and unlock, base against change: `tests/mutex_micro.rs`. A report that reads the new owner with
+        // the old site is off for one slice at most (`hold` reads them again each slice).
+        self.site.store(core::ptr::from_ref(site).cast_mut(), Ordering::Relaxed);
         if !reported
             && self.pi.load(Ordering::SeqCst) != 0
             && let Some(h) = crate::hooks()
@@ -105,29 +124,33 @@ impl<T: ?Sized> Mutex<T> {
         let acq = self.meta.acquired(c, self.addr(), LockKind::Mutex, wait);
         MutexGuard { m: self, acq, _not_send: PhantomData }
     }
-    fn guard(&self, c: &'static crate::class::LockClass, wait: Option<u64>) -> MutexGuard<'_, T> {
-        self.guard_from(c, wait, false)
+    fn guard(&self, c: &'static crate::class::LockClass, wait: Option<u64>, site: &'static Location<'static>) -> MutexGuard<'_, T> {
+        self.guard_from(c, wait, false, site)
     }
 
+    /// Takes the lock. `#[track_caller]` (here and in the other ways to take it): the caller is the holder's
+    /// site a waiter names (`HOLD_SLICE_NS`); a wrapper that takes the lock for its callers carries it too.
+    #[track_caller]
     pub fn lock(&self) -> MutexGuard<'_, T> {
-        self.lock_by(&self.meta)
+        self.lock_by(&self.meta, Location::caller())
     }
 
     /// `lock`, checked and counted as a lock of `class` (`AsClass`).
+    #[track_caller]
     pub fn lock_as(&self, class: &'static AsClass) -> MutexGuard<'_, T> {
-        self.lock_by(&class.0)
+        self.lock_by(&class.0, Location::caller())
     }
 
-    fn lock_by(&self, meta: &Meta) -> MutexGuard<'_, T> {
+    fn lock_by(&self, meta: &Meta, site: &'static Location<'static>) -> MutexGuard<'_, T> {
         let c = meta.before(self.addr(), LockKind::Mutex);
         if self.try_acquire() {
-            return self.guard(c, None);
+            return self.guard(c, None, site);
         }
         let t0 = wait_start();
         for _ in 0..SPINS_BEFORE_SLEEP {
             core::hint::spin_loop();
             if !self.locked.load(Ordering::Relaxed) && self.try_acquire() {
-                return self.guard(c, Some(wait_since(t0)));
+                return self.guard(c, Some(wait_since(t0)), site);
             }
         }
         // While the holder runs on another CPU it will likely release soon: spin on it instead of a sleep and a
@@ -136,12 +159,38 @@ impl<T: ?Sized> Mutex<T> {
             && self.owner.load(Ordering::Relaxed) != crate::thread_id()
             && h.spin_on_owner(&self.owner, h.now_ns().saturating_add(OWNER_SPIN_NS), &|| !self.locked.load(Ordering::Relaxed) && self.try_acquire())
         {
-            return self.guard(c, Some(wait_since(t0)));
+            return self.guard(c, Some(wait_since(t0)), site);
         }
         let pi = self.pi_enter();
-        self.wq.wait_until(|| self.try_acquire());
+        let mut watch = Watch::new(self.owner.load(Ordering::Relaxed));
+        self.wq.wait_sliced(|| self.try_acquire(), None, HOLD_SLICE_NS, &mut || self.hold(c, &mut watch));
         self.pi_acquired(pi);
-        self.guard_from(c, Some(wait_since(t0)), pi)
+        self.guard_from(c, Some(wait_since(t0)), pi, site)
+    }
+
+    /// W67: one report of who holds the lock this thread has slept a slice for (`raw::long_wait`). A lock that is
+    /// free by now is about to be taken: no report. An owner word that is empty while the lock is held (a
+    /// hand-over between the store of the lock word and of the owner) is reported as an unknown holder.
+    fn hold(&self, c: &'static crate::class::LockClass, w: &mut Watch) {
+        if !self.is_locked() {
+            return;
+        }
+        let Some(now) = crate::clock_ns() else { return };
+        let o = self.owner.load(Ordering::Relaxed);
+        let since = w.since.get_or_insert(now);
+        if o != w.owner {
+            // It changed hands within the last slice: held at least 0 from here on.
+            w.owner = o;
+            *since = now;
+        }
+        let site = self.site.load(Ordering::Relaxed);
+        // SAFETY: `site` only ever holds null or a pointer made from a `&'static Location<'static>` (`guard_from`).
+        let site = unsafe { site.as_ref() };
+        let holder = match o {
+            NO_OWNER => None,
+            t => Some(Holder { id: t, state: crate::hooks().map_or(crate::HolderState::Unknown, |h| h.holder_state(t)) }),
+        };
+        crate::raw::long_wait(&LongWait { name: c.name(), holder, site, held_ns: now.saturating_sub(*since) });
     }
 
     /// Records the caller as a waiter for priority passing (false: no scheduler, or it could not).
@@ -168,16 +217,19 @@ impl<T: ?Sized> Mutex<T> {
     }
 
     /// As `lock`, but gives up after `timeout_ns` (None).
+    #[track_caller]
     pub fn lock_timeout(&self, timeout_ns: u64) -> Option<MutexGuard<'_, T>> {
+        let site = Location::caller();
         let c = self.meta.before(self.addr(), LockKind::Mutex);
         if self.try_acquire() {
-            return Some(self.guard(c, None));
+            return Some(self.guard(c, None, site));
         }
         let t0 = wait_start();
         let pi = self.pi_enter();
-        if self.wq.wait_until_timeout(|| self.try_acquire(), timeout_ns) {
+        let mut watch = Watch::new(self.owner.load(Ordering::Relaxed));
+        if self.wq.wait_sliced(|| self.try_acquire(), Some(timeout_ns), HOLD_SLICE_NS, &mut || self.hold(c, &mut watch)) {
             self.pi_acquired(pi);
-            return Some(self.guard_from(c, Some(wait_since(t0)), pi));
+            return Some(self.guard_from(c, Some(wait_since(t0)), pi, site));
         }
         if pi {
             if let Some(h) = crate::hooks() {
@@ -189,13 +241,14 @@ impl<T: ?Sized> Mutex<T> {
         None
     }
 
+    #[track_caller]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         let c = self.meta.before_try();
         if !self.try_acquire() {
             self.meta.abandoned(c, false);
             return None;
         }
-        Some(self.guard(c, None))
+        Some(self.guard(c, None, Location::caller()))
     }
 
     pub fn is_locked(&self) -> bool {
@@ -225,6 +278,19 @@ impl<T: ?Sized> Mutex<T> {
     }
     pub fn get_mut(&mut self) -> &mut T {
         self.val.get_mut()
+    }
+}
+
+/// What one waiter remembers between its reports (`Mutex::hold`): the owner it saw last and since when (when it
+/// went to sleep, or the report where the owner had changed; None without a clock).
+struct Watch {
+    owner: u64,
+    since: Option<u64>,
+}
+
+impl Watch {
+    fn new(owner: u64) -> Self {
+        Watch { owner, since: crate::clock_ns() }
     }
 }
 

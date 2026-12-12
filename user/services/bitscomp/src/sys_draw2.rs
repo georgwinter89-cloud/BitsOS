@@ -6,7 +6,7 @@ use crate::chrome_draw::{Px, wrap};
 use crate::layout::Rect;
 use crate::page_draw::FieldLook;
 use crate::sys_chart::colour;
-use crate::sys_draw::{Fonts, button, draw_items, pill};
+use crate::sys_draw::{Fonts, SysLook, button, draw_items, pill};
 use crate::sys_layout::{DevLay, LineAt, ProcLay, columns};
 use crate::sys_model3::{Devices, Procs};
 use crate::sys_rules::Gate;
@@ -38,9 +38,10 @@ fn search(c: &mut Canvas, p: &Px, t: &Theme, f: &Fonts, r: Rect, query: &str, ed
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn procs(c: &mut Canvas, p: &Px, t: &Theme, f: &Fonts, l: &ProcLay, m: &Procs, hover: Option<SysPart>, field: Option<&FieldLook>) {
-    search(c, p, t, f, l.search, &m.query, field, hover == Some(SysPart::Search));
+/// The task manager; `look` gives the hover and the search field being edited.
+pub fn procs(c: &mut Canvas, p: &Px, t: &Theme, f: &Fonts, l: &ProcLay, m: &Procs, look: &SysLook) {
+    let hover = look.hover;
+    search(c, p, t, f, l.search, &m.query, look.field.as_ref(), hover == Some(SysPart::Search));
     for ((flt, r), n) in l.filters.iter().zip(m.counts) {
         pill(c, p, t, *r, &format!("{} {n}", flt.name()), *flt == m.filter, hover == Some(SysPart::Filter(*flt)), &f.ctl);
     }

@@ -1,5 +1,7 @@
 //! Host tests on images made by mkfs.ext4 (e2fsprogs on CachyOS), each sequence ending with `e2fsck -fn`.
 mod util;
+mod gate;
+mod scratch;
 mod lay;
 mod basic;
 mod write;
@@ -8,6 +10,7 @@ mod hostile;
 mod big;
 mod steps;
 mod vfs;
+mod fileattr;
 mod trash;
 mod trash_restore;
 mod trash_rules;
@@ -16,8 +19,10 @@ mod journal;
 mod journal_edge;
 mod mkfs;
 mod data;
+mod datalese;
 mod pf4;
 mod stall;
+mod jam;
 mod bl3;
 mod flight;
 mod flight_cut;

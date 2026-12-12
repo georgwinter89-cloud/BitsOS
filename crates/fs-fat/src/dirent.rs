@@ -4,6 +4,7 @@ use crate::name::{self, Short};
 use alloc::vec::Vec;
 
 pub const ENTRY: usize = 32;
+// The attribute bits of a FAT entry, the whole list (Linux include/uapi/linux/msdos_fs.h), some without a user.
 pub const ATTR_RO: u8 = 0x01;
 pub const ATTR_HIDDEN: u8 = 0x02;
 pub const ATTR_SYSTEM: u8 = 0x04;

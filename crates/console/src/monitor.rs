@@ -167,7 +167,7 @@ pub fn running() -> bool {
 }
 
 /// The monitor shows its prompt and reads typed lines now.
-pub fn at_prompt() -> bool {
+pub(crate) fn at_prompt() -> bool {
     AT_PROMPT.load(Ordering::SeqCst)
 }
 

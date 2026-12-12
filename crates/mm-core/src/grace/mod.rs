@@ -254,6 +254,7 @@ pub struct TestHold {
     slot: &'static Slot,
 }
 
+/// Ktest seam: used by the ktests of mm and vfs-sys.
 pub fn hold_for_test() -> Option<TestHold> {
     claim(usize::MAX).map(|slot| TestHold { slot })
 }
@@ -315,24 +316,32 @@ pub fn synchronize() -> bool {
         return false;
     }
     let target = cookie();
+    if spin_until(|| {
+        passed(target) || {
+            try_advance();
+            passed(target)
+        }
+    }) {
+        return true;
+    }
+    TIMEOUTS.fetch_add(1, Relaxed);
+    false
+}
+
+/// Spins until `done` holds (true) or `WAIT_NS` passed (false): the one bound of every wait in this module.
+fn spin_until(mut done: impl FnMut() -> bool) -> bool {
     let t0 = ksync::now_ns();
     let mut spins = 0u64;
     loop {
-        if passed(target) {
-            return true;
-        }
-        try_advance();
-        if passed(target) {
+        if done() {
             return true;
         }
         spins += 1;
         match (t0, ksync::now_ns()) {
-            (Some(a), Some(b)) if b.saturating_sub(a) > WAIT_NS => break,
-            (None, _) | (_, None) if spins > WAIT_SPINS => break,
+            (Some(a), Some(b)) if b.saturating_sub(a) > WAIT_NS => return false,
+            (None, _) | (_, None) if spins > WAIT_SPINS => return false,
             _ => {}
         }
         core::hint::spin_loop();
     }
-    TIMEOUTS.fetch_add(1, Relaxed);
-    false
 }

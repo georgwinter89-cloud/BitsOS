@@ -17,7 +17,7 @@ use crate::registry::{Error, Registry, err};
 use crate::value::Value;
 use std::collections::BTreeSet;
 
-/// The namespace of the providers (`builtin::HOLDERS` gives it to `assist`).
+/// The namespace of the providers (`providers.rs` makes its keys for `assist`).
 const PROVIDERS: &str = "ai.provider.";
 /// The provider's secret.
 const KEY: &str = "key";
@@ -60,9 +60,8 @@ impl Registry {
             CODE,
             format!(
                 "{}: Für den Anbieter {id} ist ein Schlüssel gespeichert; er gilt für Adresse, Art und Ort, wie sie jetzt \
-                 sind. Erst den Schlüssel löschen (in den Einstellungen auf der Seite „KI“, oder als root an der \
-                 Konsole: settings reset --confirm {}), dann das hier ändern, dann den Schlüssel neu eingeben (auf \
-                 der Seite „KI“ oder mit assist --key {id})",
+                 sind. Erst den Schlüssel löschen, dann das hier ändern, dann den Schlüssel neu eingeben, alles auf \
+                 der Seite „KI“ ({} löschen)",
                 d.name,
                 key_of(id)
             ),

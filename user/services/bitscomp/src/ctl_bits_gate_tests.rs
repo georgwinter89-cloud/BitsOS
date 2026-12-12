@@ -76,7 +76,7 @@ fn only_georgs_hand_says_yes_and_a_yes_runs_its_line_once() {
     let n = open(&mut app, 42, Some("ui-act desktop/x press".into()), "x drücken.".into(), true);
     assert_eq!(status(n), "wartet");
     assert!(pending().iter().any(|q| q.n == n));
-    assert!(app.desk.notice.as_ref().is_some_and(|(t, _)| t == "Der Assistent möchte x drücken."));
+    assert!(app.desk.notice.as_ref().is_some_and(|n| n.text == "Der Assistent möchte x drücken."));
     assert_eq!(answer(&mut app, n, true, Origin::Injected), Err(REAL_ONLY.into()));
     assert_eq!(status(n), "wartet");
     assert!(take_yes(n, 42, "ui-act desktop/x press").is_err(), "no yes yet");

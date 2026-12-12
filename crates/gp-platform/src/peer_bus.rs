@@ -88,7 +88,8 @@ impl Plan {
         Plan { roots: alloc::vec![window], peers: Vec::new(), refused, probes }
     }
     /// True when the plan is the input: the walk that follows is the walk without this module.
-    pub fn is_input(&self, window: Range) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_input(&self, window: Range) -> bool {
         self.roots.len() == 1 && self.roots[0] == window
     }
 }

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Programmfenster-Probe
+Comment=Zeigt jeden Teil eines Programmfensters einmal und schreibt mit, was geschieht
+Exec=progwin-demo
+TryExec=/usr/bin/progwin-demo
+Categories=Development;
+X-BitsOS-Window=progwin-demo

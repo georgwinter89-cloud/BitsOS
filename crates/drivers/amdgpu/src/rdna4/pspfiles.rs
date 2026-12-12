@@ -6,7 +6,7 @@
 //! `psp_init_sos_microcode` amdgpu_psp.c:4159 with `parse_sos_bin_descriptor` :4020-4112, `psp_init_ta_microcode`
 //! :4448 with `parse_ta_v2_microcode` :4420 and `parse_ta_bin_descriptor` :4300-4363).
 
-use crate::gpucore::ucode::{self, Kind, Why};
+use crate::gpucore::ucode::{self, Kind, Why, le32_in};
 use core::ops::Range;
 use rdna4_core::bootseq::Part;
 
@@ -29,11 +29,6 @@ pub struct Desc {
     pub range: Range<usize>,
 }
 
-fn le32(b: &[u8], at: usize) -> Result<u32, Why> {
-    let s = b.get(at..at + 4).ok_or(Why::HeaderSize { header: b.len() as u32, need: at as u64 + 4 })?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
 /// The descriptors of a v2.0 file, each one's bytes inside the file. A type that comes twice is an error: Linux
 /// would take the last, and which bytes go to the card must not hang on that.
 fn descriptors(b: &[u8], kind: Kind, what: &'static str) -> Result<alloc::vec::Vec<Desc>, Why> {
@@ -41,7 +36,7 @@ fn descriptors(b: &[u8], kind: Kind, what: &'static str) -> Result<alloc::vec::V
     if h.header_major != 2 || h.header_minor != 0 {
         return Err(Why::Version { kind, major: h.header_major, minor: h.header_minor });
     }
-    let count = le32(b, 32)?;
+    let count = le32_in(b, 32)?;
     if count == 0 || count >= MAX_DESCRIPTORS {
         return Err(Why::TaCount(count));
     }
@@ -52,7 +47,7 @@ fn descriptors(b: &[u8], kind: Kind, what: &'static str) -> Result<alloc::vec::V
     let mut out: alloc::vec::Vec<Desc> = alloc::vec::Vec::new();
     for i in 0..count as usize {
         let at = 36 + i * 16;
-        let (kind, version, off, size) = (le32(b, at)?, le32(b, at + 4)?, le32(b, at + 8)?, le32(b, at + 12)?);
+        let (kind, version, off, size) = (le32_in(b, at)?, le32_in(b, at + 4)?, le32_in(b, at + 8)?, le32_in(b, at + 12)?);
         let range = ucode::part(b.len(), array + u64::from(off), u64::from(size), what)?;
         if out.iter().any(|d| d.kind == kind) {
             return Err(Why::Range { what: "a part twice", offset: u64::from(kind), size: 0 });

@@ -14,7 +14,6 @@ mod verdict;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How far the signer is trusted, as gpgme reports a key's validity to pacman (signing.c:890-935
 /// _alpm_process_siglist). pacman's default SigLevel is TrustedOnly: only `Full` counts, and `good` is exactly
@@ -85,7 +84,7 @@ pub struct Keyring {
 }
 
 pub fn system_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    crate::unix_now().as_secs()
 }
 
 impl Keyring {
@@ -152,6 +151,13 @@ impl Keyring {
             );
         }
         v
+    }
+
+    /// The user ID of the key with fingerprint `fpr` (hex, a primary key or a subkey), as a verdict names its
+    /// owner (CR-PK-7a-5: who signed an installed package); None when this keyring has no such key.
+    pub fn owner_of(&self, fpr: &str) -> Option<&str> {
+        let (i, _) = self.by_fpr.get(&packet::unhex(fpr)?)?;
+        Some(self.entries[*i].owner.as_str())
     }
 
     /// The validity of every key, one line each (`bitspkg pgp keys`).

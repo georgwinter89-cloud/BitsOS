@@ -11,11 +11,13 @@ import json
 import re
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 
 def call(hostport, token, name, args=None, timeout=60):
     host, port = hostport.rsplit(":", 1)
-    c = http.client.HTTPConnection(host, int(port), timeout=timeout)
+    c = mcp_tls.Qemu(host, int(port), timeout=timeout)
     try:
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args or {}}}
         c.request("POST", "/mcp", json.dumps(body), {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})

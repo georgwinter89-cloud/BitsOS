@@ -3,8 +3,14 @@
 # host). A normal boot with MCP over hostfwd: alsa-hw selftest (raw ioctls, transcript = alsa-hw.expected; SN-12: no word is only the usage), CachyOS's
 # aplay -D hw:0,0 (S16 and FLOAT_LE 48 kHz), aplay -D default (44.1 kHz via plug), aplay -l, speaker-test;
 # mixcheck.py alsa: alsa-hw selftest's, s48's and f48's second each sample-exact in the WAV, s441 a clean 1 kHz.
+# proves: ALSA on V2 plays sample-exact through alsa-hw and CachyOS's aplay at 48 kHz and through plug at 44.1 kHz, and aplay -l and speaker-test work
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN="${BITSOS_RUN_DIR:-target/xtask/runs/sn-20-alsa}"
 mkdir -p "$RUN"
 RUN="$(realpath "$RUN")"
@@ -24,7 +30,7 @@ if [ ! -x /usr/bin/aplay ] || [ ! -f /usr/share/alsa/alsa.conf ]; then
     exit 0
 fi
 python3 -I "$HERE/mixcheck.py" alsa-gen "$RUN"
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 stop_qemu "$NAME"
 rm -f "$LOG" "$W0"
 cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 300 --smp 4 --serial-log "$LOG" -- \

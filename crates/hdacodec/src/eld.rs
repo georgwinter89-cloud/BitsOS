@@ -27,7 +27,6 @@ pub struct Sad {
 }
 
 pub const FORMAT_LPCM: u8 = 1;
-pub const FORMAT_AC3: u8 = 2;
 /// The formats `dce_aud_az_configure` skips (`AUDIO_FORMAT_CODE_1BITAUDIO`, `_DST`): their descriptors stay 0.
 pub const FORMAT_1BIT: u8 = 9;
 pub const FORMAT_DST: u8 = 13;

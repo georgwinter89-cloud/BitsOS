@@ -6,6 +6,10 @@
 # MM-5b: the same for the second script (madvise, mremap, mincore, shared anonymous memory; ktest mm.as.abi_diff2).
 # Regenerate: cc -O1 -o /tmp/mmops host/tests/mm/abi/mmops.c && /tmp/mmops crates/mm/abi/mm-ops.txt > crates/mm/abi/linux-expected.txt
 #             /tmp/mmops crates/mm/abi/mm-ops2.txt > crates/mm/abi/linux-expected2.txt
+# proves: CachyOS still prints what crates/mm/abi/linux-expected*.txt say for the memory-call scripts the kernel and the model are checked against
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mm-30-abi-diff}"

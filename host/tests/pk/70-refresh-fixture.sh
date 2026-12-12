@@ -10,11 +10,18 @@
 #   - nosig (signature required, none on the mirror) is refused: "fehlt";
 #   - an older database from a second mirror path is refused ("älter"), the loaded one stays; with both paths the
 #     fallback reaches the good one;
+#   - fixture's file lists (pacman's fixture.files) come with its database and stay beside it with their index;
 #   - the sync folder holds only root's files, no download folder is left.
 # Also as uid 1000 over MCP: `bitspkg sources` with settingsd (D1's six sources, nothing fetched: D5) and vercmp.
 # pk_refresh_check.py. Ports: MCP at the lane's port + 70, HTTP + 71.
+# proves: bitspkg refresh loads the fixture mirror as root with dropped downloads, refuses a broken, missing or older database signature, and lists the sources as uid 1000
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu -o pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 ROOT="$(pwd)"
 for t in python3 repo-add vercmp bsdtar; do command -v $t >/dev/null || { echo "RED: $t missing on this host (this scenario needs it)"; exit 1; }; done
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/pk-70-refresh-fixture}"
@@ -43,7 +50,7 @@ trap cleanup EXIT
 python3 -I -m http.server --bind 127.0.0.1 --directory "$RUN_DIR/mirror" "$HTTP" > "$RUN_DIR/http.log" 2>&1 &
 SPID=$!
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=0;tz=UTC" > "$RUN_DIR/image.out" 2>&1 \
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;tz=UTC" > "$RUN_DIR/image.out" 2>&1 \
     || { tail -20 "$RUN_DIR/image.out"; echo "RED: image"; exit 1; }
 log="$RUN_DIR/serial.log"
 qmp="$RUN_DIR/q.qmp"

@@ -36,6 +36,9 @@ use devmodel::DevError;
 use ksync::{Mutex, SpinLock, WaitQueue};
 use usb_core::{Buffer, Request, UsbError};
 
+mod job;
+use job::{Data, Job};
+
 const MS: u64 = 1_000_000;
 /// TEST UNIT READY: how long a unit may take to become ready, and once it says "becoming ready" (V1
 /// `MSD_READY_MS`, `MSD_BECOMING_MS`), and the pause between tries (`MSD_RETRY_MS`).
@@ -702,7 +705,7 @@ impl<L: Link> MsdDisk<L> {
     }
 
     /// The I/O of one request: runs of chained commands, the gate taken per run.
-    fn rw(&self, write: bool, lba: u64, mut data: Data<'_>, fua: bool, prio: IoPriority) -> Result<(), DevError> {
+    fn rw(&self, write: bool, lba: u64, data: Data<'_>, fua: bool, prio: IoPriority) -> Result<(), DevError> {
         let len = data.len();
         if len == 0 {
             return Ok(());
@@ -714,8 +717,7 @@ impl<L: Link> MsdDisk<L> {
             REFUSED.inc();
             return Err(DevError::Refused);
         }
-        let mut done = 0u64; // blocks
-        let mut attempts = 0u32;
+        let mut job = Job { write, lba, fua, data, done: 0, attempts: 0 };
         loop {
             let (now_done, total) = self.storage.with_io(prio, |io| -> Result<(u64, u64), DevError> {
                 self.check_medium(io)?;
@@ -727,11 +729,11 @@ impl<L: Link> MsdDisk<L> {
                     REFUSED.inc();
                     return Err(DevError::Refused);
                 }
-                let n = self.run_once(io, write, lba, &mut data, bs as usize, total, done, fua, &mut attempts)?;
+                let n = self.run_once(io, &mut job, bs as usize, total)?;
                 Ok((n, total))
             })??;
-            done = now_done;
-            if done >= total {
+            job.done = now_done;
+            if job.done >= total {
                 break;
             }
         }
@@ -790,9 +792,8 @@ impl<L: Link> MsdDisk<L> {
     }
 
     /// One run from block `done` on; returns the blocks done after it (all of them = finished).
-    #[allow(clippy::too_many_arguments)]
-    fn run_once(&self, io: &mut Io<L>, write: bool, lba: u64, data: &mut Data<'_>, bs: usize, total: u64, done: u64, fua: bool,
-                attempts: &mut u32) -> Result<u64, DevError> {
+    fn run_once(&self, io: &mut Io<L>, job: &mut Job<'_>, bs: usize, total: u64) -> Result<u64, DevError> {
+        let Job { write, lba, fua, done, ref mut data, ref mut attempts } = *job;
         self.same_medium_after_reset(io)?;
         let per_cmd = (self.storage.max_bytes / bs).max(1) as u64;
         let chain = (CHAIN_BYTES.max(self.storage.max_bytes) / bs).max(1) as u64;
@@ -1004,33 +1005,6 @@ impl<L: Link> MsdDisk<L> {
             let _ = buf.read(0, &mut v);
             Ok((r, v))
         })?
-    }
-}
-
-/// The caller's side of a request.
-enum Data<'a> {
-    In(&'a mut [u8]),
-    Out(&'a [u8]),
-}
-
-impl<'a> Data<'a> {
-    fn len(&self) -> usize {
-        match self {
-            Data::In(b) => b.len(),
-            Data::Out(b) => b.len(),
-        }
-    }
-    fn in_slice(&mut self, at: usize, len: usize) -> &mut [u8] {
-        match self {
-            Data::In(b) => &mut b[at..at + len],
-            Data::Out(_) => &mut [],
-        }
-    }
-    fn out_slice(&self, at: usize, len: usize) -> &[u8] {
-        match self {
-            Data::Out(b) => &b[at..at + len],
-            Data::In(_) => &[],
-        }
     }
 }
 

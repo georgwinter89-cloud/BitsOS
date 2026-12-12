@@ -119,3 +119,19 @@ fn the_dialogs_say_what_changes() {
         assert!(!failed(code).is_empty());
     }
 }
+
+/// Way A (cleanup-survey.md 39): a restore that finished with problems never reads as the plain success; the
+/// folders bitssnap names are said with what is missing, for a path and for a program's data folder.
+#[test]
+fn a_restore_with_problems_is_not_shown_as_success() {
+    let plain = Json::parse(r#"{"ok":true,"restored":"/data/home/1000/a","before":31}"#).unwrap();
+    assert_eq!(done_text("Zurückgeholt: x.".into(), &plain), ("Zurückgeholt: x.".to_string(), false));
+    let path = Json::parse(r#"{"ok":true,"restored":"/data/home/1000/a","before":31,"problems":[{"path":"/data/home/1000/a","what":"not_synced","why":"errno 5"},{"path":"/data/home/1000","what":"owner_mode","why":"errno 1"}]}"#).unwrap();
+    let (t, bad) = done_text("Zurückgeholt: /data/home/1000/a. Der Stand davor ist als Nr. 31 gesichert.".into(), &path);
+    assert!(bad);
+    assert_eq!(t, "Fertig mit Problemen: 2 Ordner nicht sicher: /data/home/1000/a (nicht sicher geschrieben), /data/home/1000 (Besitzer und Rechte nicht gesetzt). Zurückgeholt: /data/home/1000/a. Der Stand davor ist als Nr. 31 gesichert.");
+    let prog = Json::parse(r#"{"ok":true,"program":"brave","before":9,"data":{"restored":"/data/appdata/brave","problems":[{"path":"/data/appdata/brave","what":"not_synced","why":"errno 5"}]}}"#).unwrap();
+    assert_eq!(problems(&prog), ["/data/appdata/brave (nicht sicher geschrieben)"]);
+    assert!(done_text(String::new(), &prog).1);
+    assert!(problems(&Json::parse(r#"{"ok":true,"data":null}"#).unwrap()).is_empty());
+}

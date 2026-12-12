@@ -1,12 +1,13 @@
 //! Gemini `streamGenerateContent` (server-sent events, `alt=sse`) with function calling. A function call arrives
 //! whole in one part, never in pieces; the stream has no end mark of its own, the last chunk carries
 //! `finishReason`. The model's parts go back unchanged (`Message::raw`): a part may carry a `thoughtSignature`
-//! that the next request must return with the call it belongs to.
+//! that the next request must return with the call it belongs to. A program's form goes as
+//! `generationConfig.responseFormat.text` (`APPLICATION_JSON` and the schema).
 
 use super::{Adapter, ApiError, ErrKind, Event, HttpRequest, Parser, Provider, bad_event, brief, cut, error_object, kind_of_status};
 use crate::conv::{Conversation, Message, Part, Raw, Role, Stop, ToolCall, Turn};
 use crate::json::{self, Json};
-use crate::net::url::encode_segment;
+use httpc::url::encode_segment;
 use crate::tools::ToolSpec;
 use std::time::Duration;
 
@@ -64,6 +65,12 @@ impl Adapter for Gemini {
                 .map(|t| Json::obj().with("name", t.name.as_str()).with("description", t.description.as_str()).with("parametersJsonSchema", t.schema.clone()))
                 .collect();
             body = body.with("tools", vec![Json::obj().with("functionDeclarations", decls)]);
+        }
+        // A program's form: `generationConfig.responseFormat.text` with `APPLICATION_JSON` and the JSON Schema (the
+        // GenerateContent reference and its REST example, read 08.12.2026).
+        if let Some(schema) = &conv.schema {
+            let text = Json::obj().with("mimeType", "APPLICATION_JSON").with("schema", schema.clone());
+            body = body.with("generationConfig", Json::obj().with("responseFormat", Json::obj().with("text", text)));
         }
         HttpRequest {
             path: format!("/models/{}:streamGenerateContent?alt=sse", encode_segment(&p.model)),

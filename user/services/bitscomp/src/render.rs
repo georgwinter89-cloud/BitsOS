@@ -9,6 +9,7 @@ use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
+use smithay::backend::renderer::element::utils::CropRenderElement;
 use smithay::backend::renderer::element::{
     AsRenderElements, RenderElementStates, default_primary_scanout_output_compare, render_elements,
 };
@@ -19,7 +20,7 @@ use smithay::desktop::utils::{
     update_surface_primary_scanout_output,
 };
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
-use smithay::utils::{Monotonic, Physical, Rectangle, Scale, Time};
+use smithay::utils::{Logical, Monotonic, Physical, Rectangle, Scale, Time};
 use smithay::wayland::presentation::Refresh;
 
 use crate::backend::scanout::{Aim, Windows};
@@ -65,8 +66,12 @@ pub trait CompRenderer: Renderer<TextureId = Self::Tex> + ImportAll + ImportDma 
     fn aim(target: &mut Self::Target, aim: Aim) -> bool;
     /// WY-17: the frame on the screen into `pixels` (`ctl shot`, Durchblick's picture, the bench).
     fn sync_pixels(&mut self, target: &mut Self::Target);
-    /// WY-19, before a frame's draw: what its effects need beforehand (blurs, snapshots), in frame order.
-    fn fx_prepare(&mut self, target: &mut Self::Target, elements: &[CompElement<Self>], scale: Scale<f64>);
+    /// WY-19, before a frame's draw: what its effects need beforehand (blurs, snapshots, the pictures of the set's
+    /// plays), in frame order; `hidden` are the windows the set draws in this frame (`Hidden`).
+    fn fx_prepare(&mut self, target: &mut Self::Target, elements: &[CompElement<Self>], hidden: &[Hidden<Self>], scale: Scale<f64>);
+    /// AS-1: compiles every program of an animation set once, before a frame uses it. Err: why the set is refused
+    /// (the compiler's first line).
+    fn set_compile(&mut self, set: &crate::animset::load::Set) -> Result<(), String>;
     /// WY-19: one effect into the frame under way.
     fn fx_draw(
         frame: &mut <Self as RendererSuper>::Frame<'_, '_>,
@@ -81,15 +86,24 @@ pub trait CompRenderer: Renderer<TextureId = Self::Tex> + ImportAll + ImportDma 
 render_elements! {
     pub CompElement<R> where R: CompRenderer;
     Surface=WaylandSurfaceRenderElement<R>,
+    Crop=CropRenderElement<WaylandSurfaceRenderElement<R>>,
     Solid=SolidColorRenderElement,
     Memory=MemoryRenderBufferRenderElement<R>,
     Fx=crate::fx::FxElement,
 }
 
 impl<R: CompRenderer> CompElement<R> {
-    pub fn is_beam(&self) -> bool {
-        matches!(self, CompElement::Fx(f) if matches!(f.kind, crate::fx::Kind::Beam { .. }))
+    /// An animation set's element: never part of a blur under glass or of another element's picture.
+    pub fn is_set(&self) -> bool {
+        matches!(self, CompElement::Fx(f) if matches!(f.kind, crate::fx::Kind::Set(_)))
     }
+}
+
+/// AS-1: a window under its open event: its own elements are held out of the frame and drawn into the picture the set
+/// shows it with (`u_win`, the rect of `Tex::Hidden`); the set element at its place has the key `key`.
+pub struct Hidden<R: CompRenderer> {
+    pub key: crate::fx::Key,
+    pub elements: Vec<CompElement<R>>,
 }
 
 /// The frame on the screen as screenshots, Durchblick and the bench read it (after `Composer::sync_pixels`).
@@ -198,6 +212,7 @@ impl<R: CompRenderer> Composer for Compositor<R> {
             match self.renderer.import_dmabuf(&buf, None).map_err(|e| format!("{e:?}")) {
                 Ok(_) => {
                     app.stats.dmabuf_imported += 1;
+                    // Err: the client went while its buffer was checked; nobody waits for the answer.
                     let _ = notifier.successful::<App>();
                 }
                 Err(e) => {
@@ -243,16 +258,18 @@ impl<R: CompRenderer> Compositor<R> {
             self.follow_mode(app, mode);
         }
         let t0 = Instant::now();
-        let elements = build_elements(app, &mut self.renderer);
+        crate::animset::app::frame_begin(app, &mut self.renderer);
+        app.anim_page_follow();
+        let (elements, hidden) = build_elements(app, &mut self.renderer);
         app.stats.build += t0.elapsed();
         // Also without an effect in the frame: that is what hands the textures of the last one back.
         let scale = Scale::from(app.output.current_scale().fractional_scale());
         let t1 = Instant::now();
-        self.renderer.fx_prepare(&mut self.target, &elements, scale);
+        self.renderer.fx_prepare(&mut self.target, &elements, &hidden, scale);
         app.stats.prepare += t1.elapsed();
         let clear: Color32F = app.theme.bg.into();
         let (damage, states) = match self.renderer.draw(&mut self.target, &mut self.damage, &elements, clear) {
-            Ok(r) => r,
+            Ok((damage, states)) => (damage, shown_hidden(states, &hidden, scale)),
             Err(e) => {
                 let n = self.draw_failed.get_or_insert(0);
                 if *n == 0 {
@@ -383,11 +400,16 @@ impl<R: CompRenderer> Compositor<R> {
     }
 }
 
-fn build_elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompElement<R>> {
+fn build_elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> (Vec<CompElement<R>>, Vec<Hidden<R>>) {
     // The damage tracker wants the topmost element first; `paint::order` says which (WY-5c: floats over the bars).
     use crate::paint::Layer;
     let placements = app.drawn_placements();
     let mut out = Vec::new();
+    // AS-1: the set's plays at the windows' places (an opening window, the focus).
+    let mut looks = crate::animset::app::windows(app, &placements);
+    let mut hidden: Vec<(usize, Hidden<R>)> = Vec::new();
+    // The notice card while the set draws its way in.
+    let mut held: Vec<Hidden<R>> = Vec::new();
     let sofa = app.sofa.show();
     let (scale, mut below_cursor) = (Scale::from(app.output.current_scale().fractional_scale()), 0);
     for layer in crate::paint::order_with(&placements, sofa) {
@@ -403,16 +425,17 @@ fn build_elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompE
             }
             Layer::Overlays => {
                 // WY-3: X11 menus and tooltips under bitscomp's own overlays, over every window and bar.
-                // WY-19: the transition over all of them (the boot scene decides first).
+                // AS-1: the set's plays over all of them (the boot scene decides first).
                 let overlays = deco::overlays(app, renderer);
-                let covered = placements.iter().any(|p| p.fullscreen && p.visible);
-                out.extend(crate::fx::plan::top(app, covered).into_iter().map(CompElement::from));
+                out.extend(crate::animset::app::overlays(app).into_iter().map(CompElement::from));
                 x_unmanaged(app, renderer, &mut out);
                 out.extend(overlays);
             }
-            Layer::Over => out.extend(crate::chrome_render::over(app, renderer)),
-            // FELD, REWIND: the Feld and the rewind view share the library's layer (only one shows at a time).
+            Layer::Over => out.extend(crate::chrome_render::over(app, renderer, &mut held)),
+            // FELD, REWIND: the Feld, the rewind view (and the Alt+Tab strip) share the library's layer (only one shows at a time).
             Layer::Library => {
+                // Wave 53: a Windows room's Alt+Tab strip (Alt+Tab closes the three below first).
+                out.extend(crate::switcher_draw::elements(app, renderer));
                 out.extend(crate::rewind_draw::elements(app, renderer));
                 out.extend(crate::feld_draw::elements(app, renderer));
                 out.extend(crate::library_draw::elements(app, renderer));
@@ -422,14 +445,20 @@ fn build_elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompE
             Layer::Frame(i) => {
                 // DB3: whether anything but its own frame lies over the window Durchblick takes a picture of.
                 crate::db_shot::cover(app, &placements[i].win, &out[below_cursor..], scale);
-                out.extend(deco::frame(app, renderer, &placements[i]));
+                let els = deco::frame(app, renderer, &placements[i]);
+                window_part(i, els, &mut looks, &mut out, &mut hidden);
             }
             Layer::Veil(i) => {
                 crate::db_shot::cover(app, &placements[i].win, &out[below_cursor..], scale);
-                out.extend(crate::veil::elements(app, renderer, &placements[i]));
+                let els = crate::veil::elements(app, renderer, &placements[i]);
+                window_part(i, els, &mut looks, &mut out, &mut hidden);
             }
             Layer::Content(i) => {
-                window_content(app, renderer, &placements[i], &mut out);
+                let mut els = Vec::new();
+                window_content(app, renderer, &placements[i], &mut els);
+                window_part(i, els, &mut looks, &mut out, &mut hidden);
+                // A-4: the shadow is still look, the same in every set: it stands at the window's place from the first
+                // frame, also while the set draws the window opening.
                 out.extend(crate::fx::plan::window(app, &placements[i]).into_iter().map(CompElement::from));
             }
             Layer::Chrome => out.extend(crate::chrome_render::elements(app, renderer)),
@@ -444,14 +473,53 @@ fn build_elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompE
         out.extend(crate::chrome_render::wallpaper::elements(app, renderer, &placements));
     }
     crate::fx::seal(&mut app.fx, &mut out, scale);
-    out
+    crate::animset::app::frame_end(app);
+    (out, hidden.into_iter().map(|(_, h)| h).chain(held).collect())
+}
+
+/// AS-1: an opening window's elements were drawn into the set's picture of it: its surfaces count as shown, so the
+/// client keeps getting its frame callbacks and presentation feedback while the set draws it.
+fn shown_hidden<R: CompRenderer>(mut states: RenderElementStates, hidden: &[Hidden<R>], scale: Scale<f64>) -> RenderElementStates {
+    use smithay::backend::renderer::element::{Element, RenderElementPresentationState, RenderElementState};
+    for e in hidden.iter().flat_map(|h| &h.elements) {
+        let g = e.geometry(scale);
+        let presentation_state = RenderElementPresentationState::Rendering { reason: None };
+        let seen = RenderElementState { visible_area: (g.size.w.max(0) * g.size.h.max(0)) as usize, presentation_state };
+        states.states.insert(e.id().clone(), seen);
+    }
+    states
+}
+
+/// One layer of window `i` (its frame, veil or content, topmost first): the focus's set element over the first of
+/// them; a window under its open event has the set element over them, and when the program reads `u_win` gives its
+/// elements to the set's picture in their place (its input, focus and keys are untouched: only the drawing waits).
+fn window_part<R: CompRenderer>(
+    i: usize,
+    els: Vec<CompElement<R>>,
+    looks: &mut crate::animset::app::WindowLooks,
+    out: &mut Vec<CompElement<R>>,
+    hidden: &mut Vec<(usize, Hidden<R>)>,
+) {
+    if let Some((_, f)) = looks.focus.take_if(|(at, _)| *at == i) {
+        out.push(f.into());
+    }
+    if let Some(open) = looks.open.get_mut(i).and_then(Option::take) {
+        if crate::animset::app::holds(&open) {
+            hidden.push((i, Hidden { key: open.key, elements: Vec::new() }));
+        }
+        out.push(open.into());
+    }
+    match hidden.iter_mut().find(|(at, _)| *at == i) {
+        Some((_, h)) => h.elements.extend(els),
+        None => out.extend(els),
+    }
 }
 
 /// WY-3: the override-redirect X11 windows at their X positions, the last mapped on top.
 fn x_unmanaged<R: CompRenderer>(app: &App, renderer: &mut R, out: &mut Vec<CompElement<R>>) {
     let scale = Scale::from(app.theme.scale);
     for w in app.x_unmanaged().iter().rev() {
-        let at = w.x11().map(|x| x.geo.get().loc).unwrap_or_default().to_physical_precise_round(scale);
+        let at = w.x11().expect(crate::xwayland::UNMANAGED_IS_X11).geo.get().loc.to_physical_precise_round(scale);
         out.extend(w.render_elements::<CompElement<R>>(renderer, at, scale, 1.0));
     }
 }
@@ -466,5 +534,28 @@ fn window_content<R: CompRenderer>(app: &mut App, renderer: &mut R, p: &Placemen
         out.extend(app.page_elements(renderer, pid, c));
         return;
     }
-    out.extend(p.win.render_elements::<CompElement<R>>(renderer, origin, scale, 1.0));
+    // Wave 63: no client paints past its frame (Georg 28.11.): a buffer larger than the client part is cut.
+    let c = app.content_rect(p.frame);
+    let clip = Rectangle::<i32, Logical>::new((c.x, c.y).into(), (c.w, c.h).into()).to_physical_precise_round(scale);
+    out.extend(p.win.render_clipped::<R, CompElement<R>>(renderer, origin, scale, clip));
+}
+
+#[cfg(test)]
+mod tests {
+    use smithay::backend::renderer::element::{Element, RenderElementPresentationState, RenderElementStates};
+    use smithay::backend::renderer::gles::GlesRenderer;
+
+    use super::*;
+
+    /// AS-1: what the set draws in a window's place still counts as shown, so its client keeps its frame callbacks.
+    #[test]
+    fn the_elements_held_out_for_the_set_count_as_shown() {
+        let mut fx = crate::fx::Fx::default();
+        let e = fx.element(("probe", 1), [0, 0, 8, 8], crate::fx::Kind::Scan { period: 2.0, color: [1.0; 4] });
+        let id = e.id().clone();
+        let hidden = [Hidden::<GlesRenderer> { key: ("probe", 1), elements: vec![CompElement::Fx(e)] }];
+        let states = shown_hidden(RenderElementStates::default(), &hidden, Scale::from(1.0));
+        let got = states.states.get(&id).map(|s| (s.presentation_state, s.visible_area));
+        assert_eq!(got, Some((RenderElementPresentationState::Rendering { reason: None }, 64)));
+    }
 }

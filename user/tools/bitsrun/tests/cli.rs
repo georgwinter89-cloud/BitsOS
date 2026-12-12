@@ -186,3 +186,69 @@ fn home_falls_back_to_passwd() {
     assert_eq!(facts::passwd(&d.join("passwd"), 7), None);
     fs::remove_dir_all(&d).unwrap();
 }
+
+/// RV-6: the data folder handed over open (`--data-fd 0`, as bitspkg's triggers start bitsrun) reaches the program
+/// as an inherited descriptor (/proc/self/fd/3), never as a path or a bind; a descriptor that is no folder, a
+/// folder of another uid, a missing --name or --root, and both data options together are refused.
+#[test]
+fn a_data_folder_handed_over_open() {
+    let d = tmp("datafd");
+    let tree = d.join("root");
+    write(&tree.join("usr/bin/probe"), "#!/bin/sh\n", 0o755);
+    let out = d.join("out-1");
+    fs::create_dir(&out).unwrap();
+    let with = |stdin: &Path, args: &[OsString]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_bitsrun")).args(args).stdin(fs::File::open(stdin).unwrap()).output().unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let bare = |more: &[&str]| -> Vec<OsString> {
+        let mut a: Vec<OsString> = vec!["--root".into(), tree.clone().into_os_string()];
+        a.extend(more.iter().map(OsString::from));
+        a.extend(["--plan", "--", "probe"].map(OsString::from));
+        a
+    };
+    if as_root() {
+        let (code, _, err) = with(&out, &bare(&["--name", "trigger", "--data-fd", "0"]));
+        assert!(code == 1 && err.contains("keine Programme als root"), "{err}");
+        clean(&d);
+        return;
+    }
+    let (code, plan, err) = with(&out, &bare(&["--name", "trigger", "--data-fd", "0", "--no-net"]));
+    assert_eq!(code, 0, "{err}");
+    assert!(plan.contains("note Datenordner: der übergebene offene Ordner, im Programm /proc/self/fd/3"), "{plan}");
+    assert!(!plan.contains("/data/appdata/trigger") && !plan.contains(".local/share/trigger"), "no bind of a data folder: {plan}");
+    assert!(!plan.contains(out.to_str().unwrap()), "the folder's path is never given to the view: {plan}");
+    assert!(plan.lines().any(|l| l == "unshare-pid"), "a run on a handed folder ends with all its processes: {plan}");
+    // Descriptor 3 opened by the caller: as the folder itself it is taken where it is; held by something else
+    // while the folder comes on 0, it is refused (never closed or replaced under the caller).
+    let via_sh = |script: &str, more: &[&str]| {
+        let o = Command::new("sh")
+            .args(["-c", script, "sh", env!("CARGO_BIN_EXE_bitsrun")])
+            .args(bare(more))
+            .env("D", &out)
+            .env("F", tree.join("usr/bin/probe"))
+            .stdin(fs::File::open(&out).unwrap())
+            .output()
+            .unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (code, plan, err) = via_sh("exec 3<\"$D\" 0</dev/null; exec \"$@\"", &["--name", "trigger", "--data-fd", "3", "--no-net"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(plan.contains("im Programm /proc/self/fd/3"), "{plan}");
+    let (code, _, err) = via_sh("exec 3<\"$F\"; exec \"$@\"", &["--name", "trigger", "--data-fd", "0", "--no-net"]);
+    assert!(code != 0 && err.contains("Deskriptor 3 ist schon belegt"), "{code} {err}");
+    let file = tree.join("usr/bin/probe");
+    for (stdin, more, want) in [
+        (&file, vec!["--name", "trigger", "--data-fd", "0"], "kein Ordner"),
+        (&PathBuf::from("/"), vec!["--name", "trigger", "--data-fd", "0"], "gehört uid 0"),
+        (&out, vec!["--data-fd", "0"], "--data-fd braucht --name"),
+        (&out, vec!["--name", "trigger", "--data", out.to_str().unwrap(), "--data-fd", "0"], "schließen sich aus"),
+        (&out, vec!["--name", "trigger", "--data-fd", "x"], "braucht eine Zahl"),
+    ] {
+        let (code, _, err) = with(stdin, &bare(&more));
+        assert!(code != 0 && err.contains(want), "{more:?}: {code} {err}");
+    }
+    let (code, _, err) = with(&out, &["--data-fd", "0", "--plan", "probe"].map(OsString::from));
+    assert!(code != 0 && err.contains("gehört zu --root"), "{err}");
+    clean(&d);
+}

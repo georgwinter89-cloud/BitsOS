@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const FORMAT: &str = "ctxd-data 1";
 
@@ -104,6 +105,30 @@ pub struct CachedText {
 pub struct Store {
     pub dir: PathBuf,
     _lock: Option<fs::File>,
+    /// Cache entries (texts, vectors) that were there but could not be read or failed their check: recomputed
+    /// as a miss, counted here and said by the run that met them (`index.finished`).
+    pub cache_bad: AtomicU64,
+}
+
+/// A removal of something no longer wanted: not there is fine, anything else counts in `failed` (the thing
+/// stays behind); the caller says the count once.
+fn removed(r: io::Result<()>, failed: &mut u64) {
+    if r.is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
+        *failed += 1;
+    }
+}
+
+/// A cache file's bytes: None for a miss (not there); another read error is a miss too, counted in `bad`.
+fn cached(p: &Path, bad: &AtomicU64) -> Option<Vec<u8>> {
+    match fs::read(p) {
+        Ok(b) => Some(b),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                bad.fetch_add(1, Ordering::Relaxed);
+            }
+            None
+        }
+    }
 }
 
 fn sum(b: &[u8]) -> String {
@@ -122,7 +147,14 @@ impl Store {
         match fs::read_to_string(&fmt) {
             Ok(s) if s.trim() == FORMAT => {}
             Ok(s) => return Err(format!("data folder has format {:?}; this ctxd knows {FORMAT:?}", s.trim())),
-            Err(_) => write_atomic(&fmt, format!("{FORMAT}\n").as_bytes(), true).map_err(|e| e.to_string())?,
+            // A new data folder.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => write_atomic(&fmt, format!("{FORMAT}\n").as_bytes(), true).map_err(|e| e.to_string())?,
+            // decision for Georg, cleanup-survey.md: a FORMAT that is there but cannot be read is written anew
+            // and the folder taken as this format.
+            Err(e) => {
+                crate::event!("warn", "store.format_unreadable", error = e.to_string());
+                write_atomic(&fmt, format!("{FORMAT}\n").as_bytes(), true).map_err(|e| e.to_string())?
+            }
         }
         let lock = if exclusive {
             let f = fs::OpenOptions::new()
@@ -136,7 +168,7 @@ impl Store {
         } else {
             None
         };
-        let st = Store { dir: dir.to_path_buf(), _lock: lock };
+        let st = Store { dir: dir.to_path_buf(), _lock: lock, cache_bad: AtomicU64::new(0) };
         if exclusive {
             st.recover();
         }
@@ -145,27 +177,30 @@ impl Store {
 
     /// Start-up clean-up: scratch is emptied, generations newer than CURRENT (a crash mid-build) go.
     fn recover(&self) {
-        let _ = fs::remove_dir_all(self.dir.join("tmp"));
+        let mut failed = 0;
+        removed(fs::remove_dir_all(self.dir.join("tmp")), &mut failed);
+        // A tmp that cannot be made fails the first write into it, which says so.
         let _ = fs::create_dir_all(self.dir.join("tmp"));
         let cur = self.current();
         for (n, p) in self.generations() {
             if cur.is_none_or(|c| n > c) {
                 crate::event!("info", "recover.drop_generation", generation = n);
-                let _ = fs::remove_dir_all(p);
+                removed(fs::remove_dir_all(p), &mut failed);
             }
         }
-        for e in fs::read_dir(self.dir.join("index")).into_iter().flatten().flatten() {
+        for e in crate::util::entries(&self.dir.join("index")) {
             if e.file_name().to_string_lossy().starts_with(".CURRENT.tmp") {
-                let _ = fs::remove_file(e.path());
+                removed(fs::remove_file(e.path()), &mut failed);
             }
+        }
+        if failed > 0 {
+            crate::event!("warn", "recover.cleanup_failed", count = failed);
         }
     }
 
     pub fn generations(&self) -> Vec<(u64, PathBuf)> {
-        let mut v: Vec<(u64, PathBuf)> = fs::read_dir(self.dir.join("index"))
+        let mut v: Vec<(u64, PathBuf)> = crate::util::entries(&self.dir.join("index"))
             .into_iter()
-            .flatten()
-            .flatten()
             .filter_map(|e| {
                 let n = e.file_name().to_string_lossy().strip_prefix('g')?.parse().ok()?;
                 Some((n, e.path()))
@@ -175,9 +210,22 @@ impl Store {
         v
     }
 
+    /// The live generation; None before the first commit (no CURRENT). A CURRENT that cannot be read or does not
+    /// name a generation is None as well, said.
     pub fn current(&self) -> Option<u64> {
-        let s = fs::read_to_string(self.dir.join("index/CURRENT")).ok()?;
-        s.trim().strip_prefix('g')?.parse().ok()
+        let s = match fs::read_to_string(self.dir.join("index/CURRENT")) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                crate::event!("warn", "store.current_unreadable", error = e.to_string());
+                return None;
+            }
+        };
+        let n = s.trim().strip_prefix('g').and_then(|g| g.parse().ok());
+        if n.is_none() {
+            crate::event!("warn", "store.current_unreadable", error = "no generation named");
+        }
+        n
     }
 
     pub fn gen_dir(&self, n: u64) -> PathBuf {
@@ -207,10 +255,14 @@ impl Store {
         let Some(cur) = self.current() else { return };
         let gens = self.generations();
         let keep_prev = gens.iter().filter(|g| g.0 < cur).map(|g| g.0).max();
+        let mut failed = 0;
         for (n, p) in gens {
             if n != cur && Some(n) != keep_prev {
-                let _ = fs::remove_dir_all(p);
+                removed(fs::remove_dir_all(p), &mut failed);
             }
+        }
+        if failed > 0 {
+            crate::event!("warn", "gc.cleanup_failed", count = failed);
         }
     }
 
@@ -218,10 +270,20 @@ impl Store {
         self.dir.join("text").join(&hash[..2]).join(format!("{hash}.json"))
     }
 
+    /// The cached text of `hash` by `extractor`; None for a miss (another extractor's text is one too). One that
+    /// does not parse or fails its sum counts in `cache_bad`.
     pub fn get_text(&self, hash: &str, extractor: &str) -> Option<CachedText> {
-        let b = fs::read(self.text_path(hash)).ok()?;
-        let t: CachedText = serde_json::from_slice(&b).ok()?;
-        (t.extractor == extractor && t.sum == sum(t.text.as_bytes())).then_some(t)
+        let b = cached(&self.text_path(hash), &self.cache_bad)?;
+        let Ok(t) = serde_json::from_slice::<CachedText>(&b) else { return self.bad() };
+        if t.sum != sum(t.text.as_bytes()) {
+            return self.bad();
+        }
+        (t.extractor == extractor).then_some(t)
+    }
+
+    fn bad<T>(&self) -> Option<T> {
+        self.cache_bad.fetch_add(1, Ordering::Relaxed);
+        None
     }
 
     pub fn put_text(&self, hash: &str, mut t: CachedText) -> io::Result<()> {
@@ -230,8 +292,11 @@ impl Store {
         write_atomic(&self.text_path(hash), &b, false)
     }
 
-    pub fn drop_text(&self, hash: &str) {
-        let _ = fs::remove_file(self.text_path(hash));
+    /// Removes the cached text; answers whether something stayed behind.
+    pub fn drop_text(&self, hash: &str) -> u64 {
+        let mut failed = 0;
+        removed(fs::remove_file(self.text_path(hash)), &mut failed);
+        failed
     }
 
     fn vec_path(&self, emb: &str, hash: &str, sig: &str) -> PathBuf {
@@ -240,26 +305,24 @@ impl Store {
 
     /// Chunk ranges and their vectors for one content hash: "CXV1", dim, n, ranges, vectors, checksum.
     pub fn get_vecs(&self, emb: &str, hash: &str, sig: &str, dim: usize) -> Option<ChunkVecs> {
-        let b = fs::read(self.vec_path(emb, hash, sig)).ok()?;
+        let b = cached(&self.vec_path(emb, hash, sig), &self.cache_bad)?;
         if b.len() < 12 + 16 || &b[..4] != b"CXV1" {
-            return None;
+            return self.bad();
         }
         let (body, check) = b.split_at(b.len() - 16);
         if blake3::hash(body).as_bytes()[..16] != *check {
-            return None;
+            return self.bad();
         }
-        let d = u32::from_le_bytes(body[4..8].try_into().ok()?) as usize;
-        let n = u32::from_le_bytes(body[8..12].try_into().ok()?) as usize;
+        // Every field read below lies inside `body`: its length is checked against them first.
+        let u32_at = |o: usize| u32::from_le_bytes(std::array::from_fn(|k| body[o + k]));
+        let (d, n) = (u32_at(4) as usize, u32_at(8) as usize);
         if d != dim || body.len() != 12 + n * 8 + n * d * 4 {
-            return None;
+            return self.bad();
         }
         let mut ranges = Vec::with_capacity(n);
         for i in 0..n {
             let o = 12 + i * 8;
-            ranges.push((
-                u32::from_le_bytes(body[o..o + 4].try_into().ok()?),
-                u32::from_le_bytes(body[o + 4..o + 8].try_into().ok()?),
-            ));
+            ranges.push((u32_at(o), u32_at(o + 4)));
         }
         let vecs = body[12 + n * 8..]
             .as_chunks::<4>()
@@ -295,15 +358,18 @@ impl Store {
         write_atomic(&self.vec_path(emb, hash, sig), &b, false)
     }
 
-    pub fn drop_vecs(&self, hash: &str) {
-        for e in fs::read_dir(self.dir.join("cache")).into_iter().flatten().flatten() {
+    /// Removes the cached vectors of every embedder; answers how many stayed behind.
+    pub fn drop_vecs(&self, hash: &str) -> u64 {
+        let mut failed = 0;
+        for e in crate::util::entries(&self.dir.join("cache")) {
             let d = e.path().join(&hash[..2]);
-            for f in fs::read_dir(&d).into_iter().flatten().flatten() {
+            for f in crate::util::entries(&d) {
                 if f.file_name().to_string_lossy().starts_with(hash) {
-                    let _ = fs::remove_file(f.path());
+                    removed(fs::remove_file(f.path()), &mut failed);
                 }
             }
         }
+        failed
     }
 
     pub fn write_catalog(dir: &Path, cat: &Catalog) -> io::Result<()> {
@@ -322,21 +388,17 @@ impl Store {
 
     /// Delete derived state (forget scope `index`): generations, texts, vectors.
     pub fn wipe_derived(&self) -> u64 {
-        let mut n = 0;
+        let (mut n, mut failed) = (0, 0);
         for d in ["index", "text", "cache"] {
             let p = self.dir.join(d);
             n += count_files(&p);
-            let _ = fs::remove_dir_all(&p);
+            removed(fs::remove_dir_all(&p), &mut failed);
+            // A folder that cannot be made again fails the next write into it, which says so.
             let _ = fs::create_dir_all(&p);
         }
-        n
-    }
-
-    pub fn wipe_dir(&self, name: &str) -> u64 {
-        let p = self.dir.join(name);
-        let n = count_files(&p);
-        let _ = fs::remove_dir_all(&p);
-        let _ = fs::create_dir_all(&p);
+        if failed > 0 {
+            crate::event!("warn", "forget.left_behind", count = failed);
+        }
         n
     }
 }
@@ -345,10 +407,11 @@ fn count_files(p: &Path) -> u64 {
     let mut n = 0;
     let mut stack = vec![p.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
+        for e in crate::util::entries(&d) {
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push(e.path()),
                 Ok(_) => n += 1,
+                // Gone since the listing.
                 Err(_) => {}
             }
         }
@@ -364,6 +427,29 @@ mod tests {
         let d = std::env::temp_dir().join(format!("ctxd-store-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn a_broken_cache_entry_is_a_miss_and_counted() {
+        let d = tmp("cache-bad");
+        let s = Store::open(&d, true).unwrap();
+        let h = "ab".repeat(16);
+        assert!(s.get_text(&h, "x").is_none(), "not there: a miss");
+        assert_eq!(s.cache_bad.load(Ordering::Relaxed), 0, "and nothing to count");
+        let t = CachedText { extractor: "x".into(), kind: "txt".into(), title: None, status: "ok".into(), text: "Hallo".into(), meta: vec![], warnings: vec![], sum: String::new() };
+        s.put_text(&h, t).unwrap();
+        assert!(s.get_text(&h, "x").is_some());
+        fs::write(s.text_path(&h), b"{kaputt").unwrap();
+        assert!(s.get_text(&h, "x").is_none(), "a broken entry is a miss as before");
+        s.put_vecs("e", &h, "k", 2, &[(0, 5)], &[1.0, 2.0]).unwrap();
+        assert!(s.get_vecs("e", &h, "k", 2).is_some());
+        let p = s.vec_path("e", &h, "k");
+        let mut b = fs::read(&p).unwrap();
+        b[13] ^= 1;
+        fs::write(&p, b).unwrap();
+        assert!(s.get_vecs("e", &h, "k", 2).is_none(), "a failed check is a miss as before");
+        assert_eq!(s.cache_bad.load(Ordering::Relaxed), 2);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

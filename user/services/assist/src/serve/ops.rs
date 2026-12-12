@@ -1,5 +1,6 @@
 //! The requests of the service protocol v2 (plan/spec/assistent-eins K1) from a caller the gate admitted:
-//! `status`, `chats`, `new`, `ask`, `answer`, `desk_result`, `cancel`, `history`, `rename`, `remove`. A request
+//! `status`, `chats`, `new`, `ask`, `answer`, `desk_result`, `cancel`, `history`, `rename`, `remove`, and a program's
+//! question: `program_picture`, `program`, `program_cancel` ([`super::program`]). A request
 //! of before K1 (no `chat`) means the sidebar's one chat of before, so a view of that time keeps working until
 //! it is replaced.
 
@@ -94,34 +95,7 @@ pub fn request(ctx: &Arc<Ctx>, n: u64, out: &Arc<Out>, line: &str) -> Option<Jso
             }
             r
         }
-        "new" => {
-            let origin = match j.str("origin") {
-                None => Origin::Sidebar,
-                Some(o) => match Origin::parse(o) {
-                    Some(o) => o,
-                    None => return Some(proto::err("bad_request", "„origin“ ist sidebar, popup oder console.").with("op", op)),
-                },
-            };
-            match ctx.store.create(origin, j.str("app"), j.str("title")) {
-                Ok(m) => {
-                    let c = m.id.clone();
-                    ctx.state.add(m);
-                    // A view of before K1 says `new` for a fresh conversation in its one chat: the answer at work
-                    // in the old one belongs to that one and stops, as it did then.
-                    if j.get("origin").is_none()
-                        && let Some(old) = ctx.state.default_chat()
-                    {
-                        ctx.state.cancel(Some(&old), None);
-                    }
-                    if j.get("origin").is_none() || origin == Origin::Sidebar {
-                        ctx.state.set_default(&c);
-                    }
-                    ev.emit(Level::Info, "new", &format!("client={n} chat={c} origin={}", origin.name()));
-                    proto::ok(op).with("chat", c)
-                }
-                Err(e) => proto::err("store", format!("Der Chat ließ sich nicht anlegen ({e}).")).with("op", op),
-            }
-        }
+        "new" => op_new(ctx, n, &j, op),
         "history" => match (j.get("chat").is_some(), chat(&j)) {
             (_, Err(e)) => e.with("op", op),
             (named, Ok(c)) => match ctx.store.load(&c) {
@@ -149,11 +123,12 @@ pub fn request(ctx: &Arc<Ctx>, n: u64, out: &Arc<Out>, line: &str) -> Option<Jso
             Some(c) if ctx.state.meta(c).is_none() => proto::err("no_chat", "Diesen Chat gibt es nicht (mehr).").with("op", op).with("chat", c),
             Some(c) => {
                 // A question at work there is stopped first: what it still writes then finds no file.
+                // Whether one ran makes no difference here.
                 let _ = ctx.state.cancel(Some(c), None);
                 match ctx.store.remove(c) {
                     Ok(said) => {
                         ctx.state.remove(c);
-                        ev.emit(Level::Info, "removed", &format!("client={n} chat={c} where={}", q(&said)));
+                        ev.emit(Level::Info, "serve.removed", &format!("client={n} chat={c} where={}", q(&said)));
                         proto::ok(op).with("chat", c)
                     }
                     Err(e) => proto::err("store", format!("Der Chat ließ sich nicht in den Papierkorb legen ({e}); er bleibt.")).with("op", op).with("chat", c),
@@ -187,37 +162,79 @@ pub fn request(ctx: &Arc<Ctx>, n: u64, out: &Arc<Out>, line: &str) -> Option<Jso
             let a = DeskAnswer { content: j.str("content").unwrap_or("").to_string(), is_error: j.get("is_error").and_then(Json::as_bool) == Some(true), image };
             if ctx.state.desk_result(call, a) { proto::ok(op).with("call_id", call) } else { proto::err("no_call", "Dieser Aufruf wartet nicht (mehr) auf ein Ergebnis.").with("op", op).with("call_id", call) }
         }
-        "ask" => {
-            let text = j.str("text").map(str::trim).unwrap_or("");
-            let Some(id) = id.filter(|_| !text.is_empty()) else {
-                return Some(proto::err("bad_request", "Eine Frage braucht „id“ (Zahl) und „text“.").with("op", op));
-            };
-            let Some(by) = By::parse(j.str("by")) else {
-                return Some(proto::err("bad_request", "„by“ ist hand oder remote.").with("op", op).with("id", id));
-            };
-            let seen = match seen(j.get("context")) {
-                Ok(s) => s,
-                Err(why) => return Some(proto::err("bad_request", why).with("op", op).with("id", id)),
-            };
-            let c = match chat(&j) {
-                Ok(c) => c,
-                Err(e) => return Some(e.with("op", op).with("id", id)),
-            };
-            let b = match ctx.state.begin(&c, id, n) {
-                Ok(b) => b,
-                Err(NotBegun::Busy) => return Some(proto::err("busy", "Der Assistent arbeitet in diesem Chat noch an der letzten Frage.").with("op", op).with("id", id).with("chat", c)),
-                Err(NotBegun::Full) => return Some(proto::err("busy", "Der Assistent arbeitet schon an drei Fragen. Warte, bis eine fertig ist.").with("op", op).with("id", id).with("chat", c)),
-                Err(NotBegun::NoChat) => return Some(proto::err("no_chat", "Diesen Chat gibt es nicht (mehr).").with("op", op).with("id", id)),
-            };
-            let job = Job { chat: c.clone(), id, text: text.to_string(), seen, by, out: out.clone(), cancel: b.cancel, conv: b.conv };
-            if worker::spawn(ctx, job) {
-                return None;
-            }
-            ev.emit(Level::Error, "worker.thread", &format!("chat={c} id={id}"));
-            proto::err("busy", "Für die Frage ließ sich gerade keine Arbeit beginnen. Stell sie gleich noch einmal.").with("op", op).with("id", id).with("chat", c)
-        }
+        "ask" => return op_ask(ctx, n, out, &j, id, op),
+        "program_picture" => return super::program::picture(ctx, n, &j),
+        "program" => return super::program::ask(ctx, n, out, &j),
+        "program_cancel" => return super::program::cancel(ctx, n, &j),
         other => proto::err("unknown_op", format!("Die Anfrage „{}“ gibt es nicht.", wrap::inline(other, 40))),
     })
+}
+
+/// `new`: a chat made (its head line written) and announced; a view of before K1 also stops its old one.
+fn op_new(ctx: &Ctx, n: u64, j: &Json, op: &str) -> Json {
+    let ev = &ctx.parts.events;
+    let origin = match j.str("origin") {
+        None => Origin::Sidebar,
+        Some(o) => match Origin::parse(o) {
+            Some(o) => o,
+            None => return proto::err("bad_request", "„origin“ ist sidebar, popup oder console.").with("op", op),
+        },
+    };
+    match ctx.store.create(origin, j.str("app"), j.str("title")) {
+        Ok(m) => {
+            let c = m.id.clone();
+            ctx.state.add(m);
+            // A view of before K1 says `new` for a fresh conversation in its one chat: the answer at work
+            // in the old one belongs to that one and stops, as it did then.
+            if j.get("origin").is_none()
+                && let Some(old) = ctx.state.default_chat()
+            {
+                ctx.state.cancel(Some(&old), None);
+            }
+            if j.get("origin").is_none() || origin == Origin::Sidebar {
+                ctx.state.set_default(&c);
+            }
+            ev.emit(Level::Info, "serve.new", &format!("client={n} chat={c} origin={}", origin.name()));
+            proto::ok(op).with("chat", c)
+        }
+        Err(e) => proto::err("store", format!("Der Chat ließ sich nicht anlegen ({e}).")).with("op", op),
+    }
+}
+
+/// `ask`: one question begun on its worker; None when it runs (its events answer it), else the refusal.
+fn op_ask(ctx: &Arc<Ctx>, n: u64, out: &Arc<Out>, j: &Json, id: Option<i64>, op: &str) -> Option<Json> {
+    let ev = &ctx.parts.events;
+    let text = j.str("text").map(str::trim).unwrap_or("");
+    let Some(id) = id.filter(|_| !text.is_empty()) else {
+        return Some(proto::err("bad_request", "Eine Frage braucht „id“ (Zahl) und „text“.").with("op", op));
+    };
+    let Some(by) = By::parse(j.str("by")) else {
+        return Some(proto::err("bad_request", "„by“ ist hand oder remote.").with("op", op).with("id", id));
+    };
+    let seen = match seen(j.get("context")) {
+        Ok(s) => s,
+        Err(why) => return Some(proto::err("bad_request", why).with("op", op).with("id", id)),
+    };
+    // A chat's lines go only into a folder that is the owner's alone: else the question is not begun.
+    if let Err(e) = ctx.store.private() {
+        return Some(proto::err("store", format!("Die Frage wird nicht gestellt: der Chat ließe sich nicht sicher speichern ({e}).")).with("op", op).with("id", id));
+    }
+    let c = match chat_of(ctx, j) {
+        Ok(c) => c,
+        Err(e) => return Some(e.with("op", op).with("id", id)),
+    };
+    let b = match ctx.state.begin(&c, id, n) {
+        Ok(b) => b,
+        Err(NotBegun::Busy) => return Some(proto::err("busy", "Der Assistent arbeitet in diesem Chat noch an der letzten Frage.").with("op", op).with("id", id).with("chat", c)),
+        Err(NotBegun::Full) => return Some(proto::err("busy", "Der Assistent arbeitet schon an drei Fragen. Warte, bis eine fertig ist.").with("op", op).with("id", id).with("chat", c)),
+        Err(NotBegun::NoChat) => return Some(proto::err("no_chat", "Diesen Chat gibt es nicht (mehr).").with("op", op).with("id", id)),
+    };
+    let job = Job { chat: c.clone(), id, text: text.to_string(), seen, by, out: out.clone(), cancel: b.cancel, conv: b.conv };
+    if worker::spawn(ctx, job) {
+        return None;
+    }
+    ev.emit(Level::Error, "serve.worker.thread", &format!("chat={c} id={id}"));
+    Some(proto::err("busy", "Für die Frage ließ sich gerade keine Arbeit beginnen. Stell sie gleich noch einmal.").with("op", op).with("id", id).with("chat", c))
 }
 
 #[cfg(test)]

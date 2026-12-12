@@ -21,7 +21,8 @@ mod pipes;
 mod tree;
 
 use super::{Adapter, ApiError, ErrKind, HttpRequest, Parser, Provider};
-use crate::conv::{Conversation, Part, Role, Stop, Turn};
+use crate::conv::{Conversation, Image, Role, Stop, Turn};
+use crate::form;
 use crate::json::Json;
 use crate::term::{sys, wrap};
 use crate::tools::{Class, ToolAnswer, ToolSpec};
@@ -40,7 +41,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 /// The version of the line protocol, sent with every request.
-pub const PROTOCOL: i64 = 5;
+pub const PROTOCOL: i64 = 6;
+/// The request version from which a helper reads a program's form (`schema`), several pictures (`images`) and
+/// `keep`; it says so in its description ([`pictures::Described::reads`]).
+pub const FORM: u32 = 6;
+/// The most pictures of one question (`assist --once --image`, a program's question over its line): the line's
+/// bound (progwin's `ASK_PICTURES_MAX`).
+pub const PICTURES_MAX: usize = progwin::msg::ASK_PICTURES_MAX;
 /// How often a wait looks at the silence and at Esc.
 const TICK: Duration = Duration::from_millis(50);
 /// A helper that said `done` gets this long to end by itself (to write down what it keeps).
@@ -97,6 +104,8 @@ pub struct Offer {
     pub tools_only: bool,
     /// Version 5: the level the question works under (`answer`, `ask`, `auto`); empty: not said.
     pub level: &'static str,
+    /// Version 6: a program's question; the helper keeps nothing of it (`keep: false`: no session, no transcript).
+    pub forget: bool,
 }
 
 /// Where the helper reaches assist during this answer: the bell for its own tools' questions, the tool socket
@@ -124,29 +133,40 @@ pub fn specs(tools: &[ToolSpec]) -> Json {
     Json::from(list)
 }
 
+fn picture_json(im: &Image) -> Json {
+    Json::obj().with("media_type", im.media_type.as_str()).with("data", im.base64.as_str())
+}
+
 /// The one line a helper reads: the conversation as roles and texts (tool calls and their results, which
 /// only an HTTP provider of this crate can have made, are left out), the options of the request and, when
-/// there is one, the bell for its questions. `pictures`: the helper announced it takes pictures; then the
-/// newest question carries the newest picture of the conversation that fits, also on a follow-up: a helper
-/// may keep nothing between requests (claude-abo runs picture questions without a saved session), so a
-/// follow-up about the same window would otherwise know only the text. Only one picture per line, so the
-/// line stays bounded.
-pub fn request(p: &Provider, system: &str, conv: &Conversation, offer: &Offer, doors: &Doors, pictures: bool) -> String {
+/// there is one, the bell for its questions. `helper.pictures`: the helper announced it takes pictures; then the
+/// newest question carries the pictures of the newest question that has fitting ones, also on a follow-up: a
+/// helper may keep nothing between requests (claude-abo runs picture questions without a saved session), so a
+/// follow-up about the same window would otherwise know only the text. A helper that reads version 6
+/// (`helper.reads`) gets all of them as `images` (at most [`PICTURES_MAX`]), a program's form as `schema` and
+/// `keep: false`; an older one gets the first picture as `image` and the form in words after the newest question.
+pub fn request(p: &Provider, system: &str, conv: &Conversation, offer: &Offer, doors: &Doors, helper: &pictures::Described) -> String {
     let last = conv.messages.len().checked_sub(1);
-    fn picture(m: &crate::conv::Message) -> Option<&crate::conv::Image> {
-        m.parts.iter().find_map(|p| if let Part::Image(im) = p { Some(im) } else { None })
-    }
-    // The newest fitting picture of Georg's questions goes on the newest question.
-    let newest = conv.messages.iter().rev().filter(|m| m.role == Role::User).filter_map(picture).find(|im| pictures::fits(im));
+    let v6 = helper.reads >= FORM;
+    // The pictures of Georg's newest question that has fitting ones go on the newest question.
+    let newest: Vec<&Image> = conv.messages.iter().rev().filter(|m| m.role == Role::User).map(|m| m.images().filter(|im| pictures::fits(im)).collect::<Vec<_>>()).find(|l| !l.is_empty()).unwrap_or_default();
     let messages: Vec<Json> = conv
         .messages
         .iter()
         .enumerate()
         .filter_map(|(i, m)| {
-            let text = m.text();
+            let newest_question = Some(i) == last && m.role == Role::User;
+            let mut text = m.text();
+            if let Some(schema) = conv.schema.as_ref().filter(|_| newest_question && !v6) {
+                text.push_str(&form::in_words(schema));
+            }
             let mut j = Json::obj().with("role", if m.role == Role::User { "user" } else { "assistant" }).with("text", text.as_str());
-            if let Some(image) = newest.filter(|_| pictures && Some(i) == last && m.role == Role::User) {
-                j = j.with("image", Json::obj().with("media_type", image.media_type.as_str()).with("data", image.base64.as_str()));
+            if helper.pictures && newest_question && !newest.is_empty() {
+                j = if v6 {
+                    j.with("images", newest.iter().take(PICTURES_MAX).map(|im| picture_json(im)).collect::<Vec<_>>())
+                } else {
+                    j.with("image", picture_json(newest[0]))
+                };
             }
             (!text.trim().is_empty()).then_some(j)
         })
@@ -154,6 +174,13 @@ pub fn request(p: &Provider, system: &str, conv: &Conversation, offer: &Offer, d
     let mut j = Json::obj().with("bitsos_helper", PROTOCOL).with("provider", p.id.as_str()).with("model", p.model.as_str()).with("max_tokens", p.max_tokens).with("system", system).with("messages", messages);
     if !offer.level.is_empty() {
         j = j.with("level", offer.level);
+    }
+    if let Some(schema) = conv.schema.as_ref().filter(|_| v6) {
+        j = j.with("schema", schema.clone());
+    }
+    // `keep` is a field of version 6 like `schema`: an older helper does not know it (HELPER.md "Version 5").
+    if offer.forget && v6 {
+        j = j.with("keep", false);
     }
     // Without a bell a helper cannot ask, so nothing about tools is said to it: it then is what a helper of
     // version 1 was.
@@ -290,8 +317,10 @@ impl Drop for Running {
         // (The group's number was free again for a moment at most: nothing else can have taken it yet.)
         sys::signal_group(group, true);
         strays(&self.family).into_iter().for_each(|pid| sys::signal(pid, true));
-        if !self.exited {
-            let _ = self.child.wait();
+        if !self.exited
+            && let Err(e) = self.child.wait()
+        {
+            crate::report::failed("helper.wait_failed", "helper", e);
         }
     }
 }
@@ -345,11 +374,11 @@ pub fn run(path: &Path, request: &dyn Fn(&Doors) -> String, limits: &Limits, hos
     spawn("helper-out", Box::new(move || read_out(stdout, tx_out, budget)))?;
     let tx_err = tx.clone();
     spawn("helper-err", Box::new(move || read_err(stderr, tx_err)))?;
-    let uid = usys::geteuid().ok().and_then(|u| u32::try_from(u).ok());
-    if let (Some(c), Some(uid)) = (&calls, uid) {
+    let uid = usys::geteuid().map(|u| u as u32).expect("geteuid cannot fail");
+    if let Some(c) = &calls {
         c.hear(head, uid, specs(&offered), tx.clone(), Box::new(bell::seen), Box::new(bell::parent), Box::new(bell::group)).map_err(|e| Fail::Start(format!("no thread: {e}")))?;
     }
-    if let (Some(d), Some(uid)) = (&bell, uid) {
+    if let Some(d) = &bell {
         d.hear(head, uid, tx, Box::new(bell::seen), Box::new(bell::parent)).map_err(|e| Fail::Start(format!("no thread: {e}")))?;
     }
 
@@ -413,6 +442,7 @@ fn answer(rx: &Receiver<Msg>, helper: &RefCell<Running>, limits: &Limits, text: 
                 } else {
                     host.ask(&ring.ask, &|| !ring.gone() && !helper.borrow_mut().ended())
                 };
+                // No receiver: the helper's connection ended before its answer.
                 let _ = ring.answer.send(reply);
                 // The time Georg took is not the helper's silence.
                 alive = Instant::now();
@@ -432,6 +462,7 @@ fn answer(rx: &Receiver<Msg>, helper: &RefCell<Running>, limits: &Limits, text: 
                         }
                     }
                 };
+                // No receiver: the helper's connection ended before its answer.
                 let _ = call.answer.send(calls::Answered { answer, pictures: host.pictures() });
                 // The time a call took (Georg's yes among it) is not the helper's silence.
                 alive = Instant::now();

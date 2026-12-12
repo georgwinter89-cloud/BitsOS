@@ -1,10 +1,11 @@
-//! In-kernel tests of MC-2: every generic tool over the kernel loopback (a server on its own port, a client
-//! through `net::stack()`), the refusals (class rules, read_phys outside RAM, MSRs off the list), and the
-//! framework's `output`/`stop` and answer-first rule with test tools on a server of their own (test tools
-//! never appear in the kernel's real tool list).
+//! In-kernel tests of MC-2: every generic tool through the kernel's call machinery (`testclient`: JSON-RPC,
+//! policy check, workers, deadlines, as a gate call runs), the refusals (class rules, read_phys outside RAM,
+//! MSRs off the list), and the framework's `output`/`stop` and answer-first rule with test tools on a machinery
+//! of their own (test tools never appear in the kernel's real tool list).
 
 use super::run_ktests;
-pub(super) use crate::testclient::{Client, Reply, with_server};
+pub(super) use crate::testclient::{Client, Reply, with_tools};
+use crate::testclient::call_number;
 use crate::kernel::SEC;
 use crate::{Json, Safety, TOOLS, ToolContext, ToolEntry, ToolOutput, ToolResult};
 use alloc::boxed::Box;
@@ -13,8 +14,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ktest::{TestResult, kassert, ktest};
-
-const TOOLS_PORT: u16 = 25003;
 
 fn registry() -> TestResult {
     let want = [
@@ -50,25 +49,8 @@ fn registry() -> TestResult {
 }
 ktest!("mcp.tool.registry", Safe, registry);
 
-/// A port still taken (a server an earlier run left bound, another test's) does not fail the test: the next
-/// one is used. Rerunnable: both servers stop before it returns.
-fn next_port_when_taken() -> TestResult {
-    const PORT: u16 = 25040;
-    with_server(PORT, TOOLS.entries(), |outer| {
-        kassert!(outer.port() == PORT, "the free port itself first: {}", outer.port());
-        with_server(PORT, TOOLS.entries(), |inner| {
-            kassert!(inner.port() == PORT + 1, "moved on to {}", inner.port());
-            inner.ok("version", "{}")?;
-            Ok(())
-        })?;
-        outer.ok("version", "{}")?;
-        Ok(())
-    })
-}
-ktest!("mcp.testclient.next_port_when_taken", Safe, next_port_when_taken);
-
 fn hw_info() -> TestResult {
-    with_server(TOOLS_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let t = c.ok("hw_info", "{}")?;
         for s in ["kernel", "cpu", "memory", "firmware", "interrupts", "pci"] {
             kassert!(t.contains(&format!("== {s} ==")), "section {s} missing");
@@ -99,11 +81,10 @@ fn net_info() -> TestResult {
     let configured = net::stack::kernel().and_then(|s| s.wait_configured(15 * SEC));
     #[cfg(not(target_os = "none"))]
     let configured: Option<(String, net::Ipv4)> = None;
-    with_server(TOOLS_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let t = c.ok("net_info", r#"{"connections":5}"#)?;
         kassert!(t.contains("== interfaces ==") && t.contains("== counters ==") && t.contains("== connections (newest 5) =="), "{t}");
-        // INT-W11 (PM-2 CR3): MCP no longer records its own connections; the net stack's view does, for streams
-        // on a card. This test server listens on loopback, which the view does not show (pm.conn.* cover it).
+        // INT-W11 (PM-2 CR3): MCP does not record connections; the net stack's view does, for streams on a card.
         if let Some((name, ip)) = configured {
             let [a, b, cc, d] = ip.0;
             kassert!(t.contains(&format!("{name} mac=")) && t.contains(&format!("addr={a}.{b}.{cc}.{d}/")) && t.contains("link=up"), "{t}");
@@ -153,10 +134,6 @@ impl Drop for Release {
     }
 }
 
-fn call_number(text: &str) -> Result<u64, String> {
-    text.split("(call ").nth(1).and_then(|s| s.split(')').next()).and_then(|s| s.parse().ok()).ok_or_else(|| format!("no call number: {text}"))
-}
-
 /// A second run while one is going on is refused; `stop` ends the first one between two tests.
 fn one_run_and_stop(c: &mut Client) -> TestResult {
     HELD.store(false, Ordering::Release);
@@ -170,7 +147,7 @@ fn one_run_and_stop(c: &mut Client) -> TestResult {
         sched::sleep_ns(SEC / 50);
     }
     kassert!(HELD.load(Ordering::Acquire), "the run never reached mcp.fixture.a_hold");
-    let mut d = c.second();
+    let mut d = c.second()?;
     let second = d.call("ktest", r#"{"filter":"kreg."}"#);
     let second = second?;
     kassert!(second.error && second.text.contains("another ktest run is going on"), "{}", second.text);
@@ -188,7 +165,6 @@ fn one_run_and_stop(c: &mut Client) -> TestResult {
         kassert!(time::now_ns() < start + 5 * SEC, "the stopped run did not end: {}", o.text);
         sched::sleep_ns(SEC / 20);
     }
-    d.close();
     Ok(())
 }
 
@@ -197,7 +173,7 @@ fn ktest_tool() -> TestResult {
         // Run by the ktest tool itself, the nested call below: its own run has shown that the tool answers.
         return Ok(());
     }
-    with_server(TOOLS_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let t = c.ok("ktest", r#"{"filter":"kreg."}"#)?;
         kassert!(t.lines().next().is_some_and(|h| h.contains("failed=0") && !h.contains("passed=0")), "{t}");
         kassert!(t.contains("\nok kreg.mcp_tools_unique ("), "{t}");
@@ -236,10 +212,9 @@ fn ktest_tool() -> TestResult {
 ktest!("mcp.tool.ktest", QemuAll, ktest_tool);
 
 fn cpus() -> TestResult {
-    with_server(TOOLS_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let t = c.ok("cpus", "{}")?;
         kassert!(t.starts_with("cpus online=") && t.contains("firmware_listed="), "{t}");
-        kassert!(t.lines().any(|l| l.ends_with(" mcp-accept class=KernelRt state=sleeping") || l.contains(" mcp-accept class=KernelRt")), "the acceptor is KernelRt: {t}");
         kassert!(t.lines().any(|l| l.contains(" mcp-worker class=Normal")), "the tool runs in a Normal worker: {t}");
         kassert!(!t.lines().any(|l| l.contains("mcp-worker class=KernelRt")), "{t}");
         Ok(())
@@ -248,9 +223,9 @@ fn cpus() -> TestResult {
 ktest!("mcp.tool.cpus", Safe, cpus);
 
 fn reboot_dry_run() -> TestResult {
-    with_server(TOOLS_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let r = c.call("reboot", r#"{"dry_run":true}"#)?;
-        kassert!(!r.error && !r.closed, "a dry run neither fails nor ends the connection: {}", r.text);
+        kassert!(!r.error && !r.after, "a dry run neither fails nor acts after its answer: {}", r.text);
         kassert!(r.text.starts_with("reboot (dry run") && r.text.contains("next start: ") && r.text.contains("reset by: "), "{}", r.text);
         if hal::cpu::detect().hypervisor {
             kassert!(r.text.contains("keyboard controller 0x64 <- 0xfe (the FADT names an 8042)"), "q35 names its 8042: {}", r.text);
@@ -261,7 +236,7 @@ fn reboot_dry_run() -> TestResult {
 ktest!("mcp.tool.reboot_dry_run", Safe, reboot_dry_run);
 
 fn msr_read() -> TestResult {
-    with_server(TOOLS_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let t = c.ok("msr_read", r#"{"msr":"0xC0000080"}"#)?;
         let v = t
             .split(" = ")
@@ -289,7 +264,7 @@ fn read_phys() -> TestResult {
     // RAM that ends against a non-RAM region or a hole, and RAM that runs on into RAM of another type.
     let edge = map.regions().windows(2).find(|w| ram(&w[0]) && (!ram(&w[1]) || w[0].end < w[1].start)).map(|w| w[0].end);
     let seam = map.regions().windows(2).find(|w| ram(&w[0]) && ram(&w[1]) && w[0].end == w[1].start && w[0].ty != w[1].ty).map(|w| w[0].end);
-    with_server(TOOLS_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let t = c.ok("read_phys", &format!(r#"{{"addr":"{phys:#x}","len":96}}"#))?;
         let hex: Vec<String> = pattern[..16].iter().map(|b| format!("{b:02x}")).collect();
         kassert!(t.contains(&format!("{phys:#014x}: {}", hex.join(" "))), "{t}");
@@ -347,7 +322,7 @@ ktest!("mcp.tool.read_phys_direct_map", Safe, read_phys_direct_map);
 /// Malformed and hostile arguments over the RPC path: each is answered (invalid params, or a refusal), none
 /// panics, and none does anything.
 fn hostile_args() -> TestResult {
-    with_server(TOOLS_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         for (tool, args) in super::HOSTILE {
             let r = c.call(tool, args)?;
             kassert!(
@@ -364,9 +339,8 @@ fn hostile_args() -> TestResult {
 ktest!("mcp.tool.hostile_args", Safe, hostile_args);
 
 // ---------------------------------------------------------------------------------------------------------
-// The framework with test tools on a server of their own.
+// The framework with test tools on a machinery of their own.
 
-const CALLS_PORT: u16 = 25004;
 static SPIN_TICKS: AtomicU64 = AtomicU64::new(0);
 static AFTER_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -402,12 +376,12 @@ static CALL_TOOLS: [ToolEntry; 4] = [
 
 fn output_stop() -> TestResult {
     SPIN_TICKS.store(0, Ordering::Release);
-    with_server(CALLS_PORT, &CALL_TOOLS, |c| {
+    with_tools(&CALL_TOOLS, |c| {
         let r = c.call("t_spin", r#"{"timeout_ms":200}"#)?;
         kassert!(r.error && r.text.starts_with("Still running: t_spin (call "), "{}", r.text);
         // The progress so far comes with the "Still running" answer, later progress with `output`.
         kassert!(r.text.contains("--- progress so far ---\ntick 0\ntick 1\n"), "{}", r.text);
-        let n: u64 = r.text.split("(call ").nth(1).and_then(|s| s.split(')').next()).and_then(|s| s.parse().ok()).ok_or("no call number")?;
+        let n = call_number(&r.text)?;
         let (start, seen) = (time::now_ns(), SPIN_TICKS.load(Ordering::Acquire));
         while SPIN_TICKS.load(Ordering::Acquire) < seen + 3 && time::now_ns() < start + 3 * SEC {
             sched::sleep_ns(SEC / 50);
@@ -423,16 +397,20 @@ fn output_stop() -> TestResult {
 }
 ktest!("mcp.calls.output_stop", Safe, output_stop);
 
+/// The gate's order (`Gate::run`, `Shared::after`): when the gate's `call` command has returned the answer, the
+/// action after it has not run yet; it runs once the grace (`after_grace_ns`, 0.2 s here) passed.
 fn answer_first() -> TestResult {
-    with_server(CALLS_PORT, &CALL_TOOLS, |c| {
+    with_tools(&CALL_TOOLS, |c| {
         let r = c.call("t_after", "{}")?;
-        kassert!(r.text == "registered=true" && r.closed, "{} closed={}", r.text, r.closed);
-        kassert!(!AFTER_DONE.load(Ordering::Acquire), "the action ran before the answer was read");
         let start = time::now_ns();
+        kassert!(r.text == "registered=true" && r.after, "{} after={}", r.text, r.after);
+        kassert!(!AFTER_DONE.load(Ordering::Acquire), "the action ran before the gate returned the answer");
         while !AFTER_DONE.load(Ordering::Acquire) && time::now_ns() < start + 3 * SEC {
             sched::sleep_ns(SEC / 50);
         }
+        let ms = (time::now_ns() - start) / 1_000_000;
         kassert!(AFTER_DONE.load(Ordering::Acquire), "the action never ran");
+        kassert!(ms >= 100, "the action ran {ms} ms after the answer, before the grace of 200 ms");
         Ok(())
     })
 }

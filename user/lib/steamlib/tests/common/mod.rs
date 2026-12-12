@@ -1,5 +1,4 @@
 //! Fixture Steam roots written by the tests (no Steam files in git) and a reader that records what it opens.
-#![allow(dead_code)]
 
 use std::cell::RefCell;
 use std::io;

@@ -15,6 +15,7 @@ use crate::bus::{BusError, BusResult, MemWidth, Width};
 use crate::rfk1::fake::RfFake;
 use crate::rfk1::tests_hostile::{BUDGET, Hostile, Src};
 use crate::tables::BtcSlot;
+use crate::testutil::xorshift64;
 
 /// H2Cs go nowhere; the `fail_at`-th one fails as a full CH12 would
 #[derive(Default)]
@@ -40,10 +41,7 @@ impl<B: Bus + ?Sized> BtcHooks<B> for Sink {
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
+        xorshift64(&mut self.0)
     }
     fn u32(&mut self) -> u32 {
         (self.next() >> 16) as u32
@@ -202,12 +200,6 @@ impl Bus for FailAt {
         self.op(None)?;
         self.good.cfg_write(off, val)
     }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.good.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.good.dma_free(addr, size)
-    }
     fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
         self.op(None)?;
         self.good.mem_write(w, addr, val)
@@ -216,15 +208,10 @@ impl Bus for FailAt {
         self.op(None)?;
         self.good.mem_read32(addr)
     }
-    fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> BusResult<()> {
-        self.good.mem_write_bytes(addr, data)
-    }
-    fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> BusResult<()> {
-        self.good.mem_read_bytes(addr, out)
-    }
     fn now_ms(&mut self) -> u64 {
         0
     }
+    crate::forward_bus!(good: dma_alloc, dma_free, mem_write_bytes, mem_read_bytes);
 }
 
 fn fail_at(at: u64) -> FailAt {

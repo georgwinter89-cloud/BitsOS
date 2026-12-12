@@ -21,6 +21,9 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 MODE = sys.argv[1]
 next_id = 0
@@ -141,7 +144,7 @@ class Mcp:
         end = time.time() + wait_s
         while True:
             try:
-                self.c = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
+                self.c = mcp_tls.Qemu("127.0.0.1", port, timeout=300)
                 rpc(self.c, token, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "gp-ssd", "version": "1"}})
                 return
             except (OSError, http.client.HTTPException, ValueError) as e:
@@ -178,6 +181,8 @@ def umzug(port, token, qmp):
     t, _ = m.tool("run", {"path": "/bin/bitsdisk", "args": ["umzug"], "timeout_ms": 20000})
     need("nie ueber MCP" in t, "bitsdisk umzug over MCP is refused", t)
     need(m.read("/data/.stickdata-moved") is None, "no marker before the move")
+    # STB: root's console shell: the first start's answer, then Alt+Up and sudo.
+    sudo_console.to_root_mcp(lambda n, a: m.tool(n, a)[0])
     m.screen("/ #", "the console's shell")
     q.type("bitsdisk umzug\n")
     screen = m.screen("Fertig: ", "bitsdisk umzug says it is done", 600)

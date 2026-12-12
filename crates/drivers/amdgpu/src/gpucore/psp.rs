@@ -99,6 +99,52 @@ pub trait Hw {
     fn wait_end(&mut self) {}
 }
 
+/// A borrowed card is the card: a wrapper that owns its `H` (`rdna4::guard::Mc`) can sit on a card its caller keeps.
+impl<H: Hw + ?Sized> Hw for &mut H {
+    fn reg_read(&mut self, byte: u32) -> Option<u32> {
+        (**self).reg_read(byte)
+    }
+    fn reg_write(&mut self, byte: u32, value: u32) -> bool {
+        (**self).reg_write(byte, value)
+    }
+    fn mem_read(&mut self, mc: u64, buf: &mut [u8]) -> bool {
+        (**self).mem_read(mc, buf)
+    }
+    fn mem_write(&mut self, mc: u64, data: &[u8]) -> bool {
+        (**self).mem_write(mc, data)
+    }
+    fn now_us(&mut self) -> u64 {
+        (**self).now_us()
+    }
+    fn delay_us(&mut self, us: u64) {
+        (**self).delay_us(us)
+    }
+    fn flush_hdp(&mut self) {
+        (**self).flush_hdp()
+    }
+    fn invalidate_hdp(&mut self) {
+        (**self).invalidate_hdp()
+    }
+    fn mem_write64(&mut self, mc: u64, value: u64) -> bool {
+        (**self).mem_write64(mc, value)
+    }
+    fn store_barrier(&mut self) {
+        (**self).store_barrier()
+    }
+    fn doorbell_write64(&mut self, index_dw: u32, value: u64) -> bool {
+        (**self).doorbell_write64(index_dw, value)
+    }
+    fn doorbell_write32(&mut self, index_dw: u32, value: u32) -> bool {
+        (**self).doorbell_write32(index_dw, value)
+    }
+    fn wait_begin(&mut self, byte: u32, cond: Cond, bound: Bound) {
+        (**self).wait_begin(byte, cond, bound)
+    }
+    fn wait_end(&mut self) {
+        (**self).wait_end()
+    }
+}
+
 /// What a poll of one register waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cond {

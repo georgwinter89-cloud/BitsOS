@@ -21,6 +21,9 @@ pub struct Who<'a> {
 impl Registry {
     pub fn set(&mut self, key: &str, value: &Json, who: &Who) -> Result<Json, Error> {
         let d = self.def(key)?.clone();
+        if key == crate::animset::KEY {
+            self.animset_check(value)?;
+        }
         let v = d.ty.parse_json(value).map_err(|e| err("bad_value", format!("{key}: {e}")))?;
         providers::check_value(key, &v).map_err(|e| err("bad_value", format!("{key}: {e}")))?;
         self.change(&d, if v == d.default { None } else { Some(v) }, who, "set", None)
@@ -32,7 +35,8 @@ impl Registry {
     }
 
     /// Reverts the newest `n` changes not undone yet, newest first. Stops at the first one that cannot be
-    /// undone (a secret, a key no longer registered, a `confirm` key without `confirmed`) and says so; what
+    /// undone (a secret, a key no longer registered, a `confirm` key without `confirmed`, a key the asker may
+    /// not change at all: `rules.rs`) and says so; what
     /// was undone before stays undone. An undo is a change like any other: a `confirm` key needs `confirmed`.
     pub fn undo(&mut self, n: usize, who: &Who) -> Result<Json, Error> {
         self.undo_expect(n, None, who)
@@ -87,6 +91,7 @@ impl Registry {
         op: &str,
         undoes: Option<u64>,
     ) -> Result<Json, Error> {
+        self.check_rules(op, &d.name, who.asker)?;
         if d.safety == Safety::Confirm && !who.confirmed {
             return Err(err("needs_confirm", format!("{}: ask Georg first, then send \"confirmed\": true", d.name)));
         }
@@ -97,7 +102,12 @@ impl Registry {
         let old = self.values.get(&d.name).cloned();
         let eff = |v: &Option<Value>| v.clone().unwrap_or_else(|| d.default.clone());
         let now = |k: &str| self.values.get(k).cloned().or_else(|| self.defs.get(k).map(|d| d.default.clone()));
-        if let Some(what) = crate::leash::loosens_beside(&d.name, &eff(&old), &eff(&new), &now) {
+        let earlier = |k: &str| {
+            let def = self.defs.get(k).map(|d| d.default.clone());
+            let vals = self.journal.entries.iter().filter(|e| e.key == k).flat_map(|e| [e.old.clone(), e.new.clone()]);
+            vals.filter_map(|v| v.or_else(|| def.clone())).collect()
+        };
+        if let Some(what) = crate::leash::loosens_beside(&d.name, &eff(&old), &eff(&new), &now, &earlier) {
             self.own_yes(op, &d.name, who, &what)?;
         }
         if old == new && undoes.is_none() {

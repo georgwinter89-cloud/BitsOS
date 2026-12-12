@@ -10,15 +10,6 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-/// Interrupts the kernel threads a signal change woke (never the caller itself: it looks on its own way out).
-pub(crate) fn kick(w: &signal::Wake) {
-    let me = sched::current_id();
-    for &k in &w.0 {
-        if k != me {
-            sched::kick_thread(k);
-        }
-    }
-}
 use ksync::{Completion, SpinLock, WaitQueue};
 
 /// `leader_code` before the leader called exit(2).
@@ -139,6 +130,11 @@ pub struct Group {
     pub(crate) tree: ksync::Once<Arc<policy::tree::Tree>>,
     /// EINS-C: the chat label a tree process gave itself; fork and execve keep it.
     pub(crate) chat: SpinLock<Option<Arc<str>>>,
+    /// Wave 61: the origin a tree process gave itself for the Papierkorb's records (the file view's remover:
+    /// "Dateiansicht"), named there instead of its command; fork and execve keep it.
+    pub(crate) origin: SpinLock<Option<Arc<str>>>,
+    /// RV-2: who besides its ancestors may attach to it (PR_SET_PTRACER, `yama`); kept across execve.
+    pub(crate) ptracer: SpinLock<Option<crate::yama::Tracer>>,
 }
 
 impl Group {
@@ -192,6 +188,8 @@ impl Group {
             pidfs_ino: AtomicU64::new(0),
             tree: ksync::Once::new(),
             chat: SpinLock::named("proc.chat", None),
+            origin: SpinLock::named("proc.origin", None),
+            ptracer: SpinLock::named("proc.ptracer", None),
         })
     }
 
@@ -339,7 +337,7 @@ impl Group {
             th.is_empty()
         };
         let (wake, cld) = self.signals.raw(|s| s.remove_thread(t.sig_key()));
-        kick(&wake);
+        self.kick(&wake);
         (last, cld)
     }
     pub(crate) fn note_kthread(&self, k: u64) {
@@ -349,6 +347,19 @@ impl Group {
     pub fn thread_id(&self) -> u64 {
         let th = self.threads.lock();
         th.iter().find(|t| t.tid() == self.tgid).or_else(|| th.first()).map(|t| t.kthread()).filter(|&k| k != 0).unwrap_or_else(|| self.first_kthread.load(Ordering::Acquire))
+    }
+    /// Interrupts the kernel threads a signal change woke (never the caller itself: it looks on its own way
+    /// out); every thread when the list had no memory (`Wake::all`).
+    pub(crate) fn kick(&self, w: &signal::Wake) {
+        if w.all() {
+            return self.kick_threads();
+        }
+        let me = sched::current_id();
+        for k in w.kthreads() {
+            if k != me {
+                sched::kick_thread(k);
+            }
+        }
     }
     /// Interrupts every thread of the group except the caller, so one busy in user mode comes back into the
     /// kernel at once (Linux `signal_wake_up`).
@@ -467,7 +478,11 @@ impl Group {
         if self.exited.load(Ordering::Acquire) {
             return true;
         }
-        self.stopping.load(Ordering::Acquire) && crate::task::current_thread().is_some_and(|t| t.is_of(self) && t.exit_requested())
+        self.stopping.load(Ordering::Acquire) && crate::task::current_thread().is_some_and(|t| self.ends(&t))
+    }
+    /// Whether thread `t` is to end: its group ended, or a sibling's execve ends it (`has_exited` as `t` sees it).
+    pub(crate) fn ends(&self, t: &Thread) -> bool {
+        self.exited.load(Ordering::Acquire) || (self.stopping.load(Ordering::Acquire) && t.is_of(self) && t.exit_requested())
     }
     pub(crate) fn group_exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
@@ -569,7 +584,7 @@ impl Group {
         if out.sent == signal::Sent::Fatal {
             self.end_by_signal(sig);
         }
-        kick(&out.wake);
+        self.kick(&out.wake);
         if out.sent == signal::Sent::Pending && self.sig_poll.waiter_count() != 0 {
             self.sig_poll.wake_poll(vfs::poll::Events::IN);
         }

@@ -16,6 +16,24 @@ impl Rect {
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x as f64 && y >= self.y as f64 && x < (self.x + self.w) as f64 && y < (self.y + self.h) as f64
     }
+
+    /// The smallest rect holding both.
+    pub fn union(self, b: Rect) -> Rect {
+        let (x, y) = (self.x.min(b.x), self.y.min(b.y));
+        Rect { x, y, w: (self.x + self.w).max(b.x + b.w) - x, h: (self.y + self.h).max(b.y + b.h) - y }
+    }
+
+    /// The part of the rect inside `to`, if any.
+    pub fn clip(self, to: Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(to.x), self.y.max(to.y));
+        let (x1, y1) = ((self.x + self.w).min(to.x + to.w), (self.y + self.h).min(to.y + to.h));
+        (x1 > x && y1 > y).then_some(Rect { x, y, w: x1 - x, h: y1 - y })
+    }
+
+    /// The rect grown by `by` on every side.
+    pub fn grow(self, by: i32) -> Rect {
+        Rect { x: self.x - by, y: self.y - by, w: self.w + 2 * by, h: self.h + 2 * by }
+    }
 }
 
 pub struct Tile<W> {
@@ -78,6 +96,17 @@ pub fn clamp_resized(r: Rect, full: Rect, header: i32) -> Rect {
         w = (right - x).min(max);
     }
     Rect { x: sat(x), y: sat(y), w: sat(w), h: sat(h) }
+}
+
+/// `r` cut to `area`'s size and moved into it (wave 63: the frame a client chose itself).
+pub fn fit_in(r: Rect, area: Rect) -> Rect {
+    let w = r.w.clamp(1, area.w.max(1)) as i64;
+    let h = r.h.clamp(1, area.h.max(1)) as i64;
+    let (ax, ay, aw, ah) = (area.x as i64, area.y as i64, area.w as i64, area.h as i64);
+    // w <= aw (when aw >= 1), so the lower bound <= the upper bound.
+    let x = (r.x as i64).clamp(ax, (ax + aw - w).max(ax));
+    let y = (r.y as i64).clamp(ay, (ay + ah - h).max(ay));
+    Rect { x: sat(x), y: sat(y), w: w as i32, h: h as i32 }
 }
 
 /// Where a maximised window goes when its header is dragged at (px, py): its old size, under the pointer at the
@@ -231,6 +260,22 @@ impl<W: Clone + PartialEq> Workspace<W> {
             }
             None => {}
         }
+    }
+
+    /// Wave 63: the floating, not maximised window `w` takes the frame `size` its client chose around the same
+    /// centre (a window just floated stays centred over the tiles, a dialog over its program), cut to `area` and
+    /// moved into it; returns whether its frame changed. A frame whose size stays (the client is as large as before,
+    /// or larger than `area` both times) keeps its place, also one dragged half off the screen.
+    pub fn follow_float(&mut self, w: &W, size: (i32, i32), area: Rect) -> bool {
+        let Some(Place::Floating { index }) = self.find(w) else { return false };
+        let f = &mut self.floating[index];
+        let (x, y) = (f.rect.x as i64 + (f.rect.w as i64 - size.0 as i64) / 2, f.rect.y as i64 + (f.rect.h as i64 - size.1 as i64) / 2);
+        let r = fit_in(Rect { x: sat(x), y: sat(y), w: size.0, h: size.1 }, area);
+        if f.restore.is_some() || (r.w, r.h) == (f.rect.w, f.rect.h) {
+            return false;
+        }
+        f.rect = r;
+        true
     }
 
     /// Maximises the floating window `w` to `full` or gives it back its old place; false if it does not float.

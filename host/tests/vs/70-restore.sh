@@ -8,9 +8,15 @@
 # ago and 2 in two days (KERNEL times), so generation 1 is the one that "ran" at the time of a snapshot taken now;
 # a 64 MiB data.img made at the first boot. Ports: lane range + 60. Afterwards on the host: fsck.fat -n clean,
 # no PIN left, every snapshot of /data (the final one taken at the end included) e2fsck -fn clean.
+# proves: every restore kind (folder, program, volume, everything as at a time) restores and is undone again, changing nothing outside its target
+# run: fullrun
+# vcpus: 2
+# mem: 4G
 set -eu
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/vs-70-restore}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -38,7 +44,7 @@ stop_qemu() {
 }
 trap stop_qemu EXIT
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64" | tail -1
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64" | tail -1
 ESP="target/xtask/esp-$NAME"
 objcopy --strip-debug "$ESP/BITSOS2/SYS/1/KERNEL" "$RUN_DIR/KERNEL"
 cp "$RUN_DIR/KERNEL" "$ESP/BITSOS2/SYS/1/KERNEL"

@@ -4,13 +4,14 @@ transcript must equal alsa-hw.expected), aplay -D hw:0,0 (S16 and FLOAT_LE at 48
 44.1 kHz through plug), speaker-test, and prints each program's output for the log.
 
 Usage: alsa_mcp.py <host port> <token> <dir with s48.wav f48.wav s441.wav> <alsa-hw.expected>
-       alsa_mcp.py <host port> <token> cobalt <seconds>   (SN-7: only alsa-hw cobalt, Cobalt's write pattern)
 Exit status 0 = green."""
 import base64
 import http.client
 import json
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, WAVS, EXPECTED = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 next_id = 0
@@ -33,7 +34,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "sn4-alsa", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -78,55 +79,7 @@ def run(c, argv, timeout_ms=60000):
     return head.splitlines()[0], body(out), body(errpart)
 
 
-def log_times(c, name):
-    """Kernel log times (ms) of `snd <name>` events."""
-    err, t = call(c, "log", {"subsystem": "snd", "name": name, "max": 500})
-    out = []
-    for line in t.splitlines():
-        if "[" in line and "]" in line:
-            try:
-                out.append(float(line.split("[", 1)[1].split("]", 1)[0]) * 1000)
-            except ValueError:
-                pass
-    return out
-
-
-def cobalt(secs):
-    c = connect(180)
-    # Let the boot settle first (the stick's file system and services start in the first seconds).
-    time.sleep(20)
-    st, out, err = run(c, ["/bin/alsa-hw", "cobalt", str(secs)], (secs + 60) * 1000)
-    print(f"--- alsa-hw cobalt {secs}: {st}\n{out[:3000]}{err}")
-    head = out.splitlines()[0] if out else ""
-    need(head.startswith(f"cobalt xruns ") and f" frames {-(-secs * 48000 // 512) * 512} " in head and head.endswith("drain 0"),
-         f"alsa-hw cobalt: {secs} s with Cobalt's writes played and drained", out + err)
-    # An XRUN is QEMU timing when the writer itself was away >= 20 ms just before (its 2048 frames last
-    # 42 ms, the mixer's floor keeps 20 of them: 22 ms away starve it), or the guest's output ran dry (the KernelRt mixer itself was
-    # not run) within the second before it; every other XRUN is a logic error. One output underrun
-    # explains one XRUN only (the refill to the floor after it), so a mixer that starves clients while
-    # also running dry cannot hide behind a few stalls.
-    under = sorted(log_times(c, "mix.hw_underrun") + log_times(c, "hda.underrun"))
-    logic, excused, used = [], 0, set()
-    for line in out.splitlines():
-        if line.startswith("xrun "):
-            _, t, _, _, gap, _ = line.split()
-            t, gap = int(t), int(gap)
-            u = next((i for i, u in enumerate(under) if i not in used and t - 1000 <= u <= t + 100), None)
-            if gap >= 20:
-                excused += 1
-            elif u is not None:
-                used.add(u)
-                excused += 1
-            else:
-                logic.append(line)
-    print(f"cobalt-verdict xruns_logic={len(logic)} xruns_qemu_timing={excused} output_underruns={len(under)}")
-    need(not logic, "alsa-hw cobalt: 0 XRUNs that a stall of the guest does not explain", "\n".join(logic))
-    sys.exit(1 if fail else 0)
-
-
 def main():
-    if WAVS == "cobalt":
-        cobalt(int(EXPECTED))
     c = connect(180)
     for name in ["s48", "f48", "s441"]:
         put(c, f"/tmp/{name}.wav", open(f"{WAVS}/{name}.wav", "rb").read())

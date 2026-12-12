@@ -92,17 +92,21 @@ fn two_sides(what: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 fn place(live: &Path, snap: &Path, rel: &str) -> Result<Report, String> {
+    place_with(live, snap, rel, SYSTEM)
+}
+
+fn place_with(live: &Path, snap: &Path, rel: &str, ops: DirOps) -> Result<Report, String> {
     let _one = one();
     let src = in_snapshot(snap, rel)?;
     let mut rep = Report::default();
-    in_place(live.to_str().unwrap(), &src, rel, snap, &mut rep).map(|_| rep)
+    in_place(live.to_str().unwrap(), &src, rel, snap, ops, &mut rep).map(|_| rep)
 }
 
 #[test]
 fn folder_and_file_swapped_in() {
     let (base, snap, live) = two_sides("swap");
     let r = place(&live, &snap, "home/u/brave").unwrap();
-    assert!(r.replaced && r.files == 2 && r.dirs == 1, "{r:?}");
+    assert!(r.replaced && r.files == 2 && r.dirs == 1 && r.problems.is_empty(), "{r:?}");
     assert_eq!(fs::read(live.join("home/u/brave/prefs")).unwrap(), b"old prefs");
     assert_eq!(fs::read(live.join("home/u/brave/state")).unwrap(), b"old state");
     assert_eq!(fs::read(live.join("home/u/other")).unwrap(), b"untouched");
@@ -117,7 +121,7 @@ fn folder_and_file_swapped_in() {
     // A file whose parents are missing: made, then the file placed (no old one).
     fs::remove_dir_all(live.join("home")).unwrap();
     let r = place(&live, &snap, "home/u/brave/prefs").unwrap();
-    assert!(!r.replaced && r.files == 1, "{r:?}");
+    assert!(!r.replaced && r.files == 1 && r.problems.is_empty(), "{r:?}");
     assert_eq!(fs::read(live.join("home/u/brave/prefs")).unwrap(), b"old prefs");
     fs::remove_dir_all(&base).unwrap();
 }
@@ -185,4 +189,71 @@ fn pending_lines_survive_odd_names() {
     assert_eq!(unhex("zz"), None);
     assert_eq!(unhex("abc"), None);
     assert!(tmp_name(&"x".repeat(255)).len() < 40);
+}
+
+/// Way A (cleanup-survey.md 39): a folder whose fsync fails is restored all the same, and every such folder is
+/// named, the copy's own folders, the top one and the parent the swap changed; the restore runs to its end.
+#[test]
+fn folders_not_synced_are_named_and_the_restore_finishes() {
+    let (base, snap, live) = two_sides("unsynced");
+    fs::create_dir_all(snap.join("home/u/brave/cache/deep")).unwrap();
+    fs::write(snap.join("home/u/brave/cache/deep/x"), b"cached").unwrap();
+    let ops = DirOps { sync: |_| Err(Errno(5)), ..SYSTEM };
+    let r = place_with(&live, &snap, "home/u/brave", ops).unwrap();
+    assert_eq!((r.files, r.dirs, r.replaced), (3, 3, true), "{r:?}");
+    assert_eq!(fs::read(live.join("home/u/brave/prefs")).unwrap(), b"old prefs");
+    assert_eq!(fs::read(live.join("home/u/brave/cache/deep/x")).unwrap(), b"cached");
+    let named: Vec<(String, Lack)> = r.problems.iter().map(|p| (p.path.clone(), p.lack)).collect();
+    let at = |rel: &str| live.join(rel).display().to_string();
+    let want = [at("home/u/brave/cache/deep"), at("home/u/brave/cache"), at("home/u/brave"), at("home/u")];
+    assert_eq!(named, want.iter().map(|p| (p.clone(), Lack::NotSynced)).collect::<Vec<_>>());
+    assert!(r.problems.iter().all(|p| p.why == "errno 5"));
+    let l = problems::lines(&r.problems);
+    assert_eq!(l[0], "finished with problems: 4 folder(s) not safe");
+    assert_eq!(l[3], format!("  {}: not written safely (fsync failed) (errno 5)", at("home/u/brave")));
+    // Nothing hidden left, nothing pending: the restore is whole.
+    assert_eq!(fs::read_dir(live.join("home/u")).unwrap().count(), 2);
+    assert_eq!(fs::read(live.join(PENDING)).unwrap(), b"");
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// A parent the restore makes whose owner or mode cannot be set stays root's 0700 and is named; the file is
+/// restored below it all the same.
+#[test]
+fn parents_without_owner_and_mode_are_named() {
+    let (base, snap, live) = two_sides("owner");
+    fs::remove_dir_all(live.join("home")).unwrap();
+    let ops = DirOps { owner: |_, _, _| Err(Errno(1)), ..SYSTEM };
+    let r = place_with(&live, &snap, "home/u/brave/prefs", ops).unwrap();
+    assert_eq!(fs::read(live.join("home/u/brave/prefs")).unwrap(), b"old prefs");
+    let at = |rel: &str| live.join(rel).display().to_string();
+    let named: Vec<(String, Lack, &str)> = r.problems.iter().map(|p| (p.path.clone(), p.lack, p.why.as_str())).collect();
+    assert_eq!(named, ["home", "home/u", "home/u/brave"].map(|p| (at(p), Lack::OwnerMode, "errno 1")).to_vec());
+    // The mode is still tried after the owner (as before), so each parent got the snapshot's mode.
+    assert_eq!(fs::metadata(live.join("home/u")).unwrap().mode() & 0o7777, fs::metadata(snap.join("home/u")).unwrap().mode() & 0o7777);
+    // A mode that cannot be set either: the parent stays 0700.
+    fs::remove_dir_all(live.join("home")).unwrap();
+    let ops = DirOps { owner: |_, _, _| Err(Errno(1)), mode: |_, _| Err(Errno(1)), ..SYSTEM };
+    let r = place_with(&live, &snap, "home/u/brave/prefs", ops).unwrap();
+    assert_eq!(r.problems.len(), 3);
+    assert_eq!(fs::metadata(live.join("home/u")).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(fs::read(live.join("home/u/brave/prefs")).unwrap(), b"old prefs");
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// What the callers show: the MCP answer and the desktop's socket get `problems` and `result` only when there
+/// are problems, so an everyday answer is the same as before.
+#[test]
+fn the_answer_names_the_problems() {
+    let mut r = Report { path: "/data/home/u/brave".into(), ..Report::default() };
+    let plain = crate::restore_tool::report_json(&r).to_string();
+    assert!(!plain.contains("problems") && !plain.contains("result"), "{plain}");
+    r.problems.push(Problem { path: "/data/home/u/brave".into(), lack: Lack::NotSynced, why: "errno 5".into() });
+    let j = crate::restore_tool::report_json(&r);
+    assert_eq!(j.get("result").and_then(mcpreg::Json::as_str), Some("finished with problems: 1 folder(s) not safe"));
+    let p = &j.get("problems").and_then(mcpreg::Json::as_array).unwrap()[0];
+    assert_eq!((p.get("path").and_then(mcpreg::Json::as_str), p.get("what").and_then(mcpreg::Json::as_str)), (Some("/data/home/u/brave"), Some("not_synced")));
+    let pr = program::ProgramReport { name: "brave".into(), before: 9, package: "1.2 is current already".into(), data: Some(r), ..Default::default() };
+    assert_eq!(pr.problems().len(), 1);
+    assert!(pr.text().contains("restored (0 files, 0 folders), finished with problems: 1 folder(s) not safe: /data/home/u/brave: not written safely (fsync failed) (errno 5)."), "{}", pr.text());
 }

@@ -1,0 +1,13 @@
+[package]
+name = "bitspng"
+version = "0.1.0"
+edition = "2024"
+description = "PNG writer and checked reader, no_std + alloc: MCP's screen, the boot screen's still picture (owner: IN)"
+
+[dependencies]
+# Its inflate reads a PNG; the deflate side is src/deflate.rs (miniz's compressor needs more than a 64 KiB kernel
+# stack, see there).
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+
+[lints]
+workspace = true

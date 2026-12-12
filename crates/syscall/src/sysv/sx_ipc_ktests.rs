@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use hal::entry::UserContext;
 use ktest::{TestResult, kassert, ktest};
+use crate::ktest_kit::have;
 use proc::Process;
 use uapi::ab::sysv::*;
 use uapi::errno::*;
@@ -48,12 +49,7 @@ impl T {
         Ok(T { ctx: UserContext::new(ENTRY, mem + SCRATCH - 4096), p, th, mem, _pin: pin })
     }
     fn call(&mut self, n: usize, args: &[u64]) -> i64 {
-        let mut a = [0u64; 6];
-        a[..args.len()].copy_from_slice(args);
-        let r = &mut self.ctx.regs;
-        (r.rax, r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9) = (n as u64, a[0], a[1], a[2], a[3], a[4], a[5]);
-        crate::dispatch(&self.p, &self.th, &mut self.ctx);
-        self.ctx.regs.rax as i64
+        crate::ktest_kit::play(&self.p, &self.th, &mut self.ctx, n, args)
     }
     fn put(&self, at: u64, b: &[u8]) {
         let _ = self.p.mm.copy_to_user(self.mem + at, b);
@@ -400,6 +396,32 @@ fn shm_life() -> TestResult {
 }
 ktest!("sx.ipc.shm_life", Safe, shm_life);
 
+/// SHM_NORESERVE as linux-7.3.1/ipc/shm.c:764 (QemuOnly: mode 2 holds the whole machine meanwhile): honoured in
+/// mode 0, so a segment larger than RAM costs nothing until touched (without it its size is charged and one request
+/// larger than RAM is refused); ignored in mode 2, where the segment is charged by its size and refused past the
+/// commit limit.
+fn shm_noreserve() -> TestResult {
+    let mut t = other("shmnr")?;
+    let ram = mm_core::frames().ok_or("no frame allocator")?.stats().total_bytes;
+    let big = ram + 4096;
+    let nr = (SHM_NORESERVE | 0o600) as u64;
+    let id = t.call(NR_SHMGET, &[IPC_PRIVATE as u64, big, nr]);
+    kassert!(id >= 0, "mode 0: SHM_NORESERVE segment larger than RAM: {id}");
+    kassert!(t.call(NR_SHMCTL, &[id as u64, IPC_RMID as u64, 0]) == 0);
+    kassert!(t.call(NR_SHMGET, &[IPC_PRIVATE as u64, big, 0o600]) == -ENOMEM, "mode 0 without SHM_NORESERVE: charged by size");
+    let refused = {
+        let _s = mm::overcommit_ktest::Sysctl::never(mm::commit::committed() + 64)?;
+        t.call(NR_SHMGET, &[IPC_PRIVATE as u64, 128 * 4096, nr])
+    };
+    if refused >= 0 {
+        t.call(NR_SHMCTL, &[refused as u64, IPC_RMID as u64, 0]);
+    }
+    kassert!(refused == -ENOMEM, "mode 2: SHM_NORESERVE was honoured past the commit limit: {refused}");
+    t.end();
+    Ok(())
+}
+ktest!("sx.ipc.shm_noreserve", QemuOnly, shm_noreserve);
+
 /// SHM_HUGETLB without a pool, as root (the ABI programs only see EPERM): the size check, then ENOMEM.
 fn shm_huge() -> TestResult {
     let mut root = T::new("sxipc-huge", 0)?;
@@ -499,10 +521,6 @@ fn ns_ends() -> TestResult {
     Ok(())
 }
 ktest!("sx.ipc.ns_ends", Safe, ns_ends);
-
-fn have(path: &str) -> bool {
-    vfs::root_ns().lookup(path).is_ok()
-}
 
 /// The ABI programs against CachyOS's transcripts (the cases `cargo xtask abi-diff abi-sysv` runs).
 fn programs() -> TestResult {

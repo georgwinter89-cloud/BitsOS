@@ -1,0 +1,21 @@
+[package]
+name = "bitseject"
+version = "0.1.0"
+edition = "2024"
+description = "Sticks (Georg 28.11.2026): the root service that ejects a USB stick below /media for the file view alone (SO_PEERCRED and the kernel's program record), through the kernel's /sys/bitsos/eject; and the client the file view asks with"
+publish = false
+
+# usys: SO_PEERCRED/SO_PEERSEC and the program record; svcevents: the event lines and the socket file;
+# laufwerke: the mount table's reader; uapi: the kernel's errno names its eject answers with.
+[dependencies]
+uapi = { path = "../../../crates/uapi" }
+usys = { path = "../../tools/usys" }
+svcevents = { path = "../../lib/svcevents" }
+laufwerke = { path = "../../lib/laufwerke" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "bitseject"
+path = "src/main.rs"

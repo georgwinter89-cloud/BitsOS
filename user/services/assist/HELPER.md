@@ -2,13 +2,14 @@
 
 A provider of kind `program` is a program on this machine that answers instead of an HTTP service. `assist`
 starts it once per answer, hands it the conversation and reads the answer from it. This file is the whole
-contract, version 5; the code is `src/provider/program/`. A helper written for version 1 to 4 runs unchanged
-(see "Version 1" to "Version 4" at the end): version 2 adds what a helper may do when its model has tools of its
+contract, version 6; the code is `src/provider/program/`. A helper written for version 1 to 5 runs unchanged
+(see "Version 1" to "Version 5" at the end): version 2 adds what a helper may do when its model has tools of its
 own, which is to tell what they do and to ask the owner first; version 3 adds the picture of a question for a
 helper that says it takes pictures (see "Pictures"); version 4 hands the helper's model the tools `assist` itself
 offers for this question, the same an HTTP provider gets (see "assist's tools"); version 5 (plan/spec/
 assistent-eins K2) has one level for everything the assistant does, in every chat, and the request names it
-(see "The level").
+(see "The level"); version 6 carries a program's question (`assist --once` with a form, several pictures or a
+role): the form of the answer, up to eight pictures and that nothing is to be kept (see "A program's question").
 
     assist --add NAME
     settings set ai.provider.NAME.kind program
@@ -37,7 +38,7 @@ nothing secret is ever handed to a helper.
 
 One line of JSON (UTF-8), then stdin is closed:
 
-    {"bitsos_helper":5,"provider":"NAME","model":"","max_tokens":64000,"system":"...","level":"ask","messages":[
+    {"bitsos_helper":6,"provider":"NAME","model":"","max_tokens":64000,"system":"...","level":"ask","messages":[
       {"role":"user","text":"..."},{"role":"assistant","text":"..."},
       {"role":"user","text":"...","image":{"media_type":"image/png","data":"iVBORw0KGgo..."}}],
      "bell":"/run/user/1000/assist-bell-6f0c.../s","system_tools":"...","home":"/data/home/1000",
@@ -49,13 +50,13 @@ One line of JSON (UTF-8), then stdin is closed:
 
 | Field | Meaning |
 |---|---|
-| `bitsos_helper` | version of this contract, `5` |
+| `bitsos_helper` | version of this contract, `6` |
 | `provider` | the provider's name in the settings |
 | `model` | `ai.provider.NAME.model`, may be empty |
 | `max_tokens` | `ai.max_tokens`, the longest answer wanted |
 | `system` | the one prompt of every chat without its paragraph about the tools (that is `tools_system`): who the assistant is, the level, the fixed rules, how the view shows text. Use it or not |
 | `level` | version 5: the level the question works under, `answer`, `ask` or `auto` (see "The level") |
-| `messages` | the whole conversation so far, oldest first; the last entry is the new question. Only that one may carry an `image` (see "Pictures") |
+| `messages` | the whole conversation so far, oldest first; the last entry is the new question. Only that one may carry an `image` or `images` (see "Pictures") |
 | `bell` | where to ask the owner before a tool of the helper's own does something (see "Asking the owner"). Not there when no bell could be made, or when the question wants none of the helper's own tools (`own_tools`): then run without tools of its own |
 | `own_tools` | only when `false` (the level `answer`): give the model no tools of its own, only those of `tools`, which then are the reading ones |
 | `system_tools` | a paragraph to add to `system` when the helper gives its model tools: BitsOS asks the owner itself, and what a refusal means. A helper without tools leaves it out |
@@ -64,6 +65,8 @@ One line of JSON (UTF-8), then stdin is closed:
 | `tools` | version 4: `assist`'s tools for this question, each `name`, `description`, `schema` (JSON Schema of its input) and `class` (`read`, `change`, `other`). Not there when none are offered. A helper whose model has tools of its own (`own_tools` not false) may leave out the native ones it has an equivalent of: `befehl`, `befehl_ausgabe`, `befehl_beenden`, `datei_lesen`, `datei_schreiben`, `datei_aendern`, `dateien_finden`, `text_suchen`, `web_holen` (version 5; never `loeschen`, which keeps the trash) |
 | `tool_socket` | version 4: where the model's calls of `tools` go (see "assist's tools"); there exactly when `tools` is |
 | `tools_system` | version 4, optional: what the chat's prompt says about these tools, to add to `system` when the helper hands them on |
+| `schema` | version 6, only for a program's question with a form: the JSON Schema the whole answer must fit (see "A program's question") |
+| `keep` | version 6, only as `false`: a program asks; keep nothing of this question (no session, no transcript, no state) |
 
 `role` is `user` or `assistant`. The whole conversation comes with every request; a helper that keeps state
 between two starts must check it against `messages` itself. Two entries with the same role can follow each
@@ -104,13 +107,39 @@ owner that the answer knows only the window's title.
 
 - Only the newest question (the last entry) carries a picture: the newest picture of the conversation, so a
   follow-up about the same window carries it again (a helper need not keep anything between requests). At most
-  one picture per line. A helper that keeps it for later stores a picture of the owner's screen: say so in its
+  one picture per line, except for a helper that reads version 6 (see "A program's question"), which gets every
+  picture of that question as `images`, a list of up to eight such objects. A helper that keeps it for later stores a picture of the owner's screen: say so in its
   own documentation, keep it private to the owner and not longer than needed.
 - `assist` checks type, alphabet and size before it sends; a picture that does not fit is left out. A helper
   that gets one it cannot read says so with `stop` `error` rather than answering as if it had seen it.
 - Why a description and not a question to the helper: a view must know before the first question whether a
   picture can go, and a helper of version 1 or 2 would take any line on stdin as its request. Reading the
   description executes nothing.
+
+## A program's question (version 6)
+
+A program on the machine asks the system AI with `assist --once`, and three flags make it a program's question:
+`--json-schema FILE` (the answer is exactly one JSON value that fits), `--image FILE` (up to eight PNG or JPEG
+pictures of at most 10 MB of base64 each, the Claude API's limit per picture, below this protocol's 12 MiB) and
+`--role ROLE` (the provider of `ai.role.ROLE` answers). Such a question has no tools: no `tools`, no `bell`,
+`own_tools` is `false`. `system` is a short prompt of its own instead of the chat's, and `keep` is `false`.
+
+    {"bitsos_helper":6,...,"own_tools":false,"keep":false,
+     "schema":{"type":"object","properties":{"sum":{"type":"integer"}},"required":["sum"],"additionalProperties":false},
+     "messages":[{"role":"user","text":"...","images":[{"media_type":"image/png","data":"..."},{"media_type":"image/jpeg","data":"..."}]}]}
+
+- `schema` is the subset of JSON Schema every provider takes alike: `type`, `properties`, `required`, `items`,
+  `enum`, `description`, and every object closed with `additionalProperties: false`. A helper hands it to its
+  model's own structured output where there is one (claude-abo: `claude --json-schema`) and sends the JSON value
+  as the answer's `text`, nothing before or after it. `assist` checks the fit itself; an answer that does not fit
+  comes back once as a new question naming the fault, and a second one that does not fit ends with exit code 4.
+- `keep: false`: the program's question and its answer are the program's own. Keep no session and no transcript
+  of it, and write nothing of it to disk that outlives the answer.
+- These fields go only to a helper whose description says it reads them: `request = 6` (see "Telling the settings
+  page about a helper"). Every other helper gets the form in words at the end of the newest question's text, as
+  much as a model can be told, and at most one picture. A program's question with more than one picture for such a
+  helper, or with any picture for a helper that does not take pictures, ends in a German sentence (exit code 1)
+  before the helper is started: a program must never get an answer to a question its pictures never reached.
 
 ## assist's tools (version 4)
 
@@ -343,16 +372,18 @@ file holds `key = value` lines; `#` starts a comment, unknown keys are skipped:
     place = cloud
     models = fable: Fable, opus: Opus
     pictures = yes
+    request = 6
 
 | Key | |
 |---|---|
-| `bitsos_helper` | the version of the description, `1` to `4` (version 5 of the request needs no new word here); required |
+| `bitsos_helper` | the version of the description, `1` to `4` (version 5 of the request needs no new word here, version 6 the key `request`); required |
 | `name` | the name the page shows, one line, at most 60 characters; required |
 | `about` | one German line what it is, at most 160 characters; optional |
 | `path` | the full path of the helper, a file that can be run; required |
 | `place` | `cloud` or `local`: where the conversation goes. Optional; without it the owner sets the place |
 | `models` | the models the sidebar's model list offers, `value: label` separated by commas; optional (see below) |
 | `pictures` | `yes`: the helper takes the picture of a question (see "Pictures"); counts only with `bitsos_helper = 3` or later. Anything else, or no line: text only |
+| `request` | `6`: the helper reads the fields of version 6 of the request (`schema`, `images`, `keep`). Anything else, or no line: version 5 at most. The description's own version stays `1` to `4` |
 
 What the page does with the folder, and why:
 
@@ -372,7 +403,7 @@ What the page does with the folder, and why:
   models line is ignored: why`); the rest of the description still counts, and only the first `models` line is
   read. The list matches a provider to its description by the provider's path (the same file, links followed).
 - `assist` reads the same folder by the same rules (owner only, no link, at most 32 files of 4 KiB, nothing
-  executed) to know whether a provider's helper takes pictures; it matches the provider by its path, links
+  executed) to know whether a provider's helper takes pictures and which request it reads; it matches the provider by its path, links
   followed.
 - The description changes nothing by itself: the provider is made only by the owner's click, and every rule of
   the settings (what needs the owner's own yes) is the same as for a provider typed in by hand.
@@ -403,6 +434,12 @@ so it answers without tools.
 
 A helper of version 4 knows no `level`, `words` or `images`: fields it does not know. It reads `allow` as before,
 which now says what the level means per kind, and runs unchanged.
+
+## Version 5
+
+A helper of version 5 knows no `schema`, `keep` or a message's `images`, and never gets them: its description does
+not say `request = 6`. A program's form reaches it in words at the end of the question, and `assist` checks the
+answer as for any other. An `assist` of version 5 never sends a program's question.
 
 ## A complete helper
 

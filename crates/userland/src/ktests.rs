@@ -22,15 +22,19 @@ const SIGKILL: u32 = uapi::ab::signal::SIGKILL;
 mod atspi;
 mod bb;
 mod brave;
-mod cobalt;
 mod fetch;
+mod laufwerke;
 mod mesa;
 mod office;
 mod pkg;
+mod portal;
 mod settings;
 mod steam;
+mod sudo;
+mod sticks;
 mod tools;
 mod vkquake;
+mod wine;
 
 static RUN: AtomicU32 = AtomicU32::new(0);
 

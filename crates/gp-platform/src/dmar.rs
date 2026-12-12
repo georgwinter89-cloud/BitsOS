@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 /// Header (36) + host address width (1) + flags (1) + reserved (10) (actbl1.h:802-807).
 pub const HEADER_LEN: usize = 48;
-/// DMAR flags (linux-7.3.1/include/linux/dmar.h:24-26).
+/// DMAR flags, all three (linux-7.3.1/include/linux/dmar.h:24-26).
 pub const FLAG_INTR_REMAP: u8 = 0x1;
 pub const FLAG_X2APIC_OPT_OUT: u8 = 0x2;
 pub const FLAG_PLATFORM_OPT_IN: u8 = 0x4;
@@ -89,7 +89,8 @@ impl Dmar {
     pub fn platform_opt_in(&self) -> bool {
         self.flags & FLAG_PLATFORM_OPT_IN != 0
     }
-    pub fn intr_remap(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn intr_remap(&self) -> bool {
         self.flags & FLAG_INTR_REMAP != 0
     }
 }

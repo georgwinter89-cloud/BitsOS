@@ -6,9 +6,25 @@
 // request waits up to 5 minutes for Georg's answer and prints it (the end time); status prints the time left.
 // Exit code 0 granted (status: a grant runs), 1 refused (status: none), 2 not asked (unreachable, token, key;
 // status: still "grants not loaded yet" after the wait, MC-11: right after a start the installer has not reported).
-import { connect, McpError, NOT_LOADED, readToken } from './mcp-call.mjs';
-import { tokenFileFor } from './token.mjs';
+import { connect, deskOpts, McpError, NOT_LOADED } from './mcp-call.mjs';
 import { isMain } from './is-main.mjs';
+
+// What an access_status answer says: 'full', 'none' or 'loading' (the installer has not handed the grants over).
+export function accessState(r) {
+  if (r.isError) return 'none';
+  if (r.text.startsWith('full access')) return 'full';
+  if (r.text.startsWith(NOT_LOADED)) return 'loading';
+  return 'none';
+}
+
+// The hours a request may name (the dialog's range): a whole number 1..168, else undefined.
+export function hoursOf(v) {
+  const h = Number(v);
+  return Number.isInteger(h) && h >= 1 && h <= 168 ? h : undefined;
+}
+
+// request_access waits for Georg at the keyboard: the dialog waits up to 4 minutes, the call a little longer.
+export const REQUEST_MS = 310000;
 
 const USAGE = 'usage: node access.mjs <host[:port]> request [--hours 1..168] [--reason TEXT] | status  [--tls DIR|auto] [--token-file F]';
 
@@ -23,21 +39,21 @@ export async function main(argv) {
   if (!host || !['request', 'status'].includes(what) || rest.length > 2 || Object.values(opts).includes(undefined)) { console.error(USAGE); return 2; }
   const args = {};
   if (opts.hours !== undefined) {
-    const h = Number(opts.hours);
-    if (!Number.isInteger(h) || h < 1 || h > 168) { console.error(`--hours ${opts.hours}: 1 to 168`); return 2; }
-    args.hours = h;
+    args.hours = hoursOf(opts.hours);
+    if (args.hours === undefined) { console.error(`--hours ${opts.hours}: 1 to 168`); return 2; }
   }
   if (opts.reason !== undefined) args.reason = String(opts.reason).slice(0, 200);
   try {
-    const s = await connect(host, { token: readToken(tokenFileFor(opts['token-file'], opts['gaming-pc'])), tls: opts.tls, tokenFile: opts['token-file'], ms: 30000 });
+    const s = await connect(host, { ...deskOpts(opts), ms: 30000 });
     if (what === 'status') {
       const r = await s.call('access_status', {});
       console.log(r.texts[0] ?? r.text);
-      if (r.isError || r.text.startsWith(NOT_LOADED)) return 2;
-      return r.text.startsWith('full access') ? 0 : 1;
+      const st = accessState(r);
+      if (r.isError || st === 'loading') return 2;
+      return st === 'full' ? 0 : 1;
     }
     console.log('asking Georg at the Mini-PC\'s keyboard (the dialog waits up to 4 minutes) ...');
-    const r = await s.call('request_access', args, 310000);
+    const r = await s.call('request_access', args, REQUEST_MS);
     console.log(r.text);
     return r.isError ? 1 : 0;
   } catch (e) {

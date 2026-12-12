@@ -14,7 +14,9 @@
 //! `context.roots`, one less in `context.private_roots`, a name less in `context.excludes`, a longer
 //! `context.claude.snippet_chars`, `context.claude.allow_forget` or `context.enabled` turned on. The other
 //! direction (a private folder more, a shorter snippet) is anyone's, and so is a private folder taken off the
-//! list when no folder of `context.roots` lies in it or around it (it is then read by nobody).
+//! list when no folder of `context.roots` lies in it or around it (it is then read by nobody). Because such a
+//! folder may come into view later with a folder more in `context.roots`, the sentence Georg confirms for that
+//! folder names it and every folder in it that was private once and is not any more (A2's side finding).
 
 use crate::value::Value;
 
@@ -24,7 +26,7 @@ pub const LEVEL: &str = "ai.level";
 /// How much a level holds back: the greater allows less. None: not a level.
 fn strictness(level: &Value) -> Option<u8> {
     match level {
-        Value::Text(t) => ["auto", "ask", "answer"].iter().position(|l| l == t).and_then(|i| u8::try_from(i).ok()),
+        Value::Text(t) => ["auto", "ask", "answer"].iter().position(|l| l == t).map(|i| i as u8),
         _ => None,
     }
 }
@@ -104,15 +106,45 @@ fn context_loosens(key: &str, how: Loose, old: &Value, new: &Value, now: &dyn Fn
 /// Some: `key` is one of these levels and the change from `old` to `new` allows more than before (the German
 /// sentence of what would happen). Judged alone: as if every other key could make it matter.
 pub fn loosens(key: &str, old: &Value, new: &Value) -> Option<String> {
-    loosens_beside(key, old, new, &|_| None)
+    loosens_beside(key, old, new, &|_| None, &|_| Vec::new())
 }
 
-/// `loosens` with the other keys' values as they stand now (`now`: None for a key that is not there).
-pub fn loosens_beside(key: &str, old: &Value, new: &Value, now: &dyn Fn(&str) -> Option<Value>) -> Option<String> {
+/// The sentence for folders more in `context.roots`: which, and which folders in them were private once and
+/// are not now (taken off `context.private_roots` while no root lay around them).
+fn roots_sentence(more: &str, old: &Value, new: &Value, now: &dyn Fn(&str) -> Option<Value>, earlier: Earlier) -> String {
+    let was = entries(old);
+    let added: Vec<&str> = entries(new).into_iter().filter(|e| !was.contains(e)).collect();
+    let private = "context.private_roots";
+    let still = now(private);
+    let still = still.as_ref().map(entries).unwrap_or_default();
+    let mut once: Vec<String> = Vec::new();
+    for v in earlier(private) {
+        for e in entries(&v) {
+            if !still.contains(&e) && added.iter().any(|a| overlap(a, e)) && !once.iter().any(|o| o == e) {
+                once.push(e.to_string());
+            }
+        }
+    }
+    let mut s = format!("{more}: {}.", added.join(", "));
+    if !once.is_empty() {
+        s.push_str(&format!(" Darin liegt, was früher privat war und es jetzt nicht mehr ist: {}.", once.join(", ")));
+    }
+    s
+}
+
+/// The values a key had before (the journal's), for the sentence of `loosens_beside`.
+pub type Earlier<'a> = &'a dyn Fn(&str) -> Vec<Value>;
+
+/// `loosens` with the other keys' values as they stand now (`now`: None for a key that is not there) and
+/// the values they had before (`earlier`).
+pub fn loosens_beside(key: &str, old: &Value, new: &Value, now: &dyn Fn(&str) -> Option<Value>, earlier: Earlier) -> Option<String> {
     let sentence = || "Das erlaubt dem Assistenten mehr als bisher, ohne dich zu fragen.".to_string();
     if let Some((_, how)) = CONTEXT.iter().find(|(k, _)| *k == key) {
-        return context_loosens(key, *how, old, new, now)
-            .then(|| "Das zeigt einer KI mehr von deinen Dateien als bisher.".to_string());
+        if !context_loosens(key, *how, old, new, now) {
+            return None;
+        }
+        let more = "Das zeigt einer KI mehr von deinen Dateien als bisher";
+        return Some(if key == "context.roots" { roots_sentence(more, old, new, now, earlier) } else { format!("{more}.") });
     }
     if key == "ai.mcp.ask_tools" {
         // Anything but a plain false before counts as on: leaving it is never loosening.
@@ -180,12 +212,30 @@ mod tests {
         }
         // A private folder off the list is free while no folder an AI sees lies in it or around it.
         let roots = |r: &'static str| move |k: &str| (k == "context.roots").then(|| v(r));
+        let none = |_: &str| Vec::new();
         let p = "context.private_roots";
-        assert!(loosens_beside(p, &v("/d/Privat"), &v(""), &roots("/d/Dokumente")).is_none());
-        assert!(loosens_beside(p, &v("/d/Privat"), &v(""), &roots("")).is_none());
-        assert!(loosens_beside(p, &v("/d/Privat"), &v(""), &roots("/d/Privatsachen")).is_none(), "a name that only starts alike");
-        assert!(loosens_beside(p, &v("/d/Privat/"), &v(""), &roots("/d/Privat")).is_some(), "the same folder");
-        assert!(loosens_beside(p, &v("/d/Privat"), &v(""), &roots("/d")).is_some(), "a root around it");
-        assert!(loosens_beside(p, &v("/d"), &v(""), &roots("/d/Briefe")).is_some(), "a root in it");
+        assert!(loosens_beside(p, &v("/d/Privat"), &v(""), &roots("/d/Dokumente"), &none).is_none());
+        assert!(loosens_beside(p, &v("/d/Privat"), &v(""), &roots(""), &none).is_none());
+        assert!(loosens_beside(p, &v("/d/Privat"), &v(""), &roots("/d/Privatsachen"), &none).is_none(), "a name that only starts alike");
+        assert!(loosens_beside(p, &v("/d/Privat/"), &v(""), &roots("/d/Privat"), &none).is_some(), "the same folder");
+        assert!(loosens_beside(p, &v("/d/Privat"), &v(""), &roots("/d"), &none).is_some(), "a root around it");
+        assert!(loosens_beside(p, &v("/d"), &v(""), &roots("/d/Briefe"), &none).is_some(), "a root in it");
+    }
+
+    /// A2's side finding: a private folder taken off while no root lay around it, then a root around it. The
+    /// sentence Georg confirms for the root says the folder is not private any more.
+    #[test]
+    fn a_root_around_a_folder_that_was_private_says_so() {
+        let v = |s: &str| Value::Text(s.into());
+        let r = "context.roots";
+        let private_now = |p: &'static str| move |k: &str| (k == "context.private_roots").then(|| v(p));
+        let journal = |k: &str| if k == "context.private_roots" { vec![v("/d/Privat; /e/Geheim"), v("/e/Geheim")] } else { Vec::new() };
+        let s = loosens_beside(r, &v(""), &v("/d"), &private_now("/e/Geheim"), &journal).unwrap();
+        assert!(s.contains(": /d.") && s.contains("früher privat") && s.contains("/d/Privat"), "{s}");
+        assert!(!s.contains("/e/Geheim"), "a folder outside the new root and one still private stay unnamed: {s}");
+        let s = loosens_beside(r, &v(""), &v("/d"), &private_now("/d/Privat"), &journal).unwrap();
+        assert!(!s.contains("früher privat"), "a folder that is private again is no news: {s}");
+        let s = loosens_beside(r, &v("/d"), &v("/d; /f"), &private_now(""), &journal).unwrap();
+        assert!(s.contains(": /f.") && !s.contains("früher privat"), "only the folders that come into view count: {s}");
     }
 }

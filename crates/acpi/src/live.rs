@@ -99,6 +99,17 @@ pub fn tables() -> Option<&'static Acpi> {
     STATE.get().map(|s| &s.acpi)
 }
 
+/// One table the root lists, read whole now through the boot's guarded reader (thread context: a reserved page is
+/// mapped uncached and kept, as at boot): for a driver that needs a table the boot's parse kept only the header
+/// of (amdgpu's VFCT, the VBIOS image, wave 46). `None`: before `init`, or no such table listed.
+pub fn table_bytes(sig: &crate::sdt::Signature) -> Option<Result<alloc::vec::Vec<u8>, crate::mem::TableError>> {
+    let st = STATE.get()?;
+    let t = st.acpi.tables.iter().find(|t| &t.header.signature == sig)?;
+    let snap = pci_snapshot().unwrap_or_else(|| Arc::new(PciSnapshot::unknown()));
+    let mut mem = KernelMem::new(&st.map, st.phys_bits, &*snap).with_ecam(&st.acpi.mcfg);
+    Some(crate::mem::load(&mut mem, t.phys, Some(*sig)).map(|l| l.bytes))
+}
+
 /// The firmware memory map `init` was given.
 pub fn memory_map() -> Option<&'static MemMap> {
     STATE.get().map(|s| &s.map)

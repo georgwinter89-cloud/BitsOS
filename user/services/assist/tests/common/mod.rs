@@ -1,9 +1,11 @@
 //! What the tests of assist share: a real settingsd in this process (its registry on a fresh temporary stick,
 //! reachable both directly and through its socket), a fake provider on a loopback port that answers from the
 //! recordings in host/tests/cl/assist-rec, and a screen that writes everything down.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary that includes this module uses a part of it")]
 
+pub mod client;
 pub mod door;
+pub mod short;
 pub mod stage;
 
 use assist::config;
@@ -31,8 +33,19 @@ pub fn recording(name: &str) -> Vec<u8> {
     std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
+/// A change asked by `s` itself (the assistant's program when `s` is a [`World`]).
+pub fn set(s: &dyn Settings, key: &str, value: impl Into<Json>) -> Result<Json, Refused> {
+    let a = s.request(&Json::obj().with("op", "set").with("key", key).with("value", value).with("source", "test"))?;
+    if a.get("ok").and_then(Json::as_bool) == Some(true) {
+        return Ok(a);
+    }
+    Err(Refused { code: a.str("error").unwrap_or("error").to_string(), message: a.str("message").unwrap_or("").to_string() })
+}
+
 pub struct World {
     pub root: PathBuf,
+    /// Where the world's sockets lie (short.rs); the other files stay under `root`.
+    pub sockets: short::ShortDir,
     pub socket: PathBuf,
     pub shared: Arc<Shared>,
     /// Every event settingsd would write to the kernel log.
@@ -40,6 +53,9 @@ pub struct World {
     /// Who the requests made here come from: the `assist` program of this build, as the user of this test, so
     /// the real program started by a test owns the same secrets (settingsd tells owners by program, CL-S).
     pub me: Peer,
+    /// The desktop's page „KI“ next to it: the compositor `bitscomp` of the same directory, the one program that
+    /// changes the AI's settings (RV-4; a host has no grant holder, settingsd's `vouch.rs`).
+    pub page: Peer,
 }
 
 impl World {
@@ -51,17 +67,19 @@ impl World {
         assist::tools::native::trash::keep_tests_in(&PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("assist-trash").join(assist::tools::native::trash::FOLDER));
         std::fs::create_dir_all(root.join("sys")).unwrap();
         std::fs::create_dir_all(root.join("stick")).unwrap();
-        let socket = root.join("settings.sock");
+        let sockets = short::ShortDir::new();
+        let socket = sockets.join("settings.sock");
         let paths = Paths { stick: root.join("stick"), fallback: root.join("fb"), sys: root.join("sys"), socket: socket.clone() };
-        let (ev, events) = Events::capture();
+        let (ev, events) = Events::capture("settingsd");
         let mut reg = Registry::open(paths, ev, Duration::from_millis(500));
         // As the kernel names the running program (a build directory may be reached through a link).
         let assist = std::fs::canonicalize(env!("CARGO_BIN_EXE_assist")).unwrap();
         reg.set_system_dir(assist.parent().unwrap());
         let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&root).unwrap());
         let me = Peer::program(uid, assist.to_str().unwrap());
+        let page = Peer::program(uid, assist.with_file_name("bitscomp").to_str().unwrap());
         let shared = Arc::new(Shared::new(reg));
-        World { root, socket, shared, events, me }
+        World { root, sockets, socket, shared, events, me, page }
     }
 
     /// Serves the registry on its socket, for tests that start the real `assist` program. (Not through
@@ -73,26 +91,27 @@ impl World {
         &self.socket
     }
 
-    /// The test's own setting up. Where only Georg's own yes counts (a level that allows more, leash.rs) it is
-    /// his hand: root at the console, confirmed.
+    /// The test's own setting up, as Georg does it: the AI's settings on the page „KI“ with his yes (RV-4), the
+    /// system settings as root, everything else as this program.
     pub fn set(&self, key: &str, value: impl Into<Json>) {
         let value = value.into();
-        match settings::set(self, key, value.clone(), "test") {
-            Ok(_) => {}
-            Err(e) if e.code == "not_confirmer" => {
-                let req = Json::obj().with("op", "set").with("key", key).with("value", value).with("source", "test").with("confirmed", true);
-                let a = self.request_as(&Peer::program(0, "/bin/settings"), &req);
-                assert_eq!(a.get("ok").and_then(Json::as_bool), Some(true), "set {key} as Georg: {}", a.to_text());
-            }
-            Err(e) => panic!("set {key}: {e}"),
-        }
+        let by = if settingsd::rules::desk_only(key) {
+            self.page.clone()
+        } else if settingsd::rules::root_only(key) {
+            Peer::program(0, "/bin/settings")
+        } else {
+            self.me.clone()
+        };
+        let req = Json::obj().with("op", "set").with("key", key).with("value", value).with("source", "test").with("confirmed", true);
+        let a = self.request_as(&by, &req);
+        assert_eq!(a.get("ok").and_then(Json::as_bool), Some(true), "set {key} as Georg: {}", a.to_text());
     }
 
     pub fn value(&self, key: &str) -> Json {
         settings::get(self, key).unwrap_or_else(|e| panic!("get {key}: {e}"))
     }
 
-    /// Adds a provider the way `assist --add` and `settings set` do (settingsd makes the keys from the list).
+    /// Adds a provider the way the page „KI“ does (settingsd makes the keys from the list).
     pub fn provider(&self, id: &str, kind: &str, address: &str, place: &str, key: Option<&str>) {
         let mut ids = config::parse_ids(self.value("ai.providers").as_str().unwrap_or(""));
         ids.push(id.to_string());
@@ -271,6 +290,40 @@ impl Fake {
     pub fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
     }
+}
+
+/// A text answer in three pieces, the stream each kind sends.
+pub fn text_stream(kind: &str, text: &str) -> Vec<u8> {
+    let cut = text.char_indices().map(|(i, _)| i).filter(|i| i % 7 == 0).collect::<Vec<_>>();
+    let mut pieces: Vec<&str> = cut.windows(2).map(|w| &text[w[0]..w[1]]).collect();
+    pieces.push(&text[*cut.last().unwrap()..]);
+    let q = |p: &str| Json::from(p).to_text();
+    let mut s = String::new();
+    match kind {
+        "anthropic" => {
+            s.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"content\":[]}}\n\n");
+            s.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
+            for p in pieces {
+                s.push_str(&format!("event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}\n\n", q(p)));
+            }
+            s.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n");
+            s.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+        }
+        "openai" => {
+            for p in pieces {
+                s.push_str(&format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n", q(p)));
+            }
+            s.push_str("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        }
+        _ => {
+            let n = pieces.len();
+            for (i, p) in pieces.into_iter().enumerate() {
+                let end = if i + 1 == n { ",\"finishReason\":\"STOP\"" } else { "" };
+                s.push_str(&format!("data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":{}}}]}},\"index\":0{end}}}]}}\n\n", q(p)));
+            }
+        }
+    }
+    s.into_bytes()
 }
 
 /// An Anthropic stream with one tool call whose input is `input` (raw text), then the stop reason.

@@ -9,6 +9,7 @@
 //! - `queue`: the elevator as plain logic (host-tested).
 //! - `policy`: the write-refusal hook (R8a): Windows/EFI partition tables (`table`), the boot stick
 //!   (CONFIG `stick_write`), other USB disks (`usb_msd_write`), NVMe (`nvme_write`), plugged-in `WriteGate`s.
+//! - `mounted`: a mounted file system's label and id by its device (for `/sys/class/block`).
 //! - `bdev`: a whole disk as a page-cache file (FS-5's `Backend`).
 //! - `ramdisk`: the RAM disk for tests (limits, error injection, pause, call log).
 //! - `shutdown` (RB-14): the storage stop before a reset or a Reload (disks closed, drained, cache flushed,
@@ -32,6 +33,7 @@ pub mod iostat;
 mod lift;
 mod ktests;
 mod ktests_guard;
+pub mod mounted;
 mod prio_ktests;
 mod shutdown_ktests;
 pub mod policy;
@@ -53,6 +55,8 @@ mod discard_tests;
 mod shutdown_tests;
 #[cfg(test)]
 mod prio_tests;
+#[cfg(test)]
+mod growth_tests;
 
 use alloc::string::String;
 use alloc::sync::Arc;

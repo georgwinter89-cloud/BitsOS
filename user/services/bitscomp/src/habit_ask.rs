@@ -196,6 +196,7 @@ impl App {
         match what {
             Answer::Yes => {
                 self.habit_event("vorrang_ja", vec![("app", mcpreg::Json::str(&a.app))]);
+                // A refusal is told inside: a journal line and Georg's notice once per program.
                 let _ = self.vorrang_set(a.target, "hoch", &a.name);
                 if let Some(r) = self.habit.vorrang.iter_mut().find(|r| r.id == a.id) {
                     (r.ask, r.hinted) = (false, true);

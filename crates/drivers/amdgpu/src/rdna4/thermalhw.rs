@@ -9,7 +9,7 @@ use super::smu14::{self, Line, SmuStop};
 use crate::gpucore::psp::{Bound, Cond, Hw};
 use alloc::format;
 use alloc::string::String;
-use rdna4_core::metrics14::{self, Temps};
+use rdna4_core::metrics14::{self, Metrics, Temps};
 use rdna4_core::smu14::msg;
 use rdna4_core::thm14;
 use rdna4_core::thmgate::{Action, Gate};
@@ -96,6 +96,11 @@ pub fn acknowledge(hw: &mut dyn Hw, regs: &Regs14, ctx: u32, high: Option<u32>) 
 /// then `sizeof(SmuMetricsExternal_t)` bytes out of the driver table (on the heap), parsed by the documented
 /// header. HDP 7 has no invalidate (Linux's `amdgpu_hdp_invalidate` does nothing here), so none is made.
 pub fn read_temps(hw: &mut dyn Hw, regs: &Regs14, driver_at: u64) -> Result<Temps, String> {
+    read_metrics(hw, regs, driver_at).map(|m| m.temps)
+}
+
+/// Wave 46 (GD): the same one transfer, with the fields INFO's sensors read (`metrics14::Metrics`).
+pub fn read_metrics(hw: &mut dyn Hw, regs: &Regs14, driver_at: u64) -> Result<Metrics, String> {
     let mut g = Gated::new(hw, regs, Action::Metrics, Some(driver_at));
     let mut line = Line { first: false, ..Line::default() };
     smu14::send(&mut g, regs, &mut line, msg::TRANSFER_TABLE_SMU2DRAM, metrics14::TRANSFER_ARG, false).map_err(|e| match e {
@@ -110,5 +115,35 @@ pub fn read_temps(hw: &mut dyn Hw, regs: &Regs14, driver_at: u64) -> Result<Temp
     if !g.mem_read(driver_at, &mut bytes) {
         return Err(String::from("the driver table does not read"));
     }
-    metrics14::parse(&bytes).map_err(String::from)
+    metrics14::parse_metrics(&bytes).map_err(String::from)
+}
+
+/// What became of one power message (wave 50).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// Answered OK.
+    Ok,
+    /// Answered, and not OK: the PMFW refused it, and its state is as before.
+    Refused(u32),
+    /// Nothing reached the mailbox (the message before has no answer, or the gate refused): nothing changed.
+    NotSent,
+    /// It went out and no answer came within Linux's reads: it may still take effect.
+    Unanswered,
+}
+
+/// Wave 50: one message of `refuse::SMU_POWER` with Linux's argument, through the handler's gate opened for it
+/// (`thmgate::Action::Power`), in Linux's mailbox form (`smu14::send`).
+pub fn send_power(hw: &mut dyn Hw, regs: &Regs14, p: rdna4_core::thmgate::Power) -> Sent {
+    let arg = p.argument();
+    let mut g = Gated::new(hw, regs, Action::Power(p), None);
+    let mut line = Line { first: false, ..Line::default() };
+    match smu14::send(&mut g, regs, &mut line, p.message(), arg, false) {
+        Ok(_) => Sent::Ok,
+        Err(SmuStop::Answer { code, .. }) => Sent::Refused(code),
+        // The card took no write of the message: nothing went out.
+        Err(SmuStop::Refused { .. }) => Sent::NotSent,
+        Err(_) if !line.sent => Sent::NotSent,
+        Err(_) if line.answered => Sent::Refused(0),
+        Err(_) => Sent::Unanswered,
+    }
 }

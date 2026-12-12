@@ -12,8 +12,8 @@
 //! orphans to it), PR_SET/GET_TIMERSLACK, PR_SET/GET_THP_DISABLE, PR_MCE_KILL/_GET, PR_GET/SET_TIMING,
 //! PR_GET/SET_TSC (always enabled), PR_GET_TID_ADDRESS, PR_GET_AUXV, PR_TASK_PERF_EVENTS_*, PR_GET_SECCOMP,
 //! PR_CAPBSET_READ/DROP, PR_GET/SET_SECUREBITS, PR_GET/SET_KEEPCAPS, PR_CAP_AMBIENT, PR_SET_PTRACER,
-//! PR_SET/GET_IO_FLUSHER, PR_GET_SPECULATION_CTRL/SET (V2 does no per-task speculation control: "not
-//! affected" / ENXIO), PR_SET_SYSCALL_USER_DISPATCH off, PR_SET_MM_MAP_SIZE.
+//! PR_SET/GET_IO_FLUSHER, PR_GET_SPECULATION_CTRL/SET (as Linux answers with the mitigations BitsOS has: no
+//! per-task control, see `spec_ctrl_get`), PR_SET_SYSCALL_USER_DISPATCH off, PR_SET_MM_MAP_SIZE.
 //! Refused like a kernel without the feature (EINVAL, logged once each): PR_SET_SYSCALL_USER_DISPATCH on, PR_SET/GET_MDWE (needs MM to refuse W+X), PR_SET_VMA (anonymous VMA
 //! names), PR_SCHED_CORE, PR_SET/GET_MEMORY_MERGE (no KSM); arch options of other CPUs EINVAL as on x86.
 
@@ -36,7 +36,6 @@ const SECURE_KEEP_CAPS_LOCKED: u32 = 5;
 const SAVED_AUXV_BYTES: usize = 2 * (3 + 22 + 1) * 8;
 /// `sizeof(struct prctl_mm_map)` (PR_SET_MM_MAP_SIZE).
 const PRCTL_MM_MAP_SIZE: u32 = 104;
-const PR_SPEC_NOT_AFFECTED: i64 = 0;
 /// L7-SYNC: the prctl options of Linux 7.3.1 that CachyOS answers (include/uapi/linux/prctl.h:379-397).
 const PR_TIMER_CREATE_RESTORE_IDS: i32 = 77;
 const PR_TIMER_CREATE_RESTORE_IDS_OFF: u64 = 0;
@@ -137,15 +136,20 @@ fn lsm_prctl(c: &SysCtx<'_>, option: i32, a: [u64; 4]) -> Option<i64> {
                 _ => -EINVAL,
             }
         }
-        // Yama: nothing to remember without ptrace; an unknown tracer pid is EINVAL.
+        // RV-2, Yama's `yama_task_prctl` (linux-7.3.1/security/yama/yama_lsm.c:221): for the caller's thread group,
+        // 0 deletes the relation, PR_SET_PTRACER_ANY (or -1 as an int) lets anyone attach, a pid names the tracer
+        // (its thread group and that group's descendants); an unknown pid is EINVAL.
         PR_SET_PTRACER => {
-            if arg2 == 0 || arg2 == u64::MAX || arg2 as i32 == -1 {
-                0
-            } else if crate::ns_sys::find_thread(c, arg2 as u32).is_some() {
-                0
+            let g = c.proc.group();
+            if arg2 == 0 {
+                g.set_ptracer(None);
+            } else if arg2 == u64::MAX || arg2 as i32 == -1 {
+                g.set_ptracer(Some(proc::yama::Tracer::Anyone));
             } else {
-                -EINVAL
+                let Some(t) = crate::ns_sys::find_thread(c, arg2 as u32) else { return Some(-EINVAL) };
+                g.set_ptracer(Some(proc::yama::Tracer::Group(alloc::sync::Arc::downgrade(t.group()))));
             }
+            0
         }
         _ => return None,
     })
@@ -271,20 +275,13 @@ fn sys_prctl(c: &mut SysCtx<'_>) -> i64 {
             if arg3 | arg4 | arg5 != 0 {
                 return -EINVAL;
             }
-            match arg2 {
-                PR_SPEC_STORE_BYPASS | PR_SPEC_INDIRECT_BRANCH | PR_SPEC_L1D_FLUSH => PR_SPEC_NOT_AFFECTED,
-                _ => -ENODEV,
-            }
+            spec_ctrl_get(arg2, hal::cpu::spec_bugs::live())
         }
         PR_SET_SPECULATION_CTRL => {
             if arg4 | arg5 != 0 {
                 return -EINVAL;
             }
-            match arg2 {
-                // `ssb_prctl_set` & co. on a CPU reported as not affected / without prctl control.
-                PR_SPEC_STORE_BYPASS | PR_SPEC_INDIRECT_BRANCH | PR_SPEC_L1D_FLUSH => -ENXIO,
-                _ => -ENODEV,
-            }
+            spec_ctrl_set(arg2, arg3)
         }
         PR_PAC_RESET_KEYS | PR_PAC_SET_ENABLED_KEYS | PR_PAC_GET_ENABLED_KEYS | PR_SET_TAGGED_ADDR_CTRL | PR_GET_TAGGED_ADDR_CTRL => {
             // The argument checks come first in Linux, then the arch answer (x86: EINVAL either way).
@@ -452,4 +449,66 @@ fn get_auxv(c: &SysCtx<'_>, addr: u64, len: u64) -> i64 {
         return -EFAULT;
     }
     SAVED_AUXV_BYTES as i64
+}
+
+/// `arch_prctl_spec_ctrl_get` (linux-7.3.1/arch/x86/kernel/cpu/bugs.c:2735) with the mitigations BitsOS has:
+/// no store-bypass control (`ssb_mode` NONE, :2690), no IBPB or STIBP for programs (`spectre_v2_user_ibpb` and
+/// `_stibp` NONE, :2713), no L1D flush at a switch (`switch_mm_cond_l1d_flush` off, :2679). A CPU with the bug
+/// lets the program speculate (PR_SPEC_ENABLE), as Linux with these mitigations off says.
+fn spec_ctrl_get(which: u64, bugs: hal::cpu::spec_bugs::SpecBugs) -> i64 {
+    let open = |bug: bool| if bug { PR_SPEC_ENABLE } else { PR_SPEC_NOT_AFFECTED };
+    match which {
+        PR_SPEC_STORE_BYPASS => open(bugs.store_bypass),
+        PR_SPEC_INDIRECT_BRANCH => open(bugs.spectre_v2),
+        PR_SPEC_L1D_FLUSH => PR_SPEC_FORCE_DISABLE,
+        _ => -ENODEV,
+    }
+}
+
+/// `arch_prctl_spec_ctrl_set` (bugs.c:2652) with the same mitigations: store bypass ENXIO (`ssb_prctl_set`
+/// :2549), indirect branches may be enabled and not disabled (`ib_prctl_set` :2595), the L1D flush EPERM
+/// (`l1d_flush_prctl_set` :2532).
+fn spec_ctrl_set(which: u64, ctrl: u64) -> i64 {
+    match which {
+        PR_SPEC_STORE_BYPASS => -ENXIO,
+        PR_SPEC_INDIRECT_BRANCH => match ctrl as i64 {
+            PR_SPEC_ENABLE => 0,
+            PR_SPEC_DISABLE | PR_SPEC_FORCE_DISABLE => -EPERM,
+            _ => -ERANGE,
+        },
+        PR_SPEC_L1D_FLUSH => -EPERM,
+        _ => -ENODEV,
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    use super::*;
+    use hal::cpu::spec_bugs::SpecBugs;
+
+    #[test]
+    fn get_answers_as_linux_without_the_mitigations() {
+        let both = SpecBugs { spectre_v2: true, store_bypass: true };
+        let none = SpecBugs { spectre_v2: false, store_bypass: false };
+        assert_eq!(spec_ctrl_get(PR_SPEC_STORE_BYPASS, both), 2);
+        assert_eq!(spec_ctrl_get(PR_SPEC_INDIRECT_BRANCH, both), 2);
+        assert_eq!(spec_ctrl_get(PR_SPEC_L1D_FLUSH, both), 8);
+        assert_eq!(spec_ctrl_get(PR_SPEC_STORE_BYPASS, none), 0);
+        assert_eq!(spec_ctrl_get(PR_SPEC_INDIRECT_BRANCH, none), 0);
+        assert_eq!(spec_ctrl_get(PR_SPEC_L1D_FLUSH, none), 8, "the flush is off whatever the CPU");
+        assert_eq!(spec_ctrl_get(3, both), -ENODEV);
+    }
+
+    #[test]
+    fn set_answers_as_linux_without_the_mitigations() {
+        for ctrl in [2, 4, 8, 16, 0] {
+            assert_eq!(spec_ctrl_set(PR_SPEC_STORE_BYPASS, ctrl), -ENXIO);
+            assert_eq!(spec_ctrl_set(PR_SPEC_L1D_FLUSH, ctrl), -EPERM);
+        }
+        assert_eq!(spec_ctrl_set(PR_SPEC_INDIRECT_BRANCH, 2), 0);
+        assert_eq!(spec_ctrl_set(PR_SPEC_INDIRECT_BRANCH, 4), -EPERM);
+        assert_eq!(spec_ctrl_set(PR_SPEC_INDIRECT_BRANCH, 8), -EPERM);
+        assert_eq!(spec_ctrl_set(PR_SPEC_INDIRECT_BRANCH, 16), -ERANGE);
+        assert_eq!(spec_ctrl_set(99, 2), -ENODEV);
+    }
 }

@@ -72,7 +72,10 @@ fn xml_text(xml: &[u8], text_tags: &[&str], para_tags: &[&str], cell_tags: &[&st
                 let raw: &str = &g;
                 out.push_str(&super::plain::entities(&format!("&{raw};")));
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            // decision for Georg, cleanup-survey.md: broken XML cuts the text here and nothing says so (the
+            // worker that runs this has no way to report but its answer, whose warnings would change).
+            Err(_) => break,
             _ => {}
         }
         if out.len() > limit {
@@ -98,6 +101,7 @@ pub fn odt(bytes: &[u8], limits: Limits) -> Result<Extracted, String> {
     Ok(finish(text, title, truncated))
 }
 
+/// The title of the document's properties; none when the entry is missing or cannot be read (it is optional).
 fn core_title(bytes: &[u8], entry: &str) -> Option<String> {
     let (xml, _) = read_entry(bytes, entry, 1 << 20).ok()?;
     let t = xml_text(&xml, &["title"], &[], &[], 4096);

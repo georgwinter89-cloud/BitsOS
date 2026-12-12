@@ -2,9 +2,15 @@
 # slow
 # VS-2 on V2 (QEMU) through MCP: bitssnap's tools snapshots, snapshot_take, snapshot_delete and restore (host/tests/vs/snap_mcp_check.py),
 # on a stick of this run with a 64 MiB data.img. Ports: lane range + 30.
+# proves: bitssnap's MCP tools list, take, delete and restore snapshots of /data
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 for t in python3 mcopy mkfs.fat; do command -v $t >/dev/null || { echo "SKIP: $t missing"; exit 0; }; done
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/vs-40-snapshots-mcp}"
 mkdir -p "$RUN_DIR"
@@ -16,7 +22,7 @@ LOG="$RUN_DIR/serial.log"
 NAME=vs-snap-mcp
 IMG="target/xtask/$NAME.img"
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64"
 kib=$(( $(stat -c %s "$IMG") / 1024 + 700 * 1024 ))
 rm -f "$IMG"
 mkfs.fat -F 32 -n BITSOS -C "$IMG" "$kib" > /dev/null

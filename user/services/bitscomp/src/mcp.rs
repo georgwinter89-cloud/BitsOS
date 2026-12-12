@@ -117,8 +117,7 @@ pub fn start(handle: &LoopHandle<'static, App>, socket: String) -> Result<(), St
                 if act && app.ui_fetch.pending.take().is_none() {
                     return;
                 }
-                // try_send into a channel of one that only this answer uses: never blocks.
-                let _ = req.answer.try_send(reply);
+                answer(&req.answer, reply);
             }
         })
         .map_err(|e| e.to_string())?;
@@ -305,6 +304,12 @@ impl App {
             ("minimized", Json::Bool(true)),
         ])
     }
+}
+
+/// The one answer of an MCP call, into its channel of one: it never blocks and is never full. It fails only when
+/// the MCP thread stopped waiting (its deadline) and gave the caller its own error then.
+pub fn answer(tx: &SyncSender<Reply>, r: Reply) {
+    let _ = tx.try_send(r);
 }
 
 #[cfg(test)]

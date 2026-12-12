@@ -1,0 +1,55 @@
+parent: F_SETLK F_WRLCK 0..9 = 0
+one lock:
+  POSIX  ADVISORY  WRITE parent F 0 9
+fdinfo of fd:
+  lock: 1: POSIX  ADVISORY  WRITE parent F 0 9
+fdinfo of a dup of fd:
+  lock: 1: POSIX  ADVISORY  WRITE parent F 0 9
+after closing the dup (any close drops the POSIX locks):
+parent: F_SETLK F_WRLCK 0..9 again = 0
+two waiting requests:
+  POSIX  ADVISORY  WRITE parent F 0 9
+  -> POSIX  ADVISORY  READ child1 F 0 0
+   -> POSIX  ADVISORY  WRITE child2 F 0 0
+parent: F_SETLK F_UNLCK 0..9 = 0
+child1: F_SETLKW F_RDLCK 0..0 (waited) = 0
+child1 got its lock, child2 waits for it:
+  POSIX  ADVISORY  READ child1 F 0 0
+  -> POSIX  ADVISORY  WRITE child2 F 0 0
+child1: F_SETLK F_UNLCK 0..0 = 0
+child2: F_SETLKW F_WRLCK 0..0 (waited behind child1's request) = 0
+child2 got its lock:
+  POSIX  ADVISORY  WRITE child2 F 0 0
+all children ended:
+parent: F_SETLK F_RDLCK 0..9 = 0
+parent: F_SETLK F_WRLCK 20..49 via o2 = 0
+parent: F_OFD_SETLK F_RDLCK 100..199 on o = 0
+parent: flock(o, LOCK_SH) = 0
+four locks:
+  FLOCK  ADVISORY  READ parent F 0 EOF
+  OFDLCK ADVISORY  READ -1 F 100 199
+  POSIX  ADVISORY  WRITE parent F 20 49
+  POSIX  ADVISORY  READ parent F 0 9
+fdinfo of fd:
+  lock: 1: POSIX  ADVISORY  READ parent F 0 9
+fdinfo of o:
+  lock: 1: FLOCK  ADVISORY  READ parent F 0 EOF
+  lock: 2: OFDLCK ADVISORY  READ -1 F 100 199
+fdinfo of o2:
+  lock: 1: POSIX  ADVISORY  WRITE parent F 20 49
+parent: F_SETLK F_WRLCK 10..19 via fd (merges into the lock set via o2) = 0
+fdinfo of fd after the merge:
+  lock: 1: POSIX  ADVISORY  READ parent F 0 9
+fdinfo of o2 after the merge (the lock keeps its file):
+  lock: 1: POSIX  ADVISORY  WRITE parent F 10 49
+parent: F_SETLK F_RDLCK 10..14 (cuts it) = 0
+after a merge and a cut:
+  FLOCK  ADVISORY  READ parent F 0 EOF
+  OFDLCK ADVISORY  READ -1 F 100 199
+  POSIX  ADVISORY  WRITE parent F 15 49
+  POSIX  ADVISORY  READ parent F 0 14
+after closing o2 (every POSIX lock goes):
+  FLOCK  ADVISORY  READ parent F 0 EOF
+  OFDLCK ADVISORY  READ -1 F 100 199
+after closing o (its OFD and flock locks go):
+fslocks proc: done

@@ -1,7 +1,8 @@
 //! DR-8: `DRM_IOCTL_AMDGPU_WAIT_CS` and `DRM_IOCTL_AMDGPU_WAIT_FENCES` (linux-7.3.1/drivers/gpu/drm/amd/amdgpu/
 //! amdgpu_cs.c:1508 and :1760): waits for jobs by context, ring and sequence number until an absolute
 //! CLOCK_MONOTONIC deadline (a negative one: no deadline, `amdgpu_gem_timeout`). A deadline in the past looks
-//! once and answers at once. Waits sleep in slices and end on a kill, a signal (EINTR) or the unplug (ENODEV).
+//! once and answers at once. Waits end on a kill, a signal (EINTR: the sender kicks the sleeper) or the unplug
+//! (ENODEV: the unplug wakes the waiter, `device::UnplugHook`).
 
 use crate::ctx;
 use crate::dispatch::Ctx;
@@ -9,6 +10,7 @@ use crate::entity::{self, Slot};
 use crate::fence::{self, Fence};
 use crate::gpu::GpuDevice;
 use crate::uapi::*;
+use crate::user_alloc::{copy_in, reserve, Alloc};
 use crate::wire::Wire;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -32,7 +34,7 @@ fn get_fence(ctx: &Ctx, gpu: &dyn GpuDevice, ctx_id: u32, ip: u32, inst: u32, ri
 /// `dma_fence_wait_timeout` with Linux's answer: Ok(true) signaled (its error, if any, as Err), Ok(false)
 /// still busy at the deadline.
 fn wait_one(ctx: &Ctx, f: &Arc<Fence>, end: Option<u64>) -> Result<bool, Errno> {
-    if !entity::wait(f, end, &|| stop(ctx))? {
+    if !entity::wait(f, end, Some(ctx.dev), &|| stop(ctx))? {
         return Ok(false);
     }
     let st = fence::status(f);
@@ -61,8 +63,13 @@ pub fn wait_fences_ioctl(ctx: &Ctx, gpu: &dyn GpuDevice, data: &mut [u8]) -> Res
         return Err(EINVAL);
     }
     let sz = drm_amdgpu_fence::SIZE as u64;
-    let raw = crate::bo_list::copy_in(ctx, a.fences, a.fence_count as u64 * sz)?;
-    let fs: Vec<drm_amdgpu_fence> = raw.chunks_exact(sz as usize).filter_map(drm_amdgpu_fence::decode).collect();
+    // memdup_array_user (:1776): kmalloc's 4 MiB.
+    let raw = copy_in(ctx, a.fences, a.fence_count as u64 * sz, Alloc::Kmalloc)?;
+    let mut fs: Vec<drm_amdgpu_fence> = Vec::new();
+    reserve(&mut fs, a.fence_count as usize)?;
+    for r in raw.chunks_exact(sz as usize) {
+        fs.push(drm_amdgpu_fence::decode(r).ok_or(EINVAL)?);
+    }
     let end = crate::gem::deadline(a.timeout_ns);
     let out = |data: &mut [u8], status: bool, first: u32| {
         let mut o = drm_amdgpu_wait_fences::ZERO;
@@ -82,7 +89,7 @@ pub fn wait_fences_ioctl(ctx: &Ctx, gpu: &dyn GpuDevice, data: &mut [u8]) -> Res
         return Ok(0);
     }
     let mut array = Vec::new();
-    array.try_reserve_exact(fs.len()).map_err(|_| ENOMEM)?;
+    reserve(&mut array, fs.len())?;
     for (i, f) in fs.iter().enumerate() {
         match get_fence(ctx, gpu, f.ctx_id, f.ip_type, f.ip_instance, f.ring, f.seq_no)? {
             Some(fence) => array.push(fence),
@@ -93,7 +100,7 @@ pub fn wait_fences_ioctl(ctx: &Ctx, gpu: &dyn GpuDevice, data: &mut [u8]) -> Res
             }
         }
     }
-    let first = entity::wait_any(&array, end, &|| stop(ctx))?;
+    let first = entity::wait_any(&array, end, Some(ctx.dev), &|| stop(ctx))?;
     out(data, first.is_some(), first.map_or(u32::MAX, |i| i as u32));
     // Linux answers the first fence's error after it wrote the result (the result is copied back anyway).
     match first.map(|i| fence::status(&array[i])) {

@@ -1,29 +1,37 @@
-//! Connections and requests, the kernel server's rules (crates/mcp server.rs, conn.rs) on std sockets: private
+//! Connections and requests, V1's rules (the kernel's own server kept them until wave 65) on std sockets: private
 //! peers only; at most `conns` connections, a knocking peer makes the idlest give way (idle ones first, a new
 //! silent one or one whose head is still coming after `first`), else it is closed after `full`; keep-alive and
 //! pipelining; 60 s between requests, 10 s for a request from its first byte (408), 10 s + 1 s per 64 KB to take
 //! an answer; refusals answered without a body and closed. Each request leases one gate session for its
-//! commands: `auth` for each bearer token, `list`, the call, `answered` once the answer went out.
+//! commands: `auth` for its bearer token, `list`, the call, `answered` once the answer went out. A plain request
+//! that is no pairing is refused before it leases one (`plain_first`), and one address has one plain pairing at
+//! a time (`seats`).
 //!
 //! MC-8b: once a client is paired (`tls`), every connection is mutual TLS first: a first byte that opens no TLS
 //! record (plain HTTP) or a handshake that fails (a key that is not paired) closes it without a word; the token
 //! is still checked by the kernel inside TLS. Before that, one `bitsos/pair` over the plain path pairs the client.
 //!
 //! MC-10: each TLS connection knows its client's key (the SHA-256 of the certificate it showed), which goes with
-//! every list and call, so the kernel offers a client with full access every tool. Under `mcp=service` (strict)
-//! a leaked token alone opens nothing: plain HTTP carries only the pairing, and the pairing waits for Georg's
-//! yes at the Mini-PC's keyboard (the installer's `pair_client` question) before anything is written.
+//! every list and call, so the kernel offers a client with full access every tool. A leaked token alone opens
+//! nothing: plain HTTP carries only the pairing, and the pairing waits for Georg's yes at the machine's keyboard
+//! (the installer's `pair_client` question) before anything is written. Since wave 65 this is the only remote way
+//! into BitsOS (CONFIG.TXT `mcp=service`); there is no other mode.
 
 use crate::link::Pool;
 use crate::tls::Tls;
 use crate::tools::{self, Catalog, ServiceHost};
-use mcp_wire::{Json, b64, http, rpc};
+use mcp_wire::slot::{BUSY, EVICTED, HEAD, IDLE, NEW};
+use mcp_wire::{http, rpc};
 use rustls::ServerConnection;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+mod pairing;
+use pairing::is_pairing;
+mod seats;
 
 const MS: u64 = 1_000_000;
 /// Reads wait at most this long at a time, so eviction and stop are seen promptly.
@@ -36,7 +44,7 @@ const TLS_HANDSHAKE: u8 = 0x16;
 /// How long a refused connection is read away before it is closed (`Conn::linger`).
 const LINGER: Duration = Duration::from_millis(200);
 
-/// The kernel server's limits (`ServerConfig::new`).
+/// The connection limits (V1's).
 #[derive(Clone, Debug)]
 pub struct Limits {
     pub conns: usize,
@@ -52,12 +60,6 @@ impl Limits {
     }
 }
 
-const NEW: u8 = 0;
-const IDLE: u8 = 1;
-const HEAD: u8 = 2;
-const BUSY: u8 = 3;
-const EVICTED: u8 = 4;
-
 struct Slot {
     peer: SocketAddr,
     accepted_ns: u64,
@@ -67,22 +69,7 @@ struct Slot {
 
 impl Slot {
     fn enter(&self, to: u8, now: Option<u64>) -> bool {
-        let mut s = self.state.load(Ordering::Acquire);
-        loop {
-            if s == EVICTED {
-                return false;
-            }
-            if s == to {
-                return true;
-            }
-            if let Some(n) = now {
-                self.last_ns.store(n, Ordering::Release);
-            }
-            match self.state.compare_exchange(s, to, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return true,
-                Err(now) => s = now,
-            }
-        }
+        mcp_wire::slot::enter(&self.state, &self.last_ns, to, now)
     }
     fn evicted(&self) -> bool {
         self.state.load(Ordering::Acquire) == EVICTED
@@ -97,19 +84,15 @@ pub struct Service {
     stop: AtomicBool,
     threads: AtomicUsize,
     local: Mutex<Option<SocketAddr>>,
-    tls: Option<Arc<Tls>>,
+    tls: Arc<Tls>,
     refusals: AtomicU64,
-    /// MC-10, `mcp=service`: plain HTTP only for the pairing, and the pairing asked at the keyboard.
-    strict: AtomicBool,
+    seats: Arc<seats::Seats>,
 }
 
 impl Service {
-    /// Plain HTTP with the token only (MC-8a; also what a start without TLS serves).
-    pub fn new(pool: Pool, limits: Limits) -> Arc<Service> {
-        Service::with_tls(pool, limits, None)
-    }
-    /// With `tls`: plain until the one-time pairing, TLS only from then (and from the start once one is paired).
-    pub fn with_tls(pool: Pool, limits: Limits, tls: Option<Arc<Tls>>) -> Arc<Service> {
+    /// Plain HTTP for the one-time pairing only until a client is paired, TLS only from then (and from the start
+    /// once one is paired).
+    pub fn new(pool: Pool, limits: Limits, tls: Arc<Tls>) -> Arc<Service> {
         Arc::new(Service {
             pool,
             limits,
@@ -119,19 +102,12 @@ impl Service {
             local: Mutex::new(None),
             tls,
             refusals: AtomicU64::new(0),
-            strict: AtomicBool::new(false),
+            seats: Arc::default(),
         })
-    }
-    /// MC-10: the strict rules of `mcp=service`.
-    pub fn set_strict(&self, on: bool) {
-        self.strict.store(on, Ordering::Release);
-    }
-    fn strict(&self) -> bool {
-        self.strict.load(Ordering::Acquire)
     }
     /// True while connections must be TLS (a client is paired).
     pub fn tls_only(&self) -> bool {
-        self.tls.as_ref().is_some_and(|t| t.on())
+        self.tls.on()
     }
     /// A silent refusal (not TLS, a failed handshake) into the log: the first ones, then every power of two, so a
     /// knocking host cannot fill the log.
@@ -143,14 +119,16 @@ impl Service {
     }
     /// Connections open now (evicted ones that are still closing excluded).
     pub fn connections(&self) -> usize {
-        self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|s| !s.evicted()).count()
+        crate::lock(&self.slots).iter().filter(|s| !s.evicted()).count()
     }
     /// Ends the accept loop and every connection (within about a slice).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(a) = *self.local.lock().unwrap_or_else(|e| e.into_inner()) {
-            // Wakes the blocking accept.
-            let _ = TcpStream::connect_timeout(&a, Duration::from_millis(200));
+        if let Some(a) = *crate::lock(&self.local)
+            // Wakes the blocking accept; without it the accept loop ends at the next connection.
+            && let Err(e) = TcpStream::connect_timeout(&a, Duration::from_millis(200))
+        {
+            crate::log::warn(&format!("stop: waking the accept at {a}: {e}; it ends at the next connection"));
         }
     }
     /// Connection threads still running.
@@ -161,11 +139,11 @@ impl Service {
         self.stop.load(Ordering::Acquire)
     }
     fn remove(&self, slot: &Arc<Slot>) {
-        self.slots.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| !Arc::ptr_eq(s, slot));
+        crate::lock(&self.slots).retain(|s| !Arc::ptr_eq(s, slot));
     }
 }
 
-/// The peers MCP takes: private networks and the loopback (the kernel server's `Ipv4::is_private`).
+/// The peers MCP takes: private networks and the loopback (as `net::Ipv4::is_private`).
 pub fn private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
@@ -182,7 +160,7 @@ pub fn run(listener: TcpListener, svc: Arc<Service>) {
         if a.ip().is_unspecified() {
             a.set_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
         }
-        *svc.local.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+        *crate::lock(&svc.local) = Some(a);
     }
     let mut errors = 0u64;
     while !svc.stopping() {
@@ -207,9 +185,7 @@ pub fn run(listener: TcpListener, svc: Arc<Service>) {
 }
 
 fn idlest(svc: &Service, now: u64) -> Option<(Arc<Slot>, u8)> {
-    svc.slots
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    crate::lock(&svc.slots)
         .iter()
         .filter_map(|s| {
             let st = s.state.load(Ordering::Acquire);
@@ -229,7 +205,7 @@ fn idlest(svc: &Service, now: u64) -> Option<(Arc<Slot>, u8)> {
 fn admit(svc: &Arc<Service>, s: TcpStream, peer: SocketAddr) {
     if !private(peer.ip()) {
         crate::log::warn(&format!("refused {peer}: not a private network"));
-        let _ = s.shutdown(Shutdown::Both);
+        said_unless_gone(s.shutdown(Shutdown::Both), "shutdown", &peer.to_string());
         return;
     }
     let since = crate::now_ns();
@@ -253,11 +229,11 @@ fn admit(svc: &Arc<Service>, s: TcpStream, peer: SocketAddr) {
     }
     let now = crate::now_ns();
     let slot = Arc::new(Slot { peer, accepted_ns: now, last_ns: AtomicU64::new(now), state: AtomicU8::new(NEW) });
-    svc.slots.lock().unwrap_or_else(|e| e.into_inner()).push(slot.clone());
+    crate::lock(&svc.slots).push(slot.clone());
     svc.threads.fetch_add(1, Ordering::AcqRel);
     let (csh, cslot) = (svc.clone(), slot.clone());
     let spawned = std::thread::Builder::new().name("bitsmcp-conn".into()).spawn(move || {
-        let s = match csh.tls.as_ref().filter(|t| t.on()).map(|t| t.connection()) {
+        let s = match csh.tls.on().then(|| csh.tls.connection()) {
             None => Stream::Plain(s),
             Some(Ok(tls)) => Stream::Tls { tls: Box::new(tls), sock: s },
             Some(Err(e)) => {
@@ -273,14 +249,6 @@ fn admit(svc: &Arc<Service>, s: TcpStream, peer: SocketAddr) {
         svc.threads.fetch_sub(1, Ordering::AcqRel);
         crate::log::warn(&format!("no thread for {peer}; closed it"));
     }
-}
-
-/// A pairing that passed its checks.
-struct Pairing {
-    id: Json,
-    der: Vec<u8>,
-    fp: String,
-    name: String,
 }
 
 enum Next {
@@ -341,6 +309,31 @@ fn timed_out(e: &std::io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
 }
 
+/// The peer already went (reset, hung up, never fully there): its absence, nothing to report.
+fn peer_gone(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::NotConnected | ErrorKind::UnexpectedEof)
+}
+
+/// A shutdown or goodbye to `peer`: its going is the absence, anything else is said.
+fn said_unless_gone(r: std::io::Result<()>, what: &str, peer: &str) {
+    if let Err(e) = r
+        && !peer_gone(&e)
+    {
+        crate::log::info(&format!("{what} to {peer}: {e}"));
+    }
+}
+
+/// Timeouts on a connection's own open socket. They cannot fail: every caller gives at least 1 ms (clamped or
+/// fixed), and Linux refuses SO_RCVTIMEO/SO_SNDTIMEO only for a zero or malformed value or a closed descriptor,
+/// which a live connection never holds.
+fn read_timeout(s: &TcpStream, t: Duration) {
+    s.set_read_timeout(Some(t)).expect("a timeout above zero on an open socket");
+}
+
+fn write_timeout(s: &TcpStream, t: Duration) {
+    s.set_write_timeout(Some(t)).expect("a timeout above zero on an open socket");
+}
+
 /// A failed handshake in plain words (the peer is not told any of it).
 fn handshake_failure(e: &std::io::Error) -> String {
     match e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
@@ -351,9 +344,11 @@ fn handshake_failure(e: &std::io::Error) -> String {
     }
 }
 
-/// True when `body` is a `bitsos/pair` request (the pairing needs no gate session).
-fn is_pairing(body: &[u8]) -> bool {
-    std::str::from_utf8(body).ok().and_then(|t| Json::parse(t).ok()).is_some_and(|j| j.get("method").and_then(Json::as_str) == Some(PAIR_METHOD))
+/// RB-6's proof that MCP answered (the kernel counts mcp.answered); a gate that does not take it is said.
+fn answered(l: &mut crate::link::Lease<'_>) {
+    if let Err(errno) = l.command(&mcp_wire::gate::encode_answered()) {
+        crate::log::warn(&format!("gate.answered_failed: errno {errno}"));
+    }
 }
 
 struct Conn {
@@ -373,10 +368,10 @@ impl Drop for Conn {
             && !tls.is_handshaking()
         {
             tls.send_close_notify();
-            let _ = sock.set_write_timeout(Some(Duration::from_millis(200)));
-            let _ = tls.write_tls(sock);
+            write_timeout(sock, Duration::from_millis(200));
+            said_unless_gone(tls.write_tls(sock).map(drop), "TLS close_notify", &self.peer);
         }
-        let _ = self.s.tcp().shutdown(Shutdown::Both);
+        said_unless_gone(self.s.tcp().shutdown(Shutdown::Both), "shutdown", &self.peer);
         self.svc.remove(&self.slot);
         self.svc.threads.fetch_sub(1, Ordering::AcqRel);
     }
@@ -385,7 +380,7 @@ impl Drop for Conn {
 impl Conn {
     fn read_some(&mut self, left_ns: u64) -> Got {
         let t = Duration::from_nanos(left_ns.clamp(1_000_000, SLICE.as_nanos() as u64));
-        let _ = self.s.tcp().set_read_timeout(Some(t));
+        read_timeout(self.s.tcp(), t);
         match self.s.read(&mut self.chunk) {
             Ok(0) => Got::Gone,
             Ok(n) => {
@@ -393,7 +388,11 @@ impl Conn {
                 Got::Bytes
             }
             Err(e) if timed_out(&e) => Got::TimedOut,
-            Err(_) => Got::Gone,
+            // The connection ends either way (said once: there is no next read on it).
+            Err(e) => {
+                said_unless_gone(Err(e), "reading", &self.peer);
+                Got::Gone
+            }
         }
     }
 
@@ -405,12 +404,15 @@ impl Conn {
             if now >= deadline || self.svc.stopping() || self.slot.evicted() {
                 return None;
             }
-            let _ = self.s.tcp().set_read_timeout(Some(Duration::from_nanos((deadline - now).clamp(1_000_000, SLICE.as_nanos() as u64))));
+            read_timeout(self.s.tcp(), Duration::from_nanos((deadline - now).clamp(1_000_000, SLICE.as_nanos() as u64)));
             match self.s.tcp().peek(&mut b) {
                 Ok(0) => return None,
                 Ok(_) => return Some(b[0]),
                 Err(e) if timed_out(&e) => {}
-                Err(_) => return None,
+                Err(e) => {
+                    said_unless_gone(Err(e), "waiting for the first byte", &self.peer);
+                    return None;
+                }
             }
         }
     }
@@ -438,8 +440,8 @@ impl Conn {
                 return false;
             }
             let t = Duration::from_nanos((deadline - now).clamp(1_000_000, SLICE.as_nanos() as u64));
-            let _ = sock.set_read_timeout(Some(t));
-            let _ = sock.set_write_timeout(Some(Duration::from_nanos(deadline - now)));
+            read_timeout(sock, t);
+            write_timeout(sock, Duration::from_nanos(deadline - now));
             match tls.complete_io(sock) {
                 Ok(_) => {}
                 Err(e) if timed_out(&e) => {}
@@ -536,6 +538,19 @@ impl Conn {
         if self.plain_is_off() {
             return Next::Close;
         }
+        let mut seat = None;
+        if matches!(self.s, Stream::Plain(_)) {
+            if let Some(next) = self.plain_first(end, deadline) {
+                return next;
+            }
+            match self.svc.seats.take(self.slot.peer.ip(), crate::now_ns()) {
+                Some(s) => seat = Some(s),
+                None => {
+                    self.svc.refused(&format!("refused {}: a pairing from this address runs or had a wrong token just now; 429", self.peer));
+                    return self.refuse(429);
+                }
+            }
+        }
         // The head is complete: from here the connection is busy and no longer gives way to a new one (the waits
         // below are bounded). Evicted while the head came in: say so instead of closing silently.
         if !self.slot.enter(BUSY, Some(crate::now_ns())) {
@@ -550,34 +565,29 @@ impl Conn {
         let head = http::parse_head_by(&self.buf[..end], &mut |tok| lease.command(&mcp_wire::gate::encode_auth(&peer, tok)).is_ok());
         if head.status != 0 {
             if head.status == 401 {
-                crate::log::info(&format!("refused {peer}: 401 (no valid token)"));
+                self.refused_401();
+                if let Some(s) = seat.as_mut() {
+                    s.failed();
+                }
             }
             return self.refuse(head.status);
         }
-        let total = end + head.length;
-        if head.expect && self.buf.len() < total && !self.send(b"HTTP/1.1 100 Continue\r\n\r\n") {
-            return Next::Close;
-        }
-        match self.fill(deadline, |b| b.len() >= total) {
-            Got::Gone => return Next::Close,
-            Got::TimedOut => return self.refuse(408),
-            Got::Bytes => {}
-        }
+        let total = match self.body(end, &head, deadline) {
+            Ok(t) => t,
+            Err(next) => return next,
+        };
         let body: Vec<u8> = self.buf.drain(..total).skip(end).collect();
-        if self.plain_is_off() {
-            return Next::Close;
-        }
         if is_pairing(&body) {
-            // The token is judged; under mcp=service Georg says yes at the keyboard first (the lease waits for
-            // that, bounded by the kernel); the pairing writes to the stick (fsync, maybe slow), so the gate
-            // session is given back before and taken again only to count the answer (bounded like every take).
+            // The token is judged; Georg says yes at the keyboard first (the lease waits for that, bounded by the
+            // kernel); the pairing writes to the stick (fsync, maybe slow), so the gate session is given back
+            // before and taken again only to count the answer (bounded like every take).
             let a = match self.pairing_check(&body) {
                 Err(reply) => {
                     drop(lease);
                     reply
                 }
                 Ok(p) => {
-                    let asked = if svc.strict() { self.pairing_asked(&mut lease, &p) } else { Ok(()) };
+                    let asked = self.pairing_asked(&mut lease, &p);
                     drop(lease);
                     match asked {
                         Ok(()) => self.pairing_done(p),
@@ -588,27 +598,71 @@ impl Conn {
             if self.answer(200, a.as_bytes(), true)
                 && let Some(mut l) = svc.pool.take(Duration::from_nanos(svc.limits.slow_ns))
             {
-                let _ = l.command(&mcp_wire::gate::encode_answered());
+                answered(&mut l);
             }
             return Next::Close;
         }
-        // MC-10, mcp=service: a token over plain HTTP opens nothing but the pairing.
-        if svc.strict() && matches!(self.s, Stream::Plain(_)) {
-            self.svc.refused(&format!("refused {peer}: under mcp=service plain HTTP carries only the pairing (host/mcp/pair.mjs); 403"));
-            return self.refuse(403);
-        }
-        let Some(catalog) = Catalog::fetch(&mut lease, &self.client) else {
-            crate::log::warn("the gate did not answer list");
-            return self.refuse(500);
+        let catalog = match Catalog::fetch(&mut lease, &self.client) {
+            Ok(c) => c,
+            Err(why) => {
+                crate::log::warn(&format!("the gate did not answer list: {why}"));
+                return self.refuse(500);
+            }
         };
         let client = self.client.clone();
         let a = rpc::handle_with(&body, crate::now_ns(), &catalog, &ServiceHost, &tools::INFO, &mut |t, d, args| tools::run(&mut lease, t, d, args, &peer, &client));
         let sent = self.answer(a.status, a.body.as_bytes(), head.close);
         if sent {
-            // RB-6's proof that MCP answered (the kernel counts mcp.answered).
-            let _ = lease.command(&mcp_wire::gate::encode_answered());
+            answered(&mut lease);
         }
         if sent && !head.close { Next::KeepAlive } else { Next::Close }
+    }
+
+    /// MC-10: plain HTTP carries only the pairing. Its head and whole body are judged before the connection is
+    /// busy, takes a gate session or has its token checked, so a host that is not paired cannot hold the places or
+    /// the sessions with requests (audit point 4: each wrong token holds a session 100 ms in the kernel). None: a
+    /// pairing, which goes on as every request does; Some: how the connection ends.
+    fn plain_first(&mut self, end: usize, deadline: u64) -> Option<Next> {
+        // The token is not judged here: any bearer passes this look, the gate judges it for the pairing.
+        let head = http::parse_head_by(&self.buf[..end], &mut |_| true);
+        if head.status != 0 {
+            if head.status == 401 {
+                self.refused_401();
+            }
+            return Some(self.refuse(head.status));
+        }
+        let total = match self.body(end, &head, deadline) {
+            Ok(t) => t,
+            Err(next) => return Some(next),
+        };
+        if is_pairing(&self.buf[end..total]) {
+            return None;
+        }
+        self.svc.refused(&format!("refused {}: under mcp=service plain HTTP carries only the pairing (host/mcp/pair.mjs); 403", self.peer));
+        Some(self.refuse(403))
+    }
+
+    /// The body of the request whose head ends at `end`: `100 Continue` first when the client waits for it, then
+    /// its bytes until `deadline` (408). Ok: where the request ends in `buf`; Err: how the connection ends.
+    fn body(&mut self, end: usize, head: &http::Head, deadline: u64) -> Result<usize, Next> {
+        let total = end + head.length;
+        if head.expect && self.buf.len() < total && !self.send(b"HTTP/1.1 100 Continue\r\n\r\n") {
+            return Err(Next::Close);
+        }
+        match self.fill(deadline, |b| b.len() >= total) {
+            Got::Gone => return Err(Next::Close),
+            Got::TimedOut => return Err(self.refuse(408)),
+            Got::Bytes => {}
+        }
+        // A pairing on another connection turned plain HTTP off while the body came: no answer at all.
+        if self.plain_is_off() {
+            return Err(Next::Close);
+        }
+        Ok(total)
+    }
+
+    fn refused_401(&self) {
+        self.svc.refused(&format!("refused {}: 401 (no valid token)", self.peer));
     }
 
     /// True on a plain connection once a client is paired (plain HTTP is off from then on).
@@ -622,7 +676,7 @@ impl Conn {
     /// Bounded: 200 ms.
     fn linger(&mut self) {
         let tcp = self.s.tcp();
-        let _ = tcp.shutdown(Shutdown::Write);
+        said_unless_gone(tcp.shutdown(Shutdown::Write), "shutdown", &self.peer);
         let until = crate::now_ns().saturating_add(LINGER.as_nanos() as u64);
         let mut chunk = [0u8; 2048];
         loop {
@@ -630,73 +684,15 @@ impl Conn {
             if now >= until {
                 return;
             }
-            let _ = tcp.set_read_timeout(Some(Duration::from_nanos((until - now).max(1_000_000))));
+            read_timeout(tcp, Duration::from_nanos((until - now).max(1_000_000)));
             match (&*tcp).read(&mut chunk) {
-                Ok(0) | Err(_) => return,
+                Ok(0) => return,
+                // The lingering read away ends here either way.
+                Err(e) if !timed_out(&e) => return said_unless_gone(Err(e), "lingering", &self.peer),
+                Err(_) => return,
                 Ok(_) => {}
             }
         }
-    }
-
-    /// `bitsos/pair` (one JSON-RPC request, the token already passed): everything the one-time pairing checks
-    /// before it may ask or write (TLS this start, a usable certificate, the expected server key). Err: the
-    /// JSON-RPC reply that refuses it.
-    fn pairing_check(&self, body: &[u8]) -> Result<Pairing, String> {
-        let j = std::str::from_utf8(body).ok().and_then(|t| Json::parse(t).ok()).unwrap_or(Json::Null);
-        let id = j.get("id").cloned().unwrap_or(Json::Null);
-        let params = j.get("params");
-        let der = params.and_then(|p| p.get("certificate")).and_then(Json::as_str).and_then(b64::decode);
-        // `expect`: the fingerprint the host was told (the console line); a different key pairs nothing.
-        let expect = params.and_then(|p| p.get("expect")).and_then(Json::as_str);
-        let checked = match (&self.svc.tls, &self.s, der) {
-            (_, Stream::Tls { .. }, _) => Err((-32000, crate::tls::Refused::Closed.text())),
-            (None, ..) => Err((-32000, String::from("pairing is not available: the service has no TLS this start (see its start line)"))),
-            (Some(_), _, None) => Err((-32602, String::from("params.certificate must be the client's DER certificate in base64"))),
-            (Some(t), _, Some(_)) if expect.is_some_and(|e| !e.eq_ignore_ascii_case(&t.fingerprint())) => {
-                Err((-32000, format!("the service's key is sha256 {}, not the expected {}; not paired", t.fingerprint(), expect.unwrap_or(""))))
-            }
-            (Some(t), _, Some(d)) => t.usable(&d).map(|()| d).map_err(|r| (-32000, r.text())),
-        };
-        match checked {
-            Ok(der) => Ok(Pairing { id, fp: crate::cert::fingerprint(&der), name: mcp_wire::access::common_name(&der).unwrap_or_default(), der }),
-            Err((code, msg)) => Err(self.pairing_refused(id, code, &msg)),
-        }
-    }
-
-    /// MC-10, mcp=service: Georg's yes at the keyboard for this pairing (the installer's `pair_client`).
-    fn pairing_asked(&self, lease: &mut crate::link::Lease<'_>, p: &Pairing) -> Result<(), String> {
-        use mcp_wire::gate::{Request, decode_result, encode_install};
-        let args = Json::obj(vec![("fingerprint", Json::str(&p.fp)), ("name", Json::str(&p.name))]);
-        let r = Request { tool: String::from(mcp_wire::access::PAIR_CLIENT), args, timeout_ms: mcp_wire::installer::DECISION_WAIT_MS, peer: self.peer.clone(), client: String::new() };
-        crate::log::info(&format!("pairing {} ({}) from {}: asking at the keyboard (mcp=service)", mcp_wire::access::fp_short(&p.fp), p.name, self.peer));
-        let why = match lease.command(&encode_install(&r)).map(|t| decode_result(&t)) {
-            Ok(Some(Ok(Ok(_)))) => return Ok(()),
-            Ok(Some(Ok(Err(e)))) => format!("{e:?}"),
-            Ok(_) => String::from("the kernel's answer was not understood"),
-            Err(errno) => format!("nobody can confirm it: no installer runs (errno {errno}); under mcp=service a pairing needs Georg's yes at the keyboard"),
-        };
-        Err(self.pairing_refused(p.id.clone(), -32000, &format!("not paired: {why}")))
-    }
-
-    /// The pairing itself: written to the stick, plain HTTP off from now.
-    fn pairing_done(&self, p: Pairing) -> String {
-        let Some(t) = &self.svc.tls else { return self.pairing_refused(p.id, -32000, "no TLS") };
-        match t.pair(&p.der) {
-            Ok(client) => {
-                crate::log::info(&format!("paired the client {client} from {} (the one-time pairing; plain HTTP is off from now)", self.peer));
-                let mut c = String::new();
-                b64::encode_into(t.cert(), &mut c);
-                let result = Json::obj(vec![("paired", Json::Str(client)), ("server_certificate", Json::Str(c)), ("server_fingerprint", Json::Str(t.fingerprint()))]);
-                Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", p.id), ("result", result)]).to_string()
-            }
-            Err(r) => self.pairing_refused(p.id, -32000, &r.text()),
-        }
-    }
-
-    fn pairing_refused(&self, id: Json, code: i64, msg: &str) -> String {
-        crate::log::warn(&format!("pairing from {} refused: {msg}", self.peer));
-        let e = Json::obj(vec![("code", Json::Num(code as f64)), ("message", Json::str(msg))]);
-        Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", id), ("error", e)]).to_string()
     }
 
     /// Answers without a body and closes.
@@ -715,7 +711,7 @@ impl Conn {
 
     fn send(&mut self, out: &[u8]) -> bool {
         let limit = self.svc.limits.slow_ns.saturating_add((out.len() as u64 >> 16) * 1_000_000_000);
-        let _ = self.s.tcp().set_write_timeout(Some(Duration::from_nanos(limit)));
+        write_timeout(self.s.tcp(), Duration::from_nanos(limit));
         match self.s.write_all(out).and_then(|()| self.s.flush()) {
             Ok(()) => true,
             Err(e) => {

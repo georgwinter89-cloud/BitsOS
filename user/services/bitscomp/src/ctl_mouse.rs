@@ -8,7 +8,7 @@
 
 use crate::input::InputEvent;
 use crate::layout::{Place, Rect};
-use crate::menu::item_rect;
+use crate::menu::item_box;
 use crate::pointer::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use crate::state::App;
 use crate::win::Window;
@@ -147,13 +147,15 @@ fn chrome_hot(app: &App, pt: &dyn Fn(i32, i32) -> String) -> String {
         mid(c.ws_fold),
         c.ws_button.map_or(String::new(), |b| format!(" wsbutton={}", mid(b)))
     );
+    let shows = app.fav_shows();
     for (i, r) in c.fav_items.iter().enumerate() {
-        out.push_str(&format!("fav {i} at={} addr={}\n", mid(*r), app.desk.favourites[i]));
+        let (label, icon) = (&shows[i].label, shows[i].icon.is_some());
+        out.push_str(&format!("fav {i} at={} addr={} label={label:?} icon={icon}\n", mid(*r), app.desk.favourites[i]));
     }
     for (i, r) in c.ws_items.iter().take(if c.list_shown { c.ws_shown() } else { 0 }).enumerate() {
         // A (12.11.): `close=` where the entry's x closes the workspace.
         let close = c.ws_close.get(i).filter(|_| app.ws_closable(i)).map_or(String::new(), |x| format!(" close={}", mid(*x)));
-        out.push_str(&format!("ws {i} at={} active={} name={:?}{close}\n", mid(*r), i == app.desk.active, app.desk.names[i]));
+        out.push_str(&format!("ws {i} at={} active={} kind={} name={:?}{close}\n", mid(*r), i == app.desk.active, app.room_kind(i).word(), app.desk.names[i]));
     }
     for (i, r) in c.min_items.iter().enumerate().take(if c.list_shown { app.ws.minimized.len() } else { 0 }) {
         let w = &app.ws.minimized[i].win;
@@ -165,6 +167,8 @@ fn chrome_hot(app: &App, pt: &dyn Fn(i32, i32) -> String) -> String {
     out.push_str(&format!("wsnew at={}\nhome at={} lit={} forced={}\n", mid(c.ws_new), mid(c.home), app.start_shown(), app.desk.start_forced));
     // PK-L1b: the top bar's "Programme" button.
     out.push_str(&format!("programs at={} open={}\n", mid(c.programs), app.lib.open));
+    // Wave 70 (TB): the TV item and its open list.
+    out.push_str(&app.tv_hot(&mid));
     // DS-3: the Bühne's own parts.
     if let Some(b) = app.buehne() {
         out.push_str(&format!("buehne sun={} bell={} feld={}", mid(b.sun), mid(b.bell), mid(b.feld)));
@@ -249,9 +253,9 @@ pub(crate) fn hot(app: &App) -> String {
         out.push_str(&format!("menu centre={}\n", pt(cx, cy)));
         for (d, it) in m.items.iter().enumerate() {
             if let Some(it) = it {
-                let r = item_rect(d, t);
+                let r = item_box(d, it, t);
                 let at = mid(Rect { x: cx + r.x, y: cy + r.y, ..r });
-                out.push_str(&format!("item={d} at={at} enabled={} label={:?}\n", it.enabled, it.label));
+                out.push_str(&format!("item={d} at={at} enabled={} label={:?} hint={:?}\n", it.enabled, it.label, it.hint.join(" ")));
             }
         }
     }

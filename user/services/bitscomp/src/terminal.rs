@@ -13,6 +13,12 @@ pub const TERMINAL: &[&str] = &[
     "--override=main.utmp-helper=none",
 ];
 
+/// STB: the circle menu's "Terminal als root": the same terminal running `sudo -i`, which asks the sudo password in
+/// it and gives root's login shell (the window ends when that shell ends or sudo refuses).
+pub fn root_terminal() -> Vec<String> {
+    TERMINAL.iter().map(|s| s.to_string()).chain(["sudo", "-i"].map(String::from)).collect()
+}
+
 /// GPY: the exec-time form of a `--font=` naming V2's shipped family: the symbol fonts appended as foot's fallbacks
 /// (foot.ini(5): the fonts after the first are used for glyphs the first lacks) at its size, so Claude Code's ✳ ❯ ✻ ⏵
 /// ⚠ ⎿ are drawn. Only the exec sees it, as with `--config=`: a saved session keeps the plain argument and gets the
@@ -90,7 +96,7 @@ pub fn writable(d: &Path) -> bool {
 
 /// The environment for this process: `child_env` over std::env, and the cache directory made (0700) when used.
 pub fn prepare(rundir: &Path) -> Vec<(String, String)> {
-    let v = child_env(|k| std::env::var(k).ok(), |d| d.is_dir() && writable(d), rundir);
+    let v = child_env(crate::report::env, |d| d.is_dir() && writable(d), rundir);
     if let Some((_, dir)) = v.iter().find(|(k, _)| k == "XDG_CACHE_HOME") {
         use std::os::unix::fs::DirBuilderExt;
         if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(dir)

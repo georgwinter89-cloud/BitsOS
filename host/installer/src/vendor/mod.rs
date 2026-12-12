@@ -111,16 +111,15 @@ pub fn resolve(list: &List, fetch: &Fetcher, staging: &Path) -> Result<Vec<Vendo
     let mut out = Vec::new();
     for f in &list.files {
         let src = &got[f.source.as_str()];
-        let checked = |p: &Path, sha: &str, n: u64| -> Result<(), String> {
+        let checked = |sha: &str, n: u64| -> Result<(), String> {
             if sha != f.sha256 || n != f.size {
                 return Err(format!("{}: {} is not the file BitsOS was tested with (size or SHA-256 differ)", src.display(), f.rel));
             }
-            let _ = p;
             Ok(())
         };
         let file = if f.member == "-" {
             let (sha, n) = crate::sha::of_file(src).map_err(|e| format!("{}: {e}", src.display()))?;
-            checked(src, &sha, n)?;
+            checked(&sha, n)?;
             src.clone()
         } else {
             let to = staging.join(&f.rel);
@@ -153,7 +152,7 @@ pub fn resolve(list: &List, fetch: &Fetcher, staging: &Path) -> Result<Vec<Vendo
             };
             use std::io::Write;
             o.flush().map_err(|e| format!("{}: {e}", to.display()))?;
-            checked(&to, &sha, n)?;
+            checked(&sha, n)?;
             to
         };
         out.push(VendorFile { rel: f.rel.clone(), file, size: f.size, sha256: f.sha256.clone() });

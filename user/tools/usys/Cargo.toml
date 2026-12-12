@@ -6,3 +6,7 @@ description = "Raw Linux x86-64 system calls with safe wrappers for UL's program
 
 [lib]
 path = "src/lib.rs"
+
+# uapi: the syscall numbers, the kernel's own table (no dependencies, no_std).
+[dependencies]
+uapi = { path = "../../../crates/uapi" }

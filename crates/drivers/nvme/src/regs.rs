@@ -2,7 +2,6 @@
 
 pub const CAP: usize = 0x00;
 pub const VS: usize = 0x08;
-pub const INTMS: usize = 0x0C;
 pub const CC: usize = 0x14;
 pub const CSTS: usize = 0x1C;
 pub const AQA: usize = 0x24;
@@ -69,9 +68,6 @@ impl Cap {
     }
     pub fn mpsmin_shift(self) -> u32 {
         ((self.raw >> 48) & 0xF) as u32 + 12
-    }
-    pub fn mpsmax_shift(self) -> u32 {
-        ((self.raw >> 52) & 0xF) as u32 + 12
     }
 }
 

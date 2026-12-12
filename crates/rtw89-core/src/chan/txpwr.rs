@@ -114,20 +114,22 @@ fn cap_limit(lmt: i32) -> i32 {
     lmt.min(SAR_TXPWR_MAC_MAX).min(dbm_to_mac(S8_MAX))
 }
 
+/// Which limit `read_txpwr_limit` looks up: rtw89_phy_read_txpwr_limit's arguments besides the device
+#[derive(Clone, Copy, Debug)]
+pub struct LimitKey {
+    pub band: u32,
+    pub bw: u32,
+    pub ntx: u32,
+    pub rs: u32,
+    pub bf: u32,
+    pub ch: u32,
+}
+
 // Linux: rtw89_phy_read_txpwr_limit (phy.c:2570), MAC units. No DA tables in this firmware, so
 // rtw89_can_apply_ant_gain is false: no antenna gain offset. The regulation's 0 falls back to
 // the worldwide value.
-#[allow(clippy::too_many_arguments)]
-pub fn read_txpwr_limit(
-    t: &TxpwrTables,
-    regd: &Regd,
-    band: u32,
-    bw: u32,
-    ntx: u32,
-    rs: u32,
-    bf: u32,
-    ch: u32,
-) -> i32 {
+pub fn read_txpwr_limit(t: &TxpwrTables, regd: &Regd, k: LimitKey) -> i32 {
+    let LimitKey { band, bw, ntx, rs, bf, ch } = k;
     let tbl = if band == RTW89_BAND_2G {
         &t.lmt_2g
     } else {
@@ -305,7 +307,7 @@ pub fn fill_limit_20m(t: &TxpwrTables, regd: &Regd, band: u32, ntx: u32, ch: u32
     ];
     for (at, bw, rs) in parts {
         for bf in 0..RTW89_BF_NUM {
-            let v = read_txpwr_limit(t, regd, band, bw, ntx, rs, bf, ch);
+            let v = read_txpwr_limit(t, regd, LimitKey { band, bw, ntx, rs, bf, ch });
             lmt[at + bf as usize] = v as i8;
         }
     }

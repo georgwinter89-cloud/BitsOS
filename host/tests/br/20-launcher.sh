@@ -6,6 +6,10 @@
 # on the stick with .old fallback and unclean ends, RAM), the downloads folder (BR-7), the environment and flags
 # (BR-8: the GPU's), the sandbox that is always on (BR-6b), arguments and the exit code.
 # Host only, a few seconds; nothing outside the run directory, no Brave, no QEMU, no screen.
+# proves: the brave launcher under BusyBox sh checks its tree, finds the desktop, switches the user, keeps the profile in its three places and starts with the sandbox and the GPU's flags
+# run: gate
+# vcpus: 0
+# mem: 0
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 wt=${BITSOS_ROOT:-$(cd "$here/../../.." && pwd)}
@@ -28,7 +32,17 @@ trap 'for p in $pids; do kill "$p" 2>/dev/null; done' EXIT
 
 "$BB" --install -s "$R/bin" 2>/dev/null || { for a in $("$BB" --list); do ln -sf "$BB" "$R/bin/$a"; done; }
 rm -f "$R/bin/pidof"
-printf '#!%s sh\n[ "$1" = brave ] && exec %s pidof brave\n[ "$1" = bitscomp ] && [ -n "$FAKE_BITSCOMP" ] && echo "$FAKE_BITSCOMP"\nexit 0\n' "$BB" "$BB" >"$R/bin/pidof"
+# pidof sees only this run's own fakes: the host's real pidof would also name other runs' Brave and bitscomp
+# (wave 60's part B beside wave 61's lanes). The fake Brave writes its pid into brave.pids; a gone or zombie pid
+# is left out (fake-alive.sh).
+cat >"$R/bin/pidof" <<EOF
+#!$BB sh
+case \$1 in
+  brave) exec "$BB" sh "$wt/host/tests/fake-alive.sh" "$R/brave.pids" ;;
+  bitscomp) [ -z "\$FAKE_BITSCOMP" ] || echo "\$FAKE_BITSCOMP" ;;
+esac
+exit 0
+EOF
 printf '#!%s sh\necho "${FAKE_UID:-0}"\n' "$BB" >"$R/rootbin/id"
 printf '#!%s sh\n[ "$1" = -u ] && shift 2 && FAKE_UID=1000 exec "$@"\nexit 111\n' "$BB" >"$R/rootbin/chpst.ok"
 # BR-6: the launcher's sandbox probe (timeout, then BusyBox unshare -r -p -n -f chroot / /bin/sh -c :);
@@ -53,6 +67,7 @@ if [ "\$LD_TRACE_LOADED_OBJECTS" = 1 ]; then
   [ -z "\$FAKE_MISSING" ] || printf '\tlibcups.so.2 => not found\n'
   exit 0
 fi
+echo \$\$ >>"$R/brave.pids"
 d=
 for a in "\$@"; do case \$a in --user-data-dir=*) d=\${a#--user-data-dir=} ;; esac; done
 # As Chromium: a live lock link (host-pid) means a running browser, which gets this start's arguments.
@@ -100,7 +115,10 @@ launch() { env -i BRAVE_MOUNT="$R/mnt" BRAVE_MOUNTS="$R/mounts.${MNT:-rw}" BRAVE
   BRAVE_APPS="${BAPPS:-$R/noapps}" BRAVE_BITSRUN="$R/bitsrun" ${BSTICK:+BRAVE_TEST_STICK=$BSTICK} \
   BRAVE_DATA_STATE="${STATE_F:-$R/nostate/data-state}" ${BRAVE_DATA_WAIT:+BRAVE_DATA_WAIT=$BRAVE_DATA_WAIT} \
   ${WD:+WAYLAND_DISPLAY=$WD} FAKE_BITSCOMP="${DESK-$desk}" FAKE_MISSING="${FAKE_MISSING:-}" FAKE_NOUSERNS="${FAKE_NOUSERNS:-}" FAKE_USERNS_HANG="${FAKE_USERNS_HANG:-}" ${SB_SECS:+BRAVE_TEST_SANDBOX_SECS=$SB_SECS} ${BRAVE_WAIT:+BRAVE_WAIT=$BRAVE_WAIT} ${THEME_T:+BRAVE_THEME=$THEME_T} ${HOUR_T:+THEME_HOUR=$HOUR_T} LANG=de_DE.UTF-8 PATH="$R/bin" \
-  "$BB" sh "$L" "$@" >"$R/${OUT:-out}" 2>&1; }
+  "$BB" sh "$L" "$@" >"$R/${OUT:-out}" 2>&1; rc_=$?
+  # A read of a process that is gone again must not leak its shell error (the redirect order, wave 60's part B).
+  grep -a "can't open" "$R/${OUT:-out}" >>"$R/leaks.txt"
+  return $rc_; }
 cookie() { "$BB" tar -xOf "${1:-$PROF}" profile/Cookies 2>/dev/null; }
 has() { grep -q -- "$1" "$R/args.txt"; }
 envv() { grep -qx -- "$1" "$R/env.txt"; }
@@ -316,5 +334,7 @@ XPATH="$R/rootbin:$R/bin" BAPPS=$R/apps launch; rc=$?
 check "BR-9: started by root: bitsrun runs as uid 1000" '[ $rc = 0 ] && grep -qx "uid=1000" "$R/bitsrun.txt" && grep -qx "args=brave-bin" "$R/bitsrun.txt"'
 rm -f "$R/rootbin/chpst"
 
+: >>"$R/leaks.txt"
+check "no start printed a shell error of a read (can't open)" '[ ! -s "$R/leaks.txt" ] || { cat "$R/leaks.txt"; false; }'
 if [ $fails = 0 ]; then echo "launcher: all checks passed"; rm -rf "$R"; exit 0; fi
 echo "launcher: $fails checks failed (run dir $R)"; exit 1

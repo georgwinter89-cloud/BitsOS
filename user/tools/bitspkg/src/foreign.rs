@@ -9,8 +9,8 @@
 //! - the libraries `ldd` names for every program and shared library in it (and for `--dlopen` names, which the
 //!   program loads itself) are copied in under their sonames, with their own needs, until nothing is missing.
 //!   Layout `libpath` (default): into `lib/`, without the glibc set every V2 image has (`--system`, UL-5's
-//!   libset.txt `always` lines); the program finds them through LD_LIBRARY_PATH, as Brave's and Cobalt's
-//!   launchers set it. Layout `view`: everything, glibc and the loader too, into `usr/lib/` with `lib64 ->
+//!   libset.txt `always` lines); the program finds them through LD_LIBRARY_PATH, as Brave's and
+//!   LibreOffice's launchers set it. Layout `view`: everything, glibc and the loader too, into `usr/lib/` with `lib64 ->
 //!   usr/lib`, so the program view of PK-3 maps them onto /usr/lib and PT_INTERP finds the package's own ld.so;
 //!   until views exist the wrapper starts the program through that ld.so (`--library-path`).
 //! - `--launcher REL` writes the wrapper `bitsos/run` (the manifest's `program`) for REL.
@@ -156,7 +156,7 @@ impl Run<'_> {
         // Absolute, so ldd names what it finds there with absolute paths.
         let lib = inside.join(self.lib_dir());
         fs::create_dir_all(&lib).map_err(|e| err(&lib, e))?;
-        let mut have: BTreeSet<String> = fs::read_dir(&lib).map_err(|e| err(&lib, e))?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut have: BTreeSet<String> = crate::fsx::entries(fs::read_dir(&lib).map_err(|e| err(&lib, e))?, &lib, "foreign.unreadable").map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         let mut queue = Vec::new();
         elves(self.out, &mut queue)?;
         for n in &self.opt.dlopen {
@@ -241,7 +241,7 @@ impl Run<'_> {
 
 /// Regular files below `dir` that are dynamic programs or shared libraries.
 fn elves(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    for e in fs::read_dir(dir).map_err(|e| err(dir, e))?.flatten() {
+    for e in crate::fsx::entries(fs::read_dir(dir).map_err(|e| err(dir, e))?, dir, "foreign.unreadable") {
         let ft = e.file_type().map_err(|x| err(&e.path(), x))?;
         if ft.is_dir() {
             elves(&e.path(), out)?;

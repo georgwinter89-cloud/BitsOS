@@ -12,7 +12,8 @@ bench = false
 
 [features]
 # Boots, runs every registered ktest (filter from CONFIG `ktest=`), prints KTEST lines on COM1, exits QEMU.
-ktest = []
+# RV-15: only this test kernel keeps the lock statistics and the ktests that read them.
+ktest = ["ksync/lockstat", "fs-ext4/lockstat", "mm/lockstat", "sched/lockstat", "sched-mcp/lockstat", "vfs-sys/lockstat"]
 
 [dependencies]
 # INT-W9 (WL-4 CR 4): config::take_secret zeroes the WLAN passphrase after its one reader.

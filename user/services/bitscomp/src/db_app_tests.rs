@@ -262,8 +262,8 @@ fn the_level_pill_needs_georgs_own_click_to_loosen() {
     a.db_press(Button::Level);
     a.db_press(Button::LevelPick(Level::Auto));
     assert_eq!(Level::of(&a.settings), Level::Auto);
-    let reqs: Vec<_> = sent.try_iter().map(|(_, r, _)| r).collect();
-    assert!(reqs.iter().any(|r| matches!(r, crate::settings_write::Req::Set { key, confirmed: true, .. } if key == lv::LEVEL)), "the loosening is confirmed");
+    let reqs: Vec<_> = sent.try_iter().map(|(_, r, _, real)| (r, real)).collect();
+    assert!(reqs.iter().any(|(r, real)| *real && matches!(r, crate::settings_write::Req::Set { key, confirmed: true, .. } if key == lv::LEVEL)), "the loosening is confirmed, by his own hand");
     // settingsd refuses it (its leash, or ai.level not registered yet): the gate goes back to the old level.
     a.page_done(crate::settings_write::Done { pid: crate::desk::DESK_PID, ok: false, key: Some(lv::LEVEL.into()), text: "Nicht erlaubt".into(), ask: None });
     assert_eq!(Level::of(&a.settings), Level::Ask, "back to what is stored");
@@ -272,11 +272,19 @@ fn the_level_pill_needs_georgs_own_click_to_loosen() {
     a.page_done(crate::settings_write::Done { pid: crate::desk::DESK_PID, ok: true, key: Some(lv::LEVEL.into()), text: "Geändert".into(), ask: None });
     assert_eq!(Level::of(&a.settings), Level::Auto, "taken: it stays");
     assert!(a.assist_route.loosened.is_empty());
-    // Less freedom is anyone's.
+    // Less freedom is Georg's alone as well (RV-4: before, anyone's).
+    sent.try_iter().count();
     a.input_origin = Origin::Injected;
     a.db_press(Button::Level);
     a.db_press(Button::LevelPick(Level::Answer));
+    assert_eq!(Level::of(&a.settings), Level::Auto);
+    assert_eq!(a.db.note.as_deref(), Some(crate::assist_views::LOOSEN_REFUSED));
+    assert_eq!(sent.try_iter().count(), 0, "nothing went to settingsd");
+    a.input_origin = Origin::Physical;
+    a.db_press(Button::Level);
+    a.db_press(Button::LevelPick(Level::Answer));
     assert_eq!(Level::of(&a.settings), Level::Answer);
+    assert!(sent.try_iter().any(|(_, r, _, real)| real && matches!(r, crate::settings_write::Req::Set { key, .. } if key == lv::LEVEL)));
 }
 
 #[test]

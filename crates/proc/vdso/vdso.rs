@@ -17,7 +17,7 @@
 //! rdpid/rdtscp — makes the real syscall, so errors are the kernel's own.
 
 #![no_std]
-#![allow(dead_code)] // layout.rs has constants only the kernel side uses
+#![allow(dead_code, reason = "layout.rs has constants only the kernel side uses")]
 
 use core::arch::{asm, global_asm};
 use core::ptr::read_volatile;

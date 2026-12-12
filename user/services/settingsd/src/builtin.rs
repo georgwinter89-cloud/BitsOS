@@ -2,8 +2,8 @@
 //! kernel reads the CONFIG.TXT names of `kernel.*`.
 //!
 //! Theme (plan/spec/desktop.md §2/§4): dark first, neutral colours with one accent (default holographic cyan),
-//! Exo 2 plus a monospace, scale 125 %, motion medium with a calm setting; the effects are always the full GPU ones
-//! (DECISIONS 18.11.), so they have no key.
+//! Exo 2 plus a monospace, scale 125 %, motion medium with a calm setting (the tempo of every animation set, A-2);
+//! the effects are always the full GPU ones (DECISIONS 18.11.), so they have no key.
 
 use crate::key::{Applier, KeyDef, Restart, Safety};
 use crate::value::{LEVELS_DE, Type, Value};
@@ -36,6 +36,7 @@ fn text(s: &str) -> Value {
     Value::Text(s.into())
 }
 
+/// One flat table of the theme's key definitions (long by its rows, not by its steps).
 pub fn theme() -> Vec<KeyDef> {
     let comp = || Applier::Service("bitscomp".into());
     let t = |name: &str, ty: Type, default: Value, de: &str, en: &str| {
@@ -107,8 +108,9 @@ pub fn theme() -> Vec<KeyDef> {
             "theme.motion",
             choice(&[("medium", "Mittel"), ("calm", "Ruhig"), ("off", "Aus")]),
             text("medium"),
-            "Bewegung: mittel, ruhig oder aus",
-            "Motion: medium, calm or off",
+            // A-2 (Georg 04.12.): one tempo for every animation set.
+            "Tempo für jedes Animations-Set. Mittel: wie das Set es zeigt; ruhig: halb so schnell, Übergänge kurz; aus: ohne Bewegung",
+            "Tempo for every animation set. Medium: as the set shows it; calm: half as fast, short transitions; off: no motion",
         ),
         t(
             "theme.glow",
@@ -164,7 +166,7 @@ pub fn theme() -> Vec<KeyDef> {
     v
 }
 
-/// The desktop's layout (theme.layout.*), its favourites and the assistant's name (WY-5). bitscomp applies them.
+/// The desktop's layout (theme.layout.*), its favourites and its animation set (WY-5, AS-3). bitscomp applies them.
 pub fn layout() -> Vec<KeyDef> {
     let comp = || Applier::Service("bitscomp".into());
     let t = |name: &str, ty: Type, default: Value, de: &str, en: &str| {
@@ -213,6 +215,14 @@ pub fn layout() -> Vec<KeyDef> {
             text("programm/terminal, einstellungen/aussehen"),
             "Favoriten: Adressen, durch Kommas getrennt",
             "Favourites: addresses separated by commas",
+        ),
+        // AS-3: bitscomp replaces the shipped list with the sets it found usable (`animset.rs`).
+        t(
+            crate::animset::KEY,
+            choice(&crate::animset::SHIPPED),
+            text(crate::animset::DEFAULT),
+            "Animations-Set: wie sich der Bildschirm bewegt (Fenster, Arbeitsräume, Meldungen, Assistent und der Start)",
+            "Animation set: how the screen moves (windows, workspaces, notices, the assistant and the start)",
         ),
     ]
 }
@@ -439,8 +449,13 @@ pub fn all() -> Vec<KeyDef> {
 /// every QEMU guest lack the flag, so their key lists and settings pages stay as they were; host tests run on Linux,
 /// where `/proc/bitsos` does not exist.
 pub fn machine() -> Vec<KeyDef> {
-    let on_bitsos = std::path::Path::new("/proc/bitsos").is_dir();
-    if on_bitsos && cpu_policy_applies(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default()) { vec![cpu_policy()] } else { Vec::new() }
+    // A cpuinfo that cannot be read leaves the key out, as a CPU without HWP does; `Registry::open` says why.
+    if cpuinfo().is_some_and(|t| cpu_policy_applies(&t.unwrap_or_default())) { vec![cpu_policy()] } else { Vec::new() }
+}
+
+/// `/proc/cpuinfo` on BitsOS (None elsewhere); a kernel without the file is the empty text, another error the Err.
+pub fn cpuinfo() -> Option<Result<String, String>> {
+    std::path::Path::new("/proc/bitsos").is_dir().then(|| crate::store::read_text(std::path::Path::new("/proc/cpuinfo")))
 }
 
 /// Whether `/proc/cpuinfo` (its first `flags` line) names `hwp_epp` on a GenuineIntel CPU.
@@ -470,18 +485,5 @@ pub const PRELOAD_ALL: &str = "all";
 pub const RESERVED: &[&str] = &["kernel", "settings"];
 /// Namespaces several owners share (each key still has one owner). `desktop` and `claude` are open too: settingsd
 /// brought their first keys (WY-5; `claude.name` became `ai.assistant.name` with CL-5s). `ai`: settingsd brings
-/// the fixed keys and makes the provider keys, `assist` registers the levels of the tools it finds.
+/// the fixed keys and makes the provider keys; nobody registers a key there (RV-4, `rules.rs`).
 pub const SHARED: &[&str] = &["theme", "desktop", "claude", "ai"];
-/// Keys of a shared namespace that are one system program's alone (CL-S): prefix -> owner, which must be the
-/// program of that name in settingsd's own directory. Only below such a prefix does a shared namespace hold
-/// secrets, and nobody else registers a key there, so a provider key stored earlier is never adopted under
-/// another owner. "Any program from that directory" would not do: `nc` or the `settings` command live there
-/// too and say whatever their caller types.
-/// `ai.tools` (CL-T, retired with EINS): once the per-tool levels; nobody registers there any more, and the entry
-/// keeps it so (a key of that name would look like a level that counts).
-/// `ai.provider` (CL-5s): settingsd makes these keys itself from `ai.providers` (`providers.rs`), for this
-/// program; the entry still says who alone may register there (an older `assist` did).
-/// `ai.assistant` and `ai.cloud_notice` (CL-3s): the assistant reads its name (it goes into the system prompt
-/// of every question) and whether Georg is told before a question goes to a cloud provider from these.
-/// settingsd brings both keys since CL-5s; nobody else adds a key beside the name.
-pub const HOLDERS: &[(&str, &str)] = &[("ai.provider", "assist"), ("ai.tools", "assist"), ("ai.assistant", "assist"), ("ai.cloud_notice", "assist")];

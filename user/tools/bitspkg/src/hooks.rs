@@ -1,5 +1,5 @@
 //! PK-2: what a package brings beyond its files and data folder lives in other services: settings keys
-//! (settingsd), permission rules (permd, PM-3) and action registrations (MC-7). Install hands the new current
+//! (settingsd), permission rules (permd, PM-3: `crate::permd`) and action registrations (MC-7). Install hands the new current
 //! version to every hook, removal hands it the manifests of every version that goes. Hooks are idempotent: a
 //! removal a cut interrupted runs them again from the manifests in the trash (`Store::recover`), and an entry
 //! stays in the trash until every hook has succeeded, so nothing a package registered is forgotten.
@@ -27,7 +27,8 @@ pub trait Hook {
     fn remove(&self, name: &str, ms: &[Manifest], keep: bool) -> Result<(), String>;
 }
 
-/// A service that does not exist yet (permd is PM-3, the action registry MC-7): what the package wants is logged
+/// A service that does not exist yet (the action registry MC-7) or not for this root (permd beside a test's own
+/// settingsd): what the package wants is logged
 /// once per command as an event, nothing is registered, so a removal has nothing to take back.
 pub struct Absent {
     pub what: &'static str,
@@ -59,37 +60,62 @@ impl Hook for Absent {
 
 pub struct Hooks {
     pub list: Vec<Box<dyn Hook>>,
-    /// settingsd's socket for this root (PK-6a reads its `pkg.*` keys there), None without one.
-    pub settings: Option<PathBuf>,
+    /// settingsd for this root (PK-6a reads its `pkg.*` keys there), None without one.
+    pub settings: Option<Settings>,
 }
 
 impl Hooks {
-    /// settingsd at `settings` (None: no settings registration, logged), permd and MC-7 not there yet.
+    /// settingsd at `settings` (None: no settings registration, logged), no permd (a scratch root's or a test's
+    /// hooks); MC-7 not there yet.
     pub fn standard(settings: Option<PathBuf>) -> Hooks {
+        Hooks::new(settings, None)
+    }
+
+    /// The command line's hooks: settingsd at `settings` as `Settings::command_line` speaks to it (None: no
+    /// settings registration, logged), permd at `permd` (None: no rules, logged); MC-7 not there yet.
+    pub fn new(settings: Option<PathBuf>, permd: Option<PathBuf>) -> Hooks {
+        Hooks::with(settings.map(Settings::command_line), permd)
+    }
+
+    /// As `new`, with settingsd spoken to as `settings` says (the service speaks itself).
+    pub fn with(settings: Option<Settings>, permd: Option<PathBuf>) -> Hooks {
         let mut list: Vec<Box<dyn Hook>> = Vec::new();
         let sock = settings.clone();
         match settings {
-            Some(socket) => list.push(Box::new(Settings { socket })),
+            Some(s) => list.push(Box::new(s)),
             None => list.push(Box::new(Absent { what: "settings", why: "no settingsd for this root (--settings)", has: |m| !m.settings.is_empty() })),
         }
-        list.push(Box::new(Absent { what: "rules", why: "permd does not exist yet (PM-3)", has: |m| !m.permissions.is_empty() }));
+        match permd {
+            Some(socket) => list.push(Box::new(crate::permd::Permd { socket })),
+            None => list.push(Box::new(Absent { what: "rules", why: "no permd for this root (BitsOS's own root only)", has: |m| !m.permissions.is_empty() })),
+        }
         list.push(Box::new(Absent { what: "actions", why: "the action registry does not exist yet (MC-7)", has: |m| !m.actions.is_empty() }));
         Hooks { list, settings: sock }
     }
 
-    pub fn settings_socket(&self) -> Option<&Path> {
-        self.settings.as_deref()
+    pub fn settings(&self) -> Option<&Settings> {
+        self.settings.as_ref()
     }
 
-    /// The default for a root: `BITSPKG_SETTINGS` (a socket, or `none`), else settingsd's socket for `/` only (a
-    /// scratch root is a test or a data image being built on the Gaming-PC: its keys are registered on BitsOS).
+    /// The command line's default for a root: settingsd at `settings_for(root)`, permd for `/` only (PM-3: the
+    /// kernel's rules are the running system's).
     pub fn for_root(root: &Path) -> Hooks {
-        let sock = match std::env::var("BITSPKG_SETTINGS") {
+        Hooks::new(Self::settings_for(root), Self::permd_for(root))
+    }
+
+    /// settingsd's socket for `root`: `BITSPKG_SETTINGS` (a socket, or `none`), else settingsd's socket for `/` only
+    /// (a scratch root is a test or a data image being built on the Gaming-PC: its keys are registered on BitsOS).
+    pub fn settings_for(root: &Path) -> Option<PathBuf> {
+        match std::env::var("BITSPKG_SETTINGS") {
             Ok(s) if s == "none" => None,
             Ok(s) if !s.is_empty() => Some(PathBuf::from(s)),
             _ => (root == Path::new("/")).then(|| PathBuf::from(DEFAULT_SOCKET)),
-        };
-        Hooks::standard(sock)
+        }
+    }
+
+    /// permd's socket for `root`: the running system's for `/`, none for a scratch root.
+    pub fn permd_for(root: &Path) -> Option<PathBuf> {
+        (root == Path::new("/")).then(|| PathBuf::from(crate::permd::SOCKET))
     }
 
     /// After an install committed: a failure is an event, the install stands (`bitspkg register` repeats it).

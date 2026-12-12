@@ -2,11 +2,12 @@
 //! deadline or when the caller cancels (Esc), and the answer is bounded by the caller's budget: a door that
 //! hangs, never reads or sends without end costs one call, not the chat.
 
-use crate::net::Ctl;
+use httpc::Ctl;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -45,7 +46,7 @@ pub struct To<'a> {
 /// connect then goes through this very descriptor, so no link or directory swapped between the look and the
 /// connect leads to `never` after all.
 fn hold(path: &Path, never: &Path) -> Result<File, Fail> {
-    let held = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(path).map_err(|e| match e.kind() {
+    let held = open_path(path).map_err(|e| match e.kind() {
         ErrorKind::NotFound => Fail::Absent(e.to_string()),
         _ => Fail::Io(format!("{}: {e}", path.display())),
     })?;
@@ -60,11 +61,25 @@ fn hold(path: &Path, never: &Path) -> Result<File, Fail> {
     }
 }
 
+/// open(2) with O_PATH itself: std's `custom_flags` drops O_PATH on musl (it masks the flags with O_ACCMODE, which
+/// musl defines as 03|O_SEARCH, and O_SEARCH is O_PATH), and a plain open of a socket fails with ENXIO.
+#[allow(unsafe_code, reason = "open(2) with O_PATH and the File made from its descriptor; std has no way to say O_PATH on musl")]
+fn open_path(path: &Path) -> std::io::Result<File> {
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
+    // SAFETY: `c` is a NUL-terminated path that lives across the call.
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor was just opened here and nothing else owns it.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
 fn check(ctl: &Ctl) -> Result<(), Fail> {
     if (ctl.cancel)() {
         return Err(Fail::Cancelled);
     }
-    if Instant::now() >= ctl.deadline {
+    if ctl.deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(Fail::Hang);
     }
     Ok(())
@@ -92,6 +107,7 @@ fn connect(to: To, ctl: &Ctl) -> Result<UnixStream, Fail> {
         .spawn(move || {
             // The descriptor stays this thread's until its connect is answered: its number names nothing else.
             let _held = held;
+            // No receiver: the caller gave up waiting and said why.
             let _ = tx.send(UnixStream::connect(&p));
         })
         .map_err(|e| Fail::Io(format!("no thread for the connect: {e}")))?;
@@ -114,6 +130,7 @@ fn send(mut s: &UnixStream, mut bytes: &[u8], ctl: &Ctl) -> Result<bool, Fail> {
             Ok(0) => return Ok(false),
             Ok(n) => bytes = &bytes[n..],
             Err(e) if waiting(&e) => {}
+            // The other side went (see above): its refusal is read next.
             Err(_) => return Ok(false),
         }
     }

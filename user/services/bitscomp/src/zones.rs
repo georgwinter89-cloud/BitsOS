@@ -36,6 +36,8 @@ pub enum Part {
     Wait,
     /// The tile's own address field (theme.layout.address_bar = tile).
     Address,
+    /// Wave 62: a window with a file dialog open over it (files_dialog_desk): a press raises the dialog.
+    Modal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

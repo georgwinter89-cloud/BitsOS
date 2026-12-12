@@ -79,7 +79,7 @@ impl DmaConstraints {
         self.align = align;
         self
     }
-    pub const fn with_boundary(mut self, boundary: u64) -> Self {
+    pub(crate) const fn with_boundary(mut self, boundary: u64) -> Self {
         self.boundary = boundary;
         self
     }

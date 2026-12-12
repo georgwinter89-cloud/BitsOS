@@ -197,6 +197,9 @@ pub const RADEON_780M: ChipProfile = ChipProfile {
         ip(4, 0x0004_0002, 256, 64, 1),
         None,
     ],
+    // The uAPI's answer before wave 47 (one per present block, 0 for an absent one), kept: Linux answers the
+    // instance count and EINVAL for an absent block (spec gpu-rdna4.md section 7, `ip-count`).
+    ip_count: None,
     firmware: FIRMWARE,
     registers: REGISTERS,
     video: Some((DECODE, ENCODE)),

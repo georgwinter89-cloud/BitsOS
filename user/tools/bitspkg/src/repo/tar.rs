@@ -129,6 +129,30 @@ fn pax(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
+/// What the extended headers before an entry said: GNU long name and link, pax path, link, size, owner, xattrs.
+#[derive(Default)]
+struct Ext {
+    long_name: Option<Vec<u8>>,
+    long_link: Option<Vec<u8>>,
+    path: Option<Vec<u8>>,
+    link: Option<Vec<u8>>,
+    size: Option<u64>,
+    uid: Option<u64>,
+    gid: Option<u64>,
+    xattrs: Vec<String>,
+}
+
+/// The header's checksum (bytes 148..156 counted as spaces), unsigned or, as old tars wrote it, signed.
+fn checksum_ok(h: &[u8; BLOCK]) -> Result<(), String> {
+    let want = octal(&h[148..156], "checksum")?;
+    let unsigned: u64 = h.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { 32 } else { b as u64 }).sum();
+    let signed: i64 = h.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { 32 } else { b as i8 as i64 }).sum();
+    if want != unsigned && want as i64 != signed {
+        return Err("tar: header checksum wrong (not a tar archive, or damaged)".into());
+    }
+    Ok(())
+}
+
 impl<R: Read> Tar<R> {
     pub fn new(r: R) -> Tar<R> {
         Tar { r, specials: false, left: 0, pad: 0, done: false }
@@ -193,127 +217,126 @@ impl<R: Read> Tar<R> {
     }
 
     /// The next entry, or None at the end. Its data is read with `read_data`/`data` before the next call, or
-    /// skipped by it.
+    /// skipped by it. Extended headers (pax, GNU long names) before it are gathered into `Ext`.
     pub fn next_entry(&mut self) -> Result<Option<Entry>, String> {
         if self.done {
             return Ok(None);
         }
         self.finish()?;
-        let (mut long_name, mut long_link): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
-        let mut pax_path: Option<Vec<u8>> = None;
-        let mut pax_link: Option<Vec<u8>> = None;
-        let mut pax_size: Option<u64> = None;
-        let (mut pax_uid, mut pax_gid): (Option<u64>, Option<u64>) = (None, None);
-        let mut xattrs = Vec::new();
+        let mut ext = Ext::default();
         loop {
             let mut h = [0u8; BLOCK];
             if !self.fill(&mut h)? {
                 // libarchive accepts an archive without the two zero blocks; so does pacman.
                 self.done = true;
-                return if long_name.is_some() || pax_path.is_some() { Err("tar: extended header without its entry".into()) } else { Ok(None) };
+                return if ext.long_name.is_some() || ext.path.is_some() { Err("tar: extended header without its entry".into()) } else { Ok(None) };
             }
             if h.iter().all(|&b| b == 0) {
                 self.done = true;
                 return Ok(None);
             }
-            let want = octal(&h[148..156], "checksum")?;
-            let unsigned: u64 = h.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { 32 } else { b as u64 }).sum();
-            let signed: i64 = h.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { 32 } else { b as i8 as i64 }).sum();
-            if want != unsigned && want as i64 != signed {
-                return Err("tar: header checksum wrong (not a tar archive, or damaged)".into());
-            }
+            checksum_ok(&h)?;
             let ty = h[156];
             let hsize = octal(&h[124..136], "size")?;
-            let size = if matches!(ty, b'x' | b'g' | b'L' | b'K') { hsize } else { pax_size.take().unwrap_or(hsize) };
+            // An entry without a pax size has its header's.
+            let size = if matches!(ty, b'x' | b'g' | b'L' | b'K') { hsize } else { ext.size.take().unwrap_or(hsize) };
             if size > ENTRY_MAX {
                 // Bounds the arithmetic (size plus padding) for every caller, not only those under catch_unwind.
                 return Err(format!("tar: entry of {size} bytes (at most {ENTRY_MAX})"));
             }
-            match ty {
-                b'x' => {
-                    for (k, v) in pax(&self.data_of(size)?)? {
-                        match k.as_str() {
-                            "path" => pax_path = Some(v),
-                            "linkpath" => pax_link = Some(v),
-                            "size" => {
-                                let s = std::str::from_utf8(&v).ok().and_then(|t| t.parse().ok()).ok_or("tar: bad pax size")?;
-                                pax_size = Some(s);
-                            }
-                            "uid" => pax_uid = std::str::from_utf8(&v).ok().and_then(|t| t.parse().ok()),
-                            "gid" => pax_gid = std::str::from_utf8(&v).ok().and_then(|t| t.parse().ok()),
-                            k if k.starts_with("SCHILY.xattr.") => xattrs.push(k["SCHILY.xattr.".len()..].to_string()),
-                            _ => {}
-                        }
-                    }
-                    continue;
-                }
-                // A global header sets defaults for the rest; bsdtar writes none, and none of its keys we use
-                // would be safe to apply to every member, so it is read and dropped.
-                b'g' => {
-                    self.data_of(size)?;
-                    continue;
-                }
-                b'L' => {
-                    long_name = Some(cstr(&self.data_of(size)?));
-                    continue;
-                }
-                b'K' => {
-                    long_link = Some(cstr(&self.data_of(size)?));
-                    continue;
-                }
-                _ => {}
+            if self.extended(ty, size, &mut ext)? {
+                continue;
             }
-            let ustar = &h[257..263] == b"ustar\0";
-            let mut name = cstr(&h[0..100]);
-            if ustar {
-                let prefix = cstr(&h[345..500]);
-                if !prefix.is_empty() {
-                    let mut p = prefix;
-                    p.push(b'/');
-                    p.extend_from_slice(&name);
-                    name = p;
-                }
-            }
-            let raw_name = pax_path.take().or(long_name.take()).unwrap_or(name);
-            let raw_link = pax_link.take().or(long_link.take()).unwrap_or_else(|| cstr(&h[157..257]));
-            let shown = String::from_utf8_lossy(&raw_name).into_owned();
-            let path = clean_path(&raw_name)?;
-            let kind = match ty {
-                b'0' | 0 | b'7' => Kind::File,
-                b'5' => Kind::Dir,
-                b'2' => Kind::Symlink(link_target(&raw_link, false)?),
-                b'1' => Kind::HardLink(link_target(&raw_link, true)?),
-                b'3' | b'4' if self.specials => Kind::Special("Gerätedatei"),
-                b'6' if self.specials => Kind::Special("FIFO"),
-                b'3' | b'4' => return Err(format!("tar: {shown}: device file refused")),
-                b'6' => return Err(format!("tar: {shown}: FIFO refused")),
-                b'S' => return Err(format!("tar: {shown}: sparse file refused")),
-                t => return Err(format!("tar: {shown}: entry type {:?} refused", t as char)),
-            };
-            // Old tars mark folders by a trailing '/' on a regular entry.
-            let kind = if kind == Kind::File && raw_name.ends_with(b"/") { Kind::Dir } else { kind };
-            let data = if kind == Kind::File { size } else { 0 };
-            if kind != Kind::File && size > 0 {
-                // A folder or link with data: skipped, as libarchive does.
-                self.left = size;
-                self.pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
-                self.finish()?;
-            } else {
-                self.left = data;
-                self.pad = (BLOCK as u64 - data % BLOCK as u64) % BLOCK as u64;
-            }
-            let mode = octal(&h[100..108], "mode")? as u32 & 0o7777;
-            let mtime = octal(&h[136..148], "mtime")? as i64;
-            let uid = match pax_uid.take() {
-                Some(u) => u,
-                None => octal(&h[108..116], "uid")?,
-            };
-            let gid = match pax_gid.take() {
-                Some(g) => g,
-                None => octal(&h[116..124], "gid")?,
-            };
-            return Ok(Some(Entry { path, kind, size: data, mode, mtime, uid, gid, xattrs: std::mem::take(&mut xattrs) }));
+            return self.entry_of(&h, ty, size, ext).map(Some);
         }
+    }
+
+    /// An extended header (`x` pax, `g` global, `L`/`K` GNU long name and link) read into `ext`: true. Any other
+    /// type is the entry itself.
+    fn extended(&mut self, ty: u8, size: u64, ext: &mut Ext) -> Result<bool, String> {
+        match ty {
+            b'x' => {
+                for (k, v) in pax(&self.data_of(size)?)? {
+                    match k.as_str() {
+                        "path" => ext.path = Some(v),
+                        "linkpath" => ext.link = Some(v),
+                        "size" => {
+                            let s = std::str::from_utf8(&v).ok().and_then(|t| t.parse().ok()).ok_or("tar: bad pax size")?;
+                            ext.size = Some(s);
+                        }
+                        // One that is no number leaves the header's (it only names the owner that is dropped).
+                        "uid" => ext.uid = std::str::from_utf8(&v).ok().and_then(|t| t.parse().ok()),
+                        "gid" => ext.gid = std::str::from_utf8(&v).ok().and_then(|t| t.parse().ok()),
+                        k if k.starts_with("SCHILY.xattr.") => ext.xattrs.push(k["SCHILY.xattr.".len()..].to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            // A global header sets defaults for the rest; bsdtar writes none, and none of its keys we use
+            // would be safe to apply to every member, so it is read and dropped.
+            b'g' => {
+                self.data_of(size)?;
+            }
+            b'L' => ext.long_name = Some(cstr(&self.data_of(size)?)),
+            b'K' => ext.long_link = Some(cstr(&self.data_of(size)?)),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The entry of header `h` with what its extended headers said; its data is left to read (a folder's or a
+    /// link's data is skipped, as libarchive does).
+    fn entry_of(&mut self, h: &[u8; BLOCK], ty: u8, size: u64, mut ext: Ext) -> Result<Entry, String> {
+        let ustar = &h[257..263] == b"ustar\0";
+        let mut name = cstr(&h[0..100]);
+        if ustar {
+            let prefix = cstr(&h[345..500]);
+            if !prefix.is_empty() {
+                let mut p = prefix;
+                p.push(b'/');
+                p.extend_from_slice(&name);
+                name = p;
+            }
+        }
+        let raw_name = ext.path.take().or(ext.long_name.take()).unwrap_or(name);
+        let raw_link = ext.link.take().or(ext.long_link.take()).unwrap_or_else(|| cstr(&h[157..257]));
+        let shown = String::from_utf8_lossy(&raw_name).into_owned();
+        let path = clean_path(&raw_name)?;
+        let kind = match ty {
+            b'0' | 0 | b'7' => Kind::File,
+            b'5' => Kind::Dir,
+            b'2' => Kind::Symlink(link_target(&raw_link, false)?),
+            b'1' => Kind::HardLink(link_target(&raw_link, true)?),
+            b'3' | b'4' if self.specials => Kind::Special("Gerätedatei"),
+            b'6' if self.specials => Kind::Special("FIFO"),
+            b'3' | b'4' => return Err(format!("tar: {shown}: device file refused")),
+            b'6' => return Err(format!("tar: {shown}: FIFO refused")),
+            b'S' => return Err(format!("tar: {shown}: sparse file refused")),
+            t => return Err(format!("tar: {shown}: entry type {:?} refused", t as char)),
+        };
+        // Old tars mark folders by a trailing '/' on a regular entry.
+        let kind = if kind == Kind::File && raw_name.ends_with(b"/") { Kind::Dir } else { kind };
+        let data = if kind == Kind::File { size } else { 0 };
+        if kind != Kind::File && size > 0 {
+            // A folder or link with data: skipped, as libarchive does.
+            self.left = size;
+            self.pad = (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64;
+            self.finish()?;
+        } else {
+            self.left = data;
+            self.pad = (BLOCK as u64 - data % BLOCK as u64) % BLOCK as u64;
+        }
+        let mode = octal(&h[100..108], "mode")? as u32 & 0o7777;
+        let mtime = octal(&h[136..148], "mtime")? as i64;
+        let uid = match ext.uid.take() {
+            Some(u) => u,
+            None => octal(&h[108..116], "uid")?,
+        };
+        let gid = match ext.gid.take() {
+            Some(g) => g,
+            None => octal(&h[116..124], "gid")?,
+        };
+        Ok(Entry { path, kind, size: data, mode, mtime, uid, gid, xattrs: ext.xattrs })
     }
 
     /// Reads up to buf.len() bytes of the current entry's data; 0 at its end.

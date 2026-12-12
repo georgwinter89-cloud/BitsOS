@@ -1,4 +1,4 @@
-//! ktests of MM-11 (the TLB shootdown storm while Brave and Cobalt play video): `mm.tlb.munmap` runs Chromium's
+//! ktests of MM-11 (the TLB shootdown storm while Brave and other players play video): `mm.tlb.munmap` runs Chromium's
 //! compositor pattern (a fresh layer of up to 16 MiB per frame, 13.8 MB at 1080p) on every CPU of one space
 //! and counts rounds and IPIs per munmap, by cause; `mm.tlb.batch` checks that one munmap, madvise or hole punch
 //! over several VMAs is one round, that madvise and reclaim free no page tables (so CPUs holding the space lazily

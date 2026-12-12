@@ -7,8 +7,14 @@
 # inside the view (a user namespace nested in bwrap's, PID and network namespaces, chroot); the stick's profile is
 # taken over once; a second start reaches the first one's singleton socket (TMPDIR = the runtime folder). The program
 # and glibc are copied at test time into the run folder, never into git. Ports: lane range + 97.
+# proves: Brave from the repositories starts through bitsrun with the launcher's flags, its namespace sandbox works inside the view, and a second start reaches the first one
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu -o pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 ROOT="$(pwd)"
 for t in python3 cc ldd tar; do command -v $t >/dev/null || { echo "RED: $t missing on this host (this scenario needs it)"; exit 1; }; done
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/pk-97-browser}"
@@ -50,7 +56,7 @@ TOML
 "$B" build "$T" --out "$RUN_DIR/out/pkg" > "$RUN_DIR/pkg-build.txt"
 tar -cf "$RUN_DIR/pkg.tar" -C "$RUN_DIR/out" pkg
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off" > "$RUN_DIR/image.log" 2>&1 \
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off" > "$RUN_DIR/image.log" 2>&1 \
     || { tail -30 "$RUN_DIR/image.log"; echo "RED: image"; exit 1; }
 python3 -I -c 'import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(0 if s.connect_ex(("127.0.0.1", int(sys.argv[1]))) else 1)' "$FWD" \
     || { echo "RED: port $FWD is in use (lane range $LO + 97)"; exit 1; }

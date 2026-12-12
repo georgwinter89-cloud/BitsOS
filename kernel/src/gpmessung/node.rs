@@ -148,12 +148,10 @@ impl File for Node {
         rdev_number()
     }
     fn open_node(&self, _flags: u64, who: Cred) -> Option<Result<Arc<dyn File>, Errno>> {
-        // MCP_PROGRAM is inherited over fork and exec: a shell MCP's run started is refused too.
-        let mcp = proc::current().is_some_and(|p| p.program == proc::MCP_PROGRAM);
-        if who.uid != 0 || mcp {
+        if let Err(r) = proc::root_at_machine(who.uid) {
             OPEN_REFUSED.fetch_add(1, Ordering::Relaxed);
-            klog::event!(Warn, "gx", "messung.open_refused", uid = who.uid, mcp = mcp; "the measurement run is asked for at the machine, never over MCP");
-            return Some(Err(if mcp { EPERM } else { EACCES }));
+            klog::event!(Warn, "gx", "messung.open_refused", uid = who.uid, mcp = r.mcp; "the measurement run is asked for at the machine, never over MCP");
+            return Some(Err(r.errno));
         }
         Some(Ok(Arc::new(Request::new(card))))
     }

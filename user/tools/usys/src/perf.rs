@@ -11,7 +11,6 @@ const SIGNALFD4: usize = 289;
 const RT_SIGPROCMASK: usize = 14;
 const IOCTL: usize = 16;
 const MMAP: usize = 9;
-const MUNMAP: usize = 11;
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
 const MAP_SHARED: usize = 1;
@@ -36,13 +35,6 @@ pub fn perf_event_open(attr: &mut [u8], pid: i32, cpu: i32, group_fd: i32, flags
 pub fn perf_ioctl(fd: usize, cmd: usize, arg: usize) -> SysResult {
     // SAFETY: these commands take an integer argument; the kernel reads no memory through it.
     ret(unsafe { raw(IOCTL, [fd, cmd, arg, 0, 0, 0]) })
-}
-
-/// PERF_EVENT_IOC_ID: the event's id.
-pub fn perf_id(fd: usize) -> SysResult<u64> {
-    let mut v = 0u64;
-    // SAFETY: the kernel writes one u64 into v.
-    ret(unsafe { raw(IOCTL, [fd, 0x8008_2407, &mut v as *mut u64 as usize, 0, 0, 0]) }).map(|_| v)
 }
 
 /// Blocks `mask` (signal bits, bit n-1 for signal n) and returns a signalfd that reads them (O_CLOEXEC|O_NONBLOCK).
@@ -125,6 +117,6 @@ impl PerfRing {
 impl Drop for PerfRing {
     fn drop(&mut self) {
         // SAFETY: our own whole mapping; no Rust reference points into it.
-        let _ = unsafe { raw(MUNMAP, [self.addr, self.len, 0, 0, 0, 0]) };
+        unsafe { super::unmap_own(self.addr, self.len) }
     }
 }

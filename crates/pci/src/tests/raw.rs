@@ -267,3 +267,30 @@ fn values_out_of_a_dword_and_narrow_writes() {
     assert_eq!(w.read32(l, 0x04), 0xF900_0007, "status kept");
     assert!(!Fake::legacy().narrow_writes());
 }
+
+/// The SMN index/data pair of AMD's host bridge 00:00.0 (0x60-0x6F, every width) is never a raw write; the bytes
+/// around it, AMD's other functions at the same offsets and another vendor's host bridge stay as they were.
+#[test]
+fn the_smn_window_is_never_a_raw_write() {
+    let (_, nodes) = world();
+    let w = |nodes: &[Node], l: Loc, off, width| {
+        let (i, n) = node(nodes, l);
+        raw::cfg_write_check(nodes, i, n.space, off, width, true)
+    };
+    let hb = Loc::new(0, 0, 0, 0);
+    for (off, width) in [(0x60u64, 4u8), (0x64, 4), (0x60, 1), (0x62, 2), (0x67, 1), (0x68, 4), (0x6C, 4), (0x6F, 1)] {
+        assert_eq!(w(&nodes, hb, off, width), Err(Refusal::SmnWindow), "{off:#x}/{width}");
+    }
+    assert!(Refusal::SmnWindow.is_rule() && Refusal::SmnWindow.name() == "smn_window");
+    for (off, width) in [(0x5Cu64, 4u8), (0x5F, 1), (0x70, 4), (0x70, 1)] {
+        assert_eq!(w(&nodes, hb, off, width), Ok(()), "{off:#x}/{width}");
+    }
+    for l in [Loc::new(0, 0, 1, 0), Loc::new(0, 0, 2, 0)] {
+        assert_eq!(w(&nodes, l, 0x60, 4), Ok(()), "{l:?}: a dummy host bridge, not 00:00.0");
+    }
+    // Intel's host bridge (QEMU q35) has no SMN pair there.
+    let q35 = Fake::new();
+    q35.add(0, 0, 0, FakeFn::new(0x8086, 0x29C0, 0x06_00_00, 0));
+    let nodes = build(&q35, &ALL, keys_off);
+    assert_eq!(w(&nodes, hb, 0x60, 4), Ok(()));
+}

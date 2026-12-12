@@ -3,11 +3,18 @@
 # MC-5a + MC hardening: the A1 echt suite (host/tests/mcp/echt.mjs) against a normal boot with 16 CPUs, MCP
 # through hostfwd in the MC port range: protocol, tools/list shapes (B5, R8f), every tool that only looks, and
 # run (hello, hello-rs, separate stderr, fault message, stdin_b64, a program that never ends: deadline answer
-# then stop, a sleep loop: partial output, run's 30 s default deadline), fetch and install_kernel's dry run with this
+# then stop, a sleep loop: partial output, run's 30 s default deadline), calls waiting on a hung service leave two
+# connections for the kernel's own tools, fetch and install_kernel's dry run with this
 # image's own files, served from this script. Run: `cargo xtask fullrun`. On the Mini-PC echt.mjs needs the same three
 # arguments, else install.dry_run is FAIL.
+# proves: the echt suite against 16 CPUs: protocol, tool shapes, every looking tool, run's output, faults, deadlines and stdin, fetch and install_kernel's dry run, two connections kept for the kernel's own tools while calls wait on a hung service
+# run: fullrun
+# vcpus: 16
+# mem: 4G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-30-echt}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -21,7 +28,7 @@ TOKEN="mc5a-echt-scenario-4b1e"
 LOG="$RUN_DIR/serial.log"
 NAME=mc-echt-scn
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 # install.dry_run wants what a real stick has: a confirmed generation to fall back on and room for the new one (as mcp/70).
 X="${CARGO_TARGET_DIR:-target}/xtask"
 BUNDLE="$X/esp-$NAME/BITSOS2/SYS/1"

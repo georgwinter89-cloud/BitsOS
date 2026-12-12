@@ -8,11 +8,13 @@ use crate::registry::{DeviceEvents, Registry, Socket};
 use futures_util::future::{Either, select};
 use futures_util::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener as StdListener, UnixStream as StdStream};
-use std::path::{Path, PathBuf};
+use std::os::unix::net::UnixListener as StdListener;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+use svcevents::{Events, Level, q};
 use zruntime::net::unix::{UnixListener, UnixStream};
 use zruntime::{Shared, SharedRuntime};
 
@@ -32,28 +34,29 @@ pub struct Opts {
     pub look: Duration,
     /// Programs of the session's user that may ask besides the desktop (`--peer`, the host tests).
     pub peers: Vec<PathBuf>,
+    /// Opened while still root, so the kernel log stays writable after `drop_root`.
+    pub ev: Events,
+}
+
+/// A peer that went (reset, hung up) or stayed idle past a timeout is no news; anything else is said.
+fn unless_gone(ev: &Events, r: std::io::Result<()>, what: &str) {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, TimedOut, UnexpectedEof, WouldBlock};
+    if let Err(e) = r
+        && !matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected | TimedOut | UnexpectedEof | WouldBlock)
+    {
+        ev.emit(Level::Warn, "c3.io_failed", &format!("what={what} error={}", q(&e.to_string())));
+    }
 }
 
 fn io(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
     move |e| format!("{what}: {e}")
 }
 
-/// A socket file nobody answers on is left over from an earlier run; one that answers belongs to a running copy.
-fn clear_stale(path: &Path) -> Result<(), String> {
-    if path.symlink_metadata().is_err() {
-        return Ok(());
-    }
-    if StdStream::connect(path).is_ok() {
-        return Err(format!("{} answers already: another atspid runs", path.display()));
-    }
-    std::fs::remove_file(path).map_err(io("removing a stale socket"))
-}
-
 fn bind_c3(o: &Opts) -> Result<StdListener, String> {
     if let Some(d) = o.socket.parent() {
         std::fs::create_dir_all(d).map_err(io("socket folder"))?;
     }
-    clear_stale(&o.socket)?;
+    svcevents::sockfile::clear_stale(&o.socket, "atspid")?;
     let l = StdListener::bind(&o.socket).map_err(io("binding the C3 socket"))?;
     std::fs::set_permissions(&o.socket, std::fs::Permissions::from_mode(0o600)).map_err(io("socket mode"))?;
     if rustix::process::geteuid().is_root() {
@@ -82,16 +85,20 @@ fn drop_root(uid: u32) -> Result<(), String> {
 pub fn run(o: Opts) -> Result<(), String> {
     let l = bind_c3(&o)?;
     drop_root(o.uid)?;
-    let socket = o.socket.clone();
+    let (socket, ev) = (o.socket.clone(), o.ev.clone());
     let r = zruntime::block_on(serve(o, l));
-    let _ = std::fs::remove_file(socket);
+    svcevents::sockfile::remove(&ev, &socket);
     r
 }
 
-async fn switched_on(settings: &Option<PathBuf>) -> bool {
+/// `unreachable` lives across the polls of one run, so an unreachable settingsd is said once until it answers.
+async fn switched_on(settings: &Option<PathBuf>, ev: &Events, unreachable: &Arc<AtomicBool>) -> bool {
     match settings.clone() {
         None => true,
-        Some(p) => zruntime::unblock(move || crate::settings::enabled(&p)).await,
+        Some(p) => {
+            let (ev, unreachable) = (ev.clone(), unreachable.clone());
+            zruntime::unblock(move || crate::settings::enabled(&p, &ev, &unreachable)).await
+        }
     }
 }
 
@@ -99,13 +106,14 @@ async fn serve(o: Opts, l: StdListener) -> Result<(), String> {
     let rt = SharedRuntime::current().map_err(io("runtime"))?;
     let st = Arc::new(State::default());
     let listener = UnixListener::from_std(&rt, l).map_err(io("C3 socket"))?;
-    let c3 = pin!(accept(st.clone(), listener, o.uid, o.peers.clone()));
+    let c3 = pin!(accept(st.clone(), listener, o.uid, o.peers.clone(), o.ev.clone()));
+    let unreachable = Arc::new(AtomicBool::new(false));
     let main = pin!(async {
-        while !switched_on(&o.settings).await {
+        while !switched_on(&o.settings, &o.ev, &unreachable).await {
             rt.sleep(o.look).await;
         }
-        let r = run_bus(&rt, &o, &st).await;
-        let _ = std::fs::remove_file(&o.bus);
+        let r = run_bus(&rt, &o, &st, &unreachable).await;
+        svcevents::sockfile::remove(&o.ev, &o.bus);
         r
     });
     match select(c3, main).await {
@@ -113,13 +121,12 @@ async fn serve(o: Opts, l: StdListener) -> Result<(), String> {
     }
 }
 
-async fn run_bus(rt: &SharedRuntime, o: &Opts, st: &Arc<State>) -> Result<(), String> {
+async fn run_bus(rt: &SharedRuntime, o: &Opts, st: &Arc<State>, unreachable: &Arc<AtomicBool>) -> Result<(), String> {
     // A folder of its own (at-spi in the runtime folder) is the user's alone; a given one keeps its mode.
-    if let Some(d) = o.bus.parent().filter(|d| !d.exists()) {
-        std::fs::create_dir_all(d).map_err(io("bus folder"))?;
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).map_err(io("bus folder mode"))?;
+    if let Some(d) = o.bus.parent() {
+        svcevents::sockfile::private_dir(d)?;
     }
-    clear_stale(&o.bus)?;
+    svcevents::sockfile::clear_stale(&o.bus, "atspid")?;
     let addr = format!("unix:path={}", o.bus.display());
     let mut bus = busd::bus::Bus::for_address(Some(&addr)).await.map_err(|e| format!("starting the bus at {addr}: {e}"))?;
     std::fs::set_permissions(&o.bus, std::fs::Permissions::from_mode(0o600)).map_err(io("bus socket mode"))?;
@@ -134,12 +141,13 @@ async fn run_bus(rt: &SharedRuntime, o: &Opts, st: &Arc<State>) -> Result<(), St
             .build()
             .await
             .map_err(|e| format!("the registry on {addr}: {e}"))?;
-        let _ = st.bus.set(Bus::new(conn));
-        eprintln!("atspid: the accessibility bus runs at {addr}");
-        while switched_on(&o.settings).await {
+        // The bus is made once per process: `run_bus` runs once (switched off, the service ends).
+        st.bus.set(Bus::new(conn, o.ev.clone())).map_err(|_| ()).expect("the bus is set once");
+        o.ev.emit(Level::Info, "bus.running", &format!("address={}", q(&addr)));
+        while switched_on(&o.settings, &o.ev, unreachable).await {
             rt.sleep(o.look).await;
         }
-        eprintln!("atspid: switched off in the settings; ending");
+        o.ev.emit(Level::Info, "switched_off", "ending");
         Ok::<(), String>(())
     });
     match select(running, up).await {
@@ -148,7 +156,7 @@ async fn run_bus(rt: &SharedRuntime, o: &Opts, st: &Arc<State>) -> Result<(), St
     }
 }
 
-async fn accept(st: Arc<State>, l: UnixListener<Shared>, uid: u32, peers: Vec<PathBuf>) -> Result<(), String> {
+async fn accept(st: Arc<State>, l: UnixListener<Shared>, uid: u32, peers: Vec<PathBuf>, ev: Events) -> Result<(), String> {
     loop {
         let (s, _) = l.accept().await.map_err(io("C3 accept"))?;
         let who = match rustix::net::sockopt::socket_peercred(&s) {
@@ -159,30 +167,31 @@ async fn accept(st: Arc<State>, l: UnixListener<Shared>, uid: u32, peers: Vec<Pa
             Err(e) => Err(format!("Wer fragt, sagt das System nicht ({e})")),
         };
         match who {
-            Ok(()) => zruntime::spawn(conn(st.clone(), s)).detach(),
-            Err(why) => zruntime::spawn(refuse(s, why)).detach(),
+            Ok(()) => zruntime::spawn(conn(st.clone(), s, ev.clone())).detach(),
+            Err(why) => zruntime::spawn(refuse(s, why, ev.clone())).detach(),
         }
     }
 }
 
 /// One answer for a peer that may not ask, then the connection ends. Its question is read first, so its write
 /// does not meet a closed socket and it gets the reason instead of a broken pipe.
-async fn refuse(s: UnixStream<Shared>, why: String) {
+async fn refuse(s: UnixStream<Shared>, why: String, ev: Events) {
     let (r, mut w) = s.split();
     let mut line = String::new();
-    let _ = BufReader::new(r).take(c3::MAX_LINE as u64 + 1).read_line(&mut line).await;
+    unless_gone(&ev, BufReader::new(r).take(c3::MAX_LINE as u64 + 1).read_line(&mut line).await.map(drop), "reading a refused question");
     let line = format!("{}\n", serde_json::json!({"id": null, "ok": false, "error": why}));
-    let _ = w.write_all(line.as_bytes()).await;
+    unless_gone(&ev, w.write_all(line.as_bytes()).await, "sending a refusal");
 }
 
-async fn conn(st: Arc<State>, s: UnixStream<Shared>) {
+async fn conn(st: Arc<State>, s: UnixStream<Shared>, ev: Events) {
     let (r, mut w) = s.split();
     let mut r = BufReader::new(r);
     loop {
         let mut line = String::new();
         let n = match (&mut r).take(c3::MAX_LINE as u64 + 1).read_line(&mut line).await {
             Ok(n) => n,
-            Err(_) => return,
+            // The connection ends either way.
+            Err(e) => return unless_gone(&ev, Err(e), "reading a question"),
         };
         if n == 0 {
             return;

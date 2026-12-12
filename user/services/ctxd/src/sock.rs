@@ -96,7 +96,8 @@ pub fn handle_line(e: &Engine, line: &str, desktop: bool) -> Value {
 }
 
 fn serve_conn(e: Arc<Engine>, s: UnixStream) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
+    // Linux refuses SO_RCVTIMEO only for a zero or malformed value or a closed descriptor.
+    s.set_read_timeout(Some(Duration::from_secs(600))).expect("600 s on an open socket");
     // Asked once, right after accept: the kernel's record of who connected does not change afterwards.
     let desktop = crate::peer::desktop(&s);
     let Ok(w) = s.try_clone() else { return };
@@ -104,7 +105,14 @@ fn serve_conn(e: Arc<Engine>, s: UnixStream) {
     let mut r = BufReader::new(s);
     loop {
         let resp = match read_line(&mut r, MAX_LINE) {
-            Ok(Line::Eof) | Err(_) => return,
+            Ok(Line::Eof) => return,
+            // The connection ends either way.
+            Err(err) => {
+                if !crate::util::peer_gone(&err) {
+                    crate::event!("warn", "sock.read_failed", error = err.to_string());
+                }
+                return;
+            }
             Ok(Line::TooLong) => {
                 json!({"id": null, "ok": false, "error": {"code": "bad_request", "message": "line longer than 1 MiB"}})
             }
@@ -123,6 +131,7 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
         if UnixStream::connect(path).is_ok() {
             return Err(format!("{} is in use by a running ctxd", path.display()));
         }
+        // Replaced by the rename below either way; a stale one that cannot go fails that rename, which says so.
         let _ = std::fs::remove_file(path);
     }
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -132,6 +141,7 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
     // Bound inside a fresh 0700 folder, narrowed to 0600, then renamed into place: no moment in which another
     // user could connect, whatever the umask and the folder of the final path.
     let stage = parent.join(format!(".ctxd-bind-{}", std::process::id()));
+    // A leftover of an earlier run with this pid; one that cannot go fails the create below, which says so.
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::DirBuilder::new().mode(0o700).create(&stage).map_err(|e| format!("socket {}: {e}", stage.display()))?;
     let tmp = stage.join("s");
@@ -140,15 +150,20 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
         std::fs::rename(&tmp, path).map_err(|e| format!("socket {}: {e}", path.display()))?;
         Ok(l)
     });
-    let _ = std::fs::remove_dir_all(&stage);
+    if let Err(e) = std::fs::remove_dir_all(&stage)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::event!("warn", "sock.stage_left", error = e.to_string());
+    }
     r
 }
 
 pub fn serve(e: Arc<Engine>, l: UnixListener) {
+    let mut failing = crate::util::Failing::default();
     for s in l.incoming() {
-        let Ok(s) = s else { continue };
+        let Some(s) = failing.accepted(s, "sock") else { continue };
         let e = Arc::clone(&e);
-        let _ = std::thread::Builder::new().name("ctxd-sock".into()).spawn(move || serve_conn(e, s));
+        failing.spawned(std::thread::Builder::new().name("ctxd-sock".into()).spawn(move || serve_conn(e, s)), "sock");
     }
 }
 

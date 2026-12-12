@@ -260,3 +260,36 @@ fn evdev_clients_get_soft_autorepeat() {
     k.unregister(t0 + 10_050 * MS);
     assert_eq!(a.repeat_due(t0 + 10_200 * MS), None);
 }
+
+/// STB: a line typed after a session took the terminal is the session's: the monitor's waiting read leaves it (a
+/// password typed for sudo right after init switched the console's shell is not run as a monitor command).
+#[test]
+fn the_monitor_leaves_a_line_to_the_session_that_owns_the_terminal() {
+    let tty = Tty::new();
+    let mut draw = |_: &[u8]| {};
+    tty.input(b"geheim\n", false, &mut draw);
+    let p = Fake::new(&[(100, 100, 100)], 100);
+    let m = Mem::new();
+    assert_eq!(io(&tty, &p, &m, TIOCSCTTY, 0), Ok(0));
+    assert!(tty.read_line(0).is_none(), "the monitor took the session's line");
+    let mut out = [0u8; 16];
+    let n = tty.read(&mut out, true, &|| false, false).unwrap();
+    assert_eq!(&out[..n], b"geheim\n", "the session reads its line");
+}
+
+/// STB: KDSIGACCEPT decides who gets the console's Alt+Up (init's switch to root's shell): only a privileged caller
+/// (Linux: CAP_KILL) with the terminal may take it, so the user's shell cannot catch the key and fake sudo's prompt.
+#[test]
+fn only_root_takes_the_switch_key() {
+    const SIGWINCH: u64 = 28;
+    let tty = Tty::new();
+    let m = Mem::new();
+    let user = Fake::new(&[(100, 100, 100)], 100);
+    assert_eq!(io(&tty, &user, &m, TIOCSCTTY, 0), Ok(0));
+    assert_eq!(io(&tty, &user, &m, KDSIGACCEPT, SIGWINCH), Err(EPERM), "the user's shell owns the terminal, still no");
+    let root = Fake::new(&[(1, 1, 1)], 1).with_uid(0);
+    assert_eq!(io(&tty, &root, &m, KDSIGACCEPT, 9), Err(EINVAL), "SIGKILL is never the key's signal");
+    assert_eq!(io(&tty, &root, &m, KDSIGACCEPT, 0), Err(EINVAL));
+    assert_eq!(io(&tty, &root, &m, KDSIGACCEPT, 65), Err(EINVAL));
+    assert_eq!(io(&tty, &root, &m, KDSIGACCEPT, SIGWINCH), Ok(0));
+}

@@ -17,6 +17,7 @@ fn inputs(size: (i32, i32), n: usize) -> Inputs {
         active: 0,
         min_labels: Vec::new(),
         absicht: false,
+        tv: None,
     }
 }
 

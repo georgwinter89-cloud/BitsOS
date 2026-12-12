@@ -35,7 +35,8 @@ pub fn request(sock: &Path, method: &str, path: &str, body: &[u8], timeout: Dura
         if let Some((k, v)) = l.split_once(':') {
             let k = k.trim().to_ascii_lowercase();
             if k == "content-length" {
-                len = v.trim().parse::<usize>().ok();
+                // A length that is not a number is none: the body is read to the end, said.
+                len = v.trim().parse::<usize>().map_err(|e| crate::event!("info", "embedder.bad_length", error = e.to_string())).ok();
             } else if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
             }

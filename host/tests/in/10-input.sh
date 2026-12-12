@@ -11,8 +11,14 @@
 # goes red if that changes). Report to event, with its sign and capability: the gate's host tests, `cargo test -p hidparse`,
 # five_button_mouse_with_wheel_and_ac_pan. Event to reader: evdev takes REL codes alike (crates/console/src/evdev.rs:952, by the
 # device's capabilities), which REL_WHEEL proves here. A device with AC Pan end to end has no test yet (plan/notes/desk-offen.md).
+# proves: keys, AltGr, mouse, tablet buttons and wheels, Caps Lock, held keys and hot-plugged keyboards reach the evdev events and held-key state as QEMU sent them
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/in-10-input}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -50,7 +56,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 stop_qemu
 rm -f "$LOG" "$QMP"
 cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 400 --serial-log "$LOG" -- \

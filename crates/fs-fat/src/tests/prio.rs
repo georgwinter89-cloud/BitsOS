@@ -73,7 +73,7 @@ fn requests_under_the_volume_lock_are_lifted() {
     let dir = scratch("prio");
     let img = mkfs(&dir, 40, 1, "BITSOS");
     let dev = Arc::new(Noted { mem: load(&img), lift: Lift::new(), calls: SpinLock::new(Vec::new()) });
-    let vol = Volume::mount(dev.clone(), Options { writable: true, stick: false }, Clock::UTC_EPOCH).unwrap();
+    let vol = Volume::mount(dev.clone(), Options { writable: true, stick: false, owner: (0, 0) }, Clock::UTC_EPOCH).unwrap();
     let ns = view(&vol);
     let data = pattern(200_000, 3);
     ns.create_file_bytes(b"/boot/p.bin", 0o644, &data).unwrap().inode.sync(SyncKind::Fsync).unwrap();
@@ -83,7 +83,7 @@ fn requests_under_the_volume_lock_are_lifted() {
     // The cache flush of an fsync runs after the lock is released: the fsync caller's own priority.
     assert!(calls.iter().filter(|c| c.0 == "flush").all(|c| c.1 == Background), "{calls:?}");
     // A fresh mount reads the file: its data reads run without the lock, at the caller's own priority.
-    let vol2 = Volume::mount(dev.clone(), Options { writable: false, stick: false }, Clock::UTC_EPOCH).unwrap();
+    let vol2 = Volume::mount(dev.clone(), Options { writable: false, stick: false, owner: (0, 0) }, Clock::UTC_EPOCH).unwrap();
     let ns2 = view(&vol2);
     dev.calls.lock().clear();
     assert!(ns2.read_file("/boot/p.bin", 1 << 20).unwrap() == data);

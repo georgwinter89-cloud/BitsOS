@@ -14,11 +14,11 @@ use super::ownpart;
 use super::refresh::{self, Outcome, RepoReport, event};
 use super::resolve::{Closure, Universe, dep, policy};
 use super::search;
+use super::syncdb::Pkg;
 use super::sources::{Check, Config, Install};
 use super::vercmp::vercmp;
 use crate::fsx;
 use crate::manifest::Origin;
-use crate::names::program_of;
 use crate::store::Store;
 use std::path::{Path, PathBuf};
 
@@ -139,8 +139,10 @@ pub fn check_record(root: &Path) -> PathBuf {
     refresh::sync_dir(root).join("update-check")
 }
 
+/// The record of the last update check; never checked (no record) is `None`, a record that cannot be read is an
+/// event and counts as never checked.
 pub fn last_check(root: &Path) -> Option<(i64, usize)> {
-    let t = std::fs::read_to_string(check_record(root)).ok()?;
+    let t = fsx::state_text(&check_record(root), usize::MAX, "pkg.update.record_unreadable")?;
     let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.trim().parse::<i64>().ok());
     Some((get("checked =")?, get("found =").unwrap_or(0).max(0) as usize))
 }
@@ -175,6 +177,8 @@ struct Prog {
     top: String,
     parts: Vec<Part>,
     previous: Vec<String>,
+    /// The Zusätze it was installed with (manifest `with`).
+    with: Vec<String>,
 }
 
 fn programs(st: &Store, only: Option<&str>) -> Result<(Vec<Prog>, Vec<String>), String> {
@@ -200,21 +204,26 @@ fn programs(st: &Store, only: Option<&str>) -> Result<(Vec<Prog>, Vec<String>), 
                 continue;
             }
         };
-        if m.origins.is_empty() {
+        let Some(top) = m.top_origin().map(|o| o.name.clone()) else {
             if only.is_some() {
                 return Err(format!("{n} kommt nicht aus den Quellen (ein BitsOS-Paket): bitspkg install ORDNER ersetzt es"));
             }
             continue;
+        };
+        // PK-F: only a newer file updates a program from a file, never the mirrors.
+        if super::localpkg::from_file(&m) {
+            notes.push(format!("{n}: {}", super::localpkg::NOT_BY_MIRRORS));
+            continue;
         }
-        let top = m.origins.iter().find(|o| program_of(&o.name).as_deref() == Ok(n.as_str())).unwrap_or(&m.origins[0]).name.clone();
-        out.push(Prog { name: n, version: v, top, parts: parts_of(&m.origins), previous: m.origins.into_iter().map(|o| o.name).collect() });
+        out.push(Prog { name: n, version: v, top, parts: parts_of(&m.origins), previous: m.origins.into_iter().map(|o| o.name).collect(), with: m.with });
     }
     Ok((out, notes))
 }
 
-/// The closure `p` would get from the databases now (with the previous closure's names, as install does).
-fn resolve_now(p: &Prog, idx: &[(String, Index)], u: &Universe) -> Result<Vec<Part>, String> {
-    let plan = Closure::resolve(&p.top, u, &policy::Prefs::builtin(), &p.previous);
+/// The closure `p` would get from the databases now (with the previous closure's names and its Zusätze, as
+/// install does).
+fn resolve_now(p: &Prog, with: &[String], idx: &[(String, Index)], u: &Universe) -> Result<Vec<Part>, String> {
+    let plan = Closure::resolve_with(&p.top, with, u, &policy::Prefs::builtin(), &p.previous);
     if !plan.ok() {
         let why: Vec<String> = plan.refused.iter().map(|(n, r)| format!("{n}: {r}")).collect();
         return Err(if why.is_empty() { "keine Pakete".into() } else { why.join("; ") });
@@ -222,10 +231,18 @@ fn resolve_now(p: &Prog, idx: &[(String, Index)], u: &Universe) -> Result<Vec<Pa
     plan.packages
         .iter()
         .map(|x| {
-            let pkg = idx.iter().find(|(r, _)| *r == x.repo).and_then(|(_, i)| i.pkgs.get(&x.name)).ok_or_else(|| format!("{}/{} fehlt im Index", x.repo, x.name))?;
+            let pkg = search::pkg(idx, &x.repo, &x.name).ok_or_else(|| format!("{}/{} fehlt im Index", x.repo, x.name))?;
             Ok((pkg.name.clone(), pkg.version.clone(), pkg.sha256.clone()))
         })
         .collect()
+}
+
+/// The recorded Zusätze the top package `top` (from the first source that has it) still lists in %OPTDEPENDS%, and
+/// those it no longer lists (they are not installed again; the update says so).
+pub fn extras_now(top: &Pkg, with: &[String]) -> (Vec<String>, Vec<String>) {
+    // An %OPTDEPENDS% entry that does not parse offers nothing (the resolver lists only those that do).
+    let offered: Vec<String> = top.optdepends.iter().filter_map(|o| dep::parse(o).ok()).map(|d| d.text()).collect();
+    with.iter().cloned().partition(|w| offered.contains(w))
 }
 
 /// sync.c:124 check_replacers: a package of the sources (not of the same name) whose %REPLACES% entry, read as a
@@ -283,6 +300,8 @@ pub fn run(cx: &Ctx, rs: &[RepoReport], only: Option<&str>, check: bool) -> Repo
     rep
 }
 
+// Update's steps: the refused databases noted, the keyring and mirror list packages first (the programs are
+// checked with the new keyring), then every program, then the sum.
 fn run_inner(cx: &Ctx, rs: &[RepoReport], only: Option<&str>, check: bool, rep: &mut Report) -> Result<(), String> {
     let st = cx.st;
     for r in rs {
@@ -299,8 +318,31 @@ fn run_inner(cx: &Ctx, rs: &[RepoReport], only: Option<&str>, check: bool, rep: 
     if idx.is_empty() {
         return Err("keine Quelle geladen: zuerst bitspkg refresh".into());
     }
-    // ---- the keyring and mirror list packages first (the programs are checked with the new keyring) ----
-    let (steps, notes) = ownpart::plan(&st.root, &idx, &ownpart::wanted(&st.root, cx.cfg));
+    for l in super::localpkg::clash_lines(st, &idx) {
+        rep.line(l);
+    }
+    own_parts(cx, &idx, check, rep)?;
+    let (progs, notes) = programs(st, only)?;
+    for n in notes {
+        rep.line(n);
+    }
+    let u = Universe::new(&idx, cx.cfg.level);
+    let mut parts_newer = 0;
+    for p in &progs {
+        parts_newer += update_program(cx, &idx, &u, p, check, rep);
+    }
+    if !check {
+        let teile = if parts_newer == 1 { "Teil" } else { "Teile" };
+        rep.line(format!("Aktualisiert: {} ({parts_newer} {teile} neuer); Fehler: {}", rep.found, rep.failed));
+    }
+    Ok(())
+}
+
+/// The keyring and mirror list packages that have a newer version; a bad one stops the run (as pacman's
+/// transaction stops at a bad signature: nothing else is updated in this run).
+fn own_parts(cx: &Ctx, idx: &[(String, Index)], check: bool, rep: &mut Report) -> Result<(), String> {
+    let st = cx.st;
+    let (steps, notes) = ownpart::plan(&st.root, idx, &ownpart::wanted(&st.root, cx.cfg));
     for n in notes {
         rep.line(n);
     }
@@ -313,7 +355,6 @@ fn run_inner(cx: &Ctx, rs: &[RepoReport], only: Option<&str>, check: bool, rep: 
         match ownpart::install(st, cx.cfg, s, cx.fetcher) {
             Ok(l) => rep.lines.extend(l.into_iter().map(|l| format!("  {l}"))),
             Err(e) => {
-                // pacman's transaction stops at a bad signature: nothing else is updated in this run.
                 rep.failed += 1;
                 rep.line(format!("  abgelehnt: {e}"));
                 let what = if matches!(s.want.what, ownpart::What::Keyring(_)) { "der bisherige Schlüsselbund bleibt aktiv" } else { "die bisherige Spiegelliste bleibt" };
@@ -321,71 +362,68 @@ fn run_inner(cx: &Ctx, rs: &[RepoReport], only: Option<&str>, check: bool, rep: 
             }
         }
     }
-    // ---- the programs ----
-    let (progs, notes) = programs(st, only)?;
-    for n in notes {
-        rep.line(n);
-    }
-    let u = Universe::new(&idx, cx.cfg.level);
-    let mut parts_newer = 0;
-    for p in &progs {
-        let top_version = p.parts.iter().find(|(n, _, _)| *n == p.top).map(|x| x.1.as_str()).unwrap_or("");
-        let by = replacer(&idx, &p.top, top_version);
-        if search::find(&idx, &p.top).is_none() {
-            let to = by.map(|r| format!("; ersetzt durch {r} (bitspkg install {r})")).unwrap_or_default();
-            rep.line(format!("{} {}: {} ist in keiner Quelle mehr{to}; bleibt", p.name, p.version, p.top));
-            continue;
-        }
-        if let Some(r) = by {
-            // check_replacers asks before replacing; bitspkg never swaps a program for another name by itself.
-            event("pkg.update.replacer", &[("name", &p.name), ("by", &r)]);
-            rep.line(format!("Hinweis: {} {}: {r} ersetzt {} laut %REPLACES% (bitspkg install {r}, dann bitspkg remove {}); {} wird weiter aktualisiert", p.name, p.version, p.top, p.name, p.name));
-        }
-        let new = match resolve_now(p, &idx, &u) {
-            Ok(n) => n,
-            Err(e) => {
-                rep.failed += 1;
-                rep.line(format!("{} {}: neu auflösen abgelehnt ({e}); bleibt", p.name, p.version));
-                continue;
-            }
-        };
-        let d = diff(&p.parts, &new);
-        if d.is_blocked() {
-            // pacman (sync.c:200) would take the newer packages and keep the newer installed part; a program
-            // version here is one closure from the sources, so the update waits until the sources catch up.
-            rep.blocked += 1;
-            let older: Vec<String> = d.older.iter().map(|(n, a, b)| format!("{n} {b} (installiert {a})")).collect();
-            event("pkg.update.blocked", &[("name", &p.name), ("version", &p.version), ("by", &older.join(", "))]);
-            rep.line(format!("{} {}: Aktualisierung blockiert durch {}: in den Quellen älter als installiert (pacman: local is newer); sonst {}; bleibt", p.name, p.version, older.join(", "), d.text()));
-            continue;
-        }
-        if !d.is_update() {
-            let why = if d.older.is_empty() { String::new() } else { format!(": in den Quellen {} (installiert ist neuer, pacman: local is newer); bleibt", d.text()) };
-            rep.line(format!("{} {}: aktuell{why}", p.name, p.version));
-            continue;
-        }
-        rep.found += 1;
-        parts_newer += d.newer.len();
-        event("pkg.update.found", &[("name", &p.name), ("version", &p.version), ("newer", &d.newer.len().to_string())]);
-        rep.line(format!("{} {}: {}", p.name, p.version, d.text()));
-        if check {
-            continue;
-        }
-        let r = apply::install(st, cx.cfg, &p.top, cx.fetcher);
-        rep.lines.extend(r.lines.iter().map(|l| format!("  {l}")));
-        match r.refused {
-            Some(e) => {
-                rep.failed += 1;
-                rep.line(format!("  abgelehnt: {e}; {} {} bleibt aktuell", p.name, p.version));
-            }
-            None => rep.line(format!("  {} jetzt {} (vorher {}, bleibt zum Zurückgehen: bitspkg rollback {})", p.name, r.version, p.version, p.name)),
-        }
-    }
-    if !check {
-        let teile = if parts_newer == 1 { "Teil" } else { "Teile" };
-        rep.line(format!("Aktualisiert: {} ({parts_newer} {teile} neuer); Fehler: {}", rep.found, rep.failed));
-    }
     Ok(())
+}
+
+/// One program: gone from the sources, replaced, blocked, current, or updated (unless `check`). Returns how many
+/// of its parts are newer (0 unless it has an update).
+fn update_program(cx: &Ctx, idx: &[(String, Index)], u: &Universe, p: &Prog, check: bool, rep: &mut Report) -> usize {
+    let top_version = p.parts.iter().find(|(n, _, _)| *n == p.top).map(|x| x.1.as_str()).unwrap_or("");
+    let by = replacer(idx, &p.top, top_version);
+    let Some((_, top)) = search::find(idx, &p.top) else {
+        let to = by.map(|r| format!("; ersetzt durch {r} (bitspkg install {r})")).unwrap_or_default();
+        rep.line(format!("{} {}: {} ist in keiner Quelle mehr{to}; bleibt", p.name, p.version, p.top));
+        return 0;
+    };
+    if let Some(r) = by {
+        // check_replacers asks before replacing; bitspkg never swaps a program for another name by itself.
+        event("pkg.update.replacer", &[("name", &p.name), ("by", &r)]);
+        rep.line(format!("Hinweis: {} {}: {r} ersetzt {} laut %REPLACES% (bitspkg install {r}, dann bitspkg remove {}); {} wird weiter aktualisiert", p.name, p.version, p.top, p.name, p.name));
+    }
+    let (with, gone) = extras_now(top, &p.with);
+    for w in &gone {
+        event("pkg.update.extra_gone", &[("name", &p.name), ("extra", w)]);
+        rep.line(format!("{} {}: {} bietet den Zusatz {w} nicht mehr an: er kommt nicht mehr mit", p.name, p.version, p.top));
+    }
+    let new = match resolve_now(p, &with, idx, u) {
+        Ok(n) => n,
+        Err(e) => {
+            rep.failed += 1;
+            rep.line(format!("{} {}: neu auflösen abgelehnt ({e}); bleibt", p.name, p.version));
+            return 0;
+        }
+    };
+    let d = diff(&p.parts, &new);
+    if d.is_blocked() {
+        // pacman (sync.c:200) would take the newer packages and keep the newer installed part; a program
+        // version here is one closure from the sources, so the update waits until the sources catch up.
+        rep.blocked += 1;
+        let older: Vec<String> = d.older.iter().map(|(n, a, b)| format!("{n} {b} (installiert {a})")).collect();
+        event("pkg.update.blocked", &[("name", &p.name), ("version", &p.version), ("by", &older.join(", "))]);
+        rep.line(format!("{} {}: Aktualisierung blockiert durch {}: in den Quellen älter als installiert (pacman: local is newer); sonst {}; bleibt", p.name, p.version, older.join(", "), d.text()));
+        return 0;
+    }
+    if !d.is_update() {
+        let why = if d.older.is_empty() { String::new() } else { format!(": in den Quellen {} (installiert ist neuer, pacman: local is newer); bleibt", d.text()) };
+        rep.line(format!("{} {}: aktuell{why}", p.name, p.version));
+        return 0;
+    }
+    rep.found += 1;
+    event("pkg.update.found", &[("name", &p.name), ("version", &p.version), ("newer", &d.newer.len().to_string())]);
+    rep.line(format!("{} {}: {}", p.name, p.version, d.text()));
+    if check {
+        return d.newer.len();
+    }
+    let r = apply::install(cx.st, cx.cfg, &p.top, &with, cx.fetcher);
+    rep.lines.extend(r.lines.iter().map(|l| format!("  {l}")));
+    match r.refused {
+        Some(e) => {
+            rep.failed += 1;
+            rep.line(format!("  abgelehnt: {e}; {} {} bleibt aktuell", p.name, p.version));
+        }
+        None => rep.line(format!("  {} jetzt {} (vorher {}, bleibt zum Zurückgehen: bitspkg rollback {})", p.name, r.version, p.version, p.name)),
+    }
+    d.newer.len()
 }
 
 /// What `rollback` changed: the closure difference from the version left to the one now current ("1 Teil älter").
@@ -394,6 +432,7 @@ pub fn rollback_lines(st: &Store, name: &str, from: &str, to: &str) -> Vec<Strin
     if a.origins.is_empty() && b.origins.is_empty() {
         return Vec::new();
     }
+    // The date only adds to the line; a manifest whose time cannot be read gives the line without it.
     let when = std::fs::metadata(st.version_dir(name, to).join(crate::manifest::FILE_NAME))
         .and_then(|m| m.modified())
         .ok()
@@ -430,11 +469,22 @@ mod tests {
         assert!(diff(&old, &old).same());
     }
 
+    /// CR-PK-7a-2 on update: a recorded Zusatz the top package still offers comes along (the whole text, a
+    /// constraint included); one it no longer lists is named and dropped, never matched loosely.
+    #[test]
+    fn extras_stay_while_the_program_offers_them() {
+        let top = Pkg { name: "foot".into(), optdepends: vec!["foot-terminfo: extra features".into(), "libnotify>=0.8: notifications".into(), "bad dep: x".into()], ..Default::default() };
+        let w = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(extras_now(&top, &w(&["foot-terminfo", "libnotify>=0.8"])), (w(&["foot-terminfo", "libnotify>=0.8"]), w(&[])));
+        assert_eq!(extras_now(&top, &w(&["libnotify", "xdg-utils", "foot-terminfo"])), (w(&["foot-terminfo"]), w(&["libnotify", "xdg-utils"])));
+        assert_eq!(extras_now(&top, &[]), (w(&[]), w(&[])));
+    }
+
     #[test]
     fn replacer_honours_the_version_and_skips_itself() {
         let pk = |n: &str, r: &[&str]| (n.to_string(), crate::repo::syncdb::Pkg { name: n.into(), version: "2-1".into(), replaces: r.iter().map(|x| x.to_string()).collect(), ..Default::default() });
         let pkgs = [pk("foo", &["foo<1"]), pk("foo-ng", &["foo<2"]), pk("bar", &["baz"])].into_iter().collect();
-        let idx = vec![("extra".to_string(), Index { db_sha256: String::new(), newest: 0, pkgs })];
+        let idx = vec![("extra".to_string(), Index { db_sha256: String::new(), newest: 0, pkgs, files: Err("keine Dateilisten".into()) })];
         assert_eq!(replacer(&idx, "foo", "1.5-1").as_deref(), Some("extra/foo-ng"), "foo<2 replaces foo 1.5, foo itself never");
         assert_eq!(replacer(&idx, "foo", "2.1-1"), None, "foo 2.1 does not satisfy foo<2");
         assert_eq!(replacer(&idx, "baz", "9-1").as_deref(), Some("extra/bar"));

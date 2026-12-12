@@ -151,7 +151,7 @@ pub fn parse(text: &[u8]) -> Result<Vec<(String, Value)>, Error> {
     let mut stack: Vec<(String, Vec<(String, Value)>)> = vec![(String::new(), Vec::new())];
     loop {
         let key = match lx.next()? {
-            None if stack.len() == 1 => return Ok(stack.pop().map(|(_, p)| p).unwrap_or_default()),
+            None if stack.len() == 1 => return Ok(std::mem::take(&mut stack[0].1)),
             None => return Err(lx.err("block without closing }")),
             Some(Tok::Close) if stack.len() > 1 => {
                 let Some((k, pairs)) = stack.pop() else { return Err(lx.err("internal")) };

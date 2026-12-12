@@ -88,10 +88,18 @@ impl Calls {
         let tools = Arc::new(tools);
         std::thread::Builder::new().name("helper-tools".into()).spawn(move || {
             let open = Arc::new(AtomicUsize::new(0));
+            let mut failing = false;
             while !closed.load(Ordering::SeqCst) {
                 let s = match listener.accept() {
-                    Ok((s, _)) => s,
-                    Err(_) => {
+                    Ok((s, _)) => {
+                        failing = false;
+                        s
+                    }
+                    // The listener is non-blocking: no one knocking is no news; a real error is said once.
+                    Err(e) => {
+                        if e.kind() != std::io::ErrorKind::WouldBlock && !std::mem::replace(&mut failing, true) {
+                            crate::report::failed("calls.accept_failed", "helper tools", e);
+                        }
                         std::thread::sleep(TICK);
                         continue;
                     }
@@ -131,8 +139,8 @@ impl Calls {
 impl Drop for Calls {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::SeqCst);
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_dir(&self.dir);
+        super::bell::tidy(std::fs::remove_file(&self.path), &self.path);
+        super::bell::tidy(std::fs::remove_dir(&self.dir), &self.dir);
     }
 }
 
@@ -162,9 +170,18 @@ fn reply(id: &str, a: &Answered) -> String {
     j.with("images", pics).to_text()
 }
 
+/// An error answer to the helper: one that went is no news, anything else is said.
+fn refused(r: std::io::Result<()>) {
+    if let Err(e) = r
+        && !super::bell::gone(&e)
+    {
+        crate::report::failed("calls.reply_failed", "helper's request", e);
+    }
+}
+
 /// Requests on one connection, each answered before the next is read.
 fn serve(s: UnixStream, tx: &SyncSender<Msg>, closed: &AtomicBool, tools: &Json) {
-    let _ = s.set_read_timeout(Some(IDLE));
+    s.set_read_timeout(Some(IDLE)).expect("a non-zero time on an open socket");
     let Ok(mut out) = s.try_clone() else { return };
     let mut input = BufReader::new(s);
     loop {
@@ -172,17 +189,17 @@ fn serve(s: UnixStream, tx: &SyncSender<Msg>, closed: &AtomicBool, tools: &Json)
             Ok(Some(l)) => l,
             Ok(None) => return,
             Err(()) => {
-                let _ = writeln!(out, "{}", reply("", &Answered::from(Err(format!("a request line of at most {LINE_MAX} bytes of JSON was expected")))));
-                return;
+                return refused(writeln!(out, "{}", reply("", &Answered::from(Err(format!("a request line of at most {LINE_MAX} bytes of JSON was expected"))))));
             }
         };
         if line.trim().is_empty() {
             continue;
         }
         let Ok(j) = json::parse(line.trim()) else {
-            let _ = writeln!(out, "{}", reply("", &Answered::from(Err("the request is not JSON".to_string()))));
+            refused(writeln!(out, "{}", reply("", &Answered::from(Err("the request is not JSON".to_string())))));
             continue;
         };
+        // A request without an id is answered without one.
         let id = j.str("id").map(str::to_string).or_else(|| j.get("id").and_then(Json::as_i64).map(|n| n.to_string())).unwrap_or_default();
         let text = if j.get("list").and_then(Json::as_bool) == Some(true) {
             Json::obj().with("id", id.as_str()).with("tools", tools.clone()).to_text()

@@ -24,7 +24,8 @@ impl PciView for GuardView {
 
 /// Every assigned BAR of every class 01 function. A storage function whose BARs were not sized makes the
 /// whole answer `Err`: the guard then refuses rather than guesses (its V1 rule).
-pub fn storage_ranges(nodes: &[crate::Node]) -> Result<Vec<BarRange>, PciUnreadable> {
+#[cfg(test)]
+pub(crate) fn storage_ranges(nodes: &[crate::Node]) -> Result<Vec<BarRange>, PciUnreadable> {
     storage_ranges_with(nodes, None)
 }
 

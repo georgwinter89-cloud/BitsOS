@@ -179,8 +179,12 @@ fn http_refusals() -> TestResult {
             ("/initrd", ok_body(&initrd)),
         ],
     )?;
+    let pool = mm_core::frames().ok_or("no frame allocator")?;
+    let other = || mm_core::frames().map(|f| f.stats().used_by_kind[mm_core::Kind::Other as usize]).unwrap_or(0);
+    // Before the first refusal: frames a refusal kept would raise a count taken afterwards as well.
+    let before = other();
     let refused = |b: url::Bundle, cap: u64, want: &str| -> TestResult {
-        match stage::stage_with(&b, deadline(), cap) {
+        match stage::stage_with(&b, deadline(), cap, pool) {
             Ok(_) => Err(format!("{}: staged, want a refusal ({want})", b.kernel)),
             Err(e) => {
                 kassert!(e.text().contains(want), "{}: {:?} (want '{want}')", b.kernel, e);
@@ -195,11 +199,13 @@ fn http_refusals() -> TestResult {
     refused(bundle(srv.url("/kernel"), Some(srv.url("/huge"))), u64::MAX, "too big")?;
     refused(bundle(srv.url("/kernel"), Some(srv.url("/initrd"))), 16 * 1024, "does not fit")?;
     refused(bundle(srv.url("/kernel"), Some(srv.url("/initrd"))), 40 * 1024, "does not fit")?;
-    // Nothing of the refused attempts is held: the next one succeeds and gives everything back on drop.
-    let before = mm_core::frames().map(|f| f.stats().used_by_kind[mm_core::Kind::Other as usize]).unwrap_or(0);
+    // Nothing of the refused attempts is held (the cap refusals stop with the bridge root, list and image frames
+    // taken), and the next one succeeds and gives everything back on drop.
+    let used = other();
+    kassert!(used == before, "refused Reloads kept frames: {before} -> {used} bytes");
     let st = stage::stage(&bundle(srv.url("/kernel"), Some(srv.url("/initrd"))), deadline()).map_err(|e| format!("{e:?}"))?;
     drop(st);
-    let after = mm_core::frames().map(|f| f.stats().used_by_kind[mm_core::Kind::Other as usize]).unwrap_or(0);
+    let after = other();
     kassert!(after == before, "frames kept after drop: {before} -> {after}");
     Ok(())
 }
@@ -216,11 +222,18 @@ fn stage_synthetic() -> TestResult {
     let counter = bi.reload().map(|r| r.counter).unwrap_or(0);
     kassert!(s.counter == counter + 1, "counter {} after {}", s.counter, counter);
     kassert!(s.entry == KERNEL_BASE + 0x10 && s.span == 0x6000);
-    let mut fnv = crate::Fnv::new();
-    fnv.update(&initrd);
-    kassert!(s.initrd_fnv == fnv.finish(), "initrd hash");
+    let fnv = crate::install::check::fnv;
+    kassert!(s.initrd_fnv == fnv(&initrd), "initrd hash");
     let (ip, isize) = s.initrd.ok_or("no initrd")?;
-    kassert!(isize == initrd.len() as u64 && boot::fnv_phys(ip, isize) == Some(fnv.finish()), "initrd bytes in their block");
+    // The bytes sit in the list's frames until the jump copies them to `ip`; stage checked their hash against
+    // the download (and refuses otherwise). The image as staged is the ELF's segments in their places.
+    kassert!(isize == initrd.len() as u64, "initrd size");
+    let (layout, image) = load(&kernel, kernel.len()).map_err(|e| e.describe())?;
+    kassert!(s.image_fnv == fnv(&image), "the staged image is the ELF's segments in place (bss and gaps zero)");
+    // R-4: the new kernel checks the image's read-only part against what was staged of it.
+    let ro = crate::copycheck::read_only_len(&layout);
+    kassert!(ro > 0 && s.image_ro == crate::copycheck::Part { bytes: ro, fnv: fnv(&image[..ro as usize]) },
+        "the image's read-only part as staged: {:?}, want {ro} bytes", s.image_ro);
 
     // The BootInfo the new kernel gets.
     let bytes = st.bootinfo_bytes();
@@ -241,26 +254,21 @@ fn stage_synthetic() -> TestResult {
     let pt = nb.page_tables().ok_or("no PAGE_TABLES")?;
     kassert!(ty_at(pt.pml4_phys) == Some(memtype::BITS_PAGETABLE), "tables are PAGETABLE");
     kassert!(ty_at(bi_phys) == Some(memtype::BITS_KEEP), "BootInfo stays KEEP");
-    if let Some(old) = bi.kernel_image() {
-        kassert!(ty_at(old.phys_base) == Some(memtype::CONVENTIONAL), "the running kernel's image is free for the new one");
-    }
-    for old in bi.modules().filter(|m| m.kind == module_kind::INITRAMFS) {
-        if !boot::initrd_released() {
-            kassert!(ty_at(old.phys) == Some(memtype::CONVENTIONAL), "the replaced initramfs is free");
-            continue;
-        }
-        // INT-A1: the running kernel gave the old initramfs back to its allocator, so the frames this stage got
-        // (image, stack, tables, the new initrd) may lie inside it. Free or one of those, never the old module.
-        const PAGE: u64 = 4096;
-        let (os, oe) = (old.phys & !(PAGE - 1), (old.phys + old.size).next_multiple_of(PAGE));
-        let (ns, ne) = (ip & !(PAGE - 1), (ip + isize).next_multiple_of(PAGE));
+    // The running kernel's image and the replaced initramfs are free for the new kernel: R-2 may put its image
+    // and initramfs there (the copy runs after this kernel stopped), and INT-A1's release may have handed their
+    // frames to this stage's tables and stack. Free or one of those, never the old ranges' own types.
+    const PAGE: u64 = 4096;
+    let (ns, ne) = (ip & !(PAGE - 1), (ip + isize).next_multiple_of(PAGE));
+    let olds = bi.kernel_image().map(|k| (k.phys_base, k.phys_size)).into_iter().chain(bi.modules().filter(|m| m.kind == module_kind::INITRAMFS).map(|m| (m.phys, m.size)));
+    for (phys, size) in olds {
+        let (os, oe) = (phys & !(PAGE - 1), (phys + size).next_multiple_of(PAGE));
         for d in map.iter().filter(|d| d.phys < oe && d.end() > os) {
             let ok = match d.ty {
                 memtype::CONVENTIONAL | memtype::BITS_KERNEL | memtype::BITS_PAGETABLE => true,
                 memtype::BITS_MODULE => d.phys.max(os) >= ns && d.end().min(oe) <= ne,
                 _ => false,
             };
-            kassert!(ok, "the replaced initramfs [{os:#x}, {oe:#x}) holds {:#x}+{} pages of type {:#x}", d.phys, d.pages, d.ty);
+            kassert!(ok, "the running kernel's range [{os:#x}, {oe:#x}) holds {:#x}+{} pages of type {:#x}", d.phys, d.pages, d.ty);
         }
     }
 
@@ -270,9 +278,6 @@ fn stage_synthetic() -> TestResult {
     let walk = |v: u64| translate(root, v);
     let (p, f) = walk(KERNEL_BASE + 0x10).ok_or("entry not mapped")?;
     kassert!(p == s.image_phys + 0x10 && !f.contains(PageFlags::NX) && !f.contains(PageFlags::WRITABLE), "text R X");
-    let mut word = [0u8; 4];
-    hal::kexec_stub::read_phys(p - 0x10, &mut word);
-    kassert!(word == [1, 8, 15, 22], "text bytes in place: {:?}", word);
     let (_, f) = walk(KERNEL_BASE + 0x2000).ok_or("rodata not mapped")?;
     kassert!(f.contains(PageFlags::NX) && f.contains(PageFlags::WRITABLE), "rodata page shared with data: W from data, NX");
     let (p, f) = walk(KERNEL_BASE + 0x4000).ok_or("bss not mapped")?;
@@ -294,7 +299,8 @@ fn stage_synthetic() -> TestResult {
     // a thread on a vmap stack, `rb.reload.stub_ready_on_thread`).
     kassert!(crate::stage::stub_ready(stub).is_ok(), "stub page usable for the jump: {:?}", crate::stage::stub_ready(stub));
     let code = hal::kexec_stub::stub_code();
-    kassert!(code.len() < 256 && code.len() > 24, "stub {} bytes", code.len());
+    // R-2's copy loop made it longer than the 256 bytes this bound was; the hard limit is the page (TooLarge).
+    kassert!(code.len() < 512 && code.len() > 24, "stub {} bytes", code.len());
     kassert!(code[code.len() - 16..] == [0xFF, 0xFF, 0, 0, 0, 0x9B, 0xAF, 0, 0xFF, 0xFF, 0, 0, 0, 0x93, 0xCF, 0], "stub ends with its GDT (accessed bits preset)");
     // The jump's checks pass before anything is stopped or quiesced, with APs online too (RB-5b stops them
     // after this check); the jump itself still needs every AP sent INIT (cpu_ktests).

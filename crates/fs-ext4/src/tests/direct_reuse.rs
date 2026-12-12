@@ -27,12 +27,12 @@ use std::vec::Vec;
 
 const LAYOUTS: [(&str, &[&str]); 2] = [("journal", &["-b", "4096", "-m", "0"]), ("bare", &["-b", "4096", "-m", "0", "-O", "^has_journal"])];
 
-fn long(i: usize) -> String {
+pub(super) fn long(i: usize) -> String {
     format!("an-entry-with-a-name-long-enough-to-fill-directory-blocks-quickly-{i:05}-{}", "x".repeat(120))
 }
 
 /// A file over every free block: megabytes, then smaller pieces, until the volume says ENOSPC to a single block.
-fn fill(v: &Volume, name: &str) -> u32 {
+pub(super) fn fill(v: &Volume, name: &str) -> u32 {
     let f = file(v, ROOT, name);
     let junk = vec![0x5Au8; MIB];
     let mut at = 0u64;

@@ -6,6 +6,10 @@
 # and still recognised as the stick. QEMU registers the empty disk after the stick (msd1, the second xHCI), so this
 # boot shows the empty disk handled; the order of round 1 (the empty one first) is the host-side choice among the
 # readable disks.
+# proves: a USB storage function without a medium is listed with size 0 and never read, and the boot stick is still the one read and recognised
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

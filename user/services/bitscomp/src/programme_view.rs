@@ -17,6 +17,9 @@ pub enum Tab {
     Program,
 }
 
+/// The address word of a package file (`programme/datei/<full path>`).
+pub const FILE_WORD: &str = "datei";
+
 pub const TABS: [(Tab, &str, &str); 3] = [(Tab::Library, "Bibliothek", "bibliothek"), (Tab::Add, "Hinzufügen", "hinzufuegen"), (Tab::Updates, "Aktualisierungen", "aktualisierungen")];
 
 /// The page's own state besides the generic part (page_app's PageState).
@@ -36,7 +39,7 @@ impl View {
         let first = rest.split('/').next().unwrap_or("");
         match first {
             "" | "bibliothek" | "library" => View::default(),
-            "hinzufuegen" | "hinzufügen" | "add" | "suchen" => View { tab: Tab::Add, ..View::default() },
+            "hinzufuegen" | "hinzufügen" | "add" | "suchen" | FILE_WORD => View { tab: Tab::Add, ..View::default() },
             "aktualisierungen" | "updates" => View { tab: Tab::Updates, ..View::default() },
             name => View { tab: Tab::Program, program: Some(name.to_string()), keep_data: false },
         }
@@ -48,6 +51,14 @@ impl View {
         let rest = a.strip_prefix("programme/")?;
         let q = ["hinzufuegen/", "hinzufügen/", "add/", "suchen/"].iter().find_map(|w| rest.strip_prefix(w))?.trim();
         (!q.is_empty()).then(|| q.to_string())
+    }
+
+    /// PK-F: the package file an address hands to Hinzufügen (`programme/datei/<full path>`, the file view's
+    /// "Installieren"); read from the address as given (`normalise` would lower the path's case), and the page's own
+    /// address then is `programme/hinzufuegen`.
+    pub fn file_of(a: &str) -> Option<String> {
+        let path = a.trim().strip_prefix("programme/")?.strip_prefix(FILE_WORD)?;
+        (path.starts_with('/') && path.len() > 1 && !path.split('/').any(|c| c == "..")).then(|| path.to_string())
     }
 
     pub fn address(&self) -> String {
@@ -71,6 +82,8 @@ pub enum ProgPart {
     Suggest(usize),
     Manage(usize),
     Program(usize),
+    /// PK-F: "Aus Datei installieren …": the file dialog for a package file.
+    FromFile,
     CardGo,
     CardList,
     CardClose,
@@ -234,6 +247,10 @@ fn sources(m: &Model, out: &mut Vec<Item>) {
 
 fn add(m: &Model, lib: &Lib, out: &mut Vec<Item>) {
     out.push(Item::Search);
+    out.push(Item::Buttons(vec![(ProgPart::FromFile, "Aus Datei installieren …".into(), !m.busy() && m.can("file"))]));
+    if !m.can("file") {
+        out.push(Item::Line(text::NO_FILE.into(), Tone::Muted));
+    }
     if m.search_line != m.sources_line.clone().unwrap_or_default() {
         sources(m, out);
     }
@@ -356,7 +373,7 @@ fn program(m: &Model, v: &View, lib: &Lib, out: &mut Vec<Item>) {
         out.push(Item::Line("Das Programm nennt keine Wünsche.".into(), Tone::Muted));
     }
     out.extend(perms.into_iter().map(|p| Item::Line(p, Tone::Item)));
-    out.push(Item::Line("Das wünscht sich das Programm. Deine eigenen Regeln (erlauben, fragen, verbieten) kommen mit dem Rechtedienst permd (PM-3).".into(), Tone::Muted));
+    out.push(Item::Line(format!("Das wünscht sich das Programm. Deine eigenen Regeln (erlauben, fragen, verbieten) stehen in den Einstellungen unter perm.{name}: Mikrofon, Kamera und Bildschirm fragt BitsOS nach, bis du etwas festlegst."), Tone::Muted));
     out.push(Item::Head("PLATZ".into()));
     let b = |x: Option<u64>| x.map_or("?".to_string(), text::bytes);
     out.push(Item::Line(format!("Eigene Teile {} · mit anderen geteilt {} · Daten {}", b(d.and_then(|d| d.own)), b(d.and_then(|d| d.shared)), b(d.and_then(|d| d.data))), Tone::Text));
@@ -365,9 +382,22 @@ fn program(m: &Model, v: &View, lib: &Lib, out: &mut Vec<Item>) {
         out.push(Item::Line(text::NO_CLEAN.into(), Tone::Muted));
     }
     out.push(Item::Head("HERKUNFT".into()));
-    out.push(Item::Line(format!("Quelle: {}", d.and_then(|d| d.repo.clone()).unwrap_or_else(|| "unbekannt".into())), Tone::Text));
+    let from_file = inst.from_file == Some(true);
+    match inst.from_file {
+        Some(true) => out.push(Item::Line("Aus einer Datei installiert, nicht aus den Arch-Quellen: keine Signatur hat sie geprüft. Nur eine neuere Datei aktualisiert es, nie die tägliche Prüfung.".into(), Tone::Text)),
+        Some(false) => out.push(Item::Line(format!("Quelle: {}", d.and_then(|d| d.repo.clone()).unwrap_or_else(|| "unbekannt".into())), Tone::Text)),
+        None => out.push(Item::Line("Herkunft nicht lesbar: die Programmverwaltung konnte die Liste der installierten Teile nicht lesen.".into(), Tone::Bad)),
+    }
+    if let Some(c) = &inst.clash {
+        out.push(Item::Line(c.clone(), Tone::Bad));
+    }
     let key = d.and_then(|d| d.key.clone()).map(|k| format!(" (Schlüssel …{})", &k[k.len().saturating_sub(16)..])).unwrap_or_default();
-    let signer = d.and_then(|d| d.signer.clone()).map_or("Signiert von: noch nicht bekannt".to_string(), |s| format!("Signiert von: {s}{key}"));
+    let signer = match d.and_then(|d| d.signer.clone()) {
+        // A file's packager line is the builder's own word, no signature.
+        Some(s) if from_file => format!("Gebaut von (Angabe der Datei): {s}"),
+        Some(s) => format!("Signiert von: {s}{key}"),
+        None => "Signiert von: noch nicht bekannt".to_string(),
+    };
     out.push(Item::Line(signer, Tone::Text));
     out.push(Item::Head("ENTFERNEN".into()));
     if m.can("keep_data") {
@@ -389,6 +419,7 @@ pub fn part_name(m: &Model, items: &[Item], p: ProgPart) -> String {
         ProgPart::Manage(i) => format!("manage={}", m.hits.get(i).map_or("?", |h| h.name.as_str())),
         ProgPart::Suggest(i) => format!("suggest={}", SUGGESTIONS.get(i).map_or("?", |s| s.0)),
         ProgPart::Program(i) => format!("program={}", m.installed.get(i).map_or("?", |p| p.name.as_str())),
+        ProgPart::FromFile => "from-file".into(),
         ProgPart::CardGo => "card-go".into(),
         ProgPart::CardList => "card-list".into(),
         ProgPart::CardClose => "card-close".into(),

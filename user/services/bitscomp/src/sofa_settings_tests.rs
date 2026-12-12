@@ -164,8 +164,6 @@ fn the_quick_menu_and_einstellungen_draw_at_2560x1440_with_every_glyph() {
 
 #[test]
 fn the_system_row_names_the_generation() {
-    assert_eq!(parse_generation("generation=130 reason=NEWEST_OK reload=0 version=0.1.0\n"), Some(130));
-    assert_eq!(parse_generation("nothing"), None);
     assert_eq!(generation_text(Some(130)), "Generation 130");
     assert_eq!(generation_text(Some(0)), "Generation unbekannt");
     assert_eq!(generation_text(None), "Generation unbekannt");

@@ -10,6 +10,7 @@ mod compact_bounds;
 mod compact_hints;
 mod dma_pages;
 mod grace;
+mod grace_inflight;
 mod grouping;
 mod grouping_bench;
 mod guards;

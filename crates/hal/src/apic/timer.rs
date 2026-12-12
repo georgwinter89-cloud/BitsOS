@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 /// not run CPUID per call (a VM exit under a hypervisor).
 static DEADLINE_OK: AtomicBool = AtomicBool::new(false);
 
-/// LVT timer mode field (bits 17-18).
+/// LVT timer mode field (bits 17-18), all its modes (SDM 11.5.4).
 pub const LVT_ONESHOT: u32 = 0;
 pub const LVT_PERIODIC: u32 = 1 << 17;
 pub const LVT_TSC_DEADLINE: u32 = 2 << 17;
@@ -126,7 +126,8 @@ pub fn arm_deadline(tsc: u64) -> Result<(), TimerError> {
 }
 
 /// Whether `arm_deadline` may write the MSR (a `setup(TscDeadline, ..)` passed its CPUID check).
-pub fn deadline_ready() -> bool {
+#[cfg(test)]
+pub(crate) fn deadline_ready() -> bool {
     DEADLINE_OK.load(Ordering::Acquire)
 }
 

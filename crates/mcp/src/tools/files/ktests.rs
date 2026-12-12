@@ -1,11 +1,11 @@
-//! In-kernel tests of MC-4a over the kernel loopback (a server of the test's own, the kernel's real tool list):
+//! In-kernel tests of MC-4a through the kernel's call machinery (`testclient`, the kernel's real tool list):
 //! the file tools on the booted root view (incl. the initramfs files and the kernel's /dev and /proc nodes) and
 //! `fetch` from a tiny HTTP server thread on 127.0.0.1. All Safe and rerunnable: each works in its own scratch
 //! folder below /tmp, removed before and after.
 
 use super::Fnv;
 use crate::kernel::SEC;
-use crate::testclient::{Client, with_server};
+use crate::testclient::{Client, with_tools};
 use crate::{Json, TOOLS, b64};
 use alloc::format;
 use alloc::string::String;
@@ -13,7 +13,6 @@ use alloc::vec::Vec;
 use ktest::{TestResult, kassert, ktest};
 use net::{Ipv4, SockAddr};
 
-const PORT: u16 = 25070;
 /// The fetch test's HTTP server (the next ones of 16 when taken).
 const HTTP_PORT: u16 = 25090;
 
@@ -38,7 +37,7 @@ fn refused(c: &mut Client, tool: &str, args: &str, want: &str) -> TestResult {
 
 fn files_roundtrip() -> TestResult {
     let d = scratch("roundtrip");
-    let r = with_server(PORT, TOOLS.entries(), |c| {
+    let r = with_tools(TOOLS.entries(), |c| {
         let t = c.ok("write_file", &format!(r#"{{"path":"{d}/sub/a.txt","text":"hello\n","parents":true}}"#))?;
         kassert!(t.contains("6 bytes written (new file)"), "{t}");
         c.ok("write_file", &format!(r#"{{"path":"{d}/sub/a.txt","text":"!","append":true}}"#))?;
@@ -91,7 +90,7 @@ ktest!("mc.files.roundtrip", Safe, files_roundtrip);
 
 fn files_refusals() -> TestResult {
     let d = scratch("refusals");
-    let r = with_server(PORT, TOOLS.entries(), |c| {
+    let r = with_tools(TOOLS.entries(), |c| {
         refused(c, "write_file", r#"{"path":"/dev/console","text":"x"}"#, "/dev holds")?;
         refused(c, "write_file", r#"{"path":"/dev/mc4a-new","text":"x"}"#, "/dev holds")?;
         refused(c, "write_file", r#"{"path":"/tmp/../dev/mc4a","text":"x"}"#, "/dev holds")?;
@@ -140,7 +139,7 @@ fn config_redacted() -> TestResult {
         return ktest::fail("no /boot/BITSOS2/CONFIG.TXT");
     };
     let want = fs_fat::protect::redact_config(&raw);
-    with_server(PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let j = json(c, "read_file", &format!(r#"{{"path":"{CFG}","encoding":"text"}}"#))?;
         let text = j.get("text").and_then(Json::as_str).unwrap_or_default();
         kassert!(text.as_bytes() == want.as_slice(), "read_file shows the redacted file: {text:?}");
@@ -196,7 +195,7 @@ fn serve_once(status: &'static str, body: Vec<u8>) -> Result<(u16, sched::JoinHa
 
 fn fetch_loopback() -> TestResult {
     let d = scratch("fetch");
-    let r = with_server(PORT, TOOLS.entries(), |c| {
+    let r = with_tools(TOOLS.entries(), |c| {
         let body: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
         let mut h = Fnv::new();
         h.update(&body);

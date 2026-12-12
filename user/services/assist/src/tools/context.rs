@@ -51,9 +51,10 @@ pub fn socket_in(run: &Path) -> Option<PathBuf> {
 impl ContextTools {
     /// This user's context service, when it runs and answers its list in time.
     pub fn find() -> Option<ContextTools> {
-        let uid = usys::geteuid().ok()?;
+        let uid = usys::geteuid().expect("geteuid cannot fail");
         let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map_or_else(|| PathBuf::from(format!("/run/user/{uid}")), PathBuf::from);
-        ContextTools::open(&socket_in(&run)?).ok()
+        // No socket: no context service. One that is there but does not answer its list is none too, said.
+        ContextTools::open(&socket_in(&run)?).map_err(|e| crate::report::failed("tools.context_unavailable", "tools/list", e)).ok()
     }
 
     pub fn open(path: &Path) -> Result<ContextTools, String> {
@@ -87,7 +88,7 @@ impl ContextTools {
     fn rpc(&self, msg: &Json, wait: Duration) -> Result<Json, String> {
         let not_there = |e: std::io::Error| format!("the context service does not answer ({e})");
         let mut s = UnixStream::connect(&self.path).map_err(not_there)?;
-        let uid = usys::geteuid().ok().and_then(|u| u32::try_from(u).ok());
+        let uid = Some(usys::geteuid().expect("geteuid cannot fail") as u32);
         let peer = settingsd::peer::of(&s);
         if peer.uid.is_none() || peer.uid != uid {
             return Err(format!("{} is not this user's context service (pid {} listens)", self.path.display(), peer.pid));

@@ -192,7 +192,7 @@ impl MountNs {
                 }
             }
             tree::detach(&mut t, &mut g, &old);
-            tree::graft(&mut t, &mut g, &old, &to.mnt, &to.dentry)
+            tree::move_tree(&mut t, &mut g, &old, &to.mnt, &to.dentry)
         })();
         drop(g);
         r?;

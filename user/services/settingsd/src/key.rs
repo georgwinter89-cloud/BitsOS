@@ -95,6 +95,11 @@ pub fn valid_name(name: &str) -> bool {
         })
 }
 
+/// An owner name: one segment of lower-case ASCII letters, digits, `_` and `-` (a service's name).
+pub fn valid_owner(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 pub fn group(name: &str) -> &str {
     name.split('.').next().unwrap_or(name)
 }

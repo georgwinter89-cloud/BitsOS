@@ -508,7 +508,12 @@ impl Waiter {
     }
     /// Sleeps until a callback came or `ns` passed.
     pub fn sleep(&self, ns: u64) {
-        self.wq.wait_until_timeout(|| self.fired.swap(false, Ordering::SeqCst), ns);
+        self.sleep_or(Some(ns), &|| false);
+    }
+    /// Sleeps until a callback came, `stop()` holds or `ns` passed (None: no end). A program's kill or signal
+    /// kicks the sleeper (`sched::kick_thread`), so `stop` looking at them ends the sleep at once.
+    pub fn sleep_or(&self, ns: Option<u64>, stop: &dyn Fn() -> bool) {
+        self.wq.wait_until_for(|| self.fired.swap(false, Ordering::SeqCst) || stop(), ns);
     }
 }
 

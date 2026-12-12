@@ -2,12 +2,15 @@
 
 mod codec;
 mod fences;
+mod frames12;
+mod frames12_sim;
 mod gart;
 mod golden;
 mod hangdump;
 mod hostile;
 mod hostile_rings;
 mod ids;
+mod ids12;
 mod model;
 mod prop;
 mod pte;
@@ -15,11 +18,13 @@ mod recovery;
 mod recovery_chip;
 mod recovery_hostile;
 mod rings;
+mod clientib;
 mod gfx12;
 mod sdma7;
 mod sim;
 mod vcn;
 mod vm;
+mod vm12;
 mod watch;
 
 use std::collections::BTreeMap;

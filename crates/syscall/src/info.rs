@@ -327,7 +327,8 @@ fn get_rlimit(c: &SysCtx<'_>, addr: u64) -> Result<Rlimit, i64> {
     Ok(Rlimit::from_bytes(&b))
 }
 
-/// `do_prlimit` on `t` plus what acts on a change: RLIMIT_NOFILE sets the fd table's limit (FS). `privileged`
+/// `do_prlimit` on `t` plus what acts on a change: RLIMIT_NOFILE sets the fd table's limit (FS), RLIMIT_CPU arms
+/// the timer service's watch (RV-8, kernel/sys.c:1545). `privileged`
 /// is the caller's CAP_SYS_RESOURCE (uid 0), which may raise a hard limit; not the target's.
 fn prlimit(t: &Process, resource: u32, new: Option<Rlimit>, privileged: bool) -> Result<Rlimit, i64> {
     let old = t.limits.prlimit(resource, new, vfs::abi::NR_OPEN as u64, privileged).map_err(|e| -e)?;
@@ -335,6 +336,9 @@ fn prlimit(t: &Process, resource: u32, new: Option<Rlimit>, privileged: bool) ->
         && resource == RLIMIT_NOFILE
     {
         t.fds.set_limit(n.cur.min(vfs::abi::NR_OPEN as u64) as usize);
+    }
+    if new.is_some() && resource == uapi::ab::rlimit::RLIMIT_CPU {
+        proc::itimer::watch_cpu_limit(t.group());
     }
     Ok(old)
 }

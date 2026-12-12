@@ -537,11 +537,13 @@ pub fn take_late_sample() -> Option<LateSample> {
 }
 
 /// Late samples taken since boot.
+/// Ktest seam: used by the ktests of kexec and mm.
 pub fn late_samples() -> u64 {
     SAMPLES.load(Relaxed)
 }
 
 /// Lets the next slow round sample at once (ktests; the limit only keeps NMIs rare on a sick machine).
+/// Ktest seam: used by the ktests of kexec and mm.
 pub fn allow_sample_now() {
     LAST_SAMPLE.store(0, SeqCst);
 }
@@ -620,6 +622,7 @@ pub fn set_spurious_copy_retry(on: bool) {
 
 /// Lets `root`'s rights-only changes skip the round even without `set_spurious_copy_retry`: for a space no
 /// fast kernel copy writes into (the ktests' in-kernel spaces). Reset when the root is made again.
+/// Ktest seam: used by mm's ktests.
 pub fn allow_grants(root: u64) {
     if let Some(c) = ctx_of(root) {
         c.grants_ok.store(1, SeqCst);
@@ -1057,6 +1060,7 @@ pub fn without_lazy<T>(root: u64, f: impl FnOnce() -> T) -> T {
 }
 
 /// Whether this CPU runs with PCID.
+/// Ktest seam: used by mm's ktests.
 pub fn pcid_here() -> bool {
     crate::BARE_METAL && {
         let _irq = IrqGuard::new();

@@ -1,7 +1,7 @@
 //! /dev/fb0 through its ioctls (linux-7.3.1/include/uapi/linux/fb.h) and a shared mapping, plus `fbtest check`.
 
 use usys::dev::{SharedMap, ioctl_buf};
-use usys::{Errno, PROT_READ, PROT_WRITE};
+use usys::{EINVAL, Errno, PROT_READ, PROT_WRITE};
 
 const O_RDONLY: usize = 0;
 const O_RDWR: usize = 2;
@@ -96,18 +96,27 @@ pub struct Fb {
     pub fd: usize,
     pub var: Var,
     pub fix: Fix,
+    /// A failed vsync wait was reported (once: the frames go on unpaced).
+    vsync_lost: bool,
 }
 
 impl Drop for Fb {
     fn drop(&mut self) {
-        let _ = usys::close(self.fd);
+        if let Err(e) = usys::close(self.fd) {
+            report("close.failed", &format!("err={}", e.name()));
+        }
     }
+}
+
+/// An error the program goes on after (B6): one line to stderr and the journal.
+pub fn report(name: &str, fields: &str) {
+    svcevents::shared("fbtest").emit(svcevents::Level::Warn, name, fields);
 }
 
 impl Fb {
     pub fn open(dev: &str, write: bool) -> Result<Fb, Errno> {
         let fd = usys::open(dev, if write { O_RDWR } else { O_RDONLY } | O_CLOEXEC, 0)?;
-        let mut f = Fb { fd, var: Var([0; 160]), fix: Fix([0; 80]) };
+        let mut f = Fb { fd, var: Var([0; 160]), fix: Fix([0; 80]), vsync_lost: false };
         f.get_var()?;
         ioctl_buf(fd, FBIOGET_FSCREENINFO, &mut f.fix.0)?;
         Ok(f)
@@ -128,9 +137,33 @@ impl Fb {
         let mut v = self.var.clone();
         v.set(12, self.var.yres() * 2);
         v.set(20, 0);
-        let _ = self.put_var(v);
-        let _ = self.get_var();
+        // A driver that cannot give the larger virtual screen says EINVAL: one screen it is, as for fbDOOM.
+        if let Err(e) = self.put_var(v)
+            && e != EINVAL
+        {
+            report("double.failed", &format!("err={}", e.name()));
+        }
+        if let Err(e) = self.get_var() {
+            report("get_var.failed", &format!("err={}", e.name()));
+        }
         self.var.yres_virtual() >= 2 * self.var.yres()
+    }
+    /// Waits for the vertical blank between frames; a failed wait only leaves the frames unpaced.
+    pub fn pace(&mut self) {
+        if let Err(e) = self.vsync()
+            && !std::mem::replace(&mut self.vsync_lost, true)
+        {
+            report("vsync.failed", &format!("err={}", e.name()));
+        }
+    }
+    /// fsync: the deferred io at once (Linux `fb_deferred_io_fsync`); a device without it says EINVAL and shows the
+    /// stores anyway.
+    pub fn flush_deferred(&self) {
+        if let Err(e) = usys::fsync(self.fd)
+            && e != EINVAL
+        {
+            report("fsync.failed", &format!("err={}", e.name()));
+        }
     }
     pub fn pan_to(&mut self, xoffset: u32, yoffset: u32) -> Result<(), Errno> {
         let mut v = self.var.clone();

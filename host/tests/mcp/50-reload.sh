@@ -6,8 +6,14 @@
 # 10.0.2.2) and reloads three times in a row; each round must come back with the Reload counter + 1, a new
 # `version` start line and the served initramfs (size + FNV-1a 64). Then the refusals reload.mjs reports
 # (a public address is refused by the kernel before anything is fetched).
+# proves: reload.mjs reloads three times in a row, each coming back with the counter, a new version line and the served initramfs, and a public address is refused before any fetch
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-50-reload}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -30,7 +36,7 @@ if ! grep -q "kexec::set_boot_info" kernel/src/main.rs; then
     exit 0
 fi
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 stop_qemu "$NAME"
 rm -f "$LOG"
 cargo xtask qemu --name "$NAME" --net igb --smp 4 --hostfwd "$FWD:8765" --timeout 500 --serial-log "$LOG" > "$RUN_DIR/qemu.out" 2>&1 &

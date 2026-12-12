@@ -1,0 +1,508 @@
+#!/bin/sh
+# WN-1: `wine` starts Windows programs through Wine (CachyOS's WoW64 build) on BitsOS V2, in the running desktop
+# (bitscomp, through Wine's Wayland driver). Lives in \BITSOS2\bin\ (on PATH); Wine itself in \BITSOS2\wine\ (manifest
+# `tree wine`, made by scripts/stage-v2.sh).
+#   wine PROGRAM [ARGS...]            start in the desktop: notepad, winecfg, C:\Programme\x.exe, /data/setup.exe ...
+#   wine --console PROGRAM [ARGS...]  without a window, no desktop needed (cmd /c ver, reg query ..., winepath)
+#   wine --check  check the tree, libraries, desktop, user, the Windows folder, drives and ntsync; start and write nothing
+#   wine --env    print the environment Wine gets (one VAR=value per line); start nothing
+#   wine --prepare  make the Windows folder in the background, once, without a window (init starts it at the boot)
+# It never runs as root: started by root (console, MCP as root) it runs as uid 1000 (BusyBox chpst -u 1000:1000), and
+# refuses to start if root cannot hand over.
+# The Windows folder (Wine's prefix: registry, C:) is /data/windows on the data volume, uid 1000's own; C: is its
+# drive_c. Without a writable ext4 data volume at /data Wine does not start (Windows programs and their settings
+# belong on the data volume; dosdevices are links, FAT has none). It is made (wineboot --init) once, without a window
+# (wineboot gets no Wayland display, so Wine shows no setup window): in the background after the desktop's first
+# picture (`--prepare`, started by init, in the Background class), or by the first start that finds it not made. It
+# counts as made only once `.bitsos-ready` is in it (written after the registry reached the disk and the letters
+# were written), so a first start that was cut off runs again, and while Wine's own mark of the tree it was made with
+# (.update-timestamp, wine.inf's time) is the tree's: a changed tree is set up again the same way, else Wine would
+# show its setup window at the next start. One preparation at a time (a flock on the run folder, which the kernel
+# drops when its holder ends); a start that finds one running says so in one line and waits for it.
+# Before every start, the first one before wineboot too, the drive letters are written from the drive map (the program
+# `laufwerke`, user/lib/laufwerke, run as Wine's user): C: = drive_c, D: = the data volume /data, E: ... sticks by
+# their id; Wine's own z: (the whole Linux tree) and its device guesses (x::) go, so Wine never makes z: again. Inside
+# Wine D: shows all of /data, BitsOS's own folders system, appdata and windows too (a link cannot hide a folder below
+# it). The letters are a view, not a wall: a Windows program still reaches every Linux path its user may read through
+# Wine's \\?\unix\ names (as under Proton); keeping it out is a prepared view of the file system (wave 54), not a link.
+# Wine draws through winewayland only (the tree has no X11 driver), plays sound through ALSA (winealsa; no
+# PulseAudio part in the tree) and waits through /dev/ntsync. W63: the tree brings wine-mono (.NET) and wine-gecko
+# (HTML) in share/wine/mono and share/wine/gecko; the preparation shows Wine where they are (wine_parts), so Wine
+# uses them and never offers to download them (R9), and a tree without them is refused (tree_ok). It also copies
+# DXVK's and vkd3d-proton's DLLs into C:\windows, and Wine takes them instead of its own (WINEDLLOVERRIDES, native
+# only).
+# Lines for the person at the screen start with "» " (PE-1: the desktop's card about a failed start shows only those).
+# The WINE_* settings exist for host/tests/wn/10-launcher.sh (a fake tree, mount table and data volume).
+MNT=${WINE_MOUNT:-/boot}
+T=${WINE_TREE:-$MNT/BITSOS2/wine}
+DATA=${WINE_DATA:-/data}
+HOME_DATA=$DATA/home/1000
+PFX=$DATA/windows
+# The kernel's line about /data (FS-8c): waiting, creating, mounted pool|plain rw|ro, skipped/failed <why>.
+STATE=${WINE_DATA_STATE:-/run/bitsos/data-state}
+MOUNTS=${WINE_MOUNTS:-/proc/self/mounts}
+ALSA_SYS=${WINE_ALSA_SYS:-/usr/share/alsa/alsa.conf}
+NTSYNC=${WINE_NTSYNC:-/dev/ntsync}
+USER_RUN=${WINE_USER_RUN:-/run/user/1000}
+TMP=${WINE_TMP:-/tmp}
+PATH=${WINE_PATH:-/bin:/sbin:/usr/bin:/boot/BITSOS2/bin}
+export PATH
+UID_NOW=$(id -u 2>/dev/null)
+LDSO=${WINE_LDSO:-/usr/lib/ld-linux-x86-64.so.2}
+# Wine's Unix libraries link ntdll.so, which Wine has loaded before them; the loader's check needs its folder too.
+UNIX=lib/wine/x86_64-unix
+# The Direct3D DLLs of DXVK (8 to 11) and vkd3d-proton (12) the preparation puts into the Windows folder and Wine
+# takes instead of its own; scripts/stage-parts.sh brings exactly these.
+DXVK_DLLS="d3d8 d3d9 d3d10core d3d11 dxgi"
+VKD3D_DLLS="d3d12 d3d12core"
+NOMAKE=
+
+say() { echo "wine: $*"; }
+TOLD=
+tell() { echo "» $*"; TOLD=1; }
+NOGO="Wine startet nicht:"
+case $UID_NOW in ''|*[!0-9]*) say "id -u gave no uid ('$UID_NOW'): nothing started"; tell "$NOGO Das System nennt keinen Benutzer."; exit 1 ;; esac
+
+tree_ok() {
+  local mono gecko f
+  # Mono and Gecko in the versions VERSION.txt names, which the stage checked are the ones this Wine asks for
+  # (VERSION.txt itself is checked before them).
+  mono=$(pv wine-mono) gecko=$(pv wine-gecko)
+  for f in bin/wine bin/wineserver $UNIX/ntdll.so $UNIX/win32u.so $UNIX/winewayland.so $UNIX/winealsa.so \
+      $UNIX/wine-preloader lib/wine/x86_64-windows/ntdll.dll lib/wine/x86_64-windows/wineboot.exe \
+      lib/wine/x86_64-windows/explorer.exe lib/wine/x86_64-windows/notepad.exe lib/wine/x86_64-windows/winewayland.drv \
+      lib/wine/i386-windows/ntdll.dll lib/wine/x86_64-windows/wow64cpu.dll lib/wine/i386-windows/kernel32.dll \
+      share/wine/wine.inf share/wine/nls/l_intl.nls share/wine/fonts/tahoma.ttf etc/fonts/fonts.conf \
+      fonts/LiberationSans-Regular.ttf fonts/Carlito-Regular.ttf fonts/Caladea-Regular.ttf VERSION.txt \
+      $(for d in $DXVK_DLLS; do echo dxvk/x64/$d.dll dxvk/x32/$d.dll; done) \
+      $(for d in $VKD3D_DLLS; do echo vkd3d-proton/x64/$d.dll vkd3d-proton/x86/$d.dll; done) \
+      "share/wine/mono/wine-mono-$mono/support/winemono-support.msi" \
+      "share/wine/gecko/wine-gecko-$gecko-x86_64/xul.dll" "share/wine/gecko/wine-gecko-$gecko-x86/xul.dll"; do
+    [ -e "$T/$f" ] || { say "tree $T: $f is missing (copy \\BITSOS2\\wine\\ to the stick)"; return 1; }
+  done
+}
+# A part's version as VERSION.txt names it, without the package's release (wine-mono 11.3.0-1: 11.3.0).
+pv() { local v; v=$(sed -n "s/^$1 \([^ ]*\) .*/\1/p" "$T/VERSION.txt" 2>/dev/null); echo "${v%-*}"; }
+# The parts the tree brings beside Wine (VERSION.txt's lines after Wine's own).
+parts() { sed -n '2,$p' "$T/VERSION.txt" 2>/dev/null | cut -d' ' -f1,2 | tr '\n' ';' | sed 's/;$//; s/;/; /g'; }
+
+# The loader as Wine runs: bin/ through LD_LIBRARY_PATH=$T/lib, the Unix libraries Wine dlopens with ntdll.so loaded.
+libs_ok() {
+  out=
+  for f in "$T/bin/wine" "$T/bin/wineserver" "$T/$UNIX"/*.so; do
+    o=$("$LDSO" --library-path "$T/lib:$T/$UNIX" --list "$f" 2>&1) || { say "libraries: the loader failed on ${f#"$T"/}: $o"; return 1; }
+    out="$out
+$o"
+  done
+  miss=$(echo "$out" | grep "not found" | sort -u)
+  [ -z "$miss" ] || { say "libraries missing: $(echo "$miss" | sed 's/^[[:space:]]*//' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"; return 1; }
+  say "libraries: $(echo "$out" | grep '=>' | sed 's/^[[:space:]]*//; s/ (.*//' | sort -u | grep -c .) found, none missing"
+}
+
+# The desktop's own process (bitscomp's helpers `bitscomp page/ctl ...` are not desktops); sets WD (the Wayland
+# socket's path) or why. As Brave's and LibreOffice's launchers find it.
+desk_pids() {
+  ps_=
+  for p in $(pidof bitscomp); do
+    case "$(tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline")" in
+      *" page "* | *" ctl "* | *" page" | *" ctl") ;;
+      *) ps_="$ps_${ps_:+ }$p" ;;
+    esac
+  done
+  echo "$ps_"
+}
+find_desk() {
+  WD= why=
+  if [ -n "$WAYLAND_DISPLAY" ] && [ -n "$XDG_RUNTIME_DIR" ] && [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
+    WD=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY
+    return 0
+  fi
+  # shellcheck disable=SC2046
+  set -- $(desk_pids)
+  [ $# -gt 0 ] || { why="none runs (start the desktop first)"; return 1; }
+  [ $# = 1 ] || { why="$# desktops run"; return 1; }
+  sock=wayland-bits-0 prev=
+  for a in $(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline"); do
+    [ "$prev" != --socket ] || sock=$a
+    prev=$a
+  done
+  # The caller's runtime folder first, as libwayland takes it; the desktop's own only for a caller without one (root's
+  # start): a desktop of another uid keeps /proc/<pid>/environ from uid 1000.
+  xdg=$XDG_RUNTIME_DIR
+  [ -n "$xdg" ] || xdg=$(tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | sed -n 's/^XDG_RUNTIME_DIR=//p' | head -n 1)
+  [ -n "$xdg" ] || { why="its XDG_RUNTIME_DIR cannot be read (/proc/$1/environ)"; return 1; }
+  WD=$xdg/$sock
+  [ -S "$WD" ] || { why="its socket $WD is missing"; WD=; return 1; }
+}
+
+# The uid Wine runs as: the caller's, never root's (DROP = root's hand-over to uid 1000, NOROOT = why it fails).
+as_user() {
+  DROP= NOROOT=
+  [ "$UID_NOW" = 0 ] || return 0
+  out=$(chpst -u 1000:1000 id -u 2>&1)
+  if [ "$out" = 1000 ]; then DROP="chpst -u 1000:1000"; return 0; fi
+  NOROOT="root cannot hand over to uid 1000 (chpst -u 1000:1000: $(echo "${out:-no answer}" | head -n 1))"
+}
+# shellcheck disable=SC2086
+u() { $DROP "$@"; }
+
+desk_line() {
+  if ! find_desk; then say "desktop: $why"; return 1; fi
+  if u test -w "$WD"; then say "desktop: $WD"; return 0; fi
+  why="$WD is not writable for Wine's user"
+  say "desktop: $why"
+  return 1
+}
+
+mounted_rw() { awk -v m="$1" '$2 == m { split($4, o, ","); if (o[1] == "rw") { print $3; found = 1 } } END { exit !found }' "$MOUNTS" 2>/dev/null | tail -n 1; }
+# /data may still be coming (the kernel mounts it in the background after boot): waits while the state says
+# `waiting` (130 s at most) or is missing although the kernel's folder exists (5 s), as LibreOffice's launcher does.
+data_wait() {
+  fs=$(mounted_rw "$DATA")
+  [ -z "$fs" ] || [ "$fs" = vfat ] || return 0
+  n=0
+  while :; do
+    st=$(head -n 1 "$STATE" 2>/dev/null)
+    case $st in
+      waiting*) max=${WINE_DATA_WAIT:-260} ;;
+      '') [ -d "${STATE%/*}" ] || return 0; max=10 ;;
+      *) return 0 ;;
+    esac
+    [ $n -lt "$max" ] || { say "data volume: /data is still not there (${st:-no state}); not waiting longer"; return 0; }
+    [ $n != 0 ] || say "data volume: waiting for it (${st:-no state yet})"
+    n=$((n + 1))
+    sleep 0.5
+  done
+}
+# A folder on the data volume that is uid 1000's own (mode 700; root makes it, never through a link). Sets WHY (empty:
+# ok) and NEW (it does not exist yet: --check and --env only look, NOMAKE, and name it as made at the first start).
+own_dir() {
+  WHY= NEW=
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+    if [ -n "$NOMAKE" ]; then NEW=1; return 0; fi
+    if [ "$UID_NOW" = 0 ]; then
+      { [ ! -L "${1%/*}" ] && mkdir -m 700 "$1" && chown -h 1000:1000 "$1"; } || { rmdir "$1" 2>/dev/null; WHY="$1 cannot be made"; return 1; }
+    else
+      { [ ! -L "${1%/*}" ] && mkdir -m 700 "$1" 2>/dev/null; } || { WHY="$1 cannot be made"; return 1; }
+    fi
+  fi
+  if [ -L "$1" ] || [ ! -d "$1" ] || [ "$(stat -c %u "$1" 2>/dev/null)" != 1000 ] || ! u test -w "$1"; then
+    WHY="$1 is not uid 1000's own writable folder"
+    return 1
+  fi
+}
+# The data volume, the home and the Windows folder. Sets WHY and TELL (the German line) when Wine cannot start.
+data_dirs() {
+  WHY= TELL= PFX_NEW=
+  fs=$(mounted_rw "$DATA")
+  if [ -z "$fs" ]; then WHY="no data volume at $DATA"; TELL="Es gibt keinen Datenträger für die Windows-Programme ($DATA fehlt)."; return 1; fi
+  if [ "$fs" = vfat ]; then WHY="$DATA is vfat"; TELL="Der Datenträger $DATA ist FAT; Wine braucht ext4."; return 1; fi
+  if [ -z "$NOMAKE" ] && [ "$UID_NOW" = 0 ] && [ ! -e "$DATA/home" ]; then mkdir -p "$DATA/home"; fi
+  own_dir "$HOME_DATA" || { TELL="Der Ordner $HOME_DATA lässt sich nicht verwenden."; return 1; }
+  own_dir "$PFX" || { TELL="Der Windows-Ordner $PFX lässt sich nicht verwenden."; return 1; }
+  PFX_NEW=$NEW PFX_CHANGED=
+  [ -n "$PFX_NEW" ] || [ -e "$PFX/.bitsos-ready" ] || PFX_NEW=1
+  [ -n "$PFX_NEW" ] || { wine_current && parts_current; } || PFX_NEW=1 PFX_CHANGED=1
+}
+# The folder was prepared with this tree's parts: the ready mark holds the tree's VERSION.txt (a folder of an older
+# tree, or of one without mono, gecko, DXVK or vkd3d-proton, is set up again).
+parts_current() { u cmp -s "$T/VERSION.txt" "$PFX/.bitsos-ready"; }
+# Wine's own rule for its setup window: wineboot sets the folder up again (and shows "Die Konfiguration von Wine ...
+# wird aktualisiert") when the folder's .update-timestamp does not hold the tree's wine.inf time (05-stage checks it
+# with the real Wine); "disable" there is Wine's own way to never do it.
+wine_current() {
+  # Wine writes the number with a Windows line end.
+  ts=$(head -n 1 "$PFX/.update-timestamp" 2>/dev/null | tr -d '\r')
+  case $ts in disable*) return 0 ;; esac
+  [ -n "$ts" ] && [ "$ts" = "$(stat -c %Y "$T/share/wine/wine.inf" 2>/dev/null)" ]
+}
+
+# The drive map (`laufwerke`, as Wine's user, never as root): `lw map` prints it and writes nothing; `write_drives`
+# writes Wine's drive letters into $PFX/dosdevices and says each line of the tool in the log. The tool refuses, with
+# nothing changed, a dosdevices that is a link or no folder, a letter there that is a file or folder, a drive folder
+# that is missing, reached through a link, / or one of the system's own folders (/proc, /sys, /dev, /run but its
+# media/, /boot), and a damaged letters file; any refusal stops the start.
+MOUNTINFO=${WINE_MOUNTINFO:-/proc/self/mountinfo}
+lw() { u laufwerke "$1" --data "$DATA" --mountinfo "$MOUNTINFO"; }
+write_drives() {
+  out=$(lw dosdevices 2>&1); r=$?
+  printf '%s\n' "$out" | while IFS= read -r l; do [ -z "$l" ] || say "drives: $l"; done
+  [ $r = 0 ]
+}
+drives_line() {
+  d=
+  for e in "$PFX/dosdevices"/[a-z]:; do [ -L "$e" ] && d="$d ${e##*/} -> $(readlink "$e");"; done
+  say "drives now:${d:- none}"
+}
+
+# settings.language (settingsd) -> LANG; WINE_LANG or a LANG of the caller win. Windows programs take their language
+# from it; the Windows folder keeps the one of its first start for Windows' own names (Programme, Dokumente).
+language() {
+  if [ -n "$WINE_LANG" ]; then LNG=$WINE_LANG
+  elif case $LANG in ''|C|C.*|POSIX) false ;; esac; then LNG=$LANG
+  else
+    case $(settings get settings.language 2>/dev/null) in
+      en*) LNG=en_US.UTF-8 ;;
+      *) LNG=de_DE.UTF-8 ;;
+    esac
+  fi
+}
+
+# The wineserver of this Windows folder (Wine starts it with the first program and ends it 3 s after the last), as "pid".
+running() {
+  for p in $(pidof wineserver); do
+    [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$T/bin/wineserver" ] && { echo "$p"; return 0; }
+  done
+  return 1
+}
+
+# Wine in a clean environment pointing into the tree: libraries, fontconfig, the desktop's Wayland socket (none for
+# --console: Wine then has no window driver), the Windows folder, errors only in the log (fixme lines are Wine's
+# to-do notes), DXVK's and vkd3d-proton's DLLs instead of Wine's own (native only: a missing one is an error, not a
+# quiet fall back to Wine's OpenGL-based ones), no D-Bus. XDG_CURRENT_DESKTOP: without a named desktop
+# winemenubuilder writes no Start-menu entries and icons, and bitscomp's library reads exactly those (library_wine.rs).
+# `wine_env PROGRAM ARGS` replaces the calling shell with PROGRAM in it (`--env`: env).
+# shellcheck disable=SC2086
+wine_env() {
+  exec env -i PATH="$PATH" HOME="$HOME_DATA" LANG="$LNG" ${TZ:+TZ=$TZ} \
+    ${WD:+XDG_RUNTIME_DIR="${WD%/*}"} ${WD:+WAYLAND_DISPLAY="${WD##*/}"} LD_LIBRARY_PATH="$T/lib" \
+    FONTCONFIG_FILE="$T/etc/fonts/fonts.conf" WINEPREFIX="$PFX" WINEDEBUG=fixme-all WINEDLLOVERRIDES="$(echo $DXVK_DLLS $VKD3D_DLLS | tr ' ' ,)=n" \
+    DBUS_SESSION_BUS_ADDRESS=disabled: DBUS_SYSTEM_BUS_ADDRESS=disabled: XDG_CURRENT_DESKTOP=BitsOS "$@"
+}
+# run_wine LOG ARGS: Wine as its user; LOG "-" keeps the output on this terminal. Replaces the calling shell.
+# shellcheck disable=SC2016
+run_wine() {
+  log=$1; shift
+  wine_env $DROP sh -c 'if [ "$0" = - ]; then exec "$@"; fi; exec "$@" >>"$0" 2>&1' "$log" "$T/bin/wine" "$@"
+}
+
+# The run folder (logs, the lock), uid $WUID's own; sets WHY and TELL when it cannot be used.
+run_folder() {
+  if [ -n "$DROP" ] && [ ! -d "$USER_RUN" ]; then
+    mkdir -p "$USER_RUN" && chown 1000:1000 "$USER_RUN" && chmod 700 "$USER_RUN" || { WHY="cannot make $USER_RUN"; TELL="Ein Ordner für Wine lässt sich nicht anlegen."; return 1; }
+  fi
+  u mkdir -p -m 700 "$RUN" || { WHY="cannot make $RUN"; TELL="Ein Ordner für Wine lässt sich nicht anlegen."; return 1; }
+  # The log is written there: a name in a shared /tmp that someone else made (a link, their folder) is
+  # never followed.
+  if [ -L "$RUN" ] || [ ! -d "$RUN" ] || [ "$(stat -c %u "$RUN" 2>/dev/null)" != "$WUID" ] || ! u chmod 700 "$RUN"; then
+    WHY="$RUN is not a folder of uid $WUID's own"; TELL="Ein Ordner für Wine lässt sich nicht verwenden."; return 1
+  fi
+}
+
+# One preparation of the folder at a time: an exclusive flock on the run folder itself (fd 9). It is opened read-only
+# and as a folder, so root's start creates and writes no name in uid 1000's folder, and the kernel drops the lock when
+# its holder and the Wine it started have ended: a preparation that died leaves nothing a later start must judge.
+lock_open() { command exec 9<"$RUN/."; }
+lock_take() { flock -n 9; }
+# Waits while another launcher prepares the folder (the person at the screen hears it once), then holds the lock.
+lock_wait() {
+  say "windows folder: another start prepares it; waiting"
+  [ -n "$BG" ] || tell "Wine richtet gerade seinen Ordner ein. Das Programm startet danach von selbst."
+  flock 9
+}
+lock_drop() { exec 9<&-; }
+
+# A step of the preparation failed: WHY in the log, TELL (the German line; by default the folder's) for the screen.
+fail() { WHY=$1; say "$WHY"; TELL=${2:-Der Windows-Ordner ließ sich nicht einrichten.}; return 1; }
+# The folder made, or set up again for a changed tree: the letters, wineboot --init without a window (no Wayland
+# display: Wine then has no window driver and shows no setup window; it registers Mono and Gecko from the tree), the
+# server's end (the registry reaches system.reg only then), DXVK's and vkd3d-proton's DLLs, the letters again (Wine's
+# device guesses go), the ready mark last (the tree's VERSION.txt). In the background ($IDLE) Wine runs in the
+# Background class. Sets WHY and TELL when it fails.
+prepare_folder() {
+  NODRIVES="Die Laufwerke ließen sich nicht eintragen."
+  [ -d "$PFX/drive_c" ] || u mkdir "$PFX/drive_c" || { fail "cannot make $PFX/drive_c"; return; }
+  write_drives || { fail "the drive letters cannot be written" "$NODRIVES"; return; }
+  if [ -n "$PFX_CHANGED" ]; then say "windows folder: $PFX: Wine's tree changed: wineboot --init again (without a window)"
+  else say "windows folder: $PFX is new: wineboot --init (once; Wine copies its programs into C:)"; fi
+  boot_wine wineboot --init || { fail "wineboot --init failed (log $RUN/wineboot.log)"; return; }
+  wine_parts || { fail "Mono and Gecko cannot be shown to Wine (log $RUN/wineboot.log)"; return; }
+  (wine_env $DROP "$T/bin/wineserver" -w) || { fail "wineserver -w failed"; return; }
+  [ -e "$PFX/system.reg" ] || { fail "wineboot --init made no $PFX/system.reg (log $RUN/wineboot.log)"; return; }
+  place_dlls || { fail "DXVK's and vkd3d-proton's DLLs cannot be copied into $PFX/drive_c/windows"; return; }
+  write_drives || { fail "the drive letters cannot be written" "$NODRIVES"; return; }
+  u cp "$T/VERSION.txt" "$PFX/.bitsos-ready" || { fail "cannot write $PFX/.bitsos-ready"; return; }
+}
+# A Wine program of the preparation: without a window, its output in wineboot.log, in the Background class when $IDLE.
+boot_wine() { (WD= DROP="$IDLE${IDLE:+ }$DROP"; run_wine "$RUN/wineboot.log" "$@"); }
+# Mono and Gecko from the tree. Wine 11.22 looks for them in /usr/share/wine and /opt/wine only (its WINEDATADIR
+# lookup skips the \??\unix form its own loader sets), and takes Gecko only from a path with a drive letter. So,
+# Wine's own ways for a copy elsewhere: Mono through the registry value RuntimePath (wine-mono's runtime stays in the
+# tree; regsvr32 mscoree.dll then installs its small support package, which wineboot could not yet: the value lives
+# in the registry wineboot makes), Gecko through GeckoPath, the C: folders a Gecko installer would fill
+# (system32\gecko\<v>\wine_gecko, syswow64 for 32-bit programs) being links into the tree's Gecko folders. That
+# first wineboot's own search for Mono finds none and starts Wine's download offer, which needs a window: the
+# preparation has none, so nothing is shown or downloaded.
+wine_parts() {
+  local mono gecko w a
+  mono=$(pv wine-mono) gecko=$(pv wine-gecko) w=$PFX/drive_c/windows
+  for a in "system32 x86_64 64" "syswow64 x86 32"; do
+    # shellcheck disable=SC2086
+    set -- $a
+    u mkdir -p "$w/$1/gecko/$gecko" && u ln -sfn "$T/share/wine/gecko/wine-gecko-$gecko-$2" "$w/$1/gecko/$gecko/wine_gecko" || return 1
+    boot_wine reg add "HKLM\\Software\\Wine\\MSHTML\\$gecko" /v GeckoPath /d "C:\\windows\\$1\\gecko\\$gecko\\wine_gecko" /f /reg:$3 || return 1
+  done
+  boot_wine reg add "HKCU\\Software\\Wine\\Mono" /v RuntimePath /d "\\\\?\\unix$T/share/wine/mono/wine-mono-$mono" /f || return 1
+  boot_wine regsvr32 /s mscoree.dll || return 1
+  say "windows folder: Mono $mono and Gecko $gecko from $T/share/wine"
+}
+# DXVK's and vkd3d-proton's DLLs where their own instructions put them (DXVK's README, vkd3d-proton's
+# setup_vkd3d_proton.sh): the 64-bit ones into system32, the 32-bit ones into syswow64 (the prefix is WoW64), as
+# Wine's user. After every wineboot: setting a folder up again writes Wine's own files there again.
+place_dlls() {
+  local w d
+  w=$PFX/drive_c/windows
+  for d in $DXVK_DLLS; do put_dll "$T/dxvk/x64/$d.dll" "$w/system32/$d.dll" && put_dll "$T/dxvk/x32/$d.dll" "$w/syswow64/$d.dll" || return 1; done
+  for d in $VKD3D_DLLS; do put_dll "$T/vkd3d-proton/x64/$d.dll" "$w/system32/$d.dll" && put_dll "$T/vkd3d-proton/x86/$d.dll" "$w/syswow64/$d.dll" || return 1; done
+  say "windows folder: DXVK and vkd3d-proton in system32 and syswow64 ($DXVK_DLLS $VKD3D_DLLS)"
+}
+# put_dll SRC DEST. A DLL there that is neither Wine's own (Wine writes its mark at offset 64 of its builtin and
+# placeholder DLLs) nor the tree's copy came from someone else: a DXVK the person put there, or an older tree's. Wine
+# itself never overwrites such a DLL, so the first one is kept beside it as DEST.bitsos-old and named in the log (an
+# earlier kept one stays: the person's own came first); one copy per DLL at most.
+put_dll() {
+  if [ -e "$2" ] && ! u cmp -s "$1" "$2" && ! u head -c 96 "$2" | strings | grep -qx -e "Wine builtin DLL" -e "Wine placeholder DLL"; then
+    if [ -e "$2.bitsos-old" ]; then
+      say "windows folder: ${2#"$PFX"/} was not Wine's own; replaced (an earlier one is kept as ${2##*/}.bitsos-old)"
+    else
+      u mv "$2" "$2.bitsos-old" || return 1
+      say "windows folder: ${2#"$PFX"/} was not Wine's own; kept as ${2##*/}.bitsos-old"
+    fi
+  fi
+  u cp "$1" "$2"
+}
+
+# The desktop has drawn its first picture (`bitscomp ctl boot` says boot.desktop_ready).
+desk_ready() {
+  find_desk || return 1
+  a=$(u env XDG_RUNTIME_DIR="${WD%/*}" bitscomp ctl --socket "${WD##*/}" boot 2>/dev/null | head -n 1)
+  case $a in boot.desktop_ready*) return 0 ;; esac
+  return 1
+}
+
+# `--prepare` (init, at the boot): nothing without the tree or a writable ext4 data volume and nothing when the folder
+# is ready; else, after the desktop's first picture (the boot's own work comes first; a boot without a desktop never
+# gets one, its first start prepares the folder itself), the folder in the Background class. Its line for the
+# journal ends it: done and the seconds, or why not; the steps go to $RUN/prepare.log. One line before it says
+# that it waits for the desktop, only when the desktop is not there at its first look (a boot without one shows why).
+prepare_bg() {
+  BG=1 IDLE="chrt -i 0 ionice -c 3"
+  tree_ok >/dev/null || exit 0
+  fs=$(mounted_rw "$DATA")
+  [ -n "$fs" ] && [ "$fs" != vfat ] || exit 0
+  [ -z "$NOROOT" ] || { say "folder not prepared: $NOROOT"; exit 1; }
+  # A ready folder ends it before any wait (a look only: nothing is made yet).
+  NOMAKE=1
+  if data_dirs && [ -z "$PFX_NEW" ]; then exit 0; fi
+  NOMAKE=
+  desk_ready || { say "folder waits for the desktop's first picture"; until desk_ready; do sleep 1; done; }
+  data_dirs || { say "folder not prepared: $WHY"; exit 1; }
+  [ -n "$PFX_NEW" ] || exit 0
+  # Root has made what only root may (the home, the Windows folder); the rest runs as Wine's user, as a start from
+  # the desktop does (its runtime folder, so the same run folder and lock), and root opens no file in uid 1000's
+  # folders: a name planted there (the log as a link) would else be written with root's rights.
+  # shellcheck disable=SC2086
+  [ -z "$DROP" ] || exec $DROP env XDG_RUNTIME_DIR="${WD%/*}" WAYLAND_DISPLAY="${WD##*/}" sh "$0" --prepare
+  run_folder || { say "folder not prepared: $WHY"; exit 1; }
+  LOG=$RUN/prepare.log
+  { lock_open && lock_take; } || { say "folder not prepared in the background: another start prepares it"; exit 0; }
+  start=$(date +%s)
+  if prepare_folder >>"$LOG" 2>&1; then
+    say "folder prepared (done, $(( $(date +%s) - start )) s)"
+    exit 0
+  fi
+  say "folder not prepared ($WHY; log $LOG)"
+  exit 1
+}
+
+as_user
+if [ -n "$DROP" ]; then RUN=$USER_RUN/wine WUID=1000
+elif [ "$UID_NOW" != 0 ] && [ -n "$XDG_RUNTIME_DIR" ]; then RUN=$XDG_RUNTIME_DIR/wine WUID=$UID_NOW
+else RUN=$TMP/wine-$UID_NOW WUID=$UID_NOW; fi
+
+case "$1" in
+  -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  --check)
+    rc=0 NOMAKE=1
+    tree_ok && say "tree $T: ok" && say "parts: $(parts)" || rc=1
+    [ $rc = 0 ] && { libs_ok || rc=1; }
+    desk_line || true
+    if [ -n "$DROP" ]; then say "user: runs as uid 1000 (started by root: $DROP)"
+    elif [ -z "$NOROOT" ]; then say "user: runs as uid $UID_NOW"
+    else say "user: runs as uid 0: refused, $NOROOT"; rc=1; fi
+    if data_dirs; then
+      if [ -n "$PFX_CHANGED" ]; then say "windows folder: $PFX (data volume; C: = $PFX/drive_c; Wine's tree changed: set up again before the next program)"; drives_line
+      elif [ -n "$PFX_NEW" ]; then say "windows folder: $PFX (data volume; made at the first start; C: = $PFX/drive_c)"
+      else say "windows folder: $PFX (data volume; C: = $PFX/drive_c)"; drives_line; fi
+    else say "windows folder: none: $WHY"; rc=1; fi
+    if m=$(lw map 2>&1); then say "drive map: $(echo "$m" | tr '\n' ';' | sed 's/;$//; s/;/; /g')"; else say "drive map: $m"; rc=1; fi
+    language
+    say "language: LANG=$LNG"
+    if [ -c "$NTSYNC" ]; then say "ntsync: $NTSYNC"; else say "ntsync: $NTSYNC is missing (Wine then waits through wineserver)"; fi
+    if [ -r "$ALSA_SYS" ]; then say "sound: ALSA configuration $ALSA_SYS"; else say "sound: no ALSA configuration ($ALSA_SYS)"; fi
+    if p=$(running); then say "running: wineserver pid $p"; else say "running: no"; fi
+    exit $rc ;;
+  --env)
+    NOMAKE=1
+    find_desk || WD=
+    language
+    wine_env env ;;
+  --prepare) prepare_bg ;;
+  --console) CONSOLE=1; shift ;;
+  '') say "no program named (wine notepad, wine C:\\\\path\\\\program.exe, wine --console cmd /c ver)"
+      tell "$NOGO Es wurde kein Programm genannt."; exit 1 ;;
+  *) CONSOLE= ;;
+esac
+
+if [ -n "$NOROOT" ]; then
+  say "$NOROOT"
+  tell "Wine startet nicht mit Verwalterrechten. Bitte als normaler Benutzer starten."
+  exit 1
+fi
+[ $# -gt 0 ] || { say "no program named after --console"; tell "$NOGO Es wurde kein Programm genannt."; exit 1; }
+tree_ok || { tell "$NOGO Auf dem Stick fehlen Dateien von Wine."; exit 1; }
+if [ -n "$CONSOLE" ]; then WD=; else desk_line || { tell "$NOGO Die Arbeitsfläche ist nicht erreichbar."; exit 1; }; fi
+run_folder || { say "$WHY"; tell "$NOGO $TELL"; exit 1; }
+data_wait
+data_dirs || { say "windows folder: $WHY"; tell "$NOGO $TELL"; exit 1; }
+language
+LOG=$RUN/wine.log
+[ -z "$CONSOLE" ] || LOG=-
+# A folder not made yet (or for another tree) is made here without a window, unless another start or the background
+# preparation is at it: then this start waits for that one.
+PREPARED=
+if [ -n "$PFX_NEW" ]; then
+  lock_open || { say "windows folder: $RUN cannot be opened for the preparation's lock"; tell "$NOGO Ein Ordner für Wine lässt sich nicht verwenden."; exit 1; }
+  lock_take || lock_wait || { say "windows folder: the preparation's lock failed"; tell "$NOGO Der Windows-Ordner ließ sich nicht einrichten."; exit 1; }
+  # The one that held the lock before may have finished it meanwhile.
+  data_dirs || { say "windows folder: $WHY"; tell "$NOGO $TELL"; exit 1; }
+  if [ -n "$PFX_NEW" ]; then
+    prepare_folder || { tell "$NOGO $TELL"; exit 1; }
+    PREPARED=1
+  fi
+  # The program must not hold the lock for its whole run.
+  lock_drop
+fi
+# The drive letters before every start (the preparation wrote them last).
+[ -n "$PREPARED" ] || write_drives || { tell "$NOGO Die Laufwerke ließen sich nicht eintragen."; exit 1; }
+drives_line
+# A start from / (bitscomp, MCP) opens relative names in the home folder.
+[ "$(pwd)" != / ] || cd "$HOME_DATA" 2>/dev/null || :
+if [ "$LOG" = - ]; then say "starting $*"; else say "starting $* (log $LOG)"; fi
+START=$(date +%s)
+sig= CHILD= rc=143
+trap 'sig=1; [ -z "$CHILD" ] || kill -TERM $CHILD 2>/dev/null' INT TERM HUP
+run_wine "$LOG" "$@" &
+CHILD=$!
+# A signal that came while the start was being made: the trap had no child to pass it on to.
+[ -z "$sig" ] || kill -TERM $CHILD 2>/dev/null
+wait $CHILD
+rc=$?
+if [ -n "$sig" ]; then
+  wait $CHILD
+  r=$?
+  [ $r = 127 ] || rc=$r
+fi
+trap - INT TERM HUP
+say "Wine ended (code $rc) after $(( $(date +%s) - START )) s"
+exit $rc

@@ -15,3 +15,9 @@ pub mod read;
 pub mod registry;
 pub mod serve;
 pub mod settings;
+
+/// The registry's and the C3 side's maps and lists are left whole by every holder; one that panicked said so
+/// through its panic message, so the next one takes the data as it is.
+pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

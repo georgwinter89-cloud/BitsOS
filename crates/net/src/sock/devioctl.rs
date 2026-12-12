@@ -13,6 +13,7 @@ use crate::netns::NlFail;
 use uapi::errno::*;
 use vfs::sys::UserMem;
 
+// The socket ioctl numbers of include/uapi/linux/sockios.h, kept as Linux lists them (some without a handler).
 pub const SIOCADDRT: u64 = 0x890B;
 pub const SIOCDELRT: u64 = 0x890C;
 pub const SIOCRTMSG: u64 = 0x890D;

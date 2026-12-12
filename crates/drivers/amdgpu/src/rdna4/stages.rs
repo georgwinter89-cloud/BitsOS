@@ -19,6 +19,7 @@ pub enum Stage {
     FwRest,
     Ta,
     Pmfw,
+    Dmub,
     GcBoot,
     GcHub,
     GcCp,
@@ -28,6 +29,8 @@ pub enum Stage {
     Sdma,
     SdmaTest,
     RingTest,
+    /// Wave 50: Linux's late init (`latestage`), after the rungs.
+    Late,
     Alive,
     Bootloader,
     Smu,
@@ -38,10 +41,10 @@ pub enum Stage {
 impl Stage {
     /// Linux's chain from a cold card to loaded firmware, the started power controller, the graphics block's
     /// start with its hub, the command processor, MES with the kernel's queues mapped through it, the rings and
-    /// their tests (wave 44) and the copy engines, in Linux's order: each stands on the one before it. The display
-    /// takes its place between `pmfw` and `gcboot` when it is built (Linux's order of sections: smu, display,
-    /// gc-boot, gc-hub, gc-cp, mes, gc-ring, sdma).
-    pub const CHAIN: [Stage; 19] = [
+    /// their tests (wave 44) and the copy engines, in Linux's order: each stands on the one before it. The display's
+    /// microcontroller (wave 46) takes its place between `pmfw` and `gcboot` (Linux's order of sections: smu,
+    /// display, gc-boot, gc-hub, gc-cp, mes, gc-ring, sdma).
+    pub const CHAIN: [Stage; 20] = [
         Stage::Nbif,
         Stage::Gmc,
         Stage::Ih,
@@ -54,6 +57,7 @@ impl Stage {
         Stage::FwRest,
         Stage::Ta,
         Stage::Pmfw,
+        Stage::Dmub,
         Stage::GcBoot,
         Stage::GcHub,
         Stage::GcCp,
@@ -63,8 +67,8 @@ impl Stage {
         Stage::Sdma,
     ];
 
-    /// The chain, the copy engines' and the rings' rungs, then the looks and the ring's destroy.
-    pub const ALL: [Stage; 26] = [
+    /// The chain, the copy engines' and the rings' rungs, the late init, then the looks and the ring's destroy.
+    pub const ALL: [Stage; 28] = [
         Stage::Nbif,
         Stage::Gmc,
         Stage::Ih,
@@ -77,6 +81,7 @@ impl Stage {
         Stage::FwRest,
         Stage::Ta,
         Stage::Pmfw,
+        Stage::Dmub,
         Stage::GcBoot,
         Stage::GcHub,
         Stage::GcCp,
@@ -86,6 +91,7 @@ impl Stage {
         Stage::Sdma,
         Stage::SdmaTest,
         Stage::RingTest,
+        Stage::Late,
         Stage::Alive,
         Stage::Bootloader,
         Stage::Smu,
@@ -114,6 +120,7 @@ impl Stage {
             Stage::FwRest => "fwrest",
             Stage::Ta => "ta",
             Stage::Pmfw => "pmfw",
+            Stage::Dmub => "dmub",
             Stage::GcBoot => "gcboot",
             Stage::GcHub => "gchub",
             Stage::GcCp => "gccp",
@@ -123,6 +130,7 @@ impl Stage {
             Stage::Sdma => "sdma",
             Stage::SdmaTest => "sdmatest",
             Stage::RingTest => "ringtest",
+            Stage::Late => "late",
             Stage::Destroy => "destroy",
             Stage::State => "state",
         }
@@ -146,6 +154,7 @@ impl Stage {
             Stage::FwRest => "Video- und Bildprogramm laden",
             Stage::Ta => "Vertrauensprogramme laden",
             Stage::Pmfw => "Energieverwaltung starten",
+            Stage::Dmub => "Steuerprogramm der Anzeige starten",
             Stage::GcBoot => "Grafikteil vorbereiten",
             Stage::GcHub => "Speicher des Grafikteils einrichten",
             Stage::GcCp => "Befehlsprozessor starten",
@@ -155,6 +164,7 @@ impl Stage {
             Stage::Sdma => "Kopiereinheit der Karte starten",
             Stage::SdmaTest => "Kopiereinheit der Karte prüfen",
             Stage::RingTest => "Befehlsringe erproben",
+            Stage::Late => "Energiesparen der Karte einschalten",
             Stage::Destroy => "Befehlskanal abbauen",
             Stage::State => "Stand zeigen",
         }
@@ -175,6 +185,7 @@ impl Stage {
             Stage::FwRest => "zuerst das Video- und Bildprogramm laden",
             Stage::Ta => "zuerst die Vertrauensprogramme laden",
             Stage::Pmfw => "zuerst die Energieverwaltung der Karte starten",
+            Stage::Dmub => "zuerst das Steuerprogramm der Anzeige starten",
             Stage::GcBoot => "zuerst den Grafikteil vorbereiten",
             Stage::GcHub => "zuerst den Speicher des Grafikteils einrichten",
             Stage::GcCp => "zuerst den Befehlsprozessor starten",
@@ -182,7 +193,7 @@ impl Stage {
             Stage::MesQ => "zuerst die Warteschlangen beim Planer anmelden",
             Stage::GcRing => "zuerst die Befehlsringe prüfen",
             // The chain's last and what stands outside it: nothing waits for them.
-            Stage::Sdma | Stage::SdmaTest | Stage::RingTest | Stage::Alive | Stage::Bootloader | Stage::Smu | Stage::Destroy | Stage::State => "Reihenfolge stimmt nicht",
+            Stage::Sdma | Stage::SdmaTest | Stage::RingTest | Stage::Late | Stage::Alive | Stage::Bootloader | Stage::Smu | Stage::Destroy | Stage::State => "Reihenfolge stimmt nicht",
         }
     }
 }

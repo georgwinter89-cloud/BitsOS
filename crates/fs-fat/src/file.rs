@@ -31,7 +31,7 @@ impl Buf {
         Ok(Self { bytes, secret })
     }
 
-    fn zeroed(len: usize, secret: bool) -> Result<Self, i64> {
+    pub(crate) fn zeroed(len: usize, secret: bool) -> Result<Self, i64> {
         let mut b = Self::reserved(len, secret)?;
         b.bytes.resize(len, 0);
         Ok(b)
@@ -121,10 +121,7 @@ impl FatFile {
 
     /// R8a/R8d for CONFIG.TXT: the content `new` may drop guarded lines, never add or change one.
     fn guard(&self, old: &[u8], new: &[u8]) -> Result<(), i64> {
-        protect::config_guard(old, new).map_err(|key| {
-            klog::event!(Warn, "fat", "config.refused", key = key; "CONFIG.TXT: a guarded line would be added or changed (only Georg sets it; R8a/R8d)");
-            self.vol.refused("config", self.ino, EPERM)
-        })
+        self.vol.config_check(old, new, self.ino, "CONFIG.TXT: a guarded line would be added or changed (only Georg sets it; R8a/R8d)")
     }
 }
 
@@ -192,7 +189,7 @@ impl InodeOps for Ops {
     /// at write-back, so the promise is what Linux's preallocated clusters give a program); other modes
     /// EOPNOTSUPP.
     fn fallocate(&self, mode: u32, offset: u64, len: u64) -> Result<bool, i64> {
-        if mode & !vfs::abi::FALLOC_FL_KEEP_SIZE != 0 {
+        if !self.fallocate_takes(mode) {
             return Err(EOPNOTSUPP);
         }
         let f = &self.0;
@@ -210,6 +207,9 @@ impl InodeOps for Ops {
         }
         self.truncate(end)?;
         Ok(true)
+    }
+    fn fallocate_takes(&self, mode: u32) -> bool {
+        mode & !vfs::abi::FALLOC_FL_KEEP_SIZE == 0
     }
     fn truncate(&self, size: u64) -> Result<(), i64> {
         let f = &self.0;
@@ -313,26 +313,35 @@ impl Data {
             let n = (len - at).min(PAGE as usize);
             p.read(0, &mut data.bytes[at..at + n]);
         }
-        if let Some(f) = self.file.upgrade()
-            && f.is_config()
-        {
-            let new = f.whole()?;
-            let disk_size = self.vol.disk_size(self.ino)?;
-            if disk_size > protect::CONFIG_MAX {
-                return Err(EFBIG);
-            }
-            let mut old = Buf::zeroed((disk_size as usize).div_ceil(PAGE as usize) * PAGE as usize, true)?;
-            for (i, chunk) in old.bytes.chunks_mut(PAGE as usize).enumerate() {
-                self.vol.read_data(self.ino, i as u64 * PAGE, chunk)?;
-            }
-            old.bytes.truncate(disk_size as usize);
-            if let Err(e) = protect::config_guard(&old.bytes, &new.bytes) {
-                if !f.guard_logged.swap(true, Ordering::Relaxed) {
-                    klog::event!(Warn, "fat", "config.writeback_refused", key = e; "CONFIG.TXT pages changed through a mapping would add or change a guarded line: not written");
+        let file = self.file.upgrade();
+        loop {
+            let checked = match &file {
+                Some(f) if f.is_config() => {
+                    self.config_check(f)?;
+                    true
                 }
-                return Err(EPERM);
+                _ => false,
+            };
+            if self.vol.write_data(self.ino, off, &data.bytes, size, checked)? {
+                return Ok(());
+            }
+            // A rename made it CONFIG.TXT after the look above: check it as such (without its file, never write it).
+            if file.is_none() {
+                return Err(self.vol.refused("config", self.ino, EPERM));
             }
         }
-        self.vol.write_data(self.ino, off, &data.bytes, size)
+    }
+
+    /// The whole cached text of CONFIG.TXT against what the disk holds (R8a/R8d).
+    fn config_check(&self, f: &FatFile) -> Result<(), i64> {
+        let new = f.whole()?;
+        let old = self.vol.config_on_disk(self.ino)?;
+        if let Err(e) = protect::config_guard(&old.bytes, &new.bytes) {
+            if !f.guard_logged.swap(true, Ordering::Relaxed) {
+                klog::event!(Warn, "fat", "config.writeback_refused", key = e; "CONFIG.TXT pages changed through a mapping would add or change a guarded line: not written");
+            }
+            return Err(EPERM);
+        }
+        Ok(())
     }
 }

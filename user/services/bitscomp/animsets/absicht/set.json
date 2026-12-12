@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "id": "absicht",
+  "name_de": "Absicht",
+  "name_en": "Intent",
+  "accent": "theme",
+  "events": {
+    "workspace-switch": { "shader": "wipe.frag", "ms": 1000, "curve": "sweep" },
+    "assistant": { "shader": "assistant.frag" },
+    "ambient": { "shader": "ambient.frag" },
+    "boot": { "shader": "wipe.frag", "ms": 1000, "curve": "sweep", "still": true }
+  },
+  "variants": {
+    "glitch": { "as": "workspace-switch", "shader": "glitch.frag", "ms": 800, "curve": "linear" },
+    "carousel": { "as": "workspace-switch", "shader": "carousel.frag", "ms": 800, "curve": "rise" },
+    "morph": { "as": "window-close", "shader": "morph.frag", "ms": 800, "curve": "linear" },
+    "title": { "as": "window-open", "shader": "title.frag", "ms": 1800, "curve": "rise" }
+  }
+}

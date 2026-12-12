@@ -19,7 +19,8 @@ pub const MAGIC: [u8; 8] = *b"BITSBOOT";
 pub const VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 32;
 
-/// UEFI memory types BitsOS adds (OS-defined range 0x8000_0000..). The frame allocator never frees `KEEP`.
+/// UEFI's memory types, the whole table (UEFI 2.10 `EFI_MEMORY_TYPE`; not every type has a reader), and the ones
+/// BitsOS adds (OS-defined range 0x8000_0000..). The frame allocator never frees `KEEP`.
 pub mod memtype {
     pub const CONVENTIONAL: u32 = 7;
     pub const LOADER_CODE: u32 = 1;

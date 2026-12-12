@@ -47,7 +47,7 @@ fn store_root() -> PathBuf {
 pub fn run(command: &str, args: Vec<OsString>) -> R {
     let prog = program_of(command).ok_or_else(|| Fail::usage(format!("„{command}“ gehört nicht zum Satz „skripte“ ({}).", members().iter().flat_map(|(_, c)| c.clone()).collect::<Vec<_>>().join(", "))))?;
     let uid = usys::getuid().map_err(|e| Fail::failed(format!("getuid: {e}")))? as u32;
-    if usys::geteuid().map(|u| u == 0).unwrap_or(true) {
+    if usys::geteuid().expect("geteuid cannot fail") == 0 {
         return Err(Fail::refused(format!("{command} läuft wie jedes installierte Programm nicht als root: als Benutzer aufrufen.")));
     }
     let st = Store::new(&store_root());
@@ -58,23 +58,26 @@ pub fn run(command: &str, args: Vec<OsString>) -> R {
     let tree_s = tree_dir.canonicalize().map_err(|e| Fail::failed(format!("{}: {e}", tree_dir.display())))?.to_string_lossy().into_owned();
     let program = plan::program_in_view(&format!("usr/bin/{command}"), false).map_err(Fail::failed)?;
     let data = data_folder(&st.data_dir(&prog), uid)?;
-    let pw = facts::passwd(Path::new("/etc/passwd"), uid);
-    let home = facts::home(std::env::var("HOME").ok().as_deref(), pw.as_ref(), uid);
-    let user = pw.as_ref().map(|(n, _)| n.clone()).unwrap_or_else(|| format!("u{uid}"));
-    let env: Vec<(String, String)> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+    let (home, user) = facts::person(uid);
+    let (env, skipped) = facts::environment();
+    if !skipped.is_empty() {
+        crate::report("env.skipped", &format!("names={}", svcevents::q(&skipped.join(","))));
+    }
     let tree = FsTree(PathBuf::from(&tree_s));
     let input = Input {
         tree: &tree,
         tree_dir: tree_s.clone(),
         name: Some(prog.clone()),
-        data: Some(data),
+        data: Some(plan::Data::Dir(data)),
         home: home.clone(),
         user,
+        // A command never owns a program window: the sockets are covered as for every program without one.
         system: facts::system(Path::new("/etc"), uid, &home),
         permissions: &m.permissions,
         env: env.clone(),
         program,
         args,
+        window: None,
     };
     let mut p = plan::build(&input).map_err(Fail::failed)?;
     let module = crate::py::install().map_err(Fail::failed)?;
@@ -82,7 +85,16 @@ pub fn run(command: &str, args: Vec<OsString>) -> R {
     let has_home = Path::new(&home).is_dir();
     widen(&mut p, &home, has_home, &tops, Path::new("/run/bitsos").is_dir());
     p.env = command_env(&env, &p.env, &module);
-    let cwd = std::env::current_dir().ok().map(|d| d.to_string_lossy().into_owned());
+    // A folder that was deleted under the caller (NotFound) is no folder to start in.
+    let cwd = match std::env::current_dir() {
+        Ok(d) => Some(d.to_string_lossy().into_owned()),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::report("cwd.failed", &format!("err={}", svcevents::q(&e.to_string())));
+            }
+            None
+        }
+    };
     // A machine without the user's home yet (a fresh /data): the command starts in /tmp.
     p.chdir = cwd.filter(|d| shown(d, &home, &tops)).unwrap_or_else(|| if has_home { home } else { "/tmp".into() });
     let bwrap = std::env::var("BITS_BWRAP").unwrap_or_else(|_| bitsrun::bwrap::BWRAP.to_string());
@@ -112,7 +124,7 @@ pub fn shown(dir: &str, home: &str, tops: &[String]) -> bool {
 fn top_folders() -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir("/")
         .map(|rd| {
-            rd.filter_map(Result::ok)
+            crate::listed(rd, Path::new("/"))
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
                 // A folder the caller cannot read (root's) cannot be bound by it either.
                 .filter(|e| std::fs::read_dir(e.path()).is_ok())
@@ -121,7 +133,10 @@ fn top_folders() -> Vec<String> {
                 .map(|n| format!("/{n}"))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|e| {
+            crate::report_io("top_folders.failed", Path::new("/"), &e);
+            Vec::new()
+        });
     v.sort();
     v
 }

@@ -11,16 +11,18 @@ const USAGE: &str = "usage: bitspkg [--root DIR] [--settings SOCKET|none] COMMAN
   build TREE [--spec FILE] [--out DIR]   make a package (manifest.toml) from a folder and its package.toml
   check PKGDIR                           check a package's manifest without installing
   install PKGDIR                         install (or make current) a package version
-  install [--from-repo] [REPO/]NAME [--sources FILE]
+  install [--from-repo] [REPO/]NAME [--with DEP]... [--sources FILE]
                                          a program from the repositories (PK-6d): download, check, unpack into
                                          /apps/.pkgs, its own root tree, hooks emulated; NAME that is no folder
-                                         means the repositories
+                                         means the repositories; --with takes a Zusatz (an optional dependency
+                                         the plan lists) into the program's closure, kept on updates
   switch NAME VERSION                    make an installed version current
   rollback NAME                          swap current and previous (with the closure difference, 1 Teil älter)
   remove NAME [--version V] [--keep-data]  remove a package (with its data folder) or one version; .pkgs entries
                                          no version uses any more go with their store files
   list                                   installed packages
-  info NAME [VERSION]                    what a version brings and wants
+  info NAME [VERSION]                    what a version brings and wants; of a program from the repositories
+                                         also where it came from, who signed it, its size and install dates
   info --scripts NAME                    the .INSTALL scripts of a program's packages (kept, never run)
   register [NAME]                        register settings keys of the current versions again (after a boot)
   verify [NAME] [--store]                check every file of every installed version (reports, never repairs)
@@ -29,6 +31,9 @@ const USAGE: &str = "usage: bitspkg [--root DIR] [--settings SOCKET|none] COMMAN
                                          B1: the program's version (SNAPDIR/apps) and data (SNAPDIR/appdata, or DIR)
                                          in a snapshot; --apply makes that version current again (rollback undoes it)
   gc                                     remove unused versions, .pkgs entries and store files
+  clean [NAME] [--dry-run]               what nothing needs any more, programs from the repositories only: old
+                                         versions, unused .pkgs entries and store files, downloads left in the
+                                         cache; with NAME also its cache folders (emptied); --dry-run only lists
   import SRC OUT [--origin DIR] [--system LIBSET] [--dlopen LIB]... [--exclude PATH]... [--layout libpath|view]
          [--launcher REL]                a foreign (CachyOS) program folder as a package tree with its libraries
   selftest DIR [--allow-copy]            round trip in a scratch folder (also the V2 check)
@@ -40,8 +45,8 @@ const USAGE: &str = "usage: bitspkg [--root DIR] [--settings SOCKET|none] COMMAN
   update [NAME] [--check] [--sources FILE]  refresh, keyring and mirror list packages, then every program from
                                          the repositories re-resolved: a changed closure is a new version (only new
                                          packages are fetched), the old one stays previous; --check only reports
-  plan install [REPO/]NAME [--sources FILE]  what installing a program would bring: packages, sizes, choices,
-                                         Zusätze, refusals (nothing is downloaded; PK-6c)
+  plan install [REPO/]NAME [--with DEP]... [--sources FILE]  what installing a program would bring: packages,
+                                         sizes, choices, Zusätze, refusals (nothing is downloaded; PK-6c)
   vercmp A B                             pacman's version order: -1, 0 or 1
   pgp verify FILE SIG [--keyring DIR]    check a detached OpenPGP signature against the pacman keyrings
   pgp verify-list LIST | pgp keys [--keyring DIR]
@@ -56,7 +61,7 @@ fn main() {
     }
     let mut st = Store::new(&root);
     if let Some(s) = take_opt(&mut args, "--settings") {
-        st.hooks = bitspkg::hooks::Hooks::standard((s != "none").then(|| PathBuf::from(s)));
+        st.hooks = bitspkg::hooks::Hooks::new((s != "none").then(|| PathBuf::from(s)), bitspkg::hooks::Hooks::permd_for(&root));
     }
     let code = match run(&st, args) {
         Ok(c) => c,
@@ -123,6 +128,39 @@ fn usage() -> Result<i32, String> {
     Ok(2)
 }
 
+/// The options of the store commands (`build`, `install`, `remove`, ...).
+struct Flags {
+    spec: Option<String>,
+    out: Option<String>,
+    version: Option<String>,
+    keep: bool,
+    store: bool,
+    allow_copy: bool,
+    apply: bool,
+    snap_data: Option<String>,
+    dry_run: bool,
+}
+
+/// The options taken out of `a`; one this list does not know is an error.
+fn flags(a: &mut Vec<String>) -> Result<Flags, String> {
+    let f = Flags {
+        spec: take_opt(a, "--spec"),
+        out: take_opt(a, "--out"),
+        version: take_opt(a, "--version"),
+        keep: take_flag(a, "--keep-data"),
+        store: take_flag(a, "--store"),
+        allow_copy: take_flag(a, "--allow-copy"),
+        apply: take_flag(a, "--apply"),
+        snap_data: take_opt(a, "--snap-data"),
+        dry_run: take_flag(a, "--dry-run"),
+    };
+    if let Some(x) = a.iter().find(|x| x.starts_with("--")) {
+        return Err(format!("unknown option {x}"));
+    }
+    Ok(f)
+}
+
+// After the options, one match over the commands: a flat table (each arm one command), kept whole.
 fn run(st: &Store, mut a: Vec<String>) -> Result<i32, String> {
     if a.is_empty() {
         return usage();
@@ -140,17 +178,7 @@ fn run(st: &Store, mut a: Vec<String>) -> Result<i32, String> {
     if cmd == "pgp" {
         return bitspkg::pgp::cli(a, &st.root);
     }
-    let spec = take_opt(&mut a, "--spec");
-    let out = take_opt(&mut a, "--out");
-    let version = take_opt(&mut a, "--version");
-    let keep = take_flag(&mut a, "--keep-data");
-    let store = take_flag(&mut a, "--store");
-    let allow_copy = take_flag(&mut a, "--allow-copy");
-    let apply = take_flag(&mut a, "--apply");
-    let snap_data = take_opt(&mut a, "--snap-data");
-    if let Some(x) = a.iter().find(|x| x.starts_with("--")) {
-        return Err(format!("unknown option {x}"));
-    }
+    let Flags { spec, out, version, keep, store, allow_copy, apply, snap_data, dry_run } = flags(&mut a)?;
     let arg = |i: usize| a.get(i).map(String::as_str);
     match (cmd.as_str(), a.len()) {
         ("build", 1) => {
@@ -230,6 +258,11 @@ fn run(st: &Store, mut a: Vec<String>) -> Result<i32, String> {
                 None => st.current(name).ok_or_else(|| format!("{name} is not installed"))?,
             };
             info(&st.manifest(name, &v)?);
+            if arg(1).is_none() {
+                for l in bitspkg::about::about(st, name)?.lines() {
+                    println!("  {l}");
+                }
+            }
         }
         ("verify", 0 | 1) => return bitspkg::report::verify(st, arg(0), store),
         ("space", 0 | 1) => return bitspkg::report::space(st, arg(0)),
@@ -246,6 +279,18 @@ fn run(st: &Store, mut a: Vec<String>) -> Result<i32, String> {
                 println!("removed {} .pkgs entries no version uses", c.pkgs_gone);
             }
             println!("gc: {} bytes freed", c.freed);
+        }
+        ("clean", 0 | 1) if dry_run => {
+            let f = bitspkg::leftovers::survey(st, arg(0))?;
+            for l in f.lines() {
+                println!("{l}");
+            }
+            println!("clean: etwa {} frei (nichts gelöscht: --dry-run)", bitspkg::space::human(f.bytes()));
+        }
+        ("clean", 0 | 1) => {
+            for l in bitspkg::leftovers::clean(st, arg(0))?.lines {
+                println!("{l}");
+            }
         }
         ("snapshot", 1) => {
             for (k, v) in bitspkg::snapshot::take(Path::new(&a[0]))? {

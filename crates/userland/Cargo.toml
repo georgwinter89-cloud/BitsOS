@@ -11,6 +11,7 @@ net = { path = "../net" }
 # transcript comparison and the DHCP view.
 [target.'cfg(target_os = "none")'.dependencies]
 proc = { path = "../proc" }
+mm = { path = "../mm" }
 vfs = { path = "../vfs" }
 sched = { path = "../sched" }
 ksync = { path = "../ksync" }

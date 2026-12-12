@@ -14,6 +14,34 @@ pub struct Batch {
     /// Records the kernel lost in full rings since boot, and cut by this read.
     pub lost: u64,
     pub cut: u64,
+    /// Lines that were not JSON (left out), and entries of a program the batch never announced (kept as uid 0
+    /// without a path).
+    pub bad_lines: u64,
+    pub unknown_programs: u64,
+}
+
+/// Whether the last batch had lines left out or unknown programs: the service says each once per change.
+#[derive(Debug, Default, PartialEq)]
+pub struct Flaws {
+    bad: bool,
+    unknown: bool,
+}
+
+impl Flaws {
+    /// The lines to say for `b` (only what newly went wrong); costs two compares when nothing did.
+    pub fn update(&mut self, b: &Batch) -> Vec<String> {
+        let now = Flaws { bad: b.bad_lines > 0, unknown: b.unknown_programs > 0 };
+        let mut say = Vec::new();
+        if now.bad && !self.bad {
+            say.push(format!("kernel.bad_lines: {} lines of the batch were not JSON and are left out", b.bad_lines));
+        }
+        if now.unknown && !self.unknown {
+            // decision for Georg, cleanup-survey.md: such entries show as root's without a program path.
+            say.push(format!("kernel.unknown_program: {} entries name a program the batch did not announce: kept as uid 0 without a path", b.unknown_programs));
+        }
+        *self = now;
+        say
+    }
 }
 
 /// Whether `text` holds a whole batch (its status line came).
@@ -28,7 +56,10 @@ pub fn parse(text: &str, wall_now_ms: u64) -> Batch {
     let mut raw: Vec<Json> = Vec::new();
     let mut now_ns = 0u64;
     for line in text.lines() {
-        let Ok(j) = Json::parse(line) else { continue };
+        let Ok(j) = Json::parse(line) else {
+            b.bad_lines += u64::from(!line.trim().is_empty());
+            continue;
+        };
         let u = |k: &str| j.get(k).and_then(Json::as_u64);
         if let Some(p) = u("p") {
             let exe = j.get("exe").and_then(Json::as_str).unwrap_or("").to_string();
@@ -51,7 +82,6 @@ pub fn parse(text: &str, wall_now_ms: u64) -> Batch {
         let s = |k: &str| j.get(k).and_then(Json::as_str).unwrap_or("").to_string();
         let u = |k: &str| j.get(k).and_then(Json::as_u64).unwrap_or(0);
         let (pid, start) = (u("pid"), u("start"));
-        let (uid, exe) = progs.get(&(pid, start)).cloned().unwrap_or_default();
         let kind = s("k");
         let what = match kind.as_str() {
             "read" | "write" | "create" | "unlink" | "rename" => s("dir"),
@@ -60,6 +90,13 @@ pub fn parse(text: &str, wall_now_ms: u64) -> Batch {
             "caps" => u("caps").to_string(),
             "ptrace" => u("target").to_string(),
             _ => continue,
+        };
+        let (uid, exe) = match progs.get(&(pid, start)) {
+            Some(p) => p.clone(),
+            None => {
+                b.unknown_programs += 1;
+                (0, String::new())
+            }
         };
         b.entries.push(Entry {
             t0: wall(u("t0")),

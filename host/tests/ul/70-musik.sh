@@ -3,8 +3,16 @@
 # into its null output: nothing audible): a FLAC made by the checker goes to the stick's \BITSOS2\MUSIK\ with a
 # list, `bitsmusik serve` runs as user 1000 on /run/user/1000/bitsmusik.sock, play of the list, `status` twice
 # with the position moving, stop, the player's events on its stderr (musik_check.py). No panic in the serial log.
+# Wave 65: no data volume, as the scenario always ran (only the stick's music folder is scanned), so the test
+# image's key gets its full access at the keyboard at this start (W65-3, QMP keys, host/tests/lib/mcp.bash).
+# proves: bitsmusik serves as uid 1000, plays a FLAC list from the stick with its position moving, stops, and reports its events
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/ul-70-musik}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -26,11 +34,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image.txt" 2>&1 \
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;data_img_mb=0" > "$RUN_DIR/image.txt" 2>&1 \
     || fail "the image did not build (see $RUN_DIR/image.txt)"
-rm -f "$LOG"
-cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 300 --serial-log "$LOG" > "$RUN_DIR/qemu.out" 2>&1 &
+QMP="$RUN_DIR/qmp.sock"
+rm -f "$LOG" "$QMP"
+cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 300 --serial-log "$LOG" \
+    -- -machine i8042=off -device qemu-xhci,id=xb -device usb-kbd,bus=xb.0,port=1,id=kbd1 -qmp "unix:$QMP,server=on,wait=off" > "$RUN_DIR/qemu.out" 2>&1 &
 QPID=$!
+mcp_keyboard_grant "$LOG" "$QMP" "$FWD" "$BITSOS_MCP_STORE" || fail "full access at the keyboard"
 python3 -I "$HERE/musik_check.py" "$FWD" "$TOKEN" || fail "the check failed (see $RUN_DIR)"
 cleanup
 QPID=""

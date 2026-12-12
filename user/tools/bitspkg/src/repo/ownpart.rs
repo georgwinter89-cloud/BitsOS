@@ -67,10 +67,12 @@ fn ring_name_ok(n: &str) -> bool {
 /// `pacman-mirrorlist`, CachyOS names its packages after their lists).
 pub fn wanted(root: &Path, cfg: &Config) -> Vec<Want> {
     let mut rings: Vec<String> = Vec::new();
-    if let Ok(d) = pgp::default_dir(root)
-        && let Ok(rd) = fs::read_dir(&d)
-    {
-        rings.extend(rd.flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".gpg").map(str::to_string)));
+    // No keyring folder (an image without one) brings no rings; one that cannot be listed is said.
+    if let Ok(d) = pgp::default_dir(root) {
+        match fs::read_dir(&d) {
+            Ok(rd) => rings.extend(fsx::entries(rd, &d, "pkg.part.unreadable").filter_map(|e| e.file_name().to_str()?.strip_suffix(".gpg").map(str::to_string))),
+            Err(e) => fsx::io_event("pkg.part.unreadable", &d, &e),
+        }
     }
     rings.extend(cfg.sources.iter().map(|s| s.keyring.clone()));
     rings.sort();
@@ -101,7 +103,8 @@ pub fn data_dir(root: &Path, w: &What) -> PathBuf {
 /// Where the files come from today: the folder on /data, else the image's (keyring: pgp::default_dir).
 fn active_dir(root: &Path, w: &What) -> Option<PathBuf> {
     match w {
-        What::Keyring(_) => pgp::default_dir(root).ok(),
+        // No keyring folder at all is no keyring to replace; why is said.
+        What::Keyring(_) => pgp::default_dir(root).map_err(|e| event("pkg.part.no_keyring_dir", &[("reason", &e)])).ok(),
         What::Mirrorlist(_) => Some(refresh::mirror_dir(root)),
     }
 }
@@ -117,7 +120,7 @@ pub struct Installed {
 
 /// The record of the folder `dir` (one line per part: `pkg version sha256 repo key`); a damaged line is left out.
 pub fn state(dir: &Path) -> Vec<Installed> {
-    let t = fs::read(dir.join(STATE)).map(|b| String::from_utf8_lossy(&b[..b.len().min(1 << 20)]).into_owned()).unwrap_or_default();
+    let t = fsx::state_text(&dir.join(STATE), 1 << 20, "pkg.part.record_unreadable").unwrap_or_default();
     t.lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
@@ -187,7 +190,7 @@ fn install_inner(st: &Store, cfg: &Config, s: &Step, fetcher: &Fetcher) -> Resul
     let cache = fetchpkg::cache_dir(&st.root);
     let mut cu = fetchpkg::CacheUse::take(&cache)?;
     let job = Job { repo: s.repo.clone(), pkg: p.clone(), servers };
-    let have = fetchpkg::fetch_all(fetcher, &cache, std::slice::from_ref(&job)).pop().ok_or("kein Ergebnis")??;
+    let have = fetchpkg::fetch_all(fetcher, &cache, std::slice::from_ref(&job), &fetchpkg::Skips::default()).pop().ok_or("kein Ergebnis")??;
     lines.push(format!("Download: {} ({} Bytes{})", p.filename, have.bytes, if have.from.is_empty() { ", schon im Zwischenspeicher".into() } else { format!(" von {}", have.from) }));
     // With the keyring active now: a new keyring never vouches for itself.
     let kdir = pgp::default_dir(&st.root)?;
@@ -221,8 +224,7 @@ fn install_inner(st: &Store, cfg: &Config, s: &Step, fetcher: &Fetcher) -> Resul
 /// The part's files from the package (bounded, nothing written): the `.PKGINFO` must name the database's package.
 fn read_files(file: &Path, p: &Pkg, w: &What) -> Result<Vec<(String, Vec<u8>)>, String> {
     let f = fs::File::open(file).map_err(|e| fsx::err(file, e))?;
-    let bound = p.isize.saturating_add(p.isize / 8).saturating_add(64 << 20);
-    let r = unpack::open(unpack::Bounded::new(f, bound, "Paket")).map_err(|e| format!("{}: {e}", p.filename))?;
+    let r = unpack::open(f, unpack::bound(p.isize), "Paket").map_err(|e| format!("{}: {e}", p.filename))?;
     let mut tar = Tar::new(r);
     let (dir, names): (&str, Vec<String>) = match w {
         What::Keyring(ring) => ("usr/share/pacman/keyrings/", vec![format!("{ring}.gpg"), format!("{ring}-trusted"), format!("{ring}-revoked")]),
@@ -270,7 +272,7 @@ fn read_data<R: Read>(tar: &mut Tar<R>, max: u64, what: &str) -> Result<Vec<u8>,
 
 /// The recorded package hashes of the mirror list files in `dir` (`<sha256> <name>` per line).
 pub fn file_hashes(dir: &Path) -> Vec<(String, String)> {
-    let t = fs::read(dir.join(FILES)).map(|b| String::from_utf8_lossy(&b[..b.len().min(1 << 20)]).into_owned()).unwrap_or_default();
+    let t = fsx::state_text(&dir.join(FILES), 1 << 20, "pkg.part.record_unreadable").unwrap_or_default();
     t.lines().filter_map(|l| l.split_once(' ').map(|(h, n)| (h.to_string(), n.to_string()))).collect()
 }
 
@@ -295,6 +297,7 @@ fn backup_rule(local: Option<&str>, orig: Option<&str>, pkg: &str) -> Option<boo
 /// Builds `<data>.new` complete (today's files, the part's on top, the record), checks it, then exchanges it with
 /// the active folder on /data in one step (renameat2 RENAME_EXCHANGE; the first time a plain rename). `old`: the
 /// fingerprints of the ring's keys in the keyring active now (for the report of keys that go away).
+// The part's new folder is made beside the active one (`.new`), filled and checked, then swapped in.
 fn activate(st: &Store, s: &Step, key: &str, files: Vec<(String, Vec<u8>)>, old: &[String], lines: &mut Vec<String>) -> Result<(), String> {
     let w = &s.want.what;
     let data = data_dir(&st.root, w);
@@ -302,97 +305,141 @@ fn activate(st: &Store, s: &Step, key: &str, files: Vec<(String, Vec<u8>)>, old:
     fsx::remove_tree(&new)?;
     fs::create_dir_all(data.parent().ok_or("kein Elternordner")?).map_err(|e| fsx::err(&data, e))?;
     fsx::mkdir(&new, 0o755)?;
-    let r = (|| {
-        let from = active_dir(&st.root, w);
-        let mut copied = 0;
-        if let Some(from) = &from
-            && let Ok(rd) = fs::read_dir(from)
-        {
-            for e in rd.flatten() {
-                let n = e.file_name().to_string_lossy().into_owned();
-                let md = fs::symlink_metadata(e.path()).map_err(|x| fsx::err(&e.path(), x))?;
-                if n.starts_with('.') || !md.is_file() || md.len() > FILE_MAX {
-                    continue;
-                }
-                let b = fs::read(e.path()).map_err(|x| fsx::err(&e.path(), x))?;
-                fsx::write_atomic(&new.join(&n), &b, 0o644)?;
-                copied += 1;
-            }
-        }
-        let mut hashes = file_hashes(&data);
-        for (n, b) in &files {
-            let mut name = n.clone();
-            if let What::Mirrorlist(_) = w {
-                let pkg = sha256_hex(b);
-                let local = fs::read(new.join(n)).ok().map(|x| sha256_hex(&x));
-                let orig = hashes.iter().find(|(_, x)| x == n).map(|(h, _)| h.clone());
-                hashes.retain(|(_, x)| x != n);
-                hashes.push((pkg.clone(), n.clone()));
-                match backup_rule(local.as_deref(), orig.as_deref(), &pkg) {
-                    None => {
-                        lines.push(format!("{n}: das Paket ändert sie nicht, die bisherige (auch von Hand geänderte) bleibt"));
-                        continue;
-                    }
-                    Some(false) => {
-                        name = format!("{n}.pacnew");
-                        lines.push(format!("Hinweis: {n} wurde geändert (oder kam mit dem Abbild): sie bleibt, die neue liegt als {name} daneben (pacman: .pacnew)"));
-                    }
-                    Some(true) if local.is_some() && sources::mirrorlist(&String::from_utf8_lossy(b)).is_empty() => {
-                        // Beyond pacman: a list without one active server never replaces a working one (Arch's
-                        // pacman-mirrorlist ships every server commented out; bitspkg could not fetch anything).
-                        name = format!("{n}.pacnew");
-                        lines.push(format!("Hinweis: die neue {n} nennt keinen aktiven Server: die bisherige bleibt, die neue liegt als {name} daneben"));
-                    }
-                    Some(true) => {}
-                }
-            }
-            fsx::write_atomic(&new.join(&name), b, 0o644)?;
-        }
-        if let What::Mirrorlist(_) = w {
-            let t: String = hashes.iter().map(|(h, n)| format!("{h} {n}\n")).collect();
-            fsx::write_atomic(&new.join(FILES), t.as_bytes(), 0o644)?;
-        }
-        let mut rec: Vec<Installed> = state(&data).into_iter().filter(|i| i.pkg != s.want.pkg).collect();
-        rec.push(Installed { pkg: s.want.pkg.clone(), version: s.pkg.version.clone(), sha256: s.pkg.sha256.clone(), repo: s.repo.clone(), key: key.to_string() });
-        fsx::write_atomic(&new.join(STATE), render_state(&rec).as_bytes(), 0o644)?;
-        if let What::Keyring(ring) = w {
-            // The new keyring must load and keep a valid main key of the ring the package brought.
-            let kr = Keyring::load(&new).map_err(|e| format!("der neue Schlüsselbund ist unlesbar ({e}): abgelehnt, der bisherige bleibt"))?;
-            if !kr.entries.iter().any(|e| e.cert.ring == *ring && e.main) {
-                return Err(format!("der neue Schlüsselbund hat keinen gültigen Hauptschlüssel für {ring}: abgelehnt, der bisherige bleibt"));
-            }
-            let (main, valid) = kr.counts();
-            lines.push(format!("Neuer Schlüsselbund geprüft: {} Schlüssel, {main} Hauptschlüssel, {valid} gültig", kr.entries.len()));
-            let now: Vec<String> = kr.entries.iter().filter(|e| e.cert.ring == *ring).map(|e| e.cert.primary.fpr_hex()).collect();
-            keys_gone(st, ring, old, &now, lines);
-        }
-        lines.push(format!("{} {} {}: {} Dateien übernommen, {} aus dem Paket", s.want.de(), s.want.pkg, s.pkg.version, copied, files.len()));
-        fsx::sync_dir(&new)
-    })();
-    if let Err(e) = r {
-        let _ = fsx::remove_tree(&new);
+    if let Err(e) = fill_new(st, s, key, &files, old, Folders { new: &new, active: &data }, lines) {
+        fsx::drop_tree(&new, "pkg.part.left");
         return Err(e);
     }
     crate::cut::step("before part switch");
-    if data.is_dir() {
-        if let Err(e) = fsx::exchange(&new, &data) {
-            // exchange also syncs the parent: if only that failed, the new folder is already the active one.
-            if !state(&data).iter().any(|i| i.pkg == s.want.pkg && i.sha256 == s.pkg.sha256) {
-                let _ = fsx::remove_tree(&new);
-                return Err(e);
-            }
-            lines.push(format!("Hinweis: nach dem Tausch nicht gesichert ({e}); der neue Ordner ist aktiv"));
-        }
-        crate::cut::step("after part switch");
-        if let Err(e) = fsx::remove_tree(&new) {
-            // The new folder is active: what is left is the old one under `.new`, removed by the next run.
-            event("pkg.part.leftover", &[("pkg", &s.want.pkg), ("path", &new.to_string_lossy()), ("reason", &e)]);
-            lines.push(format!("Hinweis: der alte Ordner {} blieb liegen ({e}); der nächste Lauf räumt ihn weg", new.display()));
-        }
-    } else {
-        fsx::rename(&new, &data)?;
-    }
+    switch_in(s, &new, &data, lines)?;
     lines.push(format!("Aktiv: {} ({})", data.display(), describe(s)));
+    Ok(())
+}
+
+/// The part's two folders while it is replaced: the new one being filled and the active one.
+struct Folders<'a> {
+    new: &'a Path,
+    active: &'a Path,
+}
+
+/// The new folder: the active folder's files taken over, the package's files (a mirror list by pacman's backup
+/// rule), the record, then a keyring checked; synced.
+fn fill_new(st: &Store, s: &Step, key: &str, files: &[(String, Vec<u8>)], old: &[String], dirs: Folders, lines: &mut Vec<String>) -> Result<(), String> {
+    let Folders { new, active: data } = dirs;
+    let w = &s.want.what;
+    let copied = take_over(st, w, new)?;
+    package_files(w, files, new, data, lines)?;
+    let mut rec: Vec<Installed> = state(data).into_iter().filter(|i| i.pkg != s.want.pkg).collect();
+    rec.push(Installed { pkg: s.want.pkg.clone(), version: s.pkg.version.clone(), sha256: s.pkg.sha256.clone(), repo: s.repo.clone(), key: key.to_string() });
+    fsx::write_atomic(&new.join(STATE), render_state(&rec).as_bytes(), 0o644)?;
+    if let What::Keyring(ring) = w {
+        check_new_keyring(st, ring, new, old, lines)?;
+    }
+    lines.push(format!("{} {} {}: {} Dateien übernommen, {} aus dem Paket", s.want.de(), s.want.pkg, s.pkg.version, copied, files.len()));
+    fsx::sync_dir(new)
+}
+
+/// The regular files of the folder active today (the image's or the last part's) into `new`: how many.
+fn take_over(st: &Store, w: &What, new: &Path) -> Result<usize, String> {
+    let from = active_dir(&st.root, w);
+    let mut copied = 0;
+    // Nothing to take over from a folder that is not there; one that cannot be listed is said.
+    let rd = from.as_ref().and_then(|f| fs::read_dir(f).map_err(|e| if e.kind() != std::io::ErrorKind::NotFound { fsx::io_event("pkg.part.unreadable", f, &e) }).ok());
+    if let (Some(from), Some(rd)) = (&from, rd) {
+        for e in fsx::entries(rd, from, "pkg.part.unreadable") {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let md = fs::symlink_metadata(e.path()).map_err(|x| fsx::err(&e.path(), x))?;
+            if n.starts_with('.') || !md.is_file() || md.len() > FILE_MAX {
+                continue;
+            }
+            let b = fs::read(e.path()).map_err(|x| fsx::err(&e.path(), x))?;
+            fsx::write_atomic(&new.join(&n), &b, 0o644)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// The package's files into `new`; for a mirror list pacman's backup rule (a list changed by hand stays, the new
+/// one goes beside it as `.pacnew`) and the files' package hashes.
+fn package_files(w: &What, files: &[(String, Vec<u8>)], new: &Path, data: &Path, lines: &mut Vec<String>) -> Result<(), String> {
+    let mut hashes = file_hashes(data);
+    for (n, b) in files {
+        let mut name = n.clone();
+        if let What::Mirrorlist(_) = w {
+            let pkg = sha256_hex(b);
+            // A file the folder does not have (yet) has no local hash.
+            let local = match fs::read(new.join(n)) {
+                Ok(x) => Some(sha256_hex(&x)),
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        fsx::io_event("pkg.part.unreadable", &new.join(n), &e);
+                    }
+                    None
+                }
+            };
+            let orig = hashes.iter().find(|(_, x)| x == n).map(|(h, _)| h.clone());
+            hashes.retain(|(_, x)| x != n);
+            hashes.push((pkg.clone(), n.clone()));
+            match backup_rule(local.as_deref(), orig.as_deref(), &pkg) {
+                None => {
+                    lines.push(format!("{n}: das Paket ändert sie nicht, die bisherige (auch von Hand geänderte) bleibt"));
+                    continue;
+                }
+                Some(false) => {
+                    name = format!("{n}.pacnew");
+                    lines.push(format!("Hinweis: {n} wurde geändert (oder kam mit dem Abbild): sie bleibt, die neue liegt als {name} daneben (pacman: .pacnew)"));
+                }
+                Some(true) if local.is_some() && sources::mirrorlist(&String::from_utf8_lossy(b)).is_empty() => {
+                    // Beyond pacman: a list without one active server never replaces a working one (Arch's
+                    // pacman-mirrorlist ships every server commented out; bitspkg could not fetch anything).
+                    name = format!("{n}.pacnew");
+                    lines.push(format!("Hinweis: die neue {n} nennt keinen aktiven Server: die bisherige bleibt, die neue liegt als {name} daneben"));
+                }
+                Some(true) => {}
+            }
+        }
+        fsx::write_atomic(&new.join(&name), b, 0o644)?;
+    }
+    if let What::Mirrorlist(_) = w {
+        let t: String = hashes.iter().map(|(h, n)| format!("{h} {n}\n")).collect();
+        fsx::write_atomic(&new.join(FILES), t.as_bytes(), 0o644)?;
+    }
+    Ok(())
+}
+
+/// The new keyring must load and keep a valid main key of the ring the package brought; keys it no longer has
+/// are named.
+fn check_new_keyring(st: &Store, ring: &str, new: &Path, old: &[String], lines: &mut Vec<String>) -> Result<(), String> {
+    let kr = Keyring::load(new).map_err(|e| format!("der neue Schlüsselbund ist unlesbar ({e}): abgelehnt, der bisherige bleibt"))?;
+    if !kr.entries.iter().any(|e| e.cert.ring == *ring && e.main) {
+        return Err(format!("der neue Schlüsselbund hat keinen gültigen Hauptschlüssel für {ring}: abgelehnt, der bisherige bleibt"));
+    }
+    let (main, valid) = kr.counts();
+    lines.push(format!("Neuer Schlüsselbund geprüft: {} Schlüssel, {main} Hauptschlüssel, {valid} gültig", kr.entries.len()));
+    let now: Vec<String> = kr.entries.iter().filter(|e| e.cert.ring == *ring).map(|e| e.cert.primary.fpr_hex()).collect();
+    keys_gone(st, ring, old, &now, lines);
+    Ok(())
+}
+
+/// `new` becomes the active folder: swapped with an active one (the old one then goes), else renamed into place.
+fn switch_in(s: &Step, new: &Path, data: &Path, lines: &mut Vec<String>) -> Result<(), String> {
+    if !data.is_dir() {
+        return fsx::rename(new, data);
+    }
+    if let Err(e) = fsx::exchange(new, data) {
+        // exchange also syncs the parent: if only that failed, the new folder is already the active one.
+        if !state(data).iter().any(|i| i.pkg == s.want.pkg && i.sha256 == s.pkg.sha256) {
+            fsx::drop_tree(new, "pkg.part.left");
+            return Err(e);
+        }
+        lines.push(format!("Hinweis: nach dem Tausch nicht gesichert ({e}); der neue Ordner ist aktiv"));
+    }
+    crate::cut::step("after part switch");
+    if let Err(e) = fsx::remove_tree(new) {
+        // The new folder is active: what is left is the old one under `.new`, removed by the next run.
+        event("pkg.part.leftover", &[("pkg", &s.want.pkg), ("path", &new.to_string_lossy()), ("reason", &e)]);
+        lines.push(format!("Hinweis: der alte Ordner {} blieb liegen ({e}); der nächste Lauf räumt ihn weg", new.display()));
+    }
     Ok(())
 }
 
@@ -405,7 +452,11 @@ fn keys_gone(st: &Store, ring: &str, old: &[String], now: &[String], lines: &mut
         return;
     }
     let mut signed = 0;
-    for p in st.packages().unwrap_or_default() {
+    // Only the count in the note depends on it; a list that cannot be read counts nothing, said.
+    for p in st.packages().unwrap_or_else(|e| {
+        fsx::io_event("pkg.keyring.packages_unreadable", &st.apps, &e);
+        Vec::new()
+    }) {
         if let Some(v) = st.current(&p)
             && let Ok(m) = st.manifest(&p, &v)
         {
@@ -448,29 +499,63 @@ mod tests {
         d
     }
 
+    fn header(name: &str, size: u64) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[156] = b'0';
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| b as u32).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    }
+
     /// A plain ustar archive (unpack::open takes uncompressed tar as well).
     fn tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         for (name, data) in entries {
-            let mut h = [0u8; 512];
-            h[..name.len()].copy_from_slice(name.as_bytes());
-            h[100..108].copy_from_slice(b"0000644\0");
-            h[108..116].copy_from_slice(b"0000000\0");
-            h[116..124].copy_from_slice(b"0000000\0");
-            h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
-            h[136..148].copy_from_slice(b"00000000000\0");
-            h[156] = b'0';
-            h[257..263].copy_from_slice(b"ustar\0");
-            h[263..265].copy_from_slice(b"00");
-            h[148..156].copy_from_slice(b"        ");
-            let sum: u32 = h.iter().map(|&b| b as u32).sum();
-            h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-            out.extend_from_slice(&h);
+            out.extend_from_slice(&header(name, data.len() as u64));
             out.extend_from_slice(data);
             out.resize(out.len().div_ceil(512) * 512, 0);
         }
         out.resize(out.len() + 1024, 0);
         out
+    }
+
+    /// The part's package is bounded by its database's %ISIZE%: with an ISIZE of 0 it may unpack to 64 MiB, so a
+    /// file of 65 MiB of zeros (a few hundred KiB of gzip) is refused while the read skips it; with an ISIZE that
+    /// covers it the read gets through to the package's own checks.
+    #[test]
+    fn a_part_package_bomb_stops_at_its_isize_bound() {
+        let d = tmp("bomb");
+        let gz = |b: &[u8]| {
+            let mut v = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+            v.extend(miniz_oxide::deflate::compress_to_vec(b, 1));
+            v.extend(unpack::crc32(b).to_le_bytes());
+            v.extend((b.len() as u32).to_le_bytes());
+            v
+        };
+        let mut bomb = gz(&header("etc/big", 65 << 20));
+        let mib = gz(&vec![0u8; 1 << 20]);
+        for _ in 0..65 {
+            bomb.extend_from_slice(&mib);
+        }
+        bomb.extend(gz(&[0u8; 1024]));
+        assert!(bomb.len() < 1 << 20, "{} bytes packed", bomb.len());
+        let f = d.join("p.pkg.tar.gz");
+        fs::write(&f, &bomb).unwrap();
+        let w = What::Keyring("bitstest".into());
+        let e = read_files(&f, &Pkg { isize: 0, ..pkg("bitstest-keyring", "2-1") }, &w).unwrap_err();
+        assert!(e.contains("Paket entpackt mehr als 64 MiB"), "{e}");
+        let e = read_files(&f, &Pkg { isize: 66 << 20, ..pkg("bitstest-keyring", "2-1") }, &w).unwrap_err();
+        assert!(e.contains("kein .PKGINFO"), "{e}");
+        fsx::remove_tree(&d).unwrap();
     }
 
     fn pkg(name: &str, version: &str) -> Pkg {

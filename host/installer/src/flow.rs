@@ -219,71 +219,21 @@ pub fn run(o: Opts) -> Result<(), String> {
     let m = manifest(&o, &f)?;
     println!("release {}: {} assets, manifest checked", m.version, m.assets.len());
 
-    // The stick.
-    let (disk, mut dev): (Disk, Box<dyn devices::BlockDev>) = match &o.image {
-        Some(p) => {
-            let img = devices::open_image(p, if o.update.is_some() { None } else { o.image_size })?;
-            let d = devices::image_disk(p, devices::BlockDev::size(&img));
-            (d, Box::new(img))
-        }
-        None => {
-            let d = match o.erase.as_ref().or(o.update.as_ref()) {
-                Some(id) => confirm::pick(&list, id)?.clone(),
-                None => {
-                    show(&list);
-                    let offered: Vec<&Disk> = list.iter().filter(|d| d.offered()).collect();
-                    if offered.is_empty() {
-                        return Err("nothing was written".into());
-                    }
-                    let n = ui::line("Number of the stick to use: ")?;
-                    let i: usize = n.trim().parse().ok().filter(|i| (1..=offered.len()).contains(i)).ok_or("no such number; nothing was written")?;
-                    offered[i - 1].clone()
-                }
-            };
-            let dev = devs.open(&d)?;
-            (d, dev)
-        }
-    };
-    if let Some(id) = o.erase.as_ref().or(o.update.as_ref())
-        && *id != disk.id
-    {
-        return Err(format!("refused: '{id}' is not this stick's id {}. Nothing was written.", disk.id));
-    }
+    let (disk, mut dev) = pick_stick(&o, &list, devs.as_ref())?;
     println!("\nstick: {}", disk.describe());
     let existing = stick::inspect(dev.as_mut())?;
     let bitsos = existing.as_ref().filter(|e| e.is_bitsos());
     if let Some(e) = bitsos {
-        println!("stick: it already holds BitsOS (generations: {})", e.sys.summary());
-    }
-    let action = match (&o.erase, &o.update) {
-        (Some(_), _) => Action::Erase,
-        (_, Some(_)) => Action::Update,
-        _ if bitsos.is_some() && ui::yes("Keep its settings and data, and add this release as a new generation?", true)? => Action::Update,
-        _ => Action::Erase,
-    };
-    if action == Action::Update && bitsos.is_none() {
-        return Err("refused: --update needs a BitsOS stick (label BITSOS and \\BITSOS2\\STICK.ID); this one is not. Nothing was written.".into());
-    }
-    if !o.batch() {
-        let what = if action == Action::Erase { "EVERYTHING ON THIS STICK WILL BE ERASED." } else { "The new release is added; CONFIG.TXT, data.img and the older generations stay." };
-        println!("{what}\nType {} {} and Enter to go on; anything else stops.", action.word(), disk.id);
-        if !confirm::typed_ok(action, &disk, &ui::line("> ")?) {
-            return Err("stopped; nothing was written".into());
+        match &e.sys {
+            Ok(s) => println!("stick: it already holds BitsOS (generations: {})", s.summary()),
+            Err(why) => println!("stick: it holds BitsOS, but {why}: it can be erased, not updated. {RETRY}."),
         }
-    } else if !o.missing().is_empty() {
-        return Err(format!("missing answers: {}", o.missing().join(", ")));
     }
+    let action = choose_action(&o, &disk, bitsos)?;
 
     // Questions, downloads and checks: all before the stick is touched.
     let ans = if action == Action::Erase { Some(answers(&o)?) } else { None };
-    let steam = match o.steam {
-        Some(s) => s,
-        None => ui::yes("\nAdd Steam? Valve's client (about 720 MB) is downloaded from Valve on this computer", false)?,
-    };
-    let brave = match o.brave {
-        Some(b) => b,
-        None => ui::yes("Add the Brave browser? It is downloaded from Brave's GitHub releases on this computer", true)?,
-    };
+    let (steam, brave) = programs(&o)?;
     let mut notes = Vec::new();
     let trees = choose_trees(&m, &o, steam, brave, &mut notes)?;
     if action == Action::Erase {
@@ -321,6 +271,82 @@ pub fn run(o: Opts) -> Result<(), String> {
     notes.extend(done.notes.iter().cloned());
     finish(&done, &notes, &missing, saved.as_deref(), token.as_deref(), o.batch());
     Ok(())
+}
+
+/// The stick: the image file of a test, the one the options name, or the one the person picks by number; opened.
+fn pick_stick(o: &Opts, list: &[Disk], devs: &dyn devices::Devices) -> Result<(Disk, Box<dyn devices::BlockDev>), String> {
+    let (disk, dev): (Disk, Box<dyn devices::BlockDev>) = match &o.image {
+        Some(p) => {
+            let img = devices::open_image(p, if o.update.is_some() { None } else { o.image_size })?;
+            let d = devices::image_disk(p, devices::BlockDev::size(&img));
+            (d, Box::new(img))
+        }
+        None => {
+            let d = match o.erase.as_ref().or(o.update.as_ref()) {
+                Some(id) => confirm::pick(list, id)?.clone(),
+                None => {
+                    show(list);
+                    let offered: Vec<&Disk> = list.iter().filter(|d| d.offered()).collect();
+                    if offered.is_empty() {
+                        return Err("nothing was written".into());
+                    }
+                    let n = ui::line("Number of the stick to use: ")?;
+                    let i: usize = n.trim().parse().ok().filter(|i| (1..=offered.len()).contains(i)).ok_or("no such number; nothing was written")?;
+                    offered[i - 1].clone()
+                }
+            };
+            let dev = devs.open(&d)?;
+            (d, dev)
+        }
+    };
+    if let Some(id) = o.erase.as_ref().or(o.update.as_ref())
+        && *id != disk.id
+    {
+        return Err(format!("refused: '{id}' is not this stick's id {}. Nothing was written.", disk.id));
+    }
+    Ok((disk, dev))
+}
+
+/// A BitsOS stick whose generations cannot be read: a read error may pass, and erasing is no cure without its cost.
+const RETRY: &str = "Plug it in again and run the installer once more first: erasing loses its settings, data and generations";
+
+/// Erase or update (`bitsos`: the stick holds BitsOS; updated only when its generations can be read), and the
+/// person's typed confirmation of it.
+fn choose_action(o: &Opts, disk: &Disk, bitsos: Option<&stick::Existing>) -> Result<Action, String> {
+    let action = match (&o.erase, &o.update) {
+        (Some(_), _) => Action::Erase,
+        (_, Some(_)) => Action::Update,
+        _ if bitsos.is_some_and(|e| e.sys.is_ok()) && ui::yes("Keep its settings and data, and add this release as a new generation?", true)? => Action::Update,
+        _ => Action::Erase,
+    };
+    match (action, bitsos.map(|e| &e.sys)) {
+        (Action::Update, None) => return Err("refused: --update needs a BitsOS stick (label BITSOS and \\BITSOS2\\STICK.ID); this one is not. Nothing was written.".into()),
+        (Action::Update, Some(Err(why))) => return Err(stick::nothing_written(format!("{why}; the stick can be erased, not updated. {RETRY}"))),
+        _ => {}
+    }
+    if !o.batch() {
+        let what = if action == Action::Erase { "EVERYTHING ON THIS STICK WILL BE ERASED." } else { "The new release is added; CONFIG.TXT, data.img and the older generations stay." };
+        println!("{what}\nType {} {} and Enter to go on; anything else stops.", action.word(), disk.id);
+        if !confirm::typed_ok(action, disk, &ui::line("> ")?) {
+            return Err("stopped; nothing was written".into());
+        }
+    } else if !o.missing().is_empty() {
+        return Err(format!("missing answers: {}", o.missing().join(", ")));
+    }
+    Ok(action)
+}
+
+/// Steam and Brave: the options' answers, else the person's.
+fn programs(o: &Opts) -> Result<(bool, bool), String> {
+    let steam = match o.steam {
+        Some(s) => s,
+        None => ui::yes("\nAdd Steam? Valve's client (about 720 MB) is downloaded from Valve on this computer", false)?,
+    };
+    let brave = match o.brave {
+        Some(b) => b,
+        None => ui::yes("Add the Brave browser? It is downloaded from Brave's GitHub releases on this computer", true)?,
+    };
+    Ok((steam, brave))
 }
 
 fn finish(done: &stick::Done, notes: &[String], missing: &[String], saved: Option<&std::path::Path>, token: Option<&str>, batch: bool) {

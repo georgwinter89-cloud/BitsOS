@@ -13,8 +13,14 @@
 # xtask starts counts red (a skip is red, ledger.rs skip_line); SX_REQUIRE_PV=1 also makes the exit code 1. Without bwrap on the host there is no reference and the report is checked on
 # its own (the last line says "compared with CachyOS: no"); SX_REQUIRE_HOST_REF=1 makes that a failure too.
 # SX3C_KEEP=1 leaves QEMU running, SX3C_REUSE=1 uses the running one.
+# proves: pressure-vessel with the sniper runtime runs true and system-info on V2 as uid 1000, finding RADV and Mesa's EGL, equal to CachyOS's run apart from known lines
+# run: fullrun
+# vcpus: 4
+# mem: 6G
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/sx-20-pressure-vessel}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -37,7 +43,7 @@ if ! V2_OFFLINE=1 sh "$PORT_DIR/build.sh" > "$RUN_DIR/build.out" 2>&1; then
 fi
 
 if [ -z "${SX3C_REUSE:-}" ]; then
-    cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image.out" 2>&1 || {
+    mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image.out" 2>&1 || {
         tail -20 "$RUN_DIR/image.out"; exit 1; }
     stop_qemu "$NAME"
     rm -f "$LOG"

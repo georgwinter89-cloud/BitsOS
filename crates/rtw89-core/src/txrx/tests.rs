@@ -13,6 +13,20 @@ use super::*;
 use crate::pci::fill_txdesc;
 use crate::phy::Band;
 
+/// A MAC address from text (`aa:bb:cc:dd:ee:ff` or with `-`); `None` unless six hex bytes
+fn parse_mac(s: &str) -> Option<Mac> {
+    let mut out = [0u8; 6];
+    let mut n = 0;
+    for part in s.split([':', '-']) {
+        if n == 6 {
+            return None;
+        }
+        out[n] = u8::from_str_radix(part, 16).ok()?;
+        n += 1;
+    }
+    (n == 6).then_some(out)
+}
+
 pub(super) fn hx(s: &str) -> Vec<u8> {
     let d: Vec<u8> = s
         .bytes()
@@ -193,7 +207,7 @@ fn frames_the_station_sends() {
         "association request to a g-only AP: only the common rates"
     );
     assert_eq!(
-        deauth(&OWN, &AP, WLAN_REASON_DEAUTH_LEAVING, 3),
+        deauth(&OWN, &AP, wifi::mlme::reason::DEAUTH_LEAVING, 3),
         hx(&alloc::format!("c0 00 0000 {ap} {own} {ap} 3000 0300")),
         "deauthentication, reason 3"
     );

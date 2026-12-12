@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
 """CL-2 on V2 through MCP: settingsd (in the image, started by init as uid 0 since INT-W3)
-registers settings_list/describe/get/set/undo/history with the kernel (MC-6); every key is set, read back and
-undone through the tools, R8 switches are refused with CONFIG.TXT byte-identical, a confirm-free journal shows
+registers settings_list/describe/get/set/undo/history with the kernel (MC-6); every key MCP may change is set, read
+back and undone through the tools (the AI's settings are refused, not_desktop, and without the desk's full access the
+system settings, needs_root: settingsd's rules.rs), R8 switches are refused with CONFIG.TXT byte-identical, a confirm-free journal shows
 source mcp, and when settingsd is killed its tools go with it and come back from init's restart (a new service_pid).
+Wave 65 (W65-1): the test image's key has full access (`c`, the run's main client); its second key, paired without
+it (`u`), is the client the refusals are about: its changes go to the installer, whose test confirmer says yes, and
+then settingsd's rules refuse them. The AI's settings are refused to the full-access client too (W65-2), and full
+access may change a system setting (MC-10: root's rights for them).
 
 Usage: settings_mcp_check.py <mcp host port> <token> <settingsd binary> <run dir>
 """
 import base64
 import http.client
 import json
+import os
 import re
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import settings_rules  # noqa: E402
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, BIN, RUN_DIR = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 SD = "/bin/settingsd"  # in the image since INT-W3; init (pid 1) starts and restarts it
@@ -42,13 +53,22 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cl2", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
             if time.time() > end:
                 raise SystemExit(f"RED: no MCP answer on 127.0.0.1:{PORT}: {e}")
             time.sleep(1)
+
+
+def ucall(name, args):
+    """One call of the second key, on a connection of its own (its calls are far apart; bitsmcp closes an idle one)."""
+    u = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120, store=mcp_tls.ungranted_store())
+    try:
+        return call(u, name, args)
+    finally:
+        u.close()
 
 
 def call(c, name, args=None):
@@ -106,11 +126,13 @@ def sample(d):
 
 # Keys whose loosening is Georg's own yes (settingsd leash.rs): through MCP a change that allows more is refused
 # with not_confirmer, also as an undo. cl/20 checks the rule key by key; here it only must not be taken for a fault.
-LEASHED = {"ai.level", "ai.mcp.ask_tools"}
+# The AI's settings and the system settings as the reference draws them (settings_rules): MCP changes no AI
+# setting (not_desktop) and, without the desk's full access, no system setting (needs_root).
+settings_rules.check_rules_rs()
 
 
 def leashed(key):
-    return key in LEASHED or key.startswith("context.")
+    return key.startswith("context.")
 
 
 def read_file(c, path):
@@ -135,8 +157,18 @@ def daemon_pid(c):
     raise SystemExit(f"RED: no settingsd in ps: {text[:1500]}")
 
 
+def confirmer(c, n):
+    """The test confirmer (run as uid 1000 by the full-access client), answering the next `n` questions yes."""
+    err, shown = call(c, "run", {"path": "/bin/bitsinstall", "args": ["test-confirmer", "--answers", ",".join(["yes"] * n), "--hold-ms", "3600000"], "timeout_ms": 1500})
+    job = re.search(r"\(call (\d+)\)", shown)
+    need(job is not None, "the test confirmer keeps running", shown)
+    return int(job.group(1))
+
+
 def main():
     c = connect(240)
+    err, text = ucall("access_status", {})
+    need(not text.startswith("full access"), "the second key is paired without full access", text)
     config_before = read_file(c, "/boot/BITSOS2/CONFIG.TXT")
     need(config_before is not None, "CONFIG.TXT readable")
     tools = wait_tools(c, True)
@@ -151,6 +183,8 @@ def main():
     need(len(keys) >= 25, f"{len(keys)} keys listed")
     cut = ok(c, "settings_list", {"prefix": "theme", "limit": 2})
     need(len(cut["keys"]) == 2 and cut["more"] > 0, "settings_list limit", cut)
+    job = confirmer(c, len(keys) + 8)
+    granted_system = None
     for k in keys:
         key = k["key"]
         d = ok(c, "settings_describe", {"key": key})["key"]
@@ -158,6 +192,16 @@ def main():
         v = sample(d)
         if v is None:
             need(d["schema"].get("choices") == [before], f"{key}: one choice, it keeps its one value", d)
+            continue
+        rule = settings_rules.rule(key, d["applier"]["by"])
+        if rule:
+            err, text = ucall("settings_set", {"key": key, "value": v, "confirmed": True})
+            need(err and f"{rule}: " in text and ok(c, "settings_get", {"key": key})["value"] == before, f"{key}: refused to the key without full access after the installer's yes ({rule}), nothing changed", text)
+            if rule == "not_desktop":
+                err, text = call(c, "settings_set", {"key": key, "value": v, "confirmed": True})
+                need(err and "not_desktop: " in text and ok(c, "settings_get", {"key": key})["value"] == before, f"{key}: refused to full access too (not_desktop), nothing changed", text)
+            elif rule == "needs_root" and key == "settings.history_keep":
+                granted_system = (key, v, before)
             continue
         if leashed(key):
             err, text = call(c, "settings_set", {"key": key, "value": v})
@@ -176,6 +220,22 @@ def main():
         u = ok(c, "settings_undo", {"n": 1})
         need(len(u.get("undone", [])) == 1, f"{key} undone", u)
         need(ok(c, "settings_get", {"key": key})["value"] == before, f"{key} back to {before!r}")
+
+    call(c, "stop", {"call": job})
+    # W65-2 (wave 64's rule): a program the full-access client starts with `run` sets no AI setting either; only
+    # the page „KI“ does.
+    err, text = call(c, "run", {"path": "/bin/settings", "args": ["--json", "set", "ai.level", "answer"], "timeout_ms": 30000})
+    need('"error":"not_desktop"' in text and "Seite KI" in text and ok(c, "settings_get", {"key": "ai.level"})["value"] != "answer",
+         "a program started by full access's run may not set ai.level (not_desktop: only the page KI)", text)
+    # MC-10: full access has root's rights for the system settings; one that writes no CONFIG.TXT line.
+    need(granted_system is not None, "settings.history_keep is a system setting with a value to set")
+    key, v, before = granted_system
+    a = ok(c, "settings_set", {"key": key, "value": v})
+    need(a.get("changed") is True and ok(c, "settings_get", {"key": key})["value"] == a["new"], f"{key}: full access sets a system setting", a)
+    h = ok(c, "settings_history", {"n": 1})["entries"][0]
+    need(h.get("key") == key and h.get("source") == "mcp", f"{key} journaled from mcp", h)
+    ok(c, "settings_undo", {"n": 1})
+    need(ok(c, "settings_get", {"key": key})["value"] == before, f"{key} back to {before!r}")
 
     config_mid = read_file(c, "/boot/BITSOS2/CONFIG.TXT")
     need(guarded(config_mid) == guarded(config_before), "guarded CONFIG.TXT lines unchanged after every key", config_mid)

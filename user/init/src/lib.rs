@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub mod power;
 /// PK-0: /apps on the data volume, the state line.
 pub mod apps_state;
+/// W67-4: init's ended children collected the moment they end.
+pub mod harvest;
 /// GM-6w: the power socket's JSON requests, the compositor-holder and real-input rule.
 pub mod power_req;
 
@@ -79,7 +81,7 @@ impl Opts {
 }
 
 /// UL-6: the console's language (decision 21.10.: German, as Georg's CachyOS): LANG for the console shell and the
-/// programs started from it (bitscomp, its terminals, Cobalt's UI language via Starboard's SbSystemGetLocaleId).
+/// programs started from it (bitscomp, its terminals, the programs' own UI language).
 /// Only LANG is set; LC_MESSAGES etc. follow it unless a program or the user sets them.
 pub const LANGS: &[(&str, &str)] = &[("de_DE.UTF-8", "/usr/lib/locale/de_DE.utf8"), ("C.UTF-8", "/usr/lib/locale/C.utf8")];
 
@@ -220,7 +222,15 @@ fn valid_name(n: &str) -> bool {
 /// The accounts init writes once when /etc has none (Linux layout, passwd(5), group(5)): root, uid 1000 (the
 /// uid V2 gives programs it starts, `proc::SpawnOptions`) and nobody, so ps, ls -l and id show names.
 pub const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\nuser:x:1000:1000:BitsOS programs:/data/home/1000:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/false\n";
-pub const GROUP: &str = "root:x:0:\nuser:x:1000:\nnobody:x:65534:\n";
+/// STB: wheel (Arch's gid 998) holds the user: sudoers lets %wheel run everything as root with the password.
+pub const GROUP: &str = "root:x:0:\nwheel:x:998:user\nuser:x:1000:\nnobody:x:65534:\n";
+pub const WHEEL_GID: u32 = 998;
+/// The name PASSWD gives uid 1000 (sudo's prompt says it).
+pub const USER_NAME: &str = "user";
+/// The home PASSWD gives uid 1000 (the console shell's and the user services' HOME).
+pub const USER_HOME: &str = "/data/home/1000";
+/// STB: /etc/sudoers as Arch's default rules (sudoers(5)); /bin/sudo understands exactly this form.
+pub const SUDOERS: &str = "## BitsOS: written by init at every boot (Arch's rules)\nroot ALL=(ALL:ALL) ALL\n%wheel ALL=(ALL:ALL) ALL\n";
 
 pub fn render_hostname(hostname: &str) -> String {
     format!("{hostname}\n")

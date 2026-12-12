@@ -6,7 +6,16 @@ const SHARE: u64 = 4;
 
 /// Bytes one answer (or one tool result) may take.
 pub fn budget() -> usize {
-    budget_from(std::fs::read_to_string("/proc/meminfo").ok().as_deref())
+    // No meminfo (not Linux) is the default budget; one that cannot be read is too, said.
+    let m = match std::fs::read_to_string("/proc/meminfo") {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            crate::report::failed("limits.meminfo_unreadable", "/proc/meminfo", e);
+            None
+        }
+    };
+    budget_from(m.as_deref())
 }
 
 pub fn budget_from(meminfo: Option<&str>) -> usize {

@@ -13,7 +13,16 @@
 #  b (first): the same at 64 KiB/s writing: settingsd meets the busy stick, says so quietly and later carries its
 #     settings back to the stick with one plain line.
 # GPS_BEFORE=1 measures without judging (the code before GP-START has neither property).
+# Wave 65 (W65-3): the stick's first start with nothing prepared (the kernel makes data.img), so after /data is
+# mounted (the measure stands in the serial log by then) the desk's key is paired and granted at the keyboard (QMP
+# keys, host/tests/lib/mcp.bash) before the checker uses MCP over TLS.
+# proves: on a slow USB-2 stick the first start makes data.img in time without writing its clusters, settingsd copes with the busy stick, the volume stays e2fsck-clean, and the report's pairing reader waits until data.img is made
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 . "$(dirname "$0")/../bt/lib.bash"
+# shellcheck source=host/tests/lib/mcp.bash
+. "$ROOT/host/tests/lib/mcp.bash"
 HERE="$ROOT/host/tests/pc"
 LO="${BITSOS_PORT_LO:-22500}"
 FWD=$((LO + 85))
@@ -40,7 +49,7 @@ stop_own() {
 cleanup() { stop_own; rm -f "$QMP" "$RUN_DIR/old.bin" "$RUN_DIR/data.img" "$RUN_DIR/vol.img"; }
 trap cleanup EXIT
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;gp_net=on;gp_stick=on;screen=2560x1440" \
+cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;mcp=service;loglevel=info;gp_net=on;gp_stick=on;screen=2560x1440" \
     >"$RUN_DIR/image.txt" 2>&1 || { cat "$RUN_DIR/image.txt"; echo "RED: cannot build the image"; exit 1; }
 # Room for data.img (2048 MiB) and the 512 MiB V2 keeps free: the FAT image made again larger from xtask's ESP tree.
 fresh_stick() {
@@ -59,10 +68,26 @@ boot() {
         --res 2560x1440 -- "${GPC_DMI[@]}" "${KBD[@]}" "${SLOW[@]}" -qmp "unix:$QMP,server=on,wait=off" >"$RUN_DIR/$tag.out" 2>&1 &
     QPID=$!
     for _ in $(seq 1 120); do [ -S "$QMP" ] && break; sleep 0.5; done
-    env "$@" python3 -I "$HERE/gp_start_check.py" "$FWD" "$TOKEN" "$QMP" "$LOG" || FAILED=1
+    local store="$RUN_DIR/desk-keys-$tag"
+    rm -rf "$store" "$store".*.txt
+    local until=""
+    if wait_more "$LOG" "ext4 data.mounted at=/data" 0 1500; then
+        # The checker judges settingsd's lines up to here, the window it read before the pairing existed (the
+        # pairing's own writes then go to the stick after it): back on the stick, then 5 s.
+        case " $* " in *" GPS_EXPECT_BUSY=1 "*) wait_more "$LOG" "settingsd back_on_stick" 0 120 || true ;; esac
+        sleep 5
+        until=$(stat -c %s "$LOG")
+        mcp_keyboard_pair "$LOG" "$QMP" "$FWD" "$store" && mcp_keyboard_grant "$LOG" "$QMP" "$FWD" "$store" \
+            && echo "  ok: $tag: the desk's key paired and granted at the keyboard" || FAILED=1
+    else
+        echo "  RED: $tag: /data was not mounted within 1500 s"; FAILED=1
+    fi
+    env "$@" GPS_LOG_UNTIL="$until" python3 -I "$HERE/gp_start_check.py" "$FWD" "$TOKEN" "$QMP" "$LOG" "$store" || FAILED=1
     for _ in $(seq 1 120); do kill -0 "$QPID" 2>/dev/null || break; sleep 1; done
     stop_own
     if grep -a "PANIC" "$LOG"; then echo "RED: the kernel panicked"; FAILED=1; fi
+    # The report's pairing reader never reads the stick while the kernel makes data.img on it.
+    want_order "$tag" "I ext4 data.mounted" "I kernel gp.report.pairing_read" "$tag: the pairing's first read came after data.img was made and mounted"
 }
 
 # b (first, no marker needed): a stick far slower still, 64 KiB/s writing: even the FAT chain keeps the stick busy for

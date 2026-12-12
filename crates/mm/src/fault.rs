@@ -4,13 +4,7 @@
 
 use crate::vma::Prot;
 
-pub const PF_PRESENT: u64 = 1 << 0;
-pub const PF_WRITE: u64 = 1 << 1;
-pub const PF_USER: u64 = 1 << 2;
-pub const PF_RSVD: u64 = 1 << 3;
-pub const PF_FETCH: u64 = 1 << 4;
-pub const PF_PK: u64 = 1 << 5;
-pub const PF_SS: u64 = 1 << 6;
+pub use hal::idt::{PF_FETCH, PF_PK, PF_PRESENT, PF_RSVD, PF_SS, PF_USER, PF_WRITE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -52,7 +46,8 @@ pub enum FaultReason {
     /// A reserved bit, protection key or shadow-stack fault: never set by MM, so a kernel bug or a CPU feature
     /// BitsOS does not use yet.
     Unexpected,
-    /// No frame for the page (no commit accounting before MM-5b; then this cannot happen, R2).
+    /// No frame for the page: the never-failing allocation gave up because the program is being ended or the
+    /// OOM killer had nothing to end (Linux VM_FAULT_OOM; the process layer answers as `pagefault_out_of_memory`).
     NoMemory,
     /// The same thread faults on the same valid page over and over, a local flush each time (a kernel bug;
     /// ending the program beats a loop; `SpuriousRun`).

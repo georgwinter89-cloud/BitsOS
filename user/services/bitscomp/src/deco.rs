@@ -44,9 +44,10 @@ pub(crate) fn image_a<R: CompRenderer>(
     let src: Rectangle<f64, Logical> = Rectangle::from_size(Size::from((px.0 as f64, px.1 as f64)));
     let size: Size<i32, Logical> = (r.w, r.h).into();
     let a = (alpha < 1.0).then_some(alpha.max(0.0));
-    MemoryRenderBufferRenderElement::from_buffer(renderer, px_loc(r.x, r.y, s), buf, a, Some(src), Some(size), Kind::Unspecified)
-        .ok()
-        .map(CompElement::from)
+    // A buffer the renderer cannot take is left out of this frame, as before; said once until an upload works again.
+    static UPLOAD: crate::report::Latch = crate::report::Latch::new();
+    let image = MemoryRenderBufferRenderElement::from_buffer(renderer, px_loc(r.x, r.y, s), buf, a, Some(src), Some(size), Kind::Unspecified);
+    UPLOAD.check("deco.image_unshown", image).map(CompElement::from)
 }
 
 /// Solid pieces of a frame: (piece number, rect, colour). Tiles leave the bottom corners to the corner images.
@@ -137,7 +138,7 @@ pub fn frame<R: CompRenderer>(app: &mut App, renderer: &mut R, p: &Placement<Win
         let edit = app.desk.edit.as_ref().filter(|e| e.tile.is_some() && e.tile == tile_no);
         let text = match edit {
             Some(e) => e.text.clone(),
-            None => app.address_of(&p.win),
+            None => app.shown_address_of(&p.win),
         };
         (text, edit.map(|e| e.before().to_string()))
     });
@@ -204,7 +205,7 @@ pub fn overlays<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
         if app.menu_img.as_ref().is_none_or(|(k, _)| *k != key) {
             app.menu_img = Some((key, crate::menu_draw::menu(&m.items, m.hover, &t).into_buffer()));
         }
-        let (ex, ey) = menu::extent(&t);
+        let (ex, ey) = menu::extent(&m.items, &t);
         let r = Rect { x: m.centre.0 as i32 - ex, y: m.centre.1 as i32 - ey, w: 2 * ex, h: 2 * ey };
         let px = ((r.w as f64 * s).round() as i32, (r.h as f64 * s).round() as i32);
         let a = app.anim.menu_alpha(crate::pacer::now(), &t);

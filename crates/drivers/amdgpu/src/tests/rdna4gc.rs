@@ -60,7 +60,7 @@ fn each_stage_equals_its_section_and_the_hub_gets_what_mmhub_got() {
     }
     let g = s.nb.gart.as_ref().unwrap();
     assert_eq!((same, m.reg_read(n.byte(GC.ctx0_base_lo).unwrap())), (8, Some(g.table.start as u32 | 1)));
-    assert!(s.nb.gart.as_ref().unwrap().bound.len() == 1, "nothing was bound or planned by either stage");
+    assert!(s.nb.gart.as_ref().unwrap().bound.len() == 2, "nothing was bound or planned by either stage (beside the IH's and the work area)");
     // The session: both passed, the chain stands, and a flush after a bind now names both hubs.
     assert!(s.passed(Stage::GcBoot) && s.passed(Stage::GcHub) && s.next() == Stage::CHAIN.iter().skip_while(|x| **x != Stage::GcHub).nth(1).copied());
     assert!(s.flush_regs(&n).unwrap().gc.is_some() && s.summary().contains("graphics block started (autoload complete after 1 rounds, GB_ADDR_CONFIG 0x8200545, engines halted), its hub on"));
@@ -297,8 +297,9 @@ fn the_model_refuses_what_linux_would_not_do_to_gfxhub() {
     refused(&mut m, cntl, 0x03FF_FC01, "which is not the GART table MMHUB runs on");
     assert!(m.reg_write(b(GC.ctx0_base_lo), table as u32 | 1) && m.reg_write(cntl, 0x03FF_FC01) && m.gc.context0);
     // Only Linux's request, and its acknowledge answers that one request (bit 0 alone, where MMHUB's reads 0x10001).
-    refused(&mut m, req, 0x00F8_0002, "GFXHUB invalidation request 0xf80002: Linux flushes VMID 0 with 0xf80001");
-    refused(&mut m, req, 0x00FA_0001, "Linux flushes VMID 0 with 0xf80001");
+    // A client VMID's request (wave 45, `fakevm12`) needs its context on, which this hub's are not yet.
+    refused(&mut m, req, 0x00F8_0002, "gfxhub invalidation of VMID 1 whose context is off");
+    refused(&mut m, req, 0x00FA_0001, "not Linux's request for one client VMID");
     assert_eq!(m.reg_read(ack), Some(0), "a refused request is not acknowledged");
     assert!(m.reg_write(req, hub41::invalidate_req(0)));
     assert_eq!((m.reg_read(ack), m.reg_read(ack), m.gc.tlb_flushes), (Some(1), Some(0), 1));

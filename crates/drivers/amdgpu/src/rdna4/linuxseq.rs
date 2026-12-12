@@ -18,13 +18,15 @@ pub mod rules;
 pub mod words;
 
 use crate::gpucore::psp::Cond;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The sections a stage is compared with (the kernel carries only these). `sw-init` is here for its TLB flushes
-/// after a GART bind (`bind_flush`); the rest of it belongs to later waves.
-pub const SECTIONS: [(&str, &str); 13] = [
+/// after a GART bind (`bind_flush`); the rest of it belongs to later waves. `dmub` is cut out of `display`, which
+/// keeps its lines (wave 46). `late` is the stage `late`'s (wave 50, `lateseq` cuts its unit out of it).
+pub const SECTIONS: [(&str, &str); 15] = [
     ("nbif", include_str!("linuxseq/nbif.txt")),
     ("mmhub", include_str!("linuxseq/mmhub.txt")),
     ("sw-init", include_str!("linuxseq/sw-init.txt")),
@@ -32,12 +34,14 @@ pub const SECTIONS: [(&str, &str); 13] = [
     ("psp-boot", include_str!("linuxseq/psp-boot.txt")),
     ("psp-ring", include_str!("linuxseq/psp-ring.txt")),
     ("smu", include_str!("linuxseq/smu.txt")),
+    ("dmub", include_str!("linuxseq/dmub.txt")),
     ("gc-boot", include_str!("linuxseq/gc-boot.txt")),
     ("gc-hub", include_str!("linuxseq/gc-hub.txt")),
     ("gc-cp", include_str!("linuxseq/gc-cp.txt")),
     ("mes", include_str!("linuxseq/mes.txt")),
     ("gc-ring", include_str!("linuxseq/gc-ring.txt")),
     ("sdma", include_str!("linuxseq/sdma.txt")),
+    ("late", include_str!("linuxseq/late.txt")),
 ];
 
 /// What Linux did on one fixture line. Registers are dwords of BAR5, as Linux's trace counts them.
@@ -227,13 +231,29 @@ pub fn bind_flush_mes() -> Result<Vec<Line<'static>>, String> {
 
 /// Linux's name for a dword, from the kernel's sections (a stage's access that Linux made nowhere has none).
 pub fn name_of(dword: u32) -> Option<&'static str> {
-    SECTIONS.iter().filter_map(|(n, t)| parse(n, t).ok()).find_map(|s| {
-        s.lines.iter().find_map(|l| match l.what {
-            What::Write { name, dword: d, .. } | What::Read { name, dword: d, .. } | What::Wait { name, dword: d, .. } if d == dword => Some(name),
-            What::Hdp { mem_name, mem, .. } if mem == dword => Some(mem_name),
-            _ => None,
-        })
-    })
+    NAMES.get_or_init(names).get(&dword).copied()
+}
+
+/// Each dword's name where the sections first name it (in their order, then in their lines' order), made once: a
+/// stage's answer names every access it made (`stage::name_of`), and parsing the sections for each of them
+/// allocates heavily, which the kernel's heap makes slow.
+static NAMES: ksync::Once<BTreeMap<u32, &'static str>> = ksync::Once::new();
+
+fn names() -> BTreeMap<u32, &'static str> {
+    let mut m = BTreeMap::new();
+    for s in SECTIONS.iter().filter_map(|(n, t)| parse(n, t).ok()) {
+        for l in &s.lines {
+            let named = match l.what {
+                What::Write { name, dword, .. } | What::Read { name, dword, .. } | What::Wait { name, dword, .. } => Some((dword, name)),
+                What::Hdp { mem_name, mem, .. } => Some((mem, mem_name)),
+                _ => None,
+            };
+            if let Some((dword, name)) = named {
+                m.entry(dword).or_insert(name);
+            }
+        }
+    }
+    m
 }
 
 /// Linux's HDP flush pair (the remapped flush register, the memory size register) as its trace shows it.

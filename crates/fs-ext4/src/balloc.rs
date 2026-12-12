@@ -133,10 +133,8 @@ impl State {
     /// (under the lock: the last blocks of a volume) and the search runs again; without a journal the device is
     /// flushed for the blocks freed since its last flush (`held`).
     pub(crate) fn free_run(&mut self, tx: Option<&Tx>, goal: u64, want: u64) -> Result<(u32, u64, u64, Vec<u8>), i64> {
-        let geo = &self.geo;
-        let goal = if goal >= geo.first_data_block && goal < geo.blocks { goal } else { geo.first_data_block };
-        let g0 = geo.group_of_block(goal);
-        let n = geo.groups;
+        let (goal, g0) = self.geo.goal_group(goal);
+        let n = self.geo.groups;
         // One commit frees what the running and the committing transaction hold busy; a second search that still
         // finds nothing is the answer (a commit whose home writes are owed keeps its blocks busy).
         for commits in 0..2 {
@@ -248,6 +246,24 @@ impl State {
         Ok(())
     }
 
+    /// W67: what a create of a file in `dir` reads, read without a change (`Volume::create` runs it through
+    /// `preread` first, so a block the device's cache lacks is read with the volume lock released): the directory's
+    /// inode, its group's inode bitmap and the inode-table block of the first free inode there (`alloc_inode`'s pick
+    /// for a file). The block is read raw: a free inode's bytes need not check.
+    pub fn create_probe(&self, dir: u32) -> Result<(), i64> {
+        self.inode(None, dir)?;
+        let g = self.geo.group_of_inode(dir);
+        if self.gd.free_inodes(g) == 0 {
+            return Ok(());
+        }
+        let b = self.inode_bitmap(None, g)?;
+        if let Some(i) = self.first_free_inode(g, &b) {
+            let (blk, _) = self.inode_loc(g * self.geo.ipg + i as u32 + 1)?;
+            self.read(None, blk)?;
+        }
+        Ok(())
+    }
+
     /// A free inode: directories in the group with the most free inodes and blocks among those with at least
     /// the average free inodes, other types in the parent's group, then the next ones.
     pub fn alloc_inode(&mut self, tx: &mut Tx, parent: u32, dir: bool) -> Result<u32, i64> {
@@ -255,7 +271,7 @@ impl State {
             return Err(ENOSPC);
         }
         let n = self.geo.groups;
-        let pg = (parent.max(1) - 1) / self.geo.ipg;
+        let pg = self.geo.group_of_inode(parent);
         let start = if dir {
             let avg = self.free_inodes() as u64 / n as u64;
             (0..n).filter(|&g| self.gd.free_inodes(g) >= avg.max(1)).max_by_key(|&g| (self.gd.free_blocks(g), u32::MAX - g)).unwrap_or(pg)
@@ -268,8 +284,7 @@ impl State {
                 continue;
             }
             let mut b = self.inode_bitmap(Some(tx), g)?;
-            let first = if g == 0 { self.geo.first_ino as u64 - 1 } else { 0 };
-            let Some(i) = (first..self.geo.ipg as u64).find(|&i| !bit(&b, i)) else { continue };
+            let Some(i) = self.first_free_inode(g, &b) else { continue };
             set(&mut b, i, true);
             let was_uninit = self.gd.flags(g) & INODE_UNINIT != 0;
             self.save_gd(tx, g);
@@ -293,6 +308,13 @@ impl State {
         }
         klog::event!(Warn, "ext4", "ialloc.nospace", free = self.free_inodes(); "free count says inodes, bitmaps none");
         Err(ENOSPC)
+    }
+
+    /// The first free inode of group `g` in its inode bitmap `b` (an index in the group; group 0's reserved ones
+    /// skipped): `alloc_inode`'s pick, and what `create_probe` reads ahead.
+    fn first_free_inode(&self, g: u32, b: &[u8]) -> Option<u64> {
+        let first = if g == 0 { self.geo.first_ino as u64 - 1 } else { 0 };
+        (first..self.geo.ipg as u64).find(|&i| !bit(b, i))
     }
 
     pub fn free_inode(&mut self, tx: &mut Tx, ino: u32, dir: bool) -> Result<(), i64> {

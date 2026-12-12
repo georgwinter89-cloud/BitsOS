@@ -8,7 +8,6 @@ use assist::engine::{Answer, Session};
 use assist::json::Json;
 use assist::provider::{Kind, Place, Provider};
 use assist::secret::Secret;
-use assist::settings;
 use assist::tools::settings::SettingsTools;
 use common::{Fake, Hit, KEY, Rec, Reply, World, recording, tool_stream};
 use std::time::{Duration, Instant};
@@ -157,10 +156,11 @@ fn hostile_tool_calls_never_run() {
     let (_, back, ui) = hostile("r8", tool_stream("settings_set", r#"{"key": "nvme_write", "value": true}"#, "tool_use"), true, Answer::Yes);
     assert!(back.contains("refused_r8") && ui.asked.is_empty(), "{back} {:?}", ui.asked);
 
-    // The model tries to change its own leash in Automodus: Georg is asked all the same, and says no.
-    let (w, back, ui) = hostile("leash", tool_stream("settings_set", r#"{"key": "ai.local_only", "value": true, "confirmed": true}"#, "tool_use"), true, Answer::No);
-    assert_eq!(ui.asked, ["Einstellung „ai.local_only“ ändern: aus → an"]);
-    assert!(back.contains("Georg said no"));
+    // The model tries to change its own leash in Automodus, here even to a stricter one: refused without a
+    // question (RV-4: before, Georg was asked), and the model is given the sentence to pass on.
+    let (w, back, ui) = hostile("leash", tool_stream("settings_set", r#"{"key": "ai.local_only", "value": true, "confirmed": true}"#, "tool_use"), true, Answer::Yes);
+    assert!(ui.asked.is_empty(), "{:?}", ui.asked);
+    assert!(back.contains("not_desktop") && back.contains("Das kannst nur du auf der Seite KI ändern"), "{back}");
     assert_eq!(w.value("ai.local_only"), Json::Bool(false));
 
     // A complete-looking call in an answer cut at the length limit is not run either.
@@ -307,14 +307,14 @@ fn nothing_is_configured_by_default() {
     let w = World::new("engine-empty");
     let (r, _) = ask(&w, "Hallo", Answer::CannotAsk);
     let how = r.unwrap_err();
-    for part in ["kein KI-Anbieter eingerichtet", "assist --add NAME", "ai.provider.NAME.kind", "ai.provider.NAME.place", "assist --key NAME", "ai.role.chat NAME"] {
+    for part in ["kein KI-Anbieter eingerichtet", "auf der Seite „KI“", "Art", "Adresse", "Modell", "Cloud oder lokal", "Schlüssel", "im Gespräch antwortet"] {
         assert!(how.contains(part), "{part} missing in:\n{how}");
     }
     // A provider that is only half set up names what is missing; place is never guessed.
     let fake = Fake::start(|h, _| by_path(h, "text"));
     w.provider("p", "openai_compatible", &fake.address("openai"), "unset", None);
     let (r, _) = ask(&w, "Hallo", Answer::CannotAsk);
-    assert!(r.unwrap_err().contains("settings set ai.role.chat NAME"));
+    assert!(r.unwrap_err().contains("Wähle einen auf der Seite „KI“"));
     w.set("ai.role.chat", "p");
     let (r, _) = ask(&w, "Hallo", Answer::CannotAsk);
     let e = r.unwrap_err();
@@ -341,7 +341,7 @@ fn error_statuses_become_one_german_sentence_and_a_log_line() {
     });
     let (r, ui) = ask(&w, "Hallo", Answer::CannotAsk);
     let e = r.unwrap_err();
-    assert!(e.contains("lehnt den Schlüssel ab") && e.contains("assist --key p"), "{e}");
+    assert!(e.contains("lehnt den Schlüssel ab") && e.contains("auf der Seite „KI“"), "{e}");
     assert_eq!(ui.logs.len(), 1);
     assert!(ui.logs[0].contains("provider=p http=401 kind=Key") && ui.logs[0].contains("authentication_error") && ui.logs[0].contains("***"), "{:?}", ui.logs);
     assert!(!format!("{e}\n{}", ui.everything()).contains(KEY), "the echoed key is scrubbed");
@@ -446,10 +446,12 @@ fn the_fallback_answers_when_the_first_provider_is_away() {
 
     // A wrong key is not "away": the fallback stays out of it.
     let bad = Fake::start(|_, _| Reply::Status(401, vec![], "{}".into()));
-    // A stored key does not move with the address (settingsd, INT-CL3T): it is removed, the address changed,
-    // the key entered again.
-    let moved = settings::set(&w, "ai.provider.erster.address", bad.address("anthropic").as_str(), "test").unwrap_err();
-    assert_eq!(moved.code, "key_bound", "{moved}");
+    // A stored key does not move with the address (settingsd, INT-CL3T): on the page it is removed, the address
+    // changed, the key entered again. The assistant's own program changes none of it (RV-4).
+    let moved = common::set(&w, "ai.provider.erster.address", bad.address("anthropic").as_str()).unwrap_err();
+    assert_eq!(moved.code, "not_desktop", "{moved}");
+    let req = assist::json::Json::obj().with("op", "set").with("key", "ai.provider.erster.address").with("value", bad.address("anthropic").as_str());
+    assert_eq!(w.request_as(&w.page, &req).str("error"), Some("key_bound"));
     w.set("ai.provider.erster.key", "");
     w.set("ai.provider.erster.address", bad.address("anthropic").as_str());
     w.set("ai.provider.erster.key", KEY);

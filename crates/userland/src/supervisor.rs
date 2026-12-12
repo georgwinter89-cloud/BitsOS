@@ -71,12 +71,14 @@ impl Restarts {
 
 /// init's PATH, the Linux default plus the stick's program directory at the end (UL-5, `\BITSOS2\bin` at /boot):
 /// the same as the console shell's (user/init SHELL_PATH; the test `same_path_as_the_shell` holds them together).
+#[cfg(any(test, target_os = "none"))]
 macro_rules! init_path {
     () => {
         "/bin:/sbin:/usr/bin:/boot/BITSOS2/bin"
     };
 }
-pub const INIT_PATH: &str = init_path!();
+#[cfg(test)]
+const INIT_PATH: &str = init_path!();
 
 #[cfg(target_os = "none")]
 pub use runtime::*;

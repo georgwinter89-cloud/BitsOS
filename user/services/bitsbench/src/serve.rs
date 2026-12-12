@@ -19,7 +19,7 @@ pub struct Claim(PathBuf);
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        crate::events::tidy_file(&self.0);
     }
 }
 
@@ -32,15 +32,19 @@ pub fn claim(path: &Path) -> Result<Claim, String> {
     for _ in 0..2 {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
             Ok(mut f) => {
-                let _ = writeln!(f, "{}", std::process::id());
+                // Without the pid a second runner takes the claim for a stale one: said.
+                if let Err(e) = writeln!(f, "{}", std::process::id()) {
+                    crate::events::failed("claim.unwritten", &path.display().to_string(), e);
+                }
                 return Ok(Claim(path.to_path_buf()));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // No readable pid in it: a claim left by a crash.
                 let pid = std::fs::read_to_string(path).ok().and_then(|t| t.trim().parse::<u32>().ok());
                 if let Some(p) = pid.filter(|p| *p != std::process::id() && alive(*p)) {
                     return Err(format!("another bitsbench (pid {p}) holds {}", path.display()));
                 }
-                let _ = std::fs::remove_file(path);
+                crate::events::tidy_file(path);
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         }
@@ -49,8 +53,20 @@ pub fn claim(path: &Path) -> Result<Claim, String> {
 }
 
 /// When the last run that counts for the night ended or was refused (UTC s), from report.json.
-fn last_done(root: &Path) -> Option<i64> {
-    let j = crate::store::read_json(&crate::store::bench_dir(root).join("report.json")).ok()??;
+/// A report.json that cannot be read counts as none (so the night may run), said once per change (`said`).
+fn last_done(root: &Path, said: &mut bool) -> Option<i64> {
+    let j = match crate::store::read_json(&crate::store::bench_dir(root).join("report.json")) {
+        Ok(j) => {
+            *said = false;
+            j?
+        }
+        Err(e) => {
+            if !std::mem::replace(said, true) {
+                crate::events::failed("report.unreadable", "report.json", e);
+            }
+            return None;
+        }
+    };
     j.get("done_ms").and_then(mcpreg::Json::as_u64).map(|ms| (ms / 1000) as i64)
 }
 
@@ -81,6 +97,8 @@ pub fn serve(root: &Path) -> i32 {
     let mut refused_at: Option<i64> = None;
     let mut rx_last: Option<(Instant, u64)> = None;
     let mut said = String::new();
+    // A failing read is said once per change: the loop asks every TICK.
+    let (mut said_report, mut said_desk) = (false, false);
     loop {
         if booted.is_none() && bitsos {
             booted = crate::bench::boot::record(root);
@@ -94,10 +112,21 @@ pub fn serve(root: &Path) -> i32 {
         rx_last = Some((Instant::now(), rx));
         let facts = Facts {
             now_s: crate::time::now_s(),
-            desk: comp.idle().ok(),
+            desk: match comp.idle() {
+                Ok(d) => {
+                    said_desk = false;
+                    Some(d)
+                }
+                Err(e) => {
+                    if !std::mem::replace(&mut said_desk, true) {
+                        crate::events::failed("serve.desk_unreachable", "idle", e);
+                    }
+                    None
+                }
+            },
             power: crate::probe::power(),
             rx_bps,
-            last_done_s: last_done(root).max(refused_at),
+            last_done_s: last_done(root, &mut said_report).max(refused_at),
             sound: crate::probe::sound_playing(),
         };
         let verdict = rules::decide(&s, &facts);

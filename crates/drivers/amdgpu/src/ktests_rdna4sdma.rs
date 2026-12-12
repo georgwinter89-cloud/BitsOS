@@ -163,7 +163,7 @@ fn refusals() -> ktest::TestResult {
     let m = loaded(&c, &mut s)?;
     s.autoload = false;
     let (d, m) = stage::run(&mut s, Opts { stage: Stage::Sdma }, &c, m, &mut Stick::full());
-    kassert!(!d.pass && d.trail.is_empty() && m.writes.is_empty() && m.nb.sys_given.len() == 3, "no autoload: {}", d.line);
+    kassert!(!d.pass && d.trail.is_empty() && m.writes.is_empty() && m.nb.sys_given.len() == 4, "no autoload (the work area is the fourth page given): {}", d.line);
     let (d, m) = stage::run(&mut s, Opts { stage: Stage::SdmaTest }, &c, m, &mut Stick::full());
     kassert!(!d.pass && d.trail.is_empty() && m.writes.is_empty() && s.sdma.held == (None, None), "sdmatest without sdma: {}", d.line);
     // The power controller's features are not on by this boot's record: nothing is read or written although

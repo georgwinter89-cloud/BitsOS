@@ -108,7 +108,7 @@ impl policy::Engine for Engine {
         }
         ASKED_P9.fetch_add(1, Ordering::Relaxed);
         match a {
-            policy::Access::Path { path, .. } if path.starts_with("/secret") => Err(policy::Denied { reason: "test rule".into() }),
+            policy::Access::Path { path, .. } if path.starts_with("/secret") => Err(policy::Denied { reason: "test rule".into(), interrupted: false }),
             _ => Ok(()),
         }
     }

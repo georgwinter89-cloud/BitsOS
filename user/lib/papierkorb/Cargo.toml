@@ -1,0 +1,13 @@
+[package]
+name = "papierkorb"
+version = "0.1.0"
+edition = "2024"
+description = "PLAN K6 from user space: the kernel's Papierkorb as a program uses it (the remover child in a fresh tree, the entry it made, which removals the kernel keeps); one piece for the file view and the assistant"
+publish = false
+
+# The entries' records (the pin bits and bitsfiles use, in the lock already).
+[dependencies]
+serde_json = "=1.0.154"
+
+[lib]
+path = "src/lib.rs"

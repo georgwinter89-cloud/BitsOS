@@ -4,9 +4,13 @@
 # environment), --check and what it names, root's hand-over, the first and second start with their stages and exit code,
 # --status, one start at a time, the end after a signal, --stop; GM-2b: the stand-in over steamrt64/reaper, on the fake tree (a fake
 # stand-in: the real one has its own tests, user/ports/steam/reaper/tests); files/realpath; GM-PROTON: PROTON_USE_WOW64=1 in
-# the environment, --check's Proton lines.
+# the environment, --check's Proton lines. Wave 62: portald on Steam's own bus for the file dialog's portal.
 # GM-6s: a second start with one steam:// URL while the client runs goes to it (a fake steam.sh records it), bounded.
 # Host only, a few seconds; nothing of Steam runs (Georg 30.10.), no QEMU, no screen. Red when it cannot do its work.
+# proves: the steam launcher's environment, check, hand-over, first and second start, status, stop, reaper stand-in, steam:// forwarding and the portal on Steam's bus work on a fake tree, and its reaper watcher starts no program per /proc entry while Steam runs
+# run: gate
+# vcpus: 0
+# mem: 0
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 wt=${BITSOS_ROOT:-$(cd "$here/../../.." && pwd)}
@@ -31,7 +35,9 @@ printf '#!%s sh\n[ -z "$FAKE_NO_DROP" ] || exit 111\n[ "$1" = -u ] && shift 2 &&
 printf '#!%s sh\necho "Filesystem 1K-blocks Used Available Use%% Mounted"\necho "/dev/x 99999999 1 ${FAKE_FREE:-90000000} 1%% /data"\n' "$BB" >"$R/bin/df"
 printf '#!%s sh\ncase "$*" in\n  "ctl xwayland") echo "${FAKE_XW:-xwayland display=:0 state=idle pid=0 starts=0}" ;;\n  "ctl list") echo "toplevel app_id=steam x11=0x1" ;;\n  *) exit 2 ;;\nesac\n' "$BB" >"$R/bin/bitscomp"
 printf '#!%s sh\nexec %s sh "$@"\n' "$BB" "$BB" >"$R/bash"
-chmod +x "$R/bin/pidof" "$R/bin/id" "$R/bin/chpst" "$R/bin/df" "$R/bin/bitscomp" "$R/bash"
+# Wave 62: a fake portald that says how it was started and stays until it is ended.
+printf '#!%s sh\necho "$*" >"%s/portald-args"\ntrap "echo ended >%s/portald-ended; exit 0" TERM\nwhile :; do sleep 0.1; done\n' "$BB" "$R" "$R" >"$R/portald"
+chmod +x "$R/bin/pidof" "$R/bin/id" "$R/bin/chpst" "$R/bin/df" "$R/bin/bitscomp" "$R/bash" "$R/portald"
 # The desktop's X socket and (below) its Wayland socket: real sockets, as the launcher's -S wants.
 python3 -I - "$R" <<'PY'
 import socket, sys
@@ -112,7 +118,7 @@ s.bind(sys.argv[1])
 PY
 launch() {
   exec env -i PATH="$R/bin" SB_TREE="$T" SB_DATA="$R/data" SB_MOUNTS="${MOUNTS:-$M_EXT4}" SB_DATA_STATE="$R/run/data-state" SB_USER_RUN="$R/user" \
-    SB_BASH="$R/bash" SB_X11_DIR="$R/x11" SB_PATH="$R/bin" SB_PROC="$R/proc" SB_REAPER="$R/standin" SB_REAPER_WAIT=0.1 STEAM_SILENT=1 SB_MESA="$R/mesa" XDG_RUNTIME_DIR="$R/xdg" WAYLAND_DISPLAY=wayland-bits-0 \
+    SB_BASH="$R/bash" SB_X11_DIR="$R/x11" SB_PATH="$R/bin" SB_PROC="$R/proc" SB_REAPER="$R/standin" SB_REAPER_WAIT=0.1 STEAM_SILENT=1 SB_MESA="$R/mesa" XDG_RUNTIME_DIR="$R/xdg" WAYLAND_DISPLAY=wayland-bits-0 SB_PORTALD="${PORTALD:-$R/portald}" \
     "$@" "$BB" sh "$L" $ARGS
 }
 run() { # FAKE_* and SB_* in the environment; output in $R/out, code in $rc
@@ -169,7 +175,8 @@ BITS=$R/data/home/1000/.local/share/bitsos-steam
 ST=$R/user/steam/stages
 ARGS="-cef-disable-sandbox"; run
 check "first start: Steam's code comes back" '[ $rc = 0 ]'
-check "first start: the stages, in order" '[ "$(sed -E "s/^[0-9]+ stage=([a-z-]+).*/\1/" "$ST" | tr "\n" " ")" = "start xwayland data install provider bus steam ended " ]'
+check "first start: the stages, in order" '[ "$(sed -E "s/^[0-9]+ stage=([a-z-]+).*/\1/" "$ST" | tr "\n" " ")" = "start xwayland data install provider bus portal steam ended " ]'
+check "first start: portald on Steam's own bus with the desktop's dialog socket, ended with the bus" '[ "$(cat "$R/portald-args")" = "serve --on unix:path=$R/xdg/bus --desk $R/xdg/wayland-bits-0.dialog" ] && grep -q "stage=portal on $R/xdg/bus, pid " "$ST" && [ "$(cat "$R/portald-ended" 2>/dev/null)" = ended ]'
 check "first start: the bootstrap and ~/.steam links" '[ -f "$RT/steam.sh" ] && [ "$(readlink "$R/data/home/1000/.steam/steam")" = "$RT" ] && [ "$(readlink "$R/data/home/1000/.steam/root")" = "$RT" ]'
 check "first start: package/ seeded, beta and 64-bit opt-in" '[ -f "$RT/package/steam_steamrt_ubuntu12.zip.abc" ] && [ -f "$RT/package/steam_client_publicbeta_ubuntu12.manifest" ] && [ "$(cat "$RT/package/beta")" = publicbeta ] && [ -e "$RT/.steam-enable-steamrt64-client" ]'
 check "first start: steamrt64/steam out of its zip, executable" '[ -x "$RT/steamrt64/steam" ] && grep -q "fake elf" "$RT/steamrt64/steam"'
@@ -178,6 +185,9 @@ check "first start: the provider unpacked, the null sound device" '[ -f "$BITS/g
 check "steam.sh got the arguments, no software flags" 'grep -q "fake steam.sh args: -cef-disable-sandbox$" "$R/user/steam/steam.log"'
 check "steam.sh ran in Steam's root with the clean environment" 'grep -q "^HOME=$R/data/home/1000$" "$RT/env-steam-saw" && grep -q "^DISPLAY=:0$" "$RT/env-steam-saw" && ! grep -q "^WAYLAND_DISPLAY" "$RT/env-steam-saw"'
 check "the log holds stages and Steam's output" 'grep -q "stage=steam" "$R/user/steam/steam.log" && grep -q "stage=ended code 0" "$R/user/steam/steam.log"'
+rm -f "$R/portald-args"
+PORTALD=$R/no-portald run
+check "without portald Steam starts all the same, with its own dialog, said" '[ $rc = 0 ] && grep -q "stage=portal no $R/no-portald: Steam shows its own file dialog" "$ST" && [ ! -e "$R/portald-args" ]'
 echo steam-updated-it >"$RT/steamrt64/steam"
 touch "$BITS/gfx/stays"
 echo 7 >"$RT/fake-rc"
@@ -258,7 +268,7 @@ check "--status: last stage, programs by exe and by comm, windows, logs" 'grep -
 # One start at a time, and the end after a signal. A launcher left alone runs on: every path below ends it, this is the safety net.
 rm -rf "$R/proc/4242" "$R/proc/4343"
 BG= HELPER=
-cleanup() { for p in $BG $HELPER $(cat "$RT/up" 2>/dev/null); do kill -KILL "$p" 2>/dev/null; done; }
+cleanup() { for p in $BG $HELPER ${STRANGER:-} $(cat "$RT/up" 2>/dev/null); do kill -KILL "$p" 2>/dev/null; done; }
 trap cleanup EXIT
 upto() { n=0; while [ $n -lt 100 ]; do eval "$1" && return 0; sleep 0.1; n=$((n + 1)); done; return 1; }
 start_held() { # a launcher in the background whose Steam stays up; sets BG
@@ -351,14 +361,57 @@ check "--status names a running reaper" 'grep -q "process reaper: $HELPER" "$R/o
 kill -TERM $BG
 wait $BG 2>/dev/null
 check "TERM: a game's reaper gets it too (it hands it to the game)" '! kill -0 $HELPER 2>/dev/null && [ ! -e "$R/proc/$HELPER" ]'
+# W67-4: while Steam runs, the watcher puts the stand-in once the web helper runs and again after an update put Valve's back, and
+# starts no program per /proc entry for it (in the jam of 03.12. it started one readlink per entry every 5 s). Counted on 200 more
+# fake processes by wrappers for the two programs the old look started per entry.
+n_=2000; while [ $n_ -lt 2200 ]; do mkdir -p "$R/proc/$n_"; echo other >"$R/proc/$n_/comm"; n_=$((n_ + 1)); done
+for a in readlink cat; do rm -f "$R/bin/$a"; printf '#!%s sh\necho "$*" >>"%s/per-proc"\nexec %s %s "$@"\n' "$BB" "$R" "$BB" "$a" >"$R/bin/$a"; chmod +x "$R/bin/$a"; done
+: >"$R/per-proc"
+cp "$R/original" "$RP_"
+start_held
+# Five ticks with Steam up and no web helper yet (its file check): a stand-in now would mean a repair and a new start.
+sleep 0.5
+check "watcher: no stand-in while Steam runs and no web helper does (its file check)" 'cmp -s "$R/original" "$RP_"'
+start_helper
+check "watcher: the stand-in lands while Steam runs, once the web helper runs" 'upto "cmp -s \"$R/standin\" \"$RP_\""'
+per_proc() { grep -c "$R/proc/" "$R/per-proc"; }
+c1_=$(per_proc)
+sleep 1
+cp "$R/original" "$RP_"
+check "watcher: an update that puts Valve's reaper back gets the stand-in again while Steam runs" 'upto "cmp -s \"$R/standin\" \"$RP_\""'
+sleep 0.5
+c2_=$(per_proc)
+check "watcher: no program per /proc entry over 15 ticks (was $c1_, now $c2_)" '[ "$c2_" = "$c1_" ]'
+n_=2000; while [ $n_ -lt 2200 ]; do rm -rf "$R/proc/$n_"; n_=$((n_ + 1)); done
+for a in readlink cat; do rm -f "$R/bin/$a"; ln -sf "$BB" "$R/bin/$a"; done
+kill -TERM $HELPER; wait $HELPER 2>/dev/null
+kill -TERM $BG
+wait $BG 2>/dev/null
+rm -rf "$R/proc/$BG"
 start_held
 kill -KILL $BG
 wait $BG 2>/dev/null
 orphan=$(cat "$RT/up")
+old_portal=$(cat "$R/user/steam/portal.pid")
+old_bus=$(cat "$R/user/steam/bus.pid")
+# The fake /proc shows them as the real one does: their command lines name the bus.
+for p in $old_portal $old_bus; do mkdir -p "$R/proc/$p"; cp "/proc/$p/cmdline" "$R/proc/$p/cmdline"; done
 rm -f "$RT/fake-hold"
 ARGS=; run
 check "a killed launcher leaves no lock, though its Steam lives on" '[ $rc = 0 ] && kill -0 "$orphan" 2>/dev/null && tail -n 1 "$ST" | grep -q "stage=ended code 0"'
+check "a killed launcher's portald goes with the next start" '[ -n "$old_portal" ] && upto "! kill -0 $old_portal 2>/dev/null" && [ ! -e "$R/user/steam/portal.pid" ]'
+check "a killed launcher's dbus-daemon goes with the next start" '[ -n "$old_bus" ] && upto "! kill -0 $old_bus 2>/dev/null" && [ ! -e "$R/user/steam/bus.pid" ]'
+rm -rf "$R/proc/$old_portal" "$R/proc/$old_bus"
 kill -KILL "$orphan" 2>/dev/null
+# A left pid that is another program's by now (its command line names no bus) stays alive.
+"$BB" sleep 60 &
+STRANGER=$!
+mkdir -p "$R/proc/$STRANGER"; printf '%s\0' sleep 60 >"$R/proc/$STRANGER/cmdline"
+echo $STRANGER >"$R/user/steam/portal.pid"; echo $STRANGER >"$R/user/steam/bus.pid"
+ARGS=; run
+check "a left pid of another program is not ended" '[ $rc = 0 ] && kill -0 $STRANGER 2>/dev/null && [ ! -e "$R/user/steam/portal.pid" ] && [ ! -e "$R/user/steam/bus.pid" ]'
+kill -KILL $STRANGER 2>/dev/null; wait $STRANGER 2>/dev/null
+rm -rf "$R/proc/$STRANGER"
 start_held
 ARGS=--stop; run
 wait $BG 2>/dev/null

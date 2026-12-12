@@ -7,6 +7,7 @@ use super::dhcp::{Action, DhcpState, Lease};
 use super::phy::{Phy, TxState};
 pub(crate) use super::slots::Room;
 use super::slots::{Sockets, FIRST_SLOTS};
+use super::sockets::ProgBufs;
 use super::{tcp, ListenShared, Stack};
 use crate::accept::AcceptQueue;
 use crate::{Ipv4, NetError, SockAddr};
@@ -29,8 +30,8 @@ pub const RX_BUDGET: usize = 64;
 /// burst of SYNs (node/undici open the next connection before closing the idle one, spec §2.4 "knock") finds a
 /// listening socket instead of an RST. Linux keeps backlog + 1 in its accept queue.
 pub const SYN_SPARE: usize = 2;
-/// A reserved listener (MCP, `tcp_listen_private`) keeps at least this many listening sockets per card from the
-/// kept pool (V2-PLAN §6, Georg's K3b decision: MCP accepts 3 connections whatever programs do to memory).
+/// A reserved listener (bitsmcp's, `TCP_BITSOS_RESERVE`) keeps at least this many listening sockets per card from
+/// the kept pool (V2-PLAN §6, Georg's K3b decision: MCP accepts 3 connections whatever programs do to memory).
 pub const RESERVE_MIN: usize = 3;
 /// A program's listener makes at most this many listening sockets ahead per card (each carries its buffers); the
 /// rest of its backlog is made as connections are taken (NW-5).
@@ -62,6 +63,8 @@ pub struct Info {
     pub addr: Option<(Ipv4, u8)>,
     pub router: Option<Ipv4>,
     pub dns: Vec<Ipv4>,
+    /// The lease's domain name (option 15).
+    pub domain: Option<String>,
     /// Order of this card's first DHCP lease among all cards.
     pub lease_seq: Option<u64>,
     pub lease_expires_ns: Option<u64>,
@@ -98,6 +101,8 @@ pub(crate) struct Inner {
     pub(super) listen: Vec<ListenSock>,
     pub(super) orphans: Vec<Orphan>,
     discovers_logged: u32,
+    /// The host name change whose option 12 the DHCP socket carries (`dhcp::host_name_options`).
+    name_seen: u64,
     /// A refill found no memory (logged once until a refill succeeds again).
     listen_short: bool,
 }
@@ -157,10 +162,8 @@ impl Iface {
         let mut txs = TxState::default();
         txs.held.reserve_exact(mtu + 18);
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-        // TCP initial sequence numbers and DHCP xids come from this. Until the stack's seed has RDRAND in it
-        // (change request to CP), each card adds what differs between machines and boots: its MAC and the
-        // nanosecond it came up (driver bring-up time jitters), all spread by SplitMix64. Guessable for an
-        // attacker who can time the boot; enough that a Reload never repeats the previous kernel's numbers.
+        // TCP initial sequence numbers and DHCP xids come from this: the stack's seed (the CPU's random value in
+        // it, `seed`) and what differs between cards: the MAC and the nanosecond it came up, spread by SplitMix64.
         let mac64 = u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]);
         cfg.random_seed = super::mix64(seed ^ super::mix64(mac64 ^ now_ns.rotate_left(17)));
         let iface = {
@@ -173,6 +176,7 @@ impl Iface {
             // smoltcp hands out the lease time only with the whole packet. Cards live as long as the kernel, so
             // the buffer is leaked once per card (one MTU).
             d.set_receive_packet_buffer(alloc::boxed::Box::leak(alloc::vec![0u8; 1536].into_boxed_slice()));
+            d.set_parameter_request_list(super::dhcp::REQUESTED);
             sockets.add(d, false)
         });
         let name = String::from(dev.name());
@@ -193,6 +197,7 @@ impl Iface {
                 listen: Vec::with_capacity(FIRST_SLOTS),
                 orphans: Vec::with_capacity(FIRST_SLOTS),
                 discovers_logged: 0,
+                name_seen: 0,
                 listen_short: false,
             }),
             info: SpinLock::named("net.iface.info", Info { dhcp, link_up: link.up, speed_mbps: link.speed_mbps, metric, ..Info::default() }),
@@ -236,12 +241,20 @@ impl Iface {
         let mtu = self.dev.mtu().max(576);
         // Before the guard: what the round leaves of it goes after the unlock.
         let mut stock = self.premake(stack, listeners, true);
+        let names = super::dhcp::host_name_options();
         // Their slots in the socket table, likewise. Without memory for them the round goes on and `refill`
         // adds what fits.
         let mut room = Room::new();
         let (kept, other) = stock.iter().fold((0, 0), |(k, o), st| if st.kept { (k + st.socks.len(), o) } else { (k, o + st.socks.len()) });
         let (mut g, _) = if kept + other == 0 { (self.inner.lock(), true) } else { self.lock_room(stack, &mut room, kept, other, true) };
         let inner = &mut *g;
+        // Before smoltcp's poll sends anything: a new host name goes out with the next DISCOVER or REQUEST.
+        if let Some(h) = inner.dhcp
+            && inner.name_seen != names.0
+        {
+            inner.sockets.get_mut::<dhcpv4::Socket>(h).set_outgoing_options(names.1);
+            inner.name_seen = names.0;
+        }
 
         // Link watch: lost = keep the address; back = ask DHCP again at once (another network may be there).
         let was_up = self.info.lock().link_up;
@@ -343,6 +356,7 @@ impl Iface {
                 None => None,
                 Some(dhcpv4::Event::Configured(c)) => {
                     let lease_s = c.packet.as_ref().and_then(|p| smoltcp::wire::DhcpRepr::parse(p).ok()).and_then(|r| r.lease_duration);
+                    let domain = c.packet.as_ref().and_then(|p| super::dhcp::domain_of(p.options()));
                     Some(Some(Lease {
                         addr: from_v4(c.address.address()),
                         prefix: c.address.prefix_len(),
@@ -352,6 +366,7 @@ impl Iface {
                         // 0xFFFF_FFFF = infinite (RFC 2131).
                         lease_ns: lease_s.filter(|s| *s != u32::MAX).map(|s| s as u64 * 1_000_000_000),
                         got_at_ns: now_ns,
+                        domain,
                     }))
                 }
                 Some(dhcpv4::Event::Deconfigured) => Some(None),
@@ -368,6 +383,7 @@ impl Iface {
                     i.addr = Some((l.addr, l.prefix));
                     i.router = l.router;
                     i.dns = l.dns.clone();
+                    i.domain = l.domain.clone();
                     i.lease_expires_ns = l.expires_at_ns();
                     if i.lease_seq.is_none() {
                         i.lease_seq = Some(stack.next_lease_seq());
@@ -382,6 +398,7 @@ impl Iface {
                         let mut i = self.info.lock();
                         i.lease_expires_ns = l.expires_at_ns();
                         i.dns = l.dns.clone();
+                        i.domain = l.domain.clone();
                         drop(i);
                         rep.notes.push(Note::Renewed(l));
                     }
@@ -392,6 +409,7 @@ impl Iface {
                     i.addr = None;
                     i.router = None;
                     i.dns.clear();
+                    i.domain = None;
                     i.lease_expires_ns = None;
                     drop(i);
                     rep.notes.push(Note::Lost);
@@ -414,10 +432,7 @@ impl Iface {
             // One more second after the abort for its RST (a peer without ARP answer never gets it). Counted from
             // the abort, not the deadline: a late round (a poll gap) still sends the RST first.
             if done || o.aborted_ns.is_some_and(|t| now_ns >= t.saturating_add(1_000_000_000)) {
-                let sock = sockets.remove(o.handle, o.kept);
-                if o.kept {
-                    stack.give_back(sock);
-                }
+                stack.release(sockets, o.handle, o.kept);
                 return false;
             }
             if o.aborted_ns.is_none() && now_ns >= o.deadline_ns {
@@ -437,10 +452,7 @@ impl Iface {
             let ls = &inner.listen[i];
             if ls.l.queue.is_closed() {
                 let ls = inner.listen.swap_remove(i);
-                let sock = inner.sockets.remove(ls.handle, ls.kept);
-                if ls.kept {
-                    stack.give_back(sock);
-                }
+                stack.release(&mut inner.sockets, ls.handle, ls.kept);
                 continue;
             }
             let s = inner.sockets.get_mut::<stcp::Socket>(ls.handle);
@@ -493,11 +505,7 @@ impl Iface {
         let inner = &mut *g;
         while inner.listen.len() > keep {
             let ls = inner.listen.swap_remove(0);
-            let sock = inner.sockets.remove(ls.handle, ls.kept);
-            // A kept socket goes back to the pool like at every other removal site (`kept_made` stays exact).
-            if ls.kept {
-                stack.give_back(sock);
-            }
+            stack.release(&mut inner.sockets, ls.handle, ls.kept);
         }
     }
 
@@ -528,7 +536,7 @@ impl Iface {
         let Some(stock) = stock.first_mut() else { return Refill::default() };
         let mut room = Room::new();
         let n = stock.socks.len();
-        let (mut g, _) = if l.reserve { self.lock_room(stack, &mut room, n, 0, false) } else { self.lock_room(stack, &mut room, 0, n, false) };
+        let (mut g, _) = if l.reserve() { self.lock_room(stack, &mut room, n, 0, false) } else { self.lock_room(stack, &mut room, 0, n, false) };
         refill(&mut g, l, 0, stock)
     }
 
@@ -556,13 +564,16 @@ impl Iface {
         let mut out = Vec::with_capacity(live.len());
         {
             let g = self.inner.lock();
-            out.extend(live.iter().map(|l| Stock { stack, kept: l.reserve, socks: Vec::new(), missing: missing(&g, l), short: false }));
+            out.extend(live.iter().map(|l| Stock { stack, kept: l.reserve(), socks: Vec::new(), missing: missing(&g, l), short: false }));
         }
         for (l, st) in live.iter().zip(&mut out) {
-            let (rx, tx) = l.prog.unwrap_or((tcp::LISTEN_RX, tcp::LISTEN_TX));
+            let (rx, tx) = match l.prog {
+                Some(ProgBufs::Own(rx, tx)) => (rx, tx),
+                _ => (tcp::LISTEN_RX, tcp::LISTEN_TX),
+            };
             while st.socks.len() < st.missing {
-                let made = if l.reserve {
-                    stack.take_kept()
+                let made = if l.reserve() {
+                    stack.take_kept(background)
                 } else if background && !stack.bg_alloc_open() {
                     Err(NetError::NoMemory)
                 } else {
@@ -597,10 +608,7 @@ impl Iface {
             let ls = inner.listen.swap_remove(i);
             let s = inner.sockets.get_mut::<stcp::Socket>(ls.handle);
             if s.state() == stcp::State::Listen {
-                let sock = inner.sockets.remove(ls.handle, ls.kept);
-                if ls.kept {
-                    stack.give_back(sock);
-                }
+                stack.release(&mut inner.sockets, ls.handle, ls.kept);
             } else {
                 s.abort();
                 Self::orphan(inner, ls.handle, now_ns, ls.kept);
@@ -609,7 +617,7 @@ impl Iface {
     }
 }
 
-/// Spec §2.4 (V1, Georg's decision 08.10.): a private-only listener (MCP) answers a SYN from outside 10/8,
+/// Spec §2.4 (V1, Georg's decision 08.10.): a private-only listener (every one `KSocket` makes) answers a SYN from outside 10/8,
 /// 172.16/12 and 192.168/16 (`is_rfc1918`: link-local is refused too, as in V1's `tcp_private`) with RST.
 /// smoltcp has put the listening socket into SYN-RECEIVED; it is aborted before the SYN-ACK leaves (egress sends
 /// the RST instead) and listens again in `listeners`: no connection, no new socket, nothing allocated for the
@@ -668,7 +676,7 @@ fn wanted(inner: &Inner, l: &Arc<ListenShared>, handed: usize) -> (usize, usize)
         return (have, 0);
     }
     let want = listen_want(l).saturating_sub(l.queue.len() + handed);
-    (have, if l.prog.is_some() { want.min(PROG_PRECREATE) } else { want })
+    (have, want.min(listen_per_card(l)))
 }
 
 /// Brings `l` up to what it wants on this card (`wanted`) with the sockets of `stock` (`Iface::premake`). Short
@@ -678,7 +686,8 @@ fn wanted(inner: &Inner, l: &Arc<ListenShared>, handed: usize) -> (usize, usize)
 /// leaves MCP its listening sockets.
 fn refill(inner: &mut Inner, l: &Arc<ListenShared>, handed: usize, stock: &mut Stock<'_>) -> Refill {
     let (mut have, want) = wanted(inner, l, handed);
-    let (kept, other) = if l.reserve { (1, 0) } else { (0, 1) };
+    let reserve = l.reserve();
+    let (kept, other) = if reserve { (1, 0) } else { (0, 1) };
     while have < want {
         // No slot in the table (no memory for a larger one): short, the next round asks again.
         if !inner.admits(stock.stack, kept, other) {
@@ -690,14 +699,14 @@ fn refill(inner: &mut Inner, l: &Arc<ListenShared>, handed: usize, stock: &mut S
         tcp::tune_listen(&mut s);
         let ep = IpListenEndpoint { addr: (!l.ip.is_unspecified()).then(|| v4(l.ip).into()), port: l.port };
         if s.listen(ep).is_err() {
-            if l.reserve {
+            if reserve {
                 stock.stack.give_back(s);
             }
             break;
         }
-        let handle = inner.sockets.add(s, l.reserve);
+        let handle = inner.sockets.add(s, reserve);
         debug_assert!(inner.listen.len() < inner.listen.capacity(), "the listener list grows under the card's lock");
-        inner.listen.push(ListenSock { l: l.clone(), handle, kept: l.reserve });
+        inner.listen.push(ListenSock { l: l.clone(), handle, kept: reserve });
         have += 1;
     }
     Refill { have, short: false }
@@ -707,7 +716,15 @@ fn refill(inner: &mut Inner, l: &Arc<ListenShared>, handed: usize, stock: &mut S
 /// reserved listener never fewer than `RESERVE_MIN` (V2-PLAN §6: at least 3 for MCP).
 pub(crate) fn listen_want(l: &ListenShared) -> usize {
     let w = l.backlog.max(1) + SYN_SPARE;
-    if l.reserve { w.max(RESERVE_MIN) } else { w }
+    if l.reserve() { w.max(RESERVE_MIN) } else { w }
+}
+
+/// Listening sockets a listener holds per card at most: `listen_want`, for a program's listener no more than
+/// `PROG_PRECREATE` (each carries its buffers; the rest is made as connections are taken). What the kept pool
+/// holds per card for a reserved listener beside its spares.
+pub(crate) fn listen_per_card(l: &ListenShared) -> usize {
+    let w = listen_want(l);
+    if l.prog.is_some() { w.min(PROG_PRECREATE) } else { w }
 }
 
 /// Puts the address and default route on the smoltcp interface (None: takes them off).

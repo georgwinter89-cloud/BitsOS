@@ -16,6 +16,8 @@ uapi = { path = "../uapi" }
 zeroize = { version = "=1.9.1", default-features = false }
 
 [dev-dependencies]
+# The host tests read the lock statistics, so they build ksync as the test kernel does (RV-15).
+ksync = { path = "../ksync", features = ["lockstat"] }
 mm-core = { path = "../mm-core", features = ["host-count"] }
 
 [lints]

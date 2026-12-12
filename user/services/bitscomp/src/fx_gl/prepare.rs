@@ -1,17 +1,16 @@
-//! WY-19: the work before a frame: the blurs whose stamp changed, a new transition's snapshot, the new scene as a
-//! texture, the reveal's blur. Bottom element first; no RefCell borrow is held over a draw.
+//! WY-19: the work before a frame: the blurs whose stamp changed and the pictures of the animation set's elements
+//! (`sets::prepare`). Bottom element first; no RefCell borrow is held over a draw.
 
 use std::time::{Duration, Instant};
 
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Element, RenderElement};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexProgram, GlesTexture, Uniform};
-use smithay::backend::renderer::{Bind, Color32F, Frame, ImportMem, Renderer, Texture};
-use smithay::utils::{Buffer, Physical, Rectangle, Scale, Size, Transform};
+use smithay::backend::renderer::{Bind, Color32F, Frame, Renderer, Texture};
+use smithay::utils::{Buffer, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use super::{Blurred, Retry, Shared, err, new_tex, whole};
-use crate::fx::{FxElement, Key, Kind, trans};
-use crate::render::CompElement;
+use crate::fx::{FxElement, Key, Kind};
+use crate::render::{CompElement, Hidden};
 
 /// How long an effect whose work failed waits before it tries again, doubled per failure up to `RETRY_MOST`.
 const RETRY_FIRST: Duration = Duration::from_millis(100);
@@ -28,8 +27,9 @@ fn div_rect(r: Rectangle<i32, Physical>, by: i32) -> Rectangle<i32, Physical> {
     Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into())
 }
 
-/// Draws `elements` (topmost first) into `tex`: the part `rect` of the frame, at 1/`by` of its size.
-fn draw_scene(
+/// Draws `elements` (topmost first) into `tex`: the part `rect` of the frame, at 1/`by` of its size. The set's own
+/// elements are no part of it.
+pub(super) fn draw_scene(
     r: &mut GlesRenderer,
     tex: &mut GlesTexture,
     rect: Rectangle<i32, Physical>,
@@ -42,7 +42,7 @@ fn draw_scene(
     let mut fb = r.bind(tex).map_err(err)?;
     let mut frame = r.render(&mut fb, out, Transform::Normal).map_err(err)?;
     frame.clear(Color32F::from([0.0, 0.0, 0.0, 0.0]), &[Rectangle::from_size(out)]).map_err(err)?;
-    for e in elements.iter().rev().filter(|e| !e.is_beam()) {
+    for e in elements.iter().rev().filter(|e| !e.is_set()) {
         let g = e.geometry(scale);
         let Some(part) = g.intersection(rect) else { continue };
         let mut at = g;
@@ -159,56 +159,29 @@ fn settle(r: &GlesRenderer, key: Key, done: Result<(), String>, now: Instant) {
     }
 }
 
-/// The work before a frame, bottom element first (a glass over a glass sees the lower one finished): blurs whose stamp
-/// changed, a new transition's snapshot (`last` copies the last frame on the screen into a texture), the new scene
-/// for the transitions that want it, the reveal's blur. A failure stays with its element: the others still get theirs.
-/// What no element of this frame uses goes back: every full-size picture ends with its transition, and a frame without
-/// effects (a fullscreen window with motion off) holds no texture at all.
-pub fn prepare(
-    r: &mut GlesRenderer,
-    elements: &[CompElement<GlesRenderer>],
-    scale: Scale<f64>,
-    output: (i32, i32),
-    last: impl FnMut(&mut GlesRenderer, &mut GlesTexture) -> Result<(), String>,
-) {
-    prepare_at(r, elements, scale, output, last, Instant::now());
-}
+/// The last frame on the screen: its part `from` into `to` at `at` (`render_gl::last_picture`).
+pub trait Last: FnMut(&mut GlesRenderer, &mut GlesTexture, Rectangle<i32, Physical>, Point<i32, Physical>) -> Result<(), String> {}
+impl<F: FnMut(&mut GlesRenderer, &mut GlesTexture, Rectangle<i32, Physical>, Point<i32, Physical>) -> Result<(), String>> Last for F {}
 
-pub(super) fn prepare_at(
-    r: &mut GlesRenderer,
-    elements: &[CompElement<GlesRenderer>],
-    scale: Scale<f64>,
-    output: (i32, i32),
-    mut last: impl FnMut(&mut GlesRenderer, &mut GlesTexture) -> Result<(), String>,
-    now: Instant,
-) {
+/// The work before a frame, bottom element first (a glass over a glass sees the lower one finished): blurs whose stamp
+/// changed, and the pictures of the set's elements (`last` copies the last frame on the screen). A failure stays with
+/// its element: the others still get theirs. What no element of this frame uses goes back: a play's pictures end
+/// with it, and a frame without effects (a fullscreen window with Bewegung aus) holds no texture but the blurs'.
+pub fn prepare(r: &mut GlesRenderer, elements: &[CompElement<GlesRenderer>], hidden: &[Hidden<GlesRenderer>], scale: Scale<f64>, output: (i32, i32), mut last: impl Last) {
+    let now = Instant::now();
     let mut seen = Vec::new();
-    let (mut blurs, mut old, mut new, mut word) = (false, false, false, false);
+    let mut blurs = false;
     for i in (0..elements.len()).rev() {
         let CompElement::Fx(f) = &elements[i] else { continue };
         seen.push(f.key);
-        match &f.kind {
-            Kind::Glass { .. } | Kind::Halo { .. } => blurs = true,
-            Kind::Snapshot { look, .. } => {
-                old = true;
-                new |= look.wants_live();
-            }
-            Kind::Reveal { .. } => {
-                blurs = true;
-                word = true;
-            }
-            _ => {}
-        }
+        blurs |= matches!(f.kind, Kind::Glass { .. } | Kind::Halo { .. });
         if waiting(r, f.key, now) {
             continue;
         }
         let done = match &f.kind {
             Kind::Glass { sigma, .. } => blurred(r, f, &elements[i + 1..], *sigma, scale),
             Kind::Halo { sigma, .. } if i > 0 => blurred(r, f, &elements[i - 1..i], *sigma, scale),
-            Kind::Snapshot { serial, look } => snapshot(r, *serial, output, &mut last).and_then(|()| {
-                if look.wants_live() { live(r, f, &elements[i + 1..], scale) } else { Ok(()) }
-            }),
-            Kind::Reveal { image, sigma, .. } => reveal(r, f, image, *sigma),
+            Kind::Set(d) => super::sets::prepare(r, f, d, &elements[i + 1..], hidden, scale, output, &mut last),
             _ => Ok(()),
         };
         settle(r, f.key, done, now);
@@ -217,105 +190,10 @@ pub(super) fn prepare_at(
         let mut g = s.0.borrow_mut();
         g.blurred.retain(|k, _| seen.contains(k));
         g.retry.retain(|k, _| seen.contains(k));
+        g.pics.retain(|(k, _), _| seen.contains(k));
+        g.unprogrammed.retain(|k| seen.contains(k));
         if !blurs {
             g.scratch = None;
         }
-        if !old {
-            g.snapshot = None;
-        }
-        if !new {
-            g.live = None;
-        }
-        if !word {
-            g.title = None;
-        }
     }
-}
-
-fn snapshot(r: &mut GlesRenderer, serial: u64, (w, h): (i32, i32), last: &mut impl FnMut(&mut GlesRenderer, &mut GlesTexture) -> Result<(), String>) -> Result<(), String> {
-    let taken = {
-        let Some(s) = r.egl_context().user_data().get::<Shared>() else { return Ok(()) };
-        let mut g = s.0.borrow_mut();
-        if g.snapshot.as_ref().is_some_and(|(have, _)| *have == serial) {
-            return Ok(());
-        }
-        g.snapshot.take()
-    };
-    let mut tex = match taken {
-        Some((_, t)) if t.size() == Size::from((w, h)) => t,
-        _ => new_tex(r, w, h)?,
-    };
-    last(r, &mut tex)?;
-    if let Some(s) = r.egl_context().user_data().get::<Shared>() {
-        let mut g = s.0.borrow_mut();
-        g.snapshot = Some((serial, tex));
-        g.snapshots += 1;
-    }
-    Ok(())
-}
-
-fn live(r: &mut GlesRenderer, f: &FxElement, below: &[CompElement<GlesRenderer>], scale: Scale<f64>) -> Result<(), String> {
-    let (w, h) = (f.rect.size.w, f.rect.size.h);
-    let taken = {
-        let Some(s) = r.egl_context().user_data().get::<Shared>() else { return Ok(()) };
-        s.0.borrow_mut().live.take()
-    };
-    let mut tex = match taken {
-        Some(t) if t.size() == Size::from((w, h)) => t,
-        _ => new_tex(r, w, h)?,
-    };
-    draw_scene(r, &mut tex, f.rect, below, scale, 1)?;
-    if let Some(s) = r.egl_context().user_data().get::<Shared>() {
-        let mut g = s.0.borrow_mut();
-        g.live = Some(tex);
-        g.lives += 1;
-    }
-    Ok(())
-}
-
-fn reveal(r: &mut GlesRenderer, f: &FxElement, image: &trans::Image, sigma: f32) -> Result<(), String> {
-    let hs: Size<i32, Buffer> = ((image.w + 1) / 2, (image.h + 1) / 2).into();
-    let (src, prog, mut scratch, kept) = {
-        let Some(s) = r.egl_context().user_data().get::<Shared>() else { return Ok(()) };
-        let g = s.0.borrow();
-        let have = g.title.as_ref().filter(|(have, _)| *have == image.serial).map(|(_, t)| t.clone());
-        (have, g.prog.blur.clone(), g.scratch.clone(), g.blurred.get(&f.key).map(|b| b.tex.clone()).filter(|t| t.size() == hs))
-    };
-    let src = match src {
-        Some(t) => t,
-        None => {
-            let t = r.import_memory(&image.bytes, Fourcc::Argb8888, (image.w, image.h).into(), false).map_err(err)?;
-            if let Some(s) = r.egl_context().user_data().get::<Shared>() {
-                s.0.borrow_mut().title = Some((image.serial, t.clone()));
-            }
-            t
-        }
-    };
-    let mut tex = match kept {
-        Some(t) => t,
-        None => new_tex(r, hs.w, hs.h)?,
-    };
-    let done = copy(r, &src, &mut tex).and_then(|()| if sigma > 0.5 { blur(r, &prog, &mut tex, sigma / 2.0, &mut scratch) } else { Ok(()) });
-    if let Some(s) = r.egl_context().user_data().get::<Shared>() {
-        let mut g = s.0.borrow_mut();
-        g.scratch = scratch;
-        if done.is_ok() {
-            g.reveals += 1;
-            g.blurred.insert(f.key, Blurred { under: 0, tex });
-        }
-    }
-    done
-}
-
-/// `from` scaled into all of `to`.
-fn copy(r: &mut GlesRenderer, from: &GlesTexture, to: &mut GlesTexture) -> Result<(), String> {
-    let s = to.size();
-    let out: Size<i32, Physical> = (s.w, s.h).into();
-    let all = Rectangle::from_size(out);
-    let mut fb = r.bind(to).map_err(err)?;
-    let mut frame = r.render(&mut fb, out, Transform::Normal).map_err(err)?;
-    frame.clear(Color32F::from([0.0, 0.0, 0.0, 0.0]), &[all]).map_err(err)?;
-    frame.render_texture_from_to(from, whole(from), all, &[all], &[], Transform::Normal, 1.0, None, &[]).map_err(err)?;
-    let _ = frame.finish().map_err(err)?;
-    Ok(())
 }

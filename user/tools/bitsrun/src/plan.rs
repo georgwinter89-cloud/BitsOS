@@ -46,6 +46,9 @@ pub enum Op {
     RemountRo { dst: String },
     /// A network namespace of its own with only a loopback that is down (PK-6d's triggers: no network, plan 1.7).
     UnshareNet,
+    /// A pid namespace of its own: when the program ends, the kernel ends every process it left behind
+    /// (linux-7.3.1/kernel/pid_namespace.c zap_pid_ns_processes).
+    UnsharePid,
 }
 
 impl std::fmt::Display for Op {
@@ -61,6 +64,7 @@ impl std::fmt::Display for Op {
             Op::Proc { dst } => write!(f, "proc {dst}"),
             Op::RemountRo { dst } => write!(f, "remount-ro {dst}"),
             Op::UnshareNet => write!(f, "unshare-net"),
+            Op::UnsharePid => write!(f, "unshare-pid"),
         }
     }
 }
@@ -71,8 +75,9 @@ pub const SYSTEM_ETC: [&str; 5] = ["resolv.conf", "ssl/certs/ca-certificates.crt
 pub const USER_FOLDERS: [&str; 3] = ["Downloads", "Documents", "Pictures"];
 /// Device classes the view can give (crates/policy `DeviceClass`) and their folders under /dev.
 pub const DEVICES: [(&str, &str); 2] = [("gpu", "/dev/dri"), ("audio", "/dev/snd")];
-/// Top-level folders of the tree besides usr and etc that the view shows read-only at their place.
-pub const TOP_RO: [&str; 2] = ["opt", "srv"];
+/// Top-level folders of the tree besides usr and etc that the view shows read-only at their place (shared with the
+/// program library's check, which walks a package's links as this view will).
+pub use desktopentry::VIEW_TOP_RO as TOP_RO;
 /// The system's font folder (the image's fonts; whatever the system adds below it comes along).
 pub const SYSTEM_FONTS: &str = "/usr/share/fonts";
 /// Where the view shows it, below the home folder: fontconfig's `<dir prefix="xdg">fonts</dir>`, which the
@@ -103,6 +108,8 @@ pub struct System {
     pub user_folders: Vec<String>,
     /// The system's font folder ([`SYSTEM_FONTS`]) when it exists.
     pub fonts: Option<String>,
+    /// The desktop's program-window sockets (`<runtime folder>/*.prog`, FX's program window) there at the start.
+    pub prog_sockets: Vec<String>,
 }
 
 pub struct Input<'a> {
@@ -111,8 +118,7 @@ pub struct Input<'a> {
     pub tree_dir: String,
     /// The package name (None for `--root` runs without `--name`).
     pub name: Option<String>,
-    /// The data folder as the caller sees it.
-    pub data: Option<String>,
+    pub data: Option<Data>,
     pub home: String,
     pub user: String,
     pub system: System,
@@ -123,6 +129,21 @@ pub struct Input<'a> {
     pub program: String,
     /// The program's arguments as the caller gave them (a file name need not be UTF-8).
     pub args: Vec<OsString>,
+    /// `X-BitsOS-Window` of the program's `.desktop` entries (None: no entry names a window).
+    pub window: Option<String>,
+}
+
+/// Where the data folder comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Data {
+    /// A folder as the caller sees it.
+    Dir(String),
+    /// A folder the caller handed over open (bitspkg's triggers, RV-6): the program inherits the descriptor and
+    /// reaches the folder as `/proc/self/fd/<n>`, a path that leads to the open folder itself and through none of
+    /// its parents. It is not bound: a mount needs a path the user may walk in the view's new mount namespace
+    /// (linux-7.3.1/fs/namespace.c do_loopback refuses a source of another namespace), and the folder's parents
+    /// are root's alone.
+    Fd(i32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -162,13 +183,14 @@ pub fn build(i: &Input) -> Result<Plan, String> {
     }
     let src = |rel: &str| format!("{}/{rel}", i.tree_dir);
     p.ops.push(Op::RoBind { src: src("usr"), dst: "/usr".into() });
-    for (l, target) in [("/bin", "usr/bin"), ("/sbin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib")] {
-        p.ops.push(Op::Symlink { target: target.into(), dst: l.into() });
+    for (l, target) in desktopentry::VIEW_LINKS {
+        p.ops.push(Op::Symlink { target: target.into(), dst: format!("/{l}") });
     }
     // A multilib tree (Arch's lib32-*): its 32-bit loader is found through /lib (usr/lib/ld-linux.so.2 links to
     // ../lib32), the libraries through /usr/lib32 and, for programs that name it, /lib32.
-    if t.kind("usr/lib32") == Kind::Dir {
-        p.ops.push(Op::Symlink { target: "usr/lib32".into(), dst: "/lib32".into() });
+    let (l32, t32) = desktopentry::VIEW_LIB32;
+    if t.kind(t32) == Kind::Dir {
+        p.ops.push(Op::Symlink { target: t32.into(), dst: format!("/{l32}") });
     }
     for d in TOP_RO {
         if t.kind(d) == Kind::Dir {
@@ -201,15 +223,23 @@ pub fn build(i: &Input) -> Result<Plan, String> {
     p.ops.push(Op::Dir { dst: "/run".into(), mode: 0o755 });
     if let Some(r) = &i.system.runtime_dir {
         p.ops.push(Op::Bind { src: r.clone(), dst: r.clone() });
+        prog_sockets(i, &mut p);
     }
     p.ops.push(Op::Dir { dst: i.home.clone(), mode: 0o700 });
     fonts(i, &mut p);
     let share = match (&i.name, &i.data) {
-        (Some(n), Some(d)) => {
+        (Some(n), Some(Data::Dir(d))) => {
             let share = format!("{}/.local/share/{n}", i.home);
             p.ops.push(Op::Bind { src: d.clone(), dst: format!("/data/appdata/{n}") });
             p.ops.push(Op::Bind { src: d.clone(), dst: share.clone() });
             Some(share)
+        }
+        (Some(_), Some(Data::Fd(fd))) => {
+            // A run on a handed folder (a package hook's) is measured and capped until the program ends: no child
+            // of it may live on and keep writing into the folder or its stdout.
+            p.ops.insert(0, Op::UnsharePid);
+            p.notes.push(format!("Datenordner: der übergebene offene Ordner, im Programm /proc/self/fd/{fd}; kein Pfad dorthin (RV-6)"));
+            None
         }
         _ => {
             p.notes.push("kein Datenordner: das Programm kann nur nach /tmp schreiben".into());
@@ -226,6 +256,22 @@ pub fn build(i: &Input) -> Result<Plan, String> {
     p.chdir = i.home.clone();
     p.argv = std::iter::once(OsString::from(&i.program)).chain(i.args.iter().cloned()).collect();
     Ok(p)
+}
+
+/// The program-window sockets lie in the runtime folder: a program whose `.desktop` names a window keeps them,
+/// every other program finds /dev/null at their place. Only the sockets there at the start are covered; one the
+/// desktop makes later (a restart) is judged by the desktop alone, by the kernel's record of the connecting
+/// program, which also stands behind this cover.
+fn prog_sockets(i: &Input, p: &mut Plan) {
+    for sock in &i.system.prog_sockets {
+        match &i.window {
+            Some(id) => p.notes.push(format!("Programmfenster: {sock} in der Sicht (X-BitsOS-Window={id})")),
+            None => {
+                p.ops.push(Op::RoBind { src: "/dev/null".into(), dst: sock.clone() });
+                p.notes.push(format!("Programmfenster: {sock} verdeckt (keine .desktop-Datei des Programms nennt X-BitsOS-Window)"));
+            }
+        }
+    }
 }
 
 /// The system's fonts, read-only, where every fontconfig looks by itself: no copy per program, no file written

@@ -111,6 +111,7 @@ async fn pick_frame(r: &Reader<'_>, root: &str, title: Option<&str>, exact_only:
         .or_else(|| looks.first().map(|l| l.0.clone()))
 }
 
+/// The process's short name; none when it ended (or /proc cannot say), and then the window has no name.
 fn comm(pid: u32) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|s| s.trim().to_string()).unwrap_or_default()
 }
@@ -214,13 +215,14 @@ async fn read_window(st: &State, bus: &Bus, pid: u32, args: &Value) -> Result<(V
     let title = args.get("title").and_then(Value::as_str);
     let win_id = args.get("window").and_then(Value::as_str).map_or_else(|| format!("atspi-{pid}"), str::to_string);
     let last = {
-        let all = st.ids.lock().unwrap_or_else(|e| e.into_inner());
+        let all = crate::lock(&st.ids);
         all.get(&win_id).filter(|t| t.pid == pid && !t.frame.is_empty()).map(|t| (t.app.clone(), t.frame.clone()))
     };
     let mut picked = None;
     for app in registry::find(bus, &st.apps, pid).await {
         let last = last.as_ref().filter(|(a, _)| *a == app.bus).map(|(_, f)| f.as_str());
-        if let Some(f) = pick_frame(&Reader::new(bus, &app.bus), &app.root, title, !app.exact, last).await {
+        let found = pick_frame(&Reader::new(bus, &app.bus), &app.root, title, !app.exact, last).await;
+        if let Some(f) = found {
             picked = Some((app, f));
             break;
         }
@@ -230,7 +232,7 @@ async fn read_window(st: &State, bus: &Bus, pid: u32, args: &Value) -> Result<(V
     let mut node = r.node(frame, 0, false).await.ok_or(NO_TREE)?;
     // The window's own name as read now, and the desktop's title when it is news since the last read.
     let prev = {
-        let all = st.ids.lock().unwrap_or_else(|e| e.into_inner());
+        let all = crate::lock(&st.ids);
         all.get(&win_id).map(|t| t.title.clone()).unwrap_or_default()
     };
     let news = title.filter(|t| *t != prev);
@@ -249,7 +251,7 @@ async fn read_window(st: &State, bus: &Bus, pid: u32, args: &Value) -> Result<(V
         Some(a) => a.to_string(),
         None => Some(r.name(&app.root).await).filter(|n| !n.is_empty()).unwrap_or_else(|| comm(pid)),
     };
-    let mut all = st.ids.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = crate::lock(&st.ids);
     let ids = all.entry(win.clone()).or_default();
     ids.for_app(&app.bus, pid);
     ids.frame = node.path.clone();
@@ -285,7 +287,7 @@ async fn locate(st: &State, bus: &Bus, pid: u32, args: &Value) -> Result<Located
     let (win, n) = ids::split(element).ok_or("Diese Element-Nummer kennt Durchblick nicht")?;
     let apps = registry::find(bus, &st.apps, pid).await;
     let (app, path, parent, frame) = {
-        let all = st.ids.lock().unwrap_or_else(|e| e.into_inner());
+        let all = crate::lock(&st.ids);
         // Only the program this window was read from, for the same process: an id never reaches another program.
         let ids = all.get(win).filter(|t| t.pid == pid).ok_or("Dieses Fenster hat Durchblick noch nicht gelesen")?;
         let app = apps.into_iter().find(|a| a.bus == ids.app).ok_or(NO_TREE)?;

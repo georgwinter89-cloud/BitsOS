@@ -1,0 +1,6 @@
+unit	cause	V2	failed	exit	unanswered calls	counted	first lines
+adsldp:ldap	sockopt level=6 optname=3	failed	1 of 21	1	sockopt level=6 optname=3, enosys io_uring_setup	alone	ldap.c:212: Test failed: ldap_connect returned 0x51
+adsldp:sysinfo	sockopt level=6 optname=3	crashed	1 of 1	-1073741819	sockopt level=6 optname=3	alone	(ended with 0xc0000005) | sysinfo.c:127: Test failed: got 0x80004001 | Unhandled exception: page fault on read access to 0x00000000 in 64-bit code (0x00006ffffc1a2b3c).
+cmd.exe:batch	ioctl 0x541b	timeout	0 of 0	-	ioctl 0x541b	module	(no done line: the run ended inside this unit, silent too long) | batch.c:390: Test marked todo: unexpected char 0x39 position 11 in line 22 (got 'ERRORLEVEL 9009', wanted 'ERRORLEVEL 3') | batch.c:390: Test marked todo: unexpected char 0x53 position 0 in line 61 (got 'SUCCESS 1', wanted 'FAILURE 1') | batch.c:390: Test marked todo: unexpected char 0x30 position 8 in line 64 (got 'SUCCESS 0', wanted 'SUCCESS 666')
+dnsapi:cache	no unanswered call counted (noreport)	noreport	0 of 0	wine:1	no unanswered call counted (noreport)	-	wine: starting /data/wt/winetest64.exe -c -t bitsos -o items/dnsapi/report.txt dnsapi | wine: Wine ended (code 1) after 2 s
+advapi32:cred	no unanswered call counted (timeout)	timeout	0 of 0	258	no unanswered call counted (timeout)	-	(winetest ended it at its own limit)

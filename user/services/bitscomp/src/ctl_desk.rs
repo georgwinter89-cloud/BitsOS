@@ -14,60 +14,17 @@ use crate::desk::Ring;
 use crate::state::App;
 use crate::wm::Action;
 
+/// One arm per command word of the header's list; None for a line that is not one of them.
 pub fn execute(app: &mut App, words: &[&str], line: &str) -> Option<Result<String, String>> {
-    let rest = |n: usize| line.split_whitespace().skip(n).collect::<Vec<_>>().join(" ");
     let r = match words.first().copied()? {
-        "ws" => match words.get(1).copied() {
-            None => Ok(ws_list(app)),
-            Some("new") => Ok(format!("ws {}", app.ws_new() + 1)),
-            // ws remove [N] [--move]: workspace N (1-based, the shown one without N); only an empty one, unless
-            // --move moves its windows into the neighbour as the x's question does on "Schließen".
-            Some("remove") => {
-                let moving = words.contains(&"--move");
-                let n = words.get(2).filter(|w| **w != "--move").map(|w| w.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= app.ws_count()));
-                match n {
-                    Some(None) => Err(format!("no workspace {}", words[2])),
-                    Some(Some(n)) => remove(app, n - 1, moving),
-                    None => remove(app, app.desk.active, moving),
-                }
-            }
-            Some(n) => match n.parse::<usize>() {
-                Ok(i) if i >= 1 && i <= app.ws_count() => {
-                    app.act(Action::Workspace(i - 1));
-                    Ok(format!("ws {i}"))
-                }
-                _ => Err(format!("no workspace {n}")),
-            },
-        },
-        "address" => match words.get(1).copied() {
-            Some("open") => {
-                let (text, w) = match words.last().copied() {
-                    Some("tile") if words.len() > 3 => (words[2..words.len() - 1].join(" "), Where::Tile),
-                    Some("tab") if words.len() > 3 => (words[2..words.len() - 1].join(" "), Where::Tab),
-                    _ => (rest(2), Where::Tab),
-                };
-                app.open_address(&text, w, None);
-                Ok(app.desk.notice.as_ref().map_or("ok".into(), |(n, _)| format!("notice {n}")))
-            }
-            _ => {
-                app.address_begin(None);
-                let typed = rest(1);
-                if let Some(e) = app.desk.edit.as_mut()
-                    && !typed.is_empty()
-                {
-                    e.text = typed.clone();
-                    e.cursor = typed.chars().count();
-                }
-                app.chrome_dirty();
-                Ok("editing".into())
-            }
-        },
+        "ws" => ws(app, words),
+        "address" => address(app, words, line),
         // The notice line, and `notice clear` (tests: a notice runs out after 5 s, which a screenshot must not race).
         "notice" => {
             if words.get(1) == Some(&"clear") && app.desk.notice.take().is_some() {
                 app.chrome_dirty();
             }
-            Ok(app.desk.notice.as_ref().map_or("notice none".into(), |(n, _)| format!("notice {n}")))
+            Ok(app.desk.notice.as_ref().map_or("notice none".into(), |n| format!("notice {}", n.text)))
         }
         // The address bar's text while it is edited (tests of the key repeat).
         "edit" => Ok(match &app.desk.edit {
@@ -82,34 +39,9 @@ pub fn execute(app: &mut App, words: &[&str], line: &str) -> Option<Result<Strin
             app.act(Action::Workspaces);
             Ok(format!("workspaces {}", if app.theme.layout.workspaces { "open" } else { "folded" }))
         }
-        "reveal" => {
-            let ch = app.chrome();
-            match words.get(1).copied() {
-                Some("left") if !ch.list_docked => app.desk.reveal.show(crate::reveal::Edge::Left),
-                Some("right") if !ch.side_docked => app.desk.reveal.show(crate::reveal::Edge::Right),
-                Some("none") => {
-                    app.desk.reveal.clear();
-                }
-                Some("left" | "right") => return Some(Err("that bar is docked, nothing to reveal".into())),
-                _ => return Some(Err("reveal left|right|none".into())),
-            }
-            app.chrome_dirty();
-            app.layout_dirty = true;
-            Ok(bars(app))
-        }
+        "reveal" => reveal(app, words),
         "bars" => Ok(bars(app)),
-        "ring" => {
-            let r = match words.get(1).copied() {
-                Some("idle") => Ring::Idle,
-                Some("listening") => Ring::Listening,
-                Some("thinking") => Ring::Thinking,
-                Some("working") => Ring::Working,
-                Some("waiting") => Ring::Waiting,
-                _ => return Some(Err("ring idle|listening|thinking|working|waiting".into())),
-            };
-            app.set_ring(r);
-            Ok(format!("ring {} ({})", r.word(), crate::ring::hint(r)))
-        }
+        "ring" => ring(app, words),
         "theme" => Ok(theme_line(app)),
         // WY-5b: the settings pages and where foot's colours are.
         "page" => {
@@ -126,7 +58,7 @@ pub fn execute(app: &mut App, words: &[&str], line: &str) -> Option<Result<Strin
             app.theme.dark
         )),
         "set" if words.len() >= 3 => {
-            app.settings.set(words[1], &rest(2));
+            app.settings.set(words[1], &rest(line, 2));
             app.apply_settings(words[1]);
             Ok(theme_line(app))
         }
@@ -145,25 +77,122 @@ pub fn execute(app: &mut App, words: &[&str], line: &str) -> Option<Result<Strin
             app.session_restore();
             Ok("ok".into())
         }
-        // PK-L1a: the program index, A-Z or best match first (`id\tname\tsource\ticon-state\texec` per line).
-        "library" => match words.get(1).copied() {
-            None => Ok(crate::library::Index::lines(&app.library.matches(""))),
-            Some("search") if words.len() > 2 => Ok(crate::library::Index::lines(&app.library.matches(&rest(2)))),
-            // PK-L1b: the overlay, for tests and the desk's check over MCP.
-            Some("open") => {
-                app.library_open("ctl");
-                Ok(app.library_state())
-            }
-            Some("close") => {
-                app.library_close("ctl");
-                Ok(app.library_state())
-            }
-            Some("state") => Ok(app.library_state()),
-            _ => Err("library [search QUERY | open | close | state]".into()),
-        },
+        "library" => library(app, words, line),
         _ => return None,
     };
     Some(r)
+}
+
+/// The command line's words from the `n`th on, joined by one space.
+fn rest(line: &str, n: usize) -> String {
+    line.split_whitespace().skip(n).collect::<Vec<_>>().join(" ")
+}
+
+/// ws | ws new [windows] | ws N | ws remove [N] [--move].
+fn ws(app: &mut App, words: &[&str]) -> Result<String, String> {
+    match words.get(1).copied() {
+        None => Ok(ws_list(app)),
+        Some("new") => match words.get(2).copied() {
+            None => Ok(format!("ws {}", app.ws_new() + 1)),
+            Some("windows") => Ok(format!("ws {}", app.ws_new_kind(crate::room::RoomKind::Windows) + 1)),
+            Some(k) => Err(format!("no workspace kind {k:?} (ws new, ws new windows)")),
+        },
+        // ws remove [N] [--move]: workspace N (1-based, the shown one without N); only an empty one, unless
+        // --move moves its windows into the neighbour as the x's question does on "Schließen".
+        Some("remove") => {
+            let moving = words.contains(&"--move");
+            let n = words.get(2).filter(|w| **w != "--move").map(|w| w.parse::<usize>().ok().filter(|n| *n >= 1 && *n <= app.ws_count()));
+            match n {
+                Some(None) => Err(format!("no workspace {}", words[2])),
+                Some(Some(n)) => remove(app, n - 1, moving),
+                None => remove(app, app.desk.active, moving),
+            }
+        }
+        Some(n) => match n.parse::<usize>() {
+            Ok(i) if i >= 1 && i <= app.ws_count() => {
+                app.act(Action::Workspace(i - 1));
+                Ok(format!("ws {i}"))
+            }
+            _ => Err(format!("no workspace {n}")),
+        },
+    }
+}
+
+/// address [TEXT] | address open TEXT [tab|tile].
+fn address(app: &mut App, words: &[&str], line: &str) -> Result<String, String> {
+    match words.get(1).copied() {
+        Some("open") => {
+            let (text, w) = match words.last().copied() {
+                Some("tile") if words.len() > 3 => (words[2..words.len() - 1].join(" "), Where::Tile),
+                Some("tab") if words.len() > 3 => (words[2..words.len() - 1].join(" "), Where::Tab),
+                _ => (rest(line, 2), Where::Tab),
+            };
+            app.open_address(&text, w, None);
+            Ok(app.desk.notice.as_ref().map_or("ok".into(), |n| format!("notice {}", n.text)))
+        }
+        _ => {
+            app.address_begin(None);
+            let typed = rest(line, 1);
+            if let Some(e) = app.desk.edit.as_mut()
+                && !typed.is_empty()
+            {
+                e.text = typed.clone();
+                e.cursor = typed.chars().count();
+            }
+            app.chrome_dirty();
+            Ok("editing".into())
+        }
+    }
+}
+
+/// reveal left|right|none.
+fn reveal(app: &mut App, words: &[&str]) -> Result<String, String> {
+    let ch = app.chrome();
+    match words.get(1).copied() {
+        Some("left") if !ch.list_docked => app.desk.reveal.show(crate::reveal::Edge::Left),
+        Some("right") if !ch.side_docked => app.desk.reveal.show(crate::reveal::Edge::Right),
+        Some("none") => {
+            app.desk.reveal.clear();
+        }
+        Some("left" | "right") => return Err("that bar is docked, nothing to reveal".into()),
+        _ => return Err("reveal left|right|none".into()),
+    }
+    app.chrome_dirty();
+    app.layout_dirty = true;
+    Ok(bars(app))
+}
+
+/// ring idle|listening|thinking|working|waiting.
+fn ring(app: &mut App, words: &[&str]) -> Result<String, String> {
+    let r = match words.get(1).copied() {
+        Some("idle") => Ring::Idle,
+        Some("listening") => Ring::Listening,
+        Some("thinking") => Ring::Thinking,
+        Some("working") => Ring::Working,
+        Some("waiting") => Ring::Waiting,
+        _ => return Err("ring idle|listening|thinking|working|waiting".into()),
+    };
+    app.set_ring(r);
+    Ok(format!("ring {} ({})", r.word(), crate::ring::hint(r)))
+}
+
+/// PK-L1a: the program index, A-Z or best match first (`id\tname\tsource\ticon-state\texec` per line).
+fn library(app: &mut App, words: &[&str], line: &str) -> Result<String, String> {
+    match words.get(1).copied() {
+        None => Ok(crate::library::Index::lines(&app.library.matches(""))),
+        Some("search") if words.len() > 2 => Ok(crate::library::Index::lines(&app.library.matches(&rest(line, 2)))),
+        // PK-L1b: the overlay, for tests and the desk's check over MCP.
+        Some("open") => {
+            app.library_open("ctl");
+            Ok(app.library_state())
+        }
+        Some("close") => {
+            app.library_close("ctl");
+            Ok(app.library_state())
+        }
+        Some("state") => Ok(app.library_state()),
+        _ => Err("library [search QUERY | open | close | state]".into()),
+    }
 }
 
 /// "bars workspaces=docked|folded|revealed sidebar=…".
@@ -182,9 +211,10 @@ fn ws_list(app: &App) -> String {
     for i in 0..app.ws_count() {
         let (tiles, tabs) = app.ws_counts(i);
         out.push_str(&format!(
-            "ws {} active={} tiles={tiles} tabs={tabs} name={:?}\n",
+            "ws {} active={} tiles={tiles} tabs={tabs} kind={} name={:?}\n",
             i + 1,
             i == app.desk.active,
+            app.room_kind(i).word(),
             app.desk.names[i]
         ));
     }

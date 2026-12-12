@@ -8,6 +8,10 @@
 #     pass leaves ext4 clean: the volume taken out of the pool on the host is e2fsck -fn clean.
 #  2. Second boot of the same image: data.img is found and mounted (created=false), the boot counter reads 2;
 #     e2fsck -fn clean again, the files of boot 1 are there (debugfs).
+# proves: /data is made on the stick's data.img at the first boot with its folders and owners, found again at the second, and stays e2fsck-clean with its files
+# run: gate
+# vcpus: 4
+# mem: 2G
 set -eu
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
@@ -60,7 +64,8 @@ check_volume() {
     echo "ok: $tag: e2fsck -fn clean ($(stat -c %s "$out/data.img") bytes data.img, volume $(stat -c %s "$out/vol.img") bytes)"
 }
 
-cargo xtask image --name "$NAME" --ktest --config-extra "ktest=fs.ext4.data;data_img_mb=64;loglevel=info"
+# WN-1: ab.ioctl.getflags_ext4 (FS_IOC_GETFLAGS on an ext4 /data) runs in both boots too.
+cargo xtask image --name "$NAME" --ktest --config-extra "ktest=fs.ext4.data,ab.ioctl.getflags_ext4;data_img_mb=64;loglevel=info"
 # Room for data.img (64 MiB) and the 512 MiB V2 keeps free on the stick: rebuild the FAT image larger from xtask's
 # ESP tree, the way xtask makes it (mkfs.fat -F 32 -n BITSOS, mcopy).
 kib=$(( $(stat -c %s "$IMG") / 1024 + 700 * 1024 ))
@@ -84,7 +89,8 @@ grep -aq "ext4 data.created path=/boot/BITSOS2/data.img bytes=67108864" "$LOG" |
 grep -aq "ext4 data.mounted at=/data pool=true writable=true created=true" "$LOG" || fail "boot 1: /data not mounted from the new pool"
 grep -aq "KTEST ok fs.ext4.data " "$LOG" || fail "boot 1: fs.ext4.data"
 grep -aq "ext4 ktest.data_write boots=1 created=true" "$LOG" || fail "boot 1: fs.ext4.data_write did not write (boots=1)"
-grep -aq "KTEST done passed=3 failed=0" "$LOG" || fail "boot 1: ktests not green"
+grep -aq "KTEST ok ab.ioctl.getflags_ext4 " "$LOG" || fail "boot 1: ab.ioctl.getflags_ext4"
+grep -aq "KTEST done passed=4 failed=0" "$LOG" || fail "boot 1: ktests not green"
 mdir -i "$IMG" ::BITSOS2/data.img.new > /dev/null 2>&1 && fail "boot 1: data.img.new left over"
 FSCK=$(fsck.fat -n "$IMG" 2>&1) || fail "boot 1: fsck.fat -n not clean on the stick: $FSCK"
 check_volume boot1
@@ -97,7 +103,8 @@ grep -aq "ext4 data.creating path=/boot/" "$LOG" && fail "boot 2: data.img made 
 grep -aq "ext4 data.mounted at=/data pool=true writable=true created=false" "$LOG" || fail "boot 2: /data not mounted from the image of boot 1"
 grep -aq "ext4 journal.replayed" "$LOG" && fail "boot 2: a journal replay after a clean power-off"
 grep -aq "ext4 ktest.data_write boots=2 created=false" "$LOG" || fail "boot 2: the boot counter of boot 1 was not read back (boots=2)"
-grep -aq "KTEST done passed=3 failed=0" "$LOG" || fail "boot 2: ktests not green"
+grep -aq "KTEST ok ab.ioctl.getflags_ext4 " "$LOG" || fail "boot 2: ab.ioctl.getflags_ext4"
+grep -aq "KTEST done passed=4 failed=0" "$LOG" || fail "boot 2: ktests not green"
 check_volume boot2
 B=$(debugfs -R "cat /ktest-fs8c/boots" "$RUN_DIR/boot2/vol.img" 2>/dev/null)
 [ "$B" = "2" ] || fail "boot 2: /ktest-fs8c/boots on the host reads '$B'"

@@ -428,8 +428,8 @@ fn the_stage_arguments() {
         assert_eq!(Stage::parse(st.name()), Some(st));
     }
     // Linux's chain first, in Linux's order; then the looks and the ring's destroy.
-    assert_eq!(Stage::ALL.map(Stage::name), ["nbif", "gmc", "ih", "sos", "ring", "toc", "tmr", "fw", "autoload", "fwrest", "ta", "pmfw", "gcboot", "gchub", "gccp", "mes", "mesq", "gcring", "sdma", "sdmatest", "ringtest", "alive", "bootloader", "smu", "destroy", "state"]);
+    assert_eq!(Stage::ALL.map(Stage::name), ["nbif", "gmc", "ih", "sos", "ring", "toc", "tmr", "fw", "autoload", "fwrest", "ta", "pmfw", "dmub", "gcboot", "gchub", "gccp", "mes", "mesq", "gcring", "sdma", "sdmatest", "ringtest", "late", "alive", "bootloader", "smu", "destroy", "state"]);
     assert_eq!(Stage::ALL[..Stage::CHAIN.len()], Stage::CHAIN);
-    assert!(p(r#"{"stage":"setup_tmr"}"#).unwrap_err().ends_with("one of nbif, gmc, ih, sos, ring, toc, tmr, fw, autoload, fwrest, ta, pmfw, gcboot, gchub, gccp, mes, mesq, gcring, sdma, sdmatest, ringtest, alive, bootloader, smu, destroy, state"));
+    assert!(p(r#"{"stage":"setup_tmr"}"#).unwrap_err().ends_with("one of nbif, gmc, ih, sos, ring, toc, tmr, fw, autoload, fwrest, ta, pmfw, dmub, gcboot, gchub, gccp, mes, mesq, gcring, sdma, sdmatest, ringtest, late, alive, bootloader, smu, destroy, state"));
     assert!(p(r#"{"until":"ring"}"#).is_err(), "a card takes stage, not until");
 }

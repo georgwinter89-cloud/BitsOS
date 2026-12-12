@@ -5,6 +5,7 @@
 //! brave-bin is that release unpacked); Steam's are Valve's bootstrap and licence files from the steam-launcher deb
 //! and the client packages named in `user/ports/steam/pins.txt`.
 
+use crate::util::report_absent;
 use bitsos_install::sha;
 use bitsos_install::vendor::{File, List, Source};
 use std::path::{Path, PathBuf};
@@ -55,7 +56,8 @@ pub fn split(root: &Path, tree: &str, files: &[(String, PathBuf)]) -> Result<(Ve
             let deb = pin("launcher").filter(|v| v.len() == 2).ok_or("steam pins.txt: no launcher line")?;
             let man = pin("manifest").filter(|v| v.len() == 3).ok_or("steam pins.txt: no manifest line")?;
             let cache = std::env::var_os("V2_DOWNLOADS").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/bitsos-v2/downloads"))).map(|d| d.join("steam"));
-            let deb_size = cache.as_ref().and_then(|c| std::fs::metadata(c.join(&deb[0])).ok()).map(|m| m.len());
+            // Not in the download cache: no size in the list; any other error is reported and counts the same.
+            let deb_size = cache.as_ref().and_then(|c| report_absent(std::fs::metadata(c.join(&deb[0])), || "the Steam launcher in the download cache".into())).map(|m| m.len());
             l.sources.push(Source { id: "deb".into(), url: format!("{STEAM_DEBS}/{}", deb[0]), size: deb_size, sha256: Some(deb[1].clone()), cache_name: deb[0].clone() });
             let manifest_file = format!("package/{}.manifest", man[0]);
             let from_deb = [

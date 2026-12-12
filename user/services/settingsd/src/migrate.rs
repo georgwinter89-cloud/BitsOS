@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 /// ctxd's `context.claude.*`/`context.strata.*` are options of its own file.
 const RENAMED: &[(&str, &str)] = &[("claude.name", "ai.assistant.name")];
 
+/// The new name of a renamed key (`RENAMED`), for `rules.rs`: an old name is ruled as its new one.
+pub fn new_name(old: &str) -> Option<&'static str> {
+    RENAMED.iter().find(|(o, _)| *o == old).map(|(_, n)| *n)
+}
+
 /// How often a refused marker write is tried again.
 const MARKER_RETRY: Duration = Duration::from_secs(2);
 

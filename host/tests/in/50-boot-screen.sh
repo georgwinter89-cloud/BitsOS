@@ -1,6 +1,6 @@
 #!/bin/bash
 # slow
-# DS-4: the boot screen on QEMU's 2560x1440 GOP screen, eight boots. The desktop starts once the GPU is up;
+# DS-4: the boot screen on QEMU's 2560x1440 GOP screen, ten boots. The desktop starts once the GPU is up;
 # QEMU has no GPU, so each boot that wants a desktop start has the test-only stand-ins `drm=fake` (a node) and
 # `gpu_boot_fake=up` (the GPU's start that holds the desktop until it is up) and the test key `ktest_desktop_program=`
 # (a stand-in program; QEMU has no GPU for bitscomp, Georg 18.11.):
@@ -20,12 +20,27 @@
 #  7. errlvl (IN-9, loglevel=error as on Georg's Mini-PC): every step settles and the stand-in takes the screen,
 #     although no Info line reaches the ring (klog's watch feeds the list); none of them is on serial.
 #  8. warnlvl: the same at loglevel=warn.
+#  9. noset (AS-4, CONFIG animset=keins, a set the image does not ship): the boot screen says in one line that the
+#     set's still picture is missing, in the journal (Error) and in /proc/bitsos/boot, and goes on with the step list
+#     on the plain ground: the screendump equals that model pixel for pixel (never another set's picture).
+# 10. default (AS-4, no animset= in CONFIG, as on every machine whose choice never reached CONFIG.TXT): the default set
+#     licht's still picture shows without the step list, in the journal (Info) and /proc/bitsos/boot (`set licht
+#     shown`); the screendump equals that model (the tree's licht boot.png) pixel for pixel.
 # BITSOS_REQUIRE_WATCH=1 (the desk's gate once IN-9's klog/kernel change requests are in): boots 7/8 and the
 # in.boot.watch ktest must run, not skip.
 # Before the boots: the font rasteriser is no normal dependency of the console (kernel) crate.
+# AS-4: every boot but noset and default chooses the set absicht (CONFIG animset=absicht); the model's ground is the set /proc/bitsos/boot
+# names (`set <id> shown`: that set's boot.png from the tree, the one `cargo xtask animset-stills` put into the image;
+# `missing`: the plain ground with the kernel's line).
 # Prints the kernel-ready times of boots 4 and 1 (numbers only; timing is judged on the Mini-PC).
+# proves: the boot screen draws exactly the Rust model from /proc/bitsos/boot and ends to the console, a key or the desktop as each of ten boots demands, also at loglevel error and warn, without the chosen set's picture, and with the default set licht's picture when CONFIG names none
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/in-50-boot-screen}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -62,9 +77,12 @@ cleanup() {
 trap cleanup EXIT
 
 boot() {
-    local mode="$1" extra="$2" opts="${3:-}" level="${4:-info}"
+    local mode="$1" extra="$2" opts="${3:-}" level="${4:-info}" set="${5-absicht}" choice=""
     LOG="$RUN_DIR/serial-$mode.log"
-    cargo xtask image --name "$NAME" $opts --config-extra "token=$TOKEN;mcp_port=8765;loglevel=$level$extra"
+    # AS-4: by default the set absicht, whose still picture is the design-v2 scene these boots look for (its ring's core);
+    # an empty set leaves animset= out, so the kernel takes its default.
+    if [ -n "$set" ]; then choice=";animset=$set"; fi
+    mcp_image --name "$NAME" $opts --config-extra "token=$TOKEN;mcp_port=8765;loglevel=$level$choice$extra"
     stop_qemu
     rm -f "$LOG" "$QMP"
     cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 400 --serial-log "$LOG" -- \
@@ -119,10 +137,12 @@ need_line missing "console bootscreen.end reason=desktop-failed"
 
 boot emergency ";ktest=in.boot" --ktest
 need_line emergency "KTEST ok in.boot.emergency"
-want_done="KTEST done passed=4 failed=0 skipped=0|KTEST done passed=3 failed=0 skipped=1"
-if [ "${BITSOS_REQUIRE_WATCH:-0}" = 1 ]; then want_done="KTEST done passed=4 failed=0 skipped=0"; fi
+# AS-4: in.boot.still is the fifth (the set's still picture decoded by the kernel).
+need_line emergency "KTEST ok in.boot.still"
+want_done="KTEST done passed=5 failed=0 skipped=0|KTEST done passed=4 failed=0 skipped=1"
+if [ "${BITSOS_REQUIRE_WATCH:-0}" = 1 ]; then want_done="KTEST done passed=5 failed=0 skipped=0"; fi
 grep -aEq "$want_done" "$RUN_DIR/serial-emergency.log" \
-    || { echo "RED (emergency): want the four in.boot ktests passed (in.boot.watch may skip only without klog's watch)"; exit 1; }
+    || { echo "RED (emergency): want the five in.boot ktests passed (in.boot.watch may skip only without klog's watch)"; exit 1; }
 
 # No extra lines below the level: the step events (Info) never reach the ring, so serial (which prints the ring)
 # has none after klog applied the level (the early ring's own lines come before it).
@@ -134,7 +154,19 @@ for lvl in error warn; do
     done
 done
 
+# AS-4: a chosen set without a picture in the image: one line, the journal's Error line, the list on the plain ground.
+boot noset "$DESK;ktest_desktop_program=/bin/sleep 30" "" info keins
+need_line noset "console bootscreen.begin width=2560 height=1440"
+need_line noset "E console bootscreen.picture_missing set=keins reason=not_in_image"
+if grep -aq "console bootscreen.picture set=" "$RUN_DIR/serial-noset.log"; then echo "RED (noset): a picture was shown for a set the image does not ship"; exit 1; fi
+
+# AS-4: no choice in CONFIG: the default set licht's still picture, alone (no list over it), equals its model.
+boot default "$DESK;ktest_desktop_program=/bin/sleep 30" "" info ""
+need_line default "console bootscreen.begin width=2560 height=1440"
+need_line default "I console bootscreen.picture set=licht list=false"
+if grep -aq "console bootscreen.picture_missing" "$RUN_DIR/serial-default.log"; then echo "RED (default): the default set's picture is missing"; exit 1; fi
+
 ready_ms() { grep -a "I kernel ready" "$RUN_DIR/serial-$1.log" | head -1 | sed -E 's/^\[ *([0-9]+)\.([0-9]{3}).*/\1\2/' | sed 's/^0*//'; }
 echo "kernel ready (QEMU, numbers only): no GPU $(ready_ms nonode) ms, desktop start failing $(ready_ms fail) ms, $(ready_ms up) ms"
 grep -a "console bootscreen.drawn" "$RUN_DIR"/serial-*.log | sed 's/^/  /'
-echo "in boot screen: green (early picture = model, failing step drawn, 3 failed starts -> text console with message, key -> text console, a desktop program takes the screen, no GPU -> text console without a start, loglevel=error and warn start the desktop)"
+echo "in boot screen: green (early picture = model, failing step drawn, 3 failed starts -> text console with message, key -> text console, a desktop program takes the screen, no GPU -> text console without a start, loglevel=error and warn start the desktop, a set without its picture -> its line over the plain ground = model, no choice -> licht's picture = model)"

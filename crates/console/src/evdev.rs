@@ -241,6 +241,8 @@ pub trait Listener: Send + Sync {
     fn lost(&self) -> u64 {
         0
     }
+    /// Its device went (Linux `evdev_hangup`): a reader blocked on it wakes and sees ENODEV.
+    fn hangup(&self) {}
 }
 
 /// A reader with its own queue (Linux `evdev_client`): every event pushed after `subscribe` lands in it, bounded
@@ -498,6 +500,12 @@ impl EvdevSink {
         self.clients.lock().push((id, l));
         id
     }
+    /// The listeners of device `event_id` hear that it went.
+    fn hangup(&self, event_id: u32) {
+        for (_, c) in self.clients.lock().iter().filter(|(_, c)| c.device() == Some(event_id)) {
+            c.hangup();
+        }
+    }
     /// Removes a listener and the grabs it held.
     pub fn detach(&self, id: u64) {
         {
@@ -676,9 +684,12 @@ impl EvdevSink {
         self.seq.load(Ordering::Acquire)
     }
     /// Events with a sequence number >= `seq` still in the look-back window, oldest first. Nothing is taken from
-    /// the reader's ring.
+    /// the reader's ring. The copy's room is taken before the lock (`push` keeps the window at RECENT at most),
+    /// so the locked part only copies, as Linux's evdev reads its ring (`evdev_fetch_next_event`).
     pub fn recent_since(&self, seq: u64) -> Vec<(u64, InputEvent)> {
-        self.recent.lock().iter().filter(|(s, _)| *s >= seq).copied().collect()
+        let mut out = Vec::with_capacity(RECENT);
+        out.extend(self.recent.lock().iter().filter(|(s, _)| *s >= seq).copied());
+        out
     }
 
     /// Whether any device (MCP injection included) holds `code`.
@@ -734,67 +745,6 @@ static SINK: EvdevSink = EvdevSink::new();
 
 pub fn sink() -> &'static EvdevSink {
     &SINK
-}
-
-// ---- held-key union
-
-/// Which devices hold which keys. A key is held while any device holds it; a device's release ends the union
-/// only when no other device still holds the key (V1: "a key counts as released only when every keyboard
-/// released it"). A holder is (device number, injected): MCP injection never shares a holder with a real
-/// device, whatever number it uses.
-#[derive(Clone, Debug, Default)]
-pub struct KeyUnion {
-    by_key: BTreeMap<u16, Vec<(u32, bool)>>,
-}
-
-impl KeyUnion {
-    pub const fn new() -> Self {
-        KeyUnion { by_key: BTreeMap::new() }
-    }
-    /// Takes one event; `Some(true)` when the union of its key went from released to held, `Some(false)` when
-    /// it went back, `None` otherwise (other kinds, repeats, a key another device holds too).
-    pub fn apply(&mut self, ev: &InputEvent) -> Option<bool> {
-        if ev.kind != EV_KEY || ev.value == 2 {
-            return None;
-        }
-        if ev.value == 0 {
-            let holders = self.by_key.get_mut(&ev.code)?;
-            let before = holders.len();
-            holders.retain(|&h| h != (ev.device, ev.injected));
-            if holders.len() == before || !holders.is_empty() {
-                return None;
-            }
-            self.by_key.remove(&ev.code);
-            return Some(false);
-        }
-        let holders = self.by_key.entry(ev.code).or_default();
-        if holders.contains(&(ev.device, ev.injected)) {
-            return None;
-        }
-        holders.push((ev.device, ev.injected));
-        (holders.len() == 1).then_some(true)
-    }
-    pub fn held(&self, code: u16) -> bool {
-        self.by_key.contains_key(&code)
-    }
-    pub fn held_physical(&self, code: u16) -> bool {
-        self.by_key.get(&code).is_some_and(|h| h.iter().any(|(_, injected)| !injected))
-    }
-    pub fn keys(&self) -> Vec<u16> {
-        self.by_key.keys().copied().collect()
-    }
-    /// The keys `device` holds, each with the holder's injected flag.
-    pub fn holders_of(&self, device: u32) -> Vec<(u16, bool)> {
-        let mut v = Vec::new();
-        for (&k, h) in &self.by_key {
-            for &(d, inj) in h {
-                if d == device {
-                    v.push((k, inj));
-                }
-            }
-        }
-        v
-    }
 }
 
 // ---- input devices
@@ -1059,6 +1009,7 @@ impl InputDevice {
     /// The device is gone: its keys released at once, its number freed (and its `/dev/input/eventN` removed).
     pub fn unregister(&self, time_ns: u64) {
         let released = self.release_all(time_ns);
+        self.sink.hangup(self.event_id());
         DEVICES.lock().retain(|d| !core::ptr::eq(&**d, self));
         if let Some(g) = self.sink.grabbed_by(self.event_id()) {
             let _ = self.sink.ungrab(self.event_id(), g);
@@ -1143,6 +1094,9 @@ fn defuzz(value: i32, old: i32, fuzz: i32) -> i32 {
     }
     value
 }
+
+mod keyunion;
+pub use keyunion::KeyUnion;
 
 #[cfg(test)]
 mod tests;

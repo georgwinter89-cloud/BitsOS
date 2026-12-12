@@ -63,6 +63,15 @@ impl Mounted {
 }
 
 static MOUNTED: Mutex<Option<Mounted>> = Mutex::named("fat.stick", None);
+/// The mounted volume's write decision is made (`stick.decided`, either way): until then it is read-only only for
+/// now, while USB settles and the identity is checked (on the Gaming-PC's NVMe about two seconds after the desktop
+/// came, 11.12.2026), and whoever waits for writing must ask again instead of giving up.
+static DECIDED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the mounted volume's write decision is made (false while none is mounted).
+pub fn write_decided() -> bool {
+    DECIDED.load(Ordering::Acquire) && MOUNTED.lock().is_some()
+}
 /// A mount is under way (two registrations of the stick never mount twice).
 static MOUNTING: AtomicBool = AtomicBool::new(false);
 /// Why the last mount attempt left the stick read-only or unmounted (for the ktests and MCP checks).
@@ -145,11 +154,11 @@ fn local_offset(utc: i64) -> i32 {
 }
 pub const CLOCK: Clock = Clock { now: utc_now, offset: local_offset };
 
-fn is_listed(d: &Arc<Disk>) -> bool {
+pub(crate) fn is_listed(d: &Arc<Disk>) -> bool {
     block::disks().iter().any(|x| Arc::ptr_eq(x, d))
 }
 
-fn gate_for(d: &Arc<Disk>) -> Arc<StickGate> {
+pub(crate) fn gate_for(d: &Arc<Disk>) -> Arc<StickGate> {
     let mut g = GATES.lock();
     g.retain(|(w, _)| w.strong_count() > 0);
     let me = Arc::downgrade(d);
@@ -173,6 +182,24 @@ pub fn start_lba() -> u64 {
 /// Why the mounted stick is read-only (or was not mounted); None: read-write.
 pub fn last_reason() -> Option<&'static str> {
     *LAST.lock()
+}
+
+/// Where the boot stick's write decision stands, for user space (`/sys/bitsos/stick`): `deciding` while a mount is
+/// under way (the stick is read-only until its identity is decided, about 2 s after USB found it), then `rw`,
+/// `ro [why]` or `none [why]`. settingsd waits quietly while it says `deciding`.
+pub fn state_line() -> String {
+    if MOUNTING.load(Ordering::Acquire) {
+        return "deciding".into();
+    }
+    let word = match MOUNTED.lock().as_ref() {
+        Some(m) if m.vol.writable() => return "rw".into(),
+        Some(_) => "ro",
+        None => "none",
+    };
+    match last_reason() {
+        Some(why) => alloc::format!("{word} {why}"),
+        None => word.into(),
+    }
 }
 
 /// Waits (sleeping) up to `ms` for the boot stick to be mounted and the write decision made (USB enumerates
@@ -216,7 +243,7 @@ pub fn mount_stick(d: Arc<Disk>) -> Result<(), &'static str> {
 
 /// Waits until no disk came or went for 2 s (at most 30 s): a second stick plugged with the first is seen
 /// before writing is allowed.
-fn settle() {
+pub(crate) fn settle() {
     let now = || ksync::now_ns().unwrap_or(u64::MAX);
     let end = now().saturating_add(30_000_000_000);
     let (mut last, mut quiet) = (block::generation(), now());
@@ -252,6 +279,7 @@ fn mount_inner(d: Arc<Disk>) -> Result<Option<&'static str>, &'static str> {
     if MOUNTED.lock().is_some() {
         return Err("a boot stick is mounted already");
     }
+    DECIDED.store(false, Ordering::Release);
     let identity = block::policy::stick_identity().ok_or("no boot stick identity")?;
     let block0 = identity.block0.ok_or("bitsboot could not read the stick's block 0")?;
     let scan = d.scan();
@@ -270,12 +298,17 @@ fn mount_inner(d: Arc<Disk>) -> Result<Option<&'static str>, &'static str> {
     };
     let gate = gate_for(&vd);
     let dev = Arc::new(DiskDev::new(vd.clone(), start, sectors, Some(gate.clone())));
-    let vol = Volume::mount(dev, Options { writable: false, stick: true }, CLOCK)?;
+    let vol = Volume::mount(dev, Options { writable: false, stick: true, owner: (0, 0) }, CLOCK)?;
     let ns = vfs::root_ns();
     // UPD-4: with the running version's parts bound over their places (`binds`).
     match crate::binds::mount_boot(&vol, &ns, MOUNT) {
-        // FS-13: the device as Linux names it (`mnt_devname`), so /proc/mounts shows /boot's real source.
-        Ok(m) => m.sb.set_source(&source_name(d.name(), at, &scan.parts)),
+        // FS-13: the device as Linux names it (`mnt_devname`), so /proc/mounts shows /boot's real source; its label
+        // and id under that name in /sys/class/block.
+        Ok(m) => {
+            let source = source_name(d.name(), at, &scan.parts);
+            crate::media::publish(&source, &vol);
+            m.sb.set_source(&source);
+        }
         Err(e) => {
             klog::event!(Warn, "fat", "stick.mount_failed", disk = String::from(d.name()), errno = e);
             return Err("mounting /boot failed");
@@ -314,7 +347,7 @@ fn mount_inner(d: Arc<Disk>) -> Result<Option<&'static str>, &'static str> {
         device_read_only: d.device().info().read_only,
         table_clean: now.verdict() == block::table::Verdict::Clean,
         layout_ok: vol.geo.writable_layout(),
-        nvme: nvme.then(|| w(&block::gpt::window::boot_keys(), &block::gpt::window::esp_key(), d.window(), d.named_esp(), d.dev_info().blocks, &now, at, sectors)),
+        nvme: nvme.then(|| w(&block::gpt::window::boot_keys(), &block::gpt::window::esp_key(), &block::gpt::window::BootDisk { armed: d.window(), named: d.named_esp(), total: d.dev_info().blocks, scan: &now }, at, sectors)),
     };
     let mut decision = verdict(&facts);
     if decision.is_ok() && vol.is_gone() {
@@ -342,6 +375,7 @@ fn mount_inner(d: Arc<Disk>) -> Result<Option<&'static str>, &'static str> {
     let free = vol.statfs().map(|s| s.2).unwrap_or(0);
     klog::event!(Info, "fat", "stick.decided", disk = String::from(vd.name()), nvme = nvme, rw = decision.is_ok(), sticks = sticks, doubts = doubts,
         free_clusters = free, reason = decision.err().unwrap_or("identity confirmed: writes below \\BITSOS2\\ only"));
+    DECIDED.store(true, Ordering::Release);
     Ok(decision.err())
 }
 
@@ -359,6 +393,7 @@ fn take_mounted(d: &Arc<Disk>) -> Option<Mounted> {
 fn teardown(m: Mounted) {
     m.shut();
     m.vol.set_gone();
+    crate::media::withdraw(&m.vol);
     let ns = vfs::root_ns();
     let r = crate::binds::umount_boot(&ns, MOUNT);
     klog::event!(Warn, "fat", "stick.gone", disk = m.disk, umount = r.err().unwrap_or(0); "the boot stick went away: /boot unmounted");
@@ -405,6 +440,8 @@ impl block::DiskListener for Listener {
         }
         match d.stick() {
             StickMatch::Yes if MOUNTED.lock().is_none() => start_mount(d.clone()),
+            // Any other USB stick goes below /media; an NVMe disk never.
+            StickMatch::No if d.kind() == DiskKind::Usb => crate::media::plugged(d),
             StickMatch::No => {}
             _ => {
                 // Another disk that is (or might be) the boot stick: writing stops until the next boot.
@@ -433,6 +470,7 @@ impl block::DiskListener for Listener {
         if let Some(m) = gone {
             teardown(m);
         }
+        crate::media::gone(d);
         retry_pending();
     }
 }

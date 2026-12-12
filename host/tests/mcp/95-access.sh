@@ -3,11 +3,9 @@
 # MC-10: the developer access. The Gaming-PC's client key (host/mcp/pair.mjs) proves itself in every TLS
 # connection; full access for that key is granted only by the confirmer (here bitsinstall's test confirmer,
 # CONFIG.TXT mcp_confirmer=test, standing in for Georg at the keyboard) and kept on /data.
-#   boot 1 (mcp=both: the kernel's plain server on 8765 is the scenario's harness, the service on 8766): the
-#     pairing by the token alone (MC-8b's rule); without a grant `run` is refused and ktest runs Safe tests only;
-#     request_access from that client is refused before any dialog: it was not paired with Georg's yes at the
-#     keyboard (a leaked token never leads to full access).
-#   boot 2 (a new stick, mcp=service: what the Mini-PC will run): a token over plain HTTP opens nothing (403); a
+#   Wave 65 (MA): the real way, so the image is made without --test-pairing (no prepared pairing or grant). The
+#     former boot 1 (mcp=both, a pairing by the token alone never gets full access) went with the mode (MR).
+#   boot 2 (a new stick, mcp=service: what the Mini-PC runs): a token over plain HTTP opens nothing (403); a
 #     pairing without a confirmer is refused, the test confirmer (typed into the root console) says no, then yes:
 #     only then paired, TLS only; request_access -> the test confirmer grants 1 h with the NVMe tick -> run,
 #     write_file/read_file, screen, send_keys, a QemuOnly ktest and a reboot dry run work over TLS without a
@@ -19,6 +17,10 @@
 #     the grant survived the reboot (access_status, `run` works); the test confirmer,
 #     started through the granted `run`, revokes at the next request_access; afterwards `run` is refused again
 #     and the NVMe gate closed; plain HTTP gets nothing.
+# proves: full developer access is granted only by the confirmer to a key paired with its yes at the keyboard (no prepared files), kept on /data across Reload and reboot, and revoked again; a token alone opens nothing
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu -o pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-95-access}"
@@ -29,12 +31,11 @@ HERE="$(pwd)/host/tests/mcp"
 . "$HERE/lib.bash"
 LO="${BITSOS_PORT_LO:-25000}"
 KFWD=$((LO + 130))
-SFWD=$((LO + 131))
 HTTP=$((LO + 132))
 TOKEN="mc10-scenario-token-4b19"
 NAME=mc-access
 command -v node > /dev/null || { echo "RED: node is needed (host/mcp's tools)"; exit 1; }
-grep -q "fn bitsinstall" user/init/src/main.rs || { echo "RED: user/init lacks the bitsmcp/bitsinstall glue"; exit 1; }
+grep -rq "fn bitsinstall" user/init/src/ || { echo "RED: user/init lacks the bitsmcp/bitsinstall glue"; exit 1; }
 
 QPID=""
 cleanup() { if [ -n "$QPID" ]; then stop_run "$QPID" "$NAME"; fi; }
@@ -51,7 +52,7 @@ call() { node host/mcp/mcp-call.mjs "$@"; }
 tcall() { node host/mcp/mcp-call.mjs "127.0.0.1:$PORT" "$@" --tls "$STORE"; }
 access() { node host/mcp/access.mjs "127.0.0.1:$PORT" "$@" --tls "$STORE"; }
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;mcp=both;mcp_confirmer=test;loglevel=info;data_img_mb=64;stick_write=on" | tail -1
+cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;mcp=service;mcp_confirmer=test;loglevel=info;data_img_mb=64;stick_write=on" | tail -1
 stick() { # a new stick from the image's files (room for /data's image)
     local kib
     kib=$(( $(du -sk "target/xtask/esp-$NAME" | cut -f1) + 700 * 1024 ))
@@ -59,18 +60,13 @@ stick() { # a new stick from the image's files (room for /data's image)
     mkfs.fat -F 32 -n BITSOS -C "$IMG" "$kib" > /dev/null
     mcopy -s -i "$IMG" "target/xtask/esp-$NAME/EFI" "target/xtask/esp-$NAME/BITSOS2" ::/
 }
-mode() { # CONFIG.TXT's mcp= on the stick image (offline: the guarded key is Georg's, written on "the Gaming-PC")
-    mcopy -n -i "$IMG" ::/BITSOS2/CONFIG.TXT "$RUN_DIR/CONFIG.TXT"
-    sed -i "s/^mcp=.*/mcp=$1/" "$RUN_DIR/CONFIG.TXT"
-    mcopy -o -i "$IMG" "$RUN_DIR/CONFIG.TXT" ::/BITSOS2/CONFIG.TXT
-}
 
 start() { # $1 = boot number, $2 = the service's guest port
     stop_qemu "$NAME"
     LOG="$RUN_DIR/boot$1.serial"
     QMP="$RUN_DIR/boot$1.qmp"
     rm -f "$LOG" "$QMP"
-    cargo xtask qemu --name "$NAME" --net igb --hostfwd "$KFWD:8765" --hostfwd "$SFWD:8766" --timeout 600 --serial-log "$LOG" \
+    cargo xtask qemu --name "$NAME" --net igb --hostfwd "$KFWD:8765" --timeout 600 --serial-log "$LOG" \
         -- -machine i8042=off -device qemu-xhci,id=xb -device usb-kbd,bus=xb.0,port=1,id=kbd1 -qmp "unix:$QMP,server=on,wait=off" > "$RUN_DIR/boot$1.qemu" 2>&1 &
     QPID=$!
     for _ in $(seq 150); do
@@ -95,43 +91,18 @@ gone() { # waits for QEMU to end (the reset of a confirmed reboot; -no-reboot)
     QPID=""
 }
 
-# --- boot 1: mcp=both, a pairing by the token alone: never full access ------------------------------------
-stick
-start 1 8766
-PORT=$SFWD
-out=$(node host/mcp/pair.mjs "127.0.0.1:$SFWD" --store "$STORE" --expect "$FP" 2>&1) || red "pair.mjs: $out"
-ok "paired by the token alone ($(echo "$out" | grep -o 'over TLS.*'))"
-CN=$(node -e "const c=require('node:crypto'),f=require('node:fs');console.log(new c.X509Certificate(f.readFileSync(process.argv[1])).subject)" "$STORE/client.crt")
-echo "$CN" | grep -q "^CN=bitsos-desk " || red "the client certificate names no host: $CN"
-rc=0; out=$(tcall run '{"path":"/bin/true"}' 2>&1) || rc=$?
-[ "$rc" = 1 ] && echo "$out" | grep -q "not offered by the user-space MCP service" || red "run without a grant: exit $rc: $out"
-out=$(tcall ktest '{"filter":"mcp.screen.too_big"}' 2>&1) || true
-echo "$out" | grep -q "not Safe" || red "ktest without a grant ran a QemuOnly test: $out"
-rc=0; out=$(access status 2>&1) || rc=$?
-[ "$rc" = 1 ] && echo "$out" | grep -q "no full access" || red "access status before: exit $rc: $out"
-# The test confirmer (uid 1000, through the kernel's plain server: the harness of this boot) would grant.
-call "127.0.0.1:$KFWD" run '{"path":"/bin/bitsinstall","args":["test-confirmer","--answers","access:1:nvme"],"timeout_ms":1500}' > /dev/null || true
-wait_log "bitsinstall: confirmer connected: /bin/bitsinstall" "the test confirmer is connected"
-rc=0; out=$(access request --hours 1 --reason "QEMU scenario 95" 2>&1) || rc=$?
-[ "$rc" = 1 ] && echo "$out" | grep -q "not a client Georg paired at the keyboard" || red "request_access of a token-only pairing: exit $rc: $out"
-grep -aq "test-confirmer: ask" "$LOG" && red "the token-only client reached the access dialog"
-grep -aq "mcp access.live" "$LOG" && red "the kernel took a grant for the token-only client"
-ok "a client paired by the token alone: run refused, ktest Safe only, request_access refused before any dialog"
-stop_run "$QPID" "$NAME"
-QPID=""
-
 # --- boot 2: a new stick under mcp=service: 403, pairing only with a yes, the grant, the full tool set ------
 stick
-mode service
 rm -rf "$STORE"
 start 2 8765
 PORT=$KFWD
 echo "$LINE" | grep -q "plain HTTP only for the pairing, which Georg confirms at the keyboard" || red "boot 2: $LINE"
-rc=0; out=$(call "127.0.0.1:$KFWD" hw_info '{"section":"cpu"}' 2>&1) || rc=$?
-[ "$rc" = 2 ] && echo "$out" | grep -q "HTTP 403" || red "boot 2: the token over plain HTTP: exit $rc: $out"
+python3 -I "$HERE/tls_check.py" forbidden "$KFWD" "$TOKEN" || red "boot 2: the token over plain HTTP was not 403"
 rc=0; out=$(node host/mcp/pair.mjs "127.0.0.1:$KFWD" --store "$STORE" --expect "$FP" 2>&1) || rc=$?
 [ "$rc" = 1 ] && echo "$out" | grep -q "no desktop session" || red "boot 2: a pairing without a confirmer: exit $rc: $out"
-wait_log "init: started the console shell" "boot 2: the console shell" 60
+wait_log "init: started the console shell\|init: first start: asking" "boot 2: the console shell" 60
+# STB: the new stick's first start, then root's console shell through Alt+Up and sudo (as before wave 64).
+python3 -I host/tests/lib/sudo_console.py "$QMP" "$LOG" root || red "boot 2: no root console through sudo"
 python3 -I "$HERE/qmp_type.py" "$QMP" '\nbitsinstall test-confirmer --answers no,yes,access:1:nvme &\n'
 wait_log "bitsinstall: confirmer connected: /bin/bitsinstall" "boot 2: the test confirmer is connected"
 rm -rf "$STORE"
@@ -210,7 +181,7 @@ mcopy -o -i "$IMG" "$RUN_DIR/CONFIG.TXT" ::/BITSOS2/CONFIG.TXT
 start 3 8765
 PORT=$KFWD
 echo "$LINE" | grep -q "1 paired client(s), TLS only" || red "boot 3: the pairing was not kept: $LINE"
-wait_log "mcp server.not_started reason=\"mcp=service\"" "boot 3: no kernel listener under mcp=service" 10
+wait_log "mcp gate.armed mode=service port=8765" "boot 3: the gate for bitsmcp armed under mcp=service" 10
 wait_log "bitsinstall: CONFIG.TXT mcp_test_grants_delay_s" "boot 3: bitsinstall holds the grants back" 10
 rc=0; out=$(BITSOS_GRANT_WAIT_MS=0 access status 2>&1) || rc=$?
 grep -aq "mcp access.loaded" "$LOG" && red "boot 3: the table was loaded before the raw status (the delay did not hold)"
@@ -243,4 +214,4 @@ for f in "$RUN_DIR"/boot*.serial; do
 done
 stop_run "$QPID" "$NAME"
 QPID=""
-echo "mc 95-access: green (a token-only pairing never gets full access, strict pairing, client key per connection, request_access granted by the confirmer, full tool set, store out of reach, NVMe gate bounded, unpaired key and token alone refused, the grant survives a Reload and a reboot, revoke)"
+echo "mc 95-access: green (strict pairing at the keyboard, client key per connection, request_access granted by the confirmer, full tool set, store out of reach, NVMe gate bounded, unpaired key and token alone refused, the grant survives a Reload and a reboot, revoke)"

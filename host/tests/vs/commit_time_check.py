@@ -11,6 +11,8 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, MON, LOG = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 DIR = "/data/home/1000/vs7"
@@ -40,7 +42,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=300)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=300)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "vs7", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -105,6 +107,25 @@ def summary(tag, cs):
               f"budget={int(x['budget_ns']) / 1e6:.0f}ms")
 
 
+def bare(x):
+    """A volume flush with no metadata owed (crates/bitsvol/src/device.rs `flush_volume`: why=flush, it writes no
+    metadata, bytes=0, and holds no lock for its flush). A flush with metadata owed is a pool commit and writes
+    metadata (bytes > 0)."""
+    return x["why"] == "flush" and int(x["bytes"]) == 0
+
+
+def outside(x):
+    """Volume bytes a commit line wrote back without the pool lock held: its flush before the lock (`pre_bytes`), or
+    all a bare flush covered (W63 KR's red '0 bytes' was such a flush carrying 4.4 MB)."""
+    return int(x["covered"]) if bare(x) else int(x["pre_bytes"])
+
+
+# A pool commit that finds this much owed flushes it before the lock (timing::PREFLUSH_BYTES is 256 KiB); what it
+# covers under the lock is then only what came in meanwhile. Judged at 1 MiB, so writes during the lock wait never
+# reach it (W63's logs: at most 254 KiB under the lock without a flush before it).
+UNDER_LOCK_MAX = 1 << 20
+
+
 def phase(c, tag, name, mib):
     at = os.path.getsize(LOG)
     t0 = time.time()
@@ -117,11 +138,23 @@ def phase(c, tag, name, mib):
          f"{tag}: commits are logged with their fields", cs[:3])
     covered = sum(int(x["covered"]) + int(x["pre_bytes"]) for x in cs)
     need(covered >= mib << 20, f"{tag}: the commits carried the {mib} MiB ({covered} bytes)")
-    big = max(cs, key=lambda x: int(x["pre_bytes"]))
-    need(int(big["pre_bytes"]) >= 1 << 20 and int(big["ns"]) * 4 < int(big["pre_ns"]),
-         f"{tag}: the write-back ran before the pool lock (held {int(big['ns']) / 1e6:.1f} ms, before {int(big['pre_ns']) / 1e6:.1f} ms)", big)
+    big = max(cs, key=outside)
+    need(outside(big) >= 1 << 20, f"{tag}: the write-back ran outside the pool lock ({outside(big)} bytes in one commit: "
+         f"before it, or in a flush with no metadata owed)", big)
+    # The bare flush may take all the data before any pool commit sees it (W63 KR), so the line above alone would
+    # not notice a pool commit that stopped flushing before its lock; this does whenever a pool commit meets the data.
+    # The order itself is held by bitsvol's host test (src/tests/commit_time.rs) and its ktest (src/ktests.rs).
+    heavy = [x for x in cs if not bare(x) and int(x["pre_bytes"]) == 0 and int(x["covered"]) >= UNDER_LOCK_MAX]
+    need(not heavy, f"{tag}: no pool commit wrote back {UNDER_LOCK_MAX >> 20} MiB or more under its lock without "
+         f"its flush before the lock", heavy[:3])
+    # How long the lock was held beside the write-back is a time (W63 KR: the flush under the lock took 0.5 to 1.6 s
+    # of this host's disk under load, the write-back before it waits on QEMU's throttle): told here, not judged.
+    print(f"time: {tag}: held {int(big['ns']) / 1e6:.1f} ms, {int(big['pre_ns']) / 1e6:.1f} ms of write-back before the lock", flush=True)
+    # The budget is judged on the Mini-PC (Georg 28.11.2026: host/tests/minipc/commit-time.sh); QEMU's stick is
+    # throttled to Georg's speed but its flushes wait on this host's disk and load (W60 KR: 1.4 to 2.6 s for 0 to
+    # 16 KiB), so here the commits over it are only told.
     slow = [x for x in cs if x["event"] == "commit.slow"]
-    need(not slow, f"{tag}: no commit over its budget", slow)
+    print(f"time: {tag}: {len(slow)} of {len(cs)} commits over their budget (judged on the Mini-PC)", flush=True)
     return cs
 
 

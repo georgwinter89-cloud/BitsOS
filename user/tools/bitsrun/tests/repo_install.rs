@@ -11,6 +11,8 @@
 //!
 //! bitspkg's commands run as a child of this test binary (`child` below): a cut ends its process at once.
 
+mod common;
+
 use bitspkg::manifest::Manifest;
 use bitspkg::store::Store;
 use std::fs;
@@ -50,14 +52,7 @@ impl bitspkg::hooks::Hook for Recorder {
 #[test]
 fn child() {
     let Ok(args) = std::env::var(CHILD) else {
-        // Not the child: check that the helper process really runs bitspkg, so this test never passes empty.
-        let o = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "child", "--nocapture", "--test-threads=1"])
-            .env(CHILD, format!("{}\u{1f}vercmp\u{1f}1:1-1\u{1f}2-1", std::env::temp_dir().join("bitsrun-child-probe").display()))
-            .output()
-            .unwrap();
-        let out = String::from_utf8_lossy(&o.stdout);
-        assert!(o.status.code() == Some(0) && out.trim_end().rsplit(char::is_whitespace).next() == Some("1"), "the helper process did not run bitspkg: {out}");
+        common::helper_runs_bitspkg(CHILD);
         return;
     };
     let mut a: Vec<String> = args.split('\u{1f}').map(str::to_string).collect();
@@ -236,6 +231,35 @@ fn fonts_in_the_view(e: &Env, st: &Store, version: &str) {
     assert!(cache > 0, "fontconfig's cache is not in the program's cache folder");
 }
 
+/// A run on a handed folder (a hook's, `--data-fd`) has a pid namespace of its own: a child the tool leaves behind
+/// ends with it and writes nothing into the folder afterwards (it would keep the output and stdout open past the
+/// run's caps). The same child does write when the tool waits for it, so the loop and the write work in this view.
+fn hook_children_end_with_the_run(e: &Env, st: &Store, version: &str) {
+    let tree = st.version_dir("foot", version).join("root");
+    let out = e.dir.join("hook-out");
+    fs::create_dir_all(&out).unwrap();
+    let run = |script: &str| {
+        let t0 = std::time::Instant::now();
+        let o = Command::new(bitsrun())
+            .arg("--root")
+            .arg(&tree)
+            .args(["--name", "trigger", "--data-fd", "0", "--no-net", "--", "sh", "-c", script])
+            .stdin(fs::File::open(&out).unwrap())
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)), t0.elapsed())
+    };
+    let late = "i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done; : > /proc/self/fd/3/late";
+    let (ok, t, took) = run(&format!("({late}) & wait"));
+    assert!(ok && out.join("late").is_file(), "the child the tool waits for writes into the handed folder: {t}");
+    fs::remove_file(out.join("late")).unwrap();
+    let (ok, t, _) = run(&format!("({late}) & exit 0"));
+    assert!(ok, "{t}");
+    std::thread::sleep(took * 3 + std::time::Duration::from_secs(1));
+    assert!(!out.join("late").exists(), "a child the tool left behind wrote into the handed folder after the run");
+}
+
 #[test]
 fn repo_install_jq_and_foot() {
     if std::env::var(CHILD).is_ok() {
@@ -309,11 +333,16 @@ fn repo_install_jq_and_foot() {
     }
     assert!(m.triggers.iter().any(|t| t.output == "root/usr/lib/locale/de_DE.utf8/LC_CTYPE"));
     assert!(m.symlinks.iter().any(|l| l.path.starts_with("root/etc/fonts/conf.d/") && l.target.starts_with("/usr/share/fontconfig/conf.default/")));
-    assert!(fs::symlink_metadata(st.pkgs_entry("glibc", "2.44+r50+g1848099f063e-3")).unwrap().permissions().mode() & 0o222 == 0, ".pkgs entries are read-only");
+    // The mirror serves whichever glibc this host's pacman cache holds: the version comes from the manifest.
+    let glibc = m.uses.iter().find(|u| u.pkg == "glibc").expect("foot uses glibc");
+    assert!(fs::symlink_metadata(st.pkgs_entry("glibc", &glibc.version)).unwrap().permissions().mode() & 0o222 == 0, ".pkgs entries are read-only");
     assert!(run_ok(&r, &["foot", "--version"]).contains("foot version: 1.28.0"));
     fonts_in_the_view(&e, &st, &v);
+    hook_children_end_with_the_run(&e, &st, &v);
     let (c, out) = cli(&e, &r, &["info", "--scripts", "foot"], None);
-    assert!(c == 0 && out.contains("== bash 5.3.20-2") && out.contains("| post_upgrade() {"), "{out}");
+    // bash has no epoch, so its stored version is the pacman one; like glibc's, it is whichever the host cache holds.
+    let bash = m.uses.iter().find(|u| u.pkg == "bash").expect("foot uses bash");
+    assert!(c == 0 && out.contains(&format!("== bash {}", bash.version)) && out.contains("| post_upgrade() {"), "{out}");
     let (c, out) = cli(&e, &r, &["verify"], None);
     assert!(c == 0 && out.contains("verify: all good (2 packages, 2 versions)"), "{out}");
     let reg = r.with_extension("reg");

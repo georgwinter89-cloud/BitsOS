@@ -71,9 +71,7 @@ pub trait Conn: TcpStream {
     /// A listener's card took this connection out of its round: the connection record of an accepted
     /// connection is written here, after the card's lock, before the accept queue has it.
     fn on_accepted(&self) {}
-    /// NW-7: a counter that moves with every change `state` could show (smoltcp's wakes, a reset). A waiter on
-    /// the shared `inet::READY` skips the look (and the card's lock) while it stands still. None: always look.
-    fn change_seq(&self) -> Option<u64> {
-        None
-    }
+    /// The program socket that owns it names its wait queue (Linux `sk->sk_wq`): every change `state` could show
+    /// (data, room, the handshake's end, the peer's FIN, a reset) wakes that queue and no other socket's.
+    fn set_wait_queue(&self, q: Arc<vfs::poll::PollQueue>);
 }

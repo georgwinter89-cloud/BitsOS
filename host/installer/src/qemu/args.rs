@@ -100,8 +100,8 @@ pub fn sh_quote(s: &str) -> String {
 }
 
 /// Read by the launcher: a test (or a person filing a bug) puts the serial log elsewhere or runs without a window.
-pub const ENV_LOG: &str = "BITSOS_SERIAL_LOG";
-pub const ENV_DISPLAY: &str = "BITSOS_QEMU_DISPLAY";
+pub(crate) const ENV_LOG: &str = "BITSOS_SERIAL_LOG";
+pub(crate) const ENV_DISPLAY: &str = "BITSOS_QEMU_DISPLAY";
 
 /// The words with one option and its value per line.
 fn lines(words: Vec<String>, cont: &str) -> String {

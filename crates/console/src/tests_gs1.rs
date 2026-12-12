@@ -57,3 +57,27 @@ fn a_card_attached_read_only_settles_the_gpu_row_without_a_bring_up() {
     assert!(text.lines().any(|l| l.starts_with("step gpu skipped ") && l.ends_with("nur gop-bild")), "{text}");
     assert!(Steps::watched("gx", "boot.read_only"), "lost below the log level");
 }
+
+#[test]
+fn the_cards_start_at_boot_settles_the_gpu_row_by_its_node() {
+    // Wave 47: the Gaming-PC's RX 9070 XT: running from its start, done only once its node stands.
+    let mut s = Steps::new();
+    for l in ["[    1.000000] I gx rdna4.boot.start card=0 bound_s=30 at_ms=1000", "[    2.000000] I gx rdna4.boot.up card=0 minor=128 stages=22 after_ms=900"] {
+        s.feed(l);
+    }
+    let text = s.proc_text("shown", 0);
+    assert_eq!(s.get(Key::Gpu).state, State::Done, "{text}");
+    assert!(text.lines().any(|l| l.starts_with("step gpu done ") && l.ends_with("karte bereit, renderD128")), "{text}");
+    for (line, want) in [
+        ("[    2.000000] E gx rdna4.boot.failed card=0 stage=warm after_ms=10", "karte lief schon: erst ganz ausschalten"),
+        ("[    2.000000] E gx rdna4.boot.failed card=0 stage=gchub after_ms=900", "karte gestoppt bei gchub, textkonsole"),
+        ("[    9.000000] E gx rdna4.lost card=0 why=ring", "karte hängt: pc neu starten"),
+    ] {
+        let mut s = Steps::new();
+        s.feed("[    1.000000] I gx rdna4.boot.start card=0 bound_s=30 at_ms=1000");
+        s.feed(line);
+        let text = s.proc_text("shown", 0);
+        assert!(text.lines().any(|l| l.starts_with("step gpu failed ") && l.ends_with(want)), "{line}: {text}");
+    }
+    assert!(Steps::watched("gx", "rdna4.boot.start") && Steps::watched("gx", "rdna4.boot.up"), "lost below the log level");
+}

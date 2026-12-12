@@ -4,7 +4,7 @@ the MADT and the kernel's events.
 
 usage: apic_check.py SERIAL_LOG MONITOR_TXT
 SERIAL_LOG: the kernel's COM1 log (acpi madt.override / acpi fadt / apic setup / irq route events).
-MONITOR_TXT: qmp_hmp.py output of 'info lapic' and 'info pic'.
+MONITOR_TXT: qmp_hmp.py output of 'info lapic' (three samples a second apart) and 'info pic'.
 Prints one ok/FAIL line per check; exit status 1 if any failed.
 """
 import re
@@ -18,6 +18,14 @@ def check(cond, what):
     print(("ok   " if cond else "FAIL ") + what)
     if not cond:
         fails += 1
+
+
+def left_in_service(mon):
+    """The number of 'info lapic' samples in MON and the vectors in service in every one of them. The LAPIC timer
+    runs since CP-5, so one sample can catch its handler before its EOI; a vector left in service (an EOI never
+    sent) is in service in every sample."""
+    isr = [set(v.split()) - {"(none)"} for v in re.findall(r"^ISR\s+(.*)$", mon, re.M)]
+    return len(isr), (set.intersection(*isr) if isr else set())
 
 
 def main():
@@ -86,7 +94,8 @@ def main():
     nmi_lvt = lvt.get(f"LVT{nmi}", "")
     check("NMI" in nmi_lvt and "masked" not in nmi_lvt, f"LVT{nmi} = NMI, not masked ({nmi_lvt!r})")
     check("vec 240" in lvt.get("LVTT", ""), f"LVT timer on vector 0xF0, masked or running since CP-5 ({lvt.get('LVTT')!r})")
-    check(re.search(r"^ISR\s+\(none\)", mon, re.M) is not None, "nothing left in service")
+    samples, stuck = left_in_service(mon)
+    check(samples >= 3 and not stuck, f"nothing left in service over {samples} samples of 'info lapic' (in every one: {sorted(stuck)})")
 
     # 4. Both 8259s masked, bases 0x20/0x28.
     for name, base in (("pic0", "20"), ("pic1", "28")):

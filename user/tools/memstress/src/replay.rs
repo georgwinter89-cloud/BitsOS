@@ -1,7 +1,7 @@
-//! `memstress replay`: libcobalt's memory pattern from Y-NUMBERS 1.1 (werkzeuge/plattform/plaene/youtube/
-//! Y-NUMBERS.md:37-64), in counts and sizes; the order is a fixed-seed mix, not a trace.
+//! `memstress replay`: a large video player's memory pattern (YouTube's TV client) from Y-NUMBERS 1.1
+//! (werkzeuge/plattform/plaene/youtube/Y-NUMBERS.md:37-64), in counts and sizes; the order is a fixed-seed mix, not a trace.
 
-use crate::{ENOMEM, MADV_DONTNEED, MADV_NOHUGEPAGE, MIB, PAGE, Rng, fail};
+use crate::{ENOMEM, MADV_DONTNEED, MIB, PAGE, Rng, fail, no_huge, remove_name};
 use std::os::fd::AsRawFd;
 use usys::dev::SharedMap;
 use usys::{MAP_NORESERVE, Mapping, PROT_NONE, PROT_READ, PROT_WRITE};
@@ -46,7 +46,7 @@ fn shm_file(n: usize, len: usize) -> Result<ShmFile, String> {
     let path = format!("/dev/shm/.memstress.{}.{n}", std::process::id());
     let w = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).map_err(|e| format!("create {path}: {e}"));
     let r = w.as_ref().ok().map(|_| std::fs::File::open(&path));
-    let _ = std::fs::remove_file(&path);
+    remove_name(&path);
     let w = w?;
     let r = r.ok_or("no reader")?.map_err(|e| format!("open {path}: {e}"))?;
     w.set_len(len as u64).map_err(|e| format!("ftruncate {len}: {e}"))?;
@@ -56,10 +56,51 @@ fn shm_file(n: usize, len: usize) -> Result<ShmFile, String> {
     Ok(ShmFile { writer, reader })
 }
 
+// The replay's stages, in the order Chromium did them (Y-NUMBERS 1.4): reserve, commit, DONTNEED, shared memory;
+// then the totals. Every line on stdout is what the ktests compare.
 pub fn run(full: bool, seconds: u64) -> i32 {
     let s = if full { FULL } else { SMALL };
     let start = usys::mono_ns();
-    // Reservations: PROT_NONE, MAP_NORESERVE; they cost no commit.
+    let res = reserve();
+    let mut pr = Pace { start, seconds, done: 0, steps: s.commits + s.dontneeds + s.shm_maps };
+    let Some(committed) = commit(&res[0], &s, &mut pr) else {
+        drop(res);
+        println!("replay: ENOMEM seen");
+        return 1;
+    };
+    let mut rng = Rng(0xc0ba17);
+    dontneed(&res[0], &s, committed, &mut rng, &mut pr);
+    let enomem = shm(&s, &mut rng, &mut pr);
+    drop(res);
+    println!("enomem: {enomem}");
+    let secs = (usys::mono_ns() - start) as f64 / 1e9;
+    eprintln!("memstress: replay {} in {secs:.1} s: {:.0} DONTNEED/s, {:.0} commits/s", if full { "full" } else { "small" }, s.dontneeds as f64 / secs, s.commits as f64 / secs);
+    if enomem == 0 {
+        println!("replay: ok");
+        0
+    } else {
+        println!("replay: ENOMEM seen");
+        1
+    }
+}
+
+/// How far the replay is, for `pace` (`seconds`: the wall time it may take, 0 as fast as it goes).
+struct Pace {
+    start: u64,
+    seconds: u64,
+    done: usize,
+    steps: usize,
+}
+
+impl Pace {
+    fn step(&mut self, n: usize) {
+        self.done += n;
+        pace(self.start, self.seconds, self.done, self.steps);
+    }
+}
+
+/// Reservations: PROT_NONE, MAP_NORESERVE; they cost no commit.
+fn reserve() -> Vec<Mapping> {
     let sizes = [32 * GIB, 32 * GIB, 4 * GIB, GIB / 2, GIB / 2, GIB / 2, GIB / 2, GIB / 4, GIB / 8];
     let res: Vec<Mapping> = sizes
         .iter()
@@ -67,41 +108,41 @@ pub fn run(full: bool, seconds: u64) -> i32 {
         .collect();
     let total: usize = sizes.iter().sum();
     println!("reserve {:.1} GiB in {} ranges (PROT_NONE, MAP_NORESERVE): ok", total as f64 / GIB as f64, sizes.len());
+    res
+}
 
-    // Commits: mprotect(RW) pieces one after another in the first pool, each touched. The first ENOMEM ends the
-    // replay: the pieces after it stay PROT_NONE, and touching them would be a SIGSEGV, not the errno this shows.
-    let pool = &res[0];
+/// Commits: mprotect(RW) pieces one after another in the first pool, each touched; the bytes committed. The first
+/// ENOMEM ends the replay (None): the pieces after it stay PROT_NONE, and touching them would be a SIGSEGV, not
+/// the errno this shows.
+fn commit(pool: &Mapping, s: &Sizes, pr: &mut Pace) -> Option<usize> {
     let piece = (s.commit_mib * MIB / s.commits).div_ceil(PAGE) * PAGE;
-    let mut enomem = 0;
-    let steps = s.commits + s.dontneeds + s.shm_maps;
-    let mut done_steps = 0;
     for i in 0..s.commits {
         match pool.protect(i * piece, piece, PROT_READ | PROT_WRITE) {
             Ok(_) => {
-                let _ = pool.advise(i * piece, piece, MADV_NOHUGEPAGE);
+                no_huge(pool, i * piece, piece);
                 pool.set(i * piece, 0x5a);
             }
             Err(e) if e.0 == ENOMEM => {
                 println!("commit: ENOMEM (an errno, no signal)");
                 eprintln!("memstress: ENOMEM at commit {i} of {}, {} MiB committed", s.commits, i * piece / MIB);
-                drop(res);
-                println!("replay: ENOMEM seen");
-                return 1;
+                return None;
             }
             Err(e) => fail(&format!("mprotect(RW) commit {i}: {}", e.name())),
         }
-        done_steps += 1;
-        pace(start, seconds, done_steps, steps);
+        pr.step(1);
     }
     let committed = s.commits * piece;
     println!("commit {} calls of {} KiB (mprotect RW, each touched): {} MiB", s.commits, piece / 1024, committed / MIB);
+    Some(committed)
+}
 
-    // Every page of the committed area written once, so DONTNEED has something to drop.
+/// Every page of the committed area written once, so DONTNEED has something to drop; then the small DONTNEEDs
+/// (each piece must read zero), one big one, and madvise(18) once.
+fn dontneed(pool: &Mapping, s: &Sizes, committed: usize, rng: &mut Rng, pr: &mut Pace) {
     let pages = committed / PAGE;
     for p in 0..pages {
         pool.set(p * PAGE, (p as u8) | 1);
     }
-    let mut rng = Rng(0xc0ba17);
     let mut zero_bad = 0;
     for _ in 0..s.dontneeds {
         let n = 1 + rng.below(5); // 4-20 KiB
@@ -115,8 +156,7 @@ pub fn run(full: bool, seconds: u64) -> i32 {
             }
             Err(e) => fail(&format!("madvise(DONTNEED) {n} pages: {}", e.name())),
         }
-        done_steps += 1;
-        pace(start, seconds, done_steps, steps);
+        pr.step(1);
     }
     if zero_bad > 0 {
         fail(&format!("{zero_bad} DONTNEED pieces did not read zero"));
@@ -132,8 +172,12 @@ pub fn run(full: bool, seconds: u64) -> i32 {
         Ok(_) => println!("madvise(18) once: ok"),
         Err(e) => println!("madvise(18) once: {}", e.name()),
     }
+}
 
-    // Shared memory: files in /dev/shm, two views each, a window of live files.
+/// Shared memory: files in /dev/shm, two views each, a window of live files. Returns how many ENOMEMs ended it
+/// (0 or 1).
+fn shm(s: &Sizes, rng: &mut Rng, pr: &mut Pace) -> usize {
+    let mut enomem = 0;
     let mut live: std::collections::VecDeque<ShmFile> = std::collections::VecDeque::new();
     let (mut maps, mut unmaps, mut files, mut bytes) = (0usize, 0usize, 0usize, 0usize);
     while maps < s.shm_maps {
@@ -161,22 +205,11 @@ pub fn run(full: bool, seconds: u64) -> i32 {
             drop(live.pop_front());
             unmaps += 2;
         }
-        done_steps += 2;
-        pace(start, seconds, done_steps, steps);
+        pr.step(2);
     }
     unmaps += live.len() * 2;
     drop(live);
     println!("shm: {maps} mmaps (MAP_SHARED) of {files} /dev/shm files, writer and reader views agree, {unmaps} munmaps");
     eprintln!("memstress: shm distinct {} MiB", bytes / MIB);
-    drop(res);
-    println!("enomem: {enomem}");
-    let secs = (usys::mono_ns() - start) as f64 / 1e9;
-    eprintln!("memstress: replay {} in {secs:.1} s: {:.0} DONTNEED/s, {:.0} commits/s", if full { "full" } else { "small" }, s.dontneeds as f64 / secs, s.commits as f64 / secs);
-    if enomem == 0 {
-        println!("replay: ok");
-        0
-    } else {
-        println!("replay: ENOMEM seen");
-        1
-    }
+    enomem
 }

@@ -91,8 +91,8 @@ pub(crate) fn reg_data(sb: &Arc<SuperBlock>) -> Data {
     Data::Reg(PageCache::tmpfs(sb.pool.clone()))
 }
 
-/// The content of a kernel-made nameless file (O_TMPFILE by the kernel: MM's shared anonymous memory), charged
-/// by size like Linux's `shmem_kernel_file_setup` without VM_NORESERVE under overcommit mode 2.
+/// The content of a kernel-made nameless file (SysV segments, MM's shared anonymous memory), charged by size like
+/// Linux's `shmem_kernel_file_setup` without VM_NORESERVE (`shmem_acct_size`).
 pub(crate) fn reg_data_accounted(sb: &Arc<SuperBlock>) -> Data {
     Data::Reg(PageCache::tmpfs_accounted(sb.pool.clone()))
 }

@@ -20,9 +20,13 @@ use initlib::{Backoff, Card, Dedup, Opts};
 
 mod access;
 mod apps;
-mod atspid;
-mod ctxd;
+mod homes;
+mod mcp_services;
+mod reap;
+mod service;
 mod shutdown;
+mod wine_prep;
+mod console;
 use std::panic::AssertUnwindSafe;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -42,6 +46,11 @@ struct Init {
     shell: Option<Shell>,
     shell_next: Instant,
     shell_backoff: Backoff,
+    /// STB: who the console shell is (Alt+Up switches) and the first-start question's state.
+    console_as: console::Who,
+    first: console::First,
+    /// STB: Alt+Up came (the signal loop sets it; the next round switches).
+    switch: bool,
     /// CL-1: the settings registry service (`/bin/settingsd serve`), restarted with its own back-off.
     settingsd: Option<Shell>,
     settingsd_next: Instant,
@@ -55,10 +64,8 @@ struct Init {
     bitsjournal_next: Instant,
     bitsjournal_backoff: Backoff,
     /// PK-6f: the program service (`/bin/bitspkgd serve`, /run/bitsos/pkg.sock), restarted with its own back-off.
-    bitspkgd: Option<Shell>,
-    bitspkgd_next: Instant,
-    bitspkgd_backoff: Backoff,
-    /// MC-8a: the user-space MCP service (`/bin/bitsmcp serve`) under CONFIG.TXT mcp=both|service, restarted with
+    bitspkgd: service::Service,
+    /// MC-8a: the user-space MCP service (`/bin/bitsmcp serve`) under CONFIG.TXT mcp=service, restarted with
     /// its own back-off; `bitsmcp_wanted` comes from the first successful read of /proc/bitsos/mcp (it holds for
     /// the boot).
     bitsmcp: Option<Shell>,
@@ -69,10 +76,20 @@ struct Init {
     bitsinstall: Option<Shell>,
     bitsinstall_next: Instant,
     bitsinstall_backoff: Backoff,
-    /// CX-5: the context service as uid 1000 (ctxd.rs).
-    ctxd: ctxd::Ctxd,
-    /// DB5a: Durchblick's bridge to foreign programs (atspid.rs).
-    atspid: atspid::Atspid,
+    /// CX-5: the context service as uid 1000 (service.rs).
+    ctxd: service::Service,
+    /// W53: Wine's Windows folder, once, in the background (wine_prep.rs).
+    wine_prep: wine_prep::WinePrep,
+    /// DB5a: Durchblick's bridge to foreign programs (service.rs).
+    atspid: service::Service,
+    /// Wave 62: the person's session bus and the file dialog's portal, as uid 1000 (service.rs).
+    portald: service::Service,
+    /// Sticks: the eject service for the file view (`/bin/bitseject serve`, /run/bitsos/eject.sock).
+    bitseject: service::Service,
+    /// PM-3: the permissions service (`/bin/permd serve`, root).
+    permd: service::Service,
+    /// Wave 70: the FRITZ!Box service (the TV block of the top bar), as uid 1000.
+    fritzd: service::Service,
     /// DB2: the access log's service as root (access.rs).
     access: access::Access,
     /// PK-0: /apps on /data (apps.rs), and `bitspkg register` once settingsd listens.
@@ -83,6 +100,8 @@ struct Init {
     register_done: bool,
     born: Instant,
     reaped: u64,
+    /// W67-4: the thread that collects ended children the moment they end (`reap.rs`); None until the first round.
+    harvest: Option<std::sync::Arc<initlib::harvest::Harvest>>,
     /// `\BITSOS2\home\` on the stick exists (made or found); until then tried once per round.
     home_done: bool,
 }
@@ -130,6 +149,9 @@ impl Init {
             shell: None,
             shell_next: Instant::now(),
             shell_backoff: Backoff::default(),
+            console_as: console::Who::User,
+            first: console::First::Pending,
+            switch: false,
             settingsd: None,
             settingsd_next: Instant::now(),
             settingsd_backoff: Backoff::default(),
@@ -139,9 +161,7 @@ impl Init {
             bitsjournal: None,
             bitsjournal_next: Instant::now(),
             bitsjournal_backoff: Backoff::default(),
-            bitspkgd: None,
-            bitspkgd_next: Instant::now(),
-            bitspkgd_backoff: Backoff::default(),
+            bitspkgd: service::Service::bitspkgd(),
             bitsmcp: None,
             bitsmcp_next: Instant::now(),
             bitsmcp_backoff: Backoff::default(),
@@ -149,8 +169,13 @@ impl Init {
             bitsinstall: None,
             bitsinstall_next: Instant::now(),
             bitsinstall_backoff: Backoff::default(),
-            ctxd: ctxd::Ctxd::default(),
-            atspid: atspid::Atspid::default(),
+            ctxd: service::Service::ctxd(),
+            wine_prep: wine_prep::WinePrep::default(),
+            atspid: service::Service::atspid(),
+            portald: service::Service::portald(),
+            bitseject: service::Service::bitseject(),
+            permd: service::Service::permd(),
+            fritzd: service::Service::fritzd(),
             access: access::Access::default(),
             apps: apps::Apps::Waiting,
             register: None,
@@ -159,7 +184,23 @@ impl Init {
             register_done: false,
             born: Instant::now(),
             reaped: 0,
+            harvest: None,
             home_done: false,
+        }
+    }
+
+    /// A path that a stat did not find is made next; another failed look is said first (the make then gives its
+    /// own answer).
+    pub(crate) fn missing(&mut self, path: &str, e: usys::Errno) {
+        if e != usys::ENOENT {
+            self.log(&format!("{path}: cannot look at it ({e}); making it"));
+        }
+    }
+
+    /// `pause` for the loops that already hold init: a broken sleep is said (1st, 10th, 100th time).
+    pub(crate) fn pause_logged(&mut self, d: Duration) {
+        if let Some(why) = pause(d) {
+            self.log_repeat("pause", &format!("nanosleep failed ({why}); pausing with poll/sched_yield instead"));
         }
     }
 
@@ -179,9 +220,9 @@ impl Init {
     }
 
     fn start(&mut self) {
-        let _ = usys::umask(0o022);
-        let pid = usys::getpid().unwrap_or(0);
-        let uid = usys::getuid().unwrap_or(u32::MAX as usize);
+        set_umask(0o022);
+        let pid = usys::getpid().expect("getpid cannot fail");
+        let uid = usys::getuid().expect("getuid cannot fail");
         let test = !self.opts.root.is_empty();
         self.log(&format!(
             "BitsOS init starting (pid {pid}, uid {uid}{})",
@@ -207,11 +248,18 @@ impl Init {
         self.dirs();
         self.runtime_dir();
         self.accounts();
+        self.accept_switch_key();
         self.log(&format!("ready (host name {}, DHCP view {})", self.hostname, self.opts.net_file));
     }
 
     fn mounts(&mut self) {
-        let root_dev = usys::stat(&self.opts.at("/")).map(|s| s.dev).ok();
+        let root_dev = match usys::stat(&self.opts.at("/")) {
+            Ok(s) => Some(s.dev),
+            Err(e) => {
+                self.log(&format!("/: cannot stat the root ({e}); every mount point counts as mounted"));
+                None
+            }
+        };
         for &(path, fs) in MOUNTS {
             let target = self.opts.at(path);
             match usys::stat(&target) {
@@ -219,7 +267,8 @@ impl Init {
                     self.log(&format!("{path}: mounted already{}", fs_name(&target)));
                     continue;
                 }
-                _ => {}
+                Ok(_) => {}
+                Err(e) => self.missing(path, e),
             }
             if !self.opts.root.is_empty() {
                 self.log(&format!("{path}: not a mount point; mount skipped under a test root"));
@@ -238,48 +287,18 @@ impl Init {
 
     /// /etc/passwd and /etc/group when missing; an existing file is left alone (someone may have edited it).
     fn accounts(&mut self) {
-        for (path, text) in [("/etc/passwd", initlib::PASSWD), ("/etc/group", initlib::GROUP)] {
+        // STB: /etc/sudoers (Arch's rules, root 0440) beside them; sudo refuses a sudoers others may write.
+        for (path, text, perm) in [("/etc/passwd", initlib::PASSWD, 0o644), ("/etc/group", initlib::GROUP, 0o644), ("/etc/sudoers", initlib::SUDOERS, 0o440)] {
             let p = self.opts.at(path);
-            if usys::stat(&p).is_ok() {
-                continue;
+            match usys::stat(&p) {
+                Ok(_) => continue,
+                Err(usys::ENOENT) => {}
+                Err(e) => self.log(&format!("{path}: cannot look at it ({e}); writing it")),
             }
-            match write_if_changed(&p, text) {
-                Ok(_) => self.log(&format!("{path}: written (root, user 1000, nobody)")),
+            match write_if_changed(&p, text).map_err(|e| e.to_string()).and_then(|_| usys::chmod(&p, perm).map(|_| ()).map_err(|e| format!("chmod: {e}"))) {
+                Ok(_) => self.log(&format!("{path}: written")),
                 Err(e) => self.log(&format!("cannot write {path} ({e})")),
             }
-        }
-    }
-
-    /// WY-1a CR6: user 1000's XDG_RUNTIME_DIR (bitscomp's Wayland and control sockets), theirs alone (0700), as
-    /// systemd-logind makes /run/user/<uid>. One that exists is left alone; a wrong owner or mode is said.
-    fn runtime_dir(&mut self) {
-        let p = self.opts.at(RUNTIME_DIR);
-        match usys::stat(&p) {
-            Ok(st) if st.file_type() == "directory" => {
-                if st.uid != USER_UID || st.mode & 0o7777 != 0o700 {
-                    self.log(&format!("{RUNTIME_DIR}: exists with owner {} mode {:o}; left alone", st.uid, st.mode & 0o7777));
-                }
-                return;
-            }
-            Ok(st) => {
-                self.log(&format!("{RUNTIME_DIR}: exists as a {}, not a directory; left alone", st.file_type()));
-                return;
-            }
-            Err(_) => {}
-        }
-        if let Err(e) = mkdir_p(&p, 0o700) {
-            self.log(&format!("{RUNTIME_DIR}: cannot make it ({e})"));
-            return;
-        }
-        // O_RDONLY | O_DIRECTORY | O_CLOEXEC: fchown on the directory just made, never through a symlink.
-        let owned = usys::open(&p, 0o200000 | 0o2000000, 0).and_then(|fd| {
-            let r = usys::fchown(fd, USER_UID, USER_UID);
-            let _ = usys::close(fd);
-            r
-        });
-        match owned {
-            Ok(_) => self.log(&format!("{RUNTIME_DIR}: made (owner {USER_UID}, mode 700)")),
-            Err(e) => self.log(&format!("{RUNTIME_DIR}: made, but cannot give it to user {USER_UID} ({e})")),
         }
     }
 
@@ -302,16 +321,15 @@ impl Init {
                     self.log(&format!("{path}: exists as a {}, not a directory; left alone", st.file_type()));
                     continue;
                 }
-                Err(_) => {}
+                Err(e) => self.missing(path, e),
             }
             match mkdir_p(&p, mode) {
                 Ok(()) => {
                     made += 1;
-                    let got = usys::stat(&p).map(|s| s.mode & 0o7777).unwrap_or(0);
-                    if got == mode {
-                        self.log(&format!("{path}: made (mode {mode:o})"));
-                    } else {
-                        self.log(&format!("{path}: made, mode {got:o} instead of {mode:o}"));
+                    match usys::stat(&p).map(|s| s.mode & 0o7777) {
+                        Ok(got) if got == mode => self.log(&format!("{path}: made (mode {mode:o})")),
+                        Ok(got) => self.log(&format!("{path}: made, mode {got:o} instead of {mode:o}")),
+                        Err(e) => self.log(&format!("{path}: made, but cannot look at its mode ({e})")),
                     }
                 }
                 Err(e) => {
@@ -322,8 +340,9 @@ impl Init {
         }
         for &(path, target) in LINKS {
             let p = self.opts.at(path);
-            if usys::lstat(&p).is_ok() {
-                continue;
+            match usys::lstat(&p) {
+                Ok(_) => continue,
+                Err(e) => self.missing(path, e),
             }
             made += 1;
             match usys::symlink(target, &p) {
@@ -339,7 +358,7 @@ impl Init {
         }
     }
 
-    /// One round: reap, /etc from the DHCP view, the shell.
+    /// One round: what ended, /etc from the DHCP view, the services, the shell.
     fn round(&mut self) {
         self.reap();
         self.bitsmcp();
@@ -347,136 +366,24 @@ impl Init {
         self.network_files();
         self.apps();
         self.settingsd();
+        self.permd();
         self.bitspkgd();
         self.pkg_register();
         self.bitssnap();
         self.bitsjournal();
         self.ctxd();
+        self.wine_prep();
         self.atspid();
+        self.portald();
+        self.fritzd();
+        self.bitseject();
         self.access_log();
         self.stick_home();
+        if std::mem::take(&mut self.switch) {
+            self.switch_console();
+        }
         self.shell();
-    }
-
-    /// YT-2: user 1000's writable place on the stick (Cobalt's profile, bitscomp's session). fs-fat gives
-    /// everything below `\BITSOS2\home\` to 1000:1000 (0700/0600), so root only has to make the directory once
-    /// /boot is mounted read-write; while the stick is missing or read-only it is tried again each round.
-    fn stick_home(&mut self) {
-        if self.home_done || !usys::stat(&self.opts.at("/boot/BITSOS2")).is_ok_and(|s| s.file_type() == "directory") {
-            return;
-        }
-        let p = self.opts.at(STICK_HOME);
-        match usys::stat(&p) {
-            Ok(st) if st.file_type() == "directory" => {
-                self.home_done = true;
-                return;
-            }
-            Ok(st) => {
-                self.log(&format!("{STICK_HOME}: exists as a {}, not a directory; left alone", st.file_type()));
-                self.home_done = true;
-                return;
-            }
-            Err(_) => {}
-        }
-        match usys::mkdir(&p, 0o700) {
-            Ok(_) | Err(usys::EEXIST) => {
-                self.dedup.clear("stickhome");
-                self.log(&format!("{STICK_HOME}: made (the stick gives it to user {USER_UID})"));
-                self.home_done = true;
-            }
-            Err(e) => self.log_repeat("stickhome", &format!("{STICK_HOME}: cannot make it yet ({e}); trying again")),
-        }
-    }
-
-    fn reap(&mut self) {
-        loop {
-            match usys::wait4(-1, usys::WNOHANG) {
-                Ok((0, _)) | Err(usys::ECHILD) => break,
-                Ok((pid, st)) => {
-                    self.reaped += 1;
-                    if self.register_ended(pid, st) {
-                        continue;
-                    }
-                    let what = usys::status_text(st);
-                    if let Some(bs) = self.bitssnap.take_if(|bs| bs.pid == pid) {
-                        let ran = bs.started.elapsed();
-                        let delay = self.bitssnap_backoff.next(ran.as_millis() as u64);
-                        self.bitssnap_next = Instant::now() + Duration::from_millis(delay);
-                        self.log(&format!("bitssnap (pid {pid}) ended: {what} after {} s; next start in {} s", ran.as_secs(), delay / 1000));
-                        continue;
-                    }
-                    if let Some(bi) = self.bitsinstall.take_if(|bi| bi.pid == pid) {
-                        let ran = bi.started.elapsed();
-                        let delay = self.bitsinstall_backoff.next(ran.as_millis() as u64);
-                        self.bitsinstall_next = Instant::now() + Duration::from_millis(delay);
-                        self.log(&format!("bitsinstall (pid {pid}) ended: {what} after {} s; next start in {} s", ran.as_secs(), delay / 1000));
-                        continue;
-                    }
-                    if let Some(bm) = self.bitsmcp.take_if(|bm| bm.pid == pid) {
-                        let ran = bm.started.elapsed();
-                        let delay = self.bitsmcp_backoff.next(ran.as_millis() as u64);
-                        self.bitsmcp_next = Instant::now() + Duration::from_millis(delay);
-                        self.log(&format!("bitsmcp (pid {pid}) ended: {what} after {} s; next start in {} s", ran.as_secs(), delay / 1000));
-                        continue;
-                    }
-                    if let Some(bp) = self.bitspkgd.take_if(|bp| bp.pid == pid) {
-                        let ran = bp.started.elapsed();
-                        let delay = self.bitspkgd_backoff.next(ran.as_millis() as u64);
-                        self.bitspkgd_next = Instant::now() + Duration::from_millis(delay);
-                        self.log(&format!("bitspkgd (pid {pid}) ended: {what} after {} s; next start in {} s", ran.as_secs(), delay / 1000));
-                        continue;
-                    }
-                    if let Some(line) = self.ctxd.ended(pid, &what) {
-                        self.log(&line);
-                        continue;
-                    }
-                    if let Some(line) = self.atspid.ended(pid, &what) {
-                        self.log(&line);
-                        continue;
-                    }
-                    if let Some(line) = self.access.ended(pid, &what) {
-                        self.log(&line);
-                        continue;
-                    }
-                    if let Some(bj) = self.bitsjournal.take_if(|bj| bj.pid == pid) {
-                        let ran = bj.started.elapsed();
-                        let delay = self.bitsjournal_backoff.next(ran.as_millis() as u64);
-                        self.bitsjournal_next = Instant::now() + Duration::from_millis(delay);
-                        self.log(&format!("bitsjournal (pid {pid}) ended: {what} after {} s; next start in {} s", ran.as_secs(), delay / 1000));
-                        continue;
-                    }
-                    if let Some(sd) = self.settingsd.take_if(|sd| sd.pid == pid) {
-                        let ran = sd.started.elapsed();
-                        let delay = self.settingsd_backoff.next(ran.as_millis() as u64);
-                        self.settingsd_next = Instant::now() + Duration::from_millis(delay);
-                        self.log(&format!("settingsd (pid {pid}) ended: {what} after {} s; next start in {} s", ran.as_secs(), delay / 1000));
-                        continue;
-                    }
-                    match self.shell.take() {
-                        Some(sh) if sh.pid == pid => {
-                            let ran = sh.started.elapsed();
-                            let delay = self.shell_backoff.next(ran.as_millis() as u64);
-                            self.shell_next = Instant::now() + Duration::from_millis(delay);
-                            self.log(&format!(
-                                "shell {} (pid {pid}) ended: {what} after {} s; next start in {} s",
-                                sh.path,
-                                ran.as_secs(),
-                                delay / 1000
-                            ));
-                        }
-                        other => {
-                            self.shell = other;
-                            self.log(&format!("reaped pid {pid} ({what})"));
-                        }
-                    }
-                }
-                Err(usys::EINTR) => continue,
-                Err(e) => {
-                    self.log_repeat("wait4", &format!("wait4 failed ({e})"));
-                    break;
-                }
-            }
-        }
+        self.harvest_wake();
     }
 
     fn network_files(&mut self) {
@@ -531,7 +438,7 @@ impl Init {
         usys::power::unblock_in_child(&mut cmd, initlib::power::signal_mask());
         cmd.arg("serve").env_clear().env("PATH", SHELL_PATH).env("HOME", "/root").current_dir(self.opts.at("/"));
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        match cmd.spawn() {
+        match initlib::harvest::spawn(&mut cmd) {
             Ok(child) => {
                 let pid = child.id() as usize;
                 drop(child);
@@ -543,98 +450,6 @@ impl Init {
                 let delay = self.bitssnap_backoff.next(0);
                 self.bitssnap_next = Instant::now() + Duration::from_millis(delay);
                 self.log_repeat("bitssnapspawn", &format!("cannot start {path} ({e}); retrying in {} s", delay / 1000));
-            }
-        }
-    }
-
-    /// MC-8a: starts `/bin/bitsmcp serve` (uid 0: it opens the root-only gate, then gives root up itself; no
-    /// terminal, it logs to /dev/kmsg) when /proc/bitsos/mcp says mode=both or mode=service, first thing in a
-    /// round (MCP is the desk's way in), and restarts it with a back-off when it ends. Only as pid 1.
-    fn bitsmcp(&mut self) {
-        if !self.opts.root.is_empty() || self.opts.once || std::process::id() != 1 || self.bitsmcp.is_some() || Instant::now() < self.bitsmcp_next {
-            return;
-        }
-        // Only a successful read decides (the mode holds for the boot); a failed one is retried in a second.
-        let wanted = match self.bitsmcp_wanted {
-            Some(w) => w,
-            None => match std::fs::read_to_string("/proc/bitsos/mcp") {
-                Ok(t) => {
-                    let w = t.split_whitespace().any(|w| w == "mode=both" || w == "mode=service");
-                    self.dedup.clear("bitsmcpmode");
-                    if !w {
-                        self.log(&format!("no MCP service: /proc/bitsos/mcp says {} (the kernel serves MCP)", t.trim()));
-                    }
-                    self.bitsmcp_wanted = Some(w);
-                    w
-                }
-                Err(e) => {
-                    self.log_repeat("bitsmcpmode", &format!("cannot read /proc/bitsos/mcp ({e}); retrying in 1 s"));
-                    self.bitsmcp_next = Instant::now() + Duration::from_secs(1);
-                    return;
-                }
-            },
-        };
-        if !wanted {
-            self.bitsmcp_next = Instant::now() + Duration::from_secs(24 * 3600);
-            return;
-        }
-        let path = self.opts.at("/bin/bitsmcp");
-        if !usys::stat(&path).is_ok_and(|s| s.file_type() == "regular" && s.mode & 0o111 != 0) {
-            self.log_repeat("nobitsmcp", &format!("no {path}: CONFIG.TXT asks for the user-space MCP service"));
-            self.bitsmcp_next = Instant::now() + Duration::from_secs(60);
-            return;
-        }
-        self.dedup.clear("nobitsmcp");
-        let mut cmd = Command::new(&path);
-        usys::power::unblock_in_child(&mut cmd, initlib::power::signal_mask());
-        cmd.arg("serve").env_clear().env("PATH", SHELL_PATH).current_dir(self.opts.at("/"));
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        match cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id() as usize;
-                drop(child);
-                self.dedup.clear("bitsmcpspawn");
-                self.log(&format!("started the MCP service {path} (pid {pid})"));
-                self.bitsmcp = Some(Shell { pid, path, started: Instant::now() });
-            }
-            Err(e) => {
-                let delay = self.bitsmcp_backoff.next(0);
-                self.bitsmcp_next = Instant::now() + Duration::from_millis(delay);
-                self.log_repeat("bitsmcpspawn", &format!("cannot start {path} ({e}); retrying in {} s", delay / 1000));
-            }
-        }
-    }
-
-    /// MC-9a: starts `/bin/bitsinstall serve` (uid 0: the kernel gives the installer's role only to the boot's
-    /// /bin/bitsinstall running as root; no terminal, it logs to /dev/kmsg) whenever bitsmcp is wanted (mode=both
-    /// or mode=service, read by `bitsmcp()`), and restarts it with a back-off. Only as pid 1.
-    fn bitsinstall(&mut self) {
-        if self.bitsmcp_wanted != Some(true) || self.bitsinstall.is_some() || Instant::now() < self.bitsinstall_next {
-            return;
-        }
-        let path = self.opts.at("/bin/bitsinstall");
-        if !usys::stat(&path).is_ok_and(|s| s.file_type() == "regular" && s.mode & 0o111 != 0) {
-            self.log_repeat("nobitsinstall", &format!("no {path}: install requests through the MCP service are refused"));
-            self.bitsinstall_next = Instant::now() + Duration::from_secs(60);
-            return;
-        }
-        self.dedup.clear("nobitsinstall");
-        let mut cmd = Command::new(&path);
-        usys::power::unblock_in_child(&mut cmd, initlib::power::signal_mask());
-        cmd.arg("serve").env_clear().env("PATH", SHELL_PATH).current_dir(self.opts.at("/"));
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        match cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id() as usize;
-                drop(child);
-                self.dedup.clear("bitsinstallspawn");
-                self.log(&format!("started the installer {path} (pid {pid})"));
-                self.bitsinstall = Some(Shell { pid, path, started: Instant::now() });
-            }
-            Err(e) => {
-                let delay = self.bitsinstall_backoff.next(0);
-                self.bitsinstall_next = Instant::now() + Duration::from_millis(delay);
-                self.log_repeat("bitsinstallspawn", &format!("cannot start {path} ({e}); retrying in {} s", delay / 1000));
             }
         }
     }
@@ -651,40 +466,6 @@ impl Init {
                 self.dedup.clear("bitsaccessspawn");
                 self.log(&l);
             }
-            None => {}
-        }
-    }
-
-    /// CX-5: `/bin/ctxd serve --system` as uid 1000 once settingsd was started. Only as pid 1 on a real boot.
-    fn ctxd(&mut self) {
-        if !self.opts.root.is_empty() || self.opts.once || std::process::id() != 1 || !self.services_may_start() {
-            return;
-        }
-        let path = self.opts.at(ctxd::EXE);
-        match self.ctxd.tick(&path, RUNTIME_DIR, "/data/home/1000", SHELL_PATH, initlib::power::signal_mask()) {
-            Some(ctxd::Say::Line(l)) => {
-                self.dedup.clear("noctxd");
-                self.dedup.clear("ctxdspawn");
-                self.log(&l);
-            }
-            Some(ctxd::Say::Repeat(key, l)) => self.log_repeat(key, &l),
-            None => {}
-        }
-    }
-
-    /// DB5a: `/bin/atspid serve` (as root; it drops to uid 1000 itself) once settingsd was started. Only as pid 1.
-    fn atspid(&mut self) {
-        if !self.opts.root.is_empty() || self.opts.once || std::process::id() != 1 || !self.services_may_start() {
-            return;
-        }
-        let path = self.opts.at(atspid::EXE);
-        match self.atspid.tick(&path, RUNTIME_DIR, SHELL_PATH, initlib::power::signal_mask()) {
-            Some(atspid::Say::Line(l)) => {
-                self.dedup.clear("noatspid");
-                self.dedup.clear("atspidspawn");
-                self.log(&l);
-            }
-            Some(atspid::Say::Repeat(key, l)) => self.log_repeat(key, &l),
             None => {}
         }
     }
@@ -706,7 +487,7 @@ impl Init {
         usys::power::unblock_in_child(&mut cmd, initlib::power::signal_mask());
         cmd.arg("serve").env_clear().env("PATH", SHELL_PATH).env("HOME", "/root").current_dir(self.opts.at("/"));
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        match cmd.spawn() {
+        match initlib::harvest::spawn(&mut cmd) {
             Ok(child) => {
                 let pid = child.id() as usize;
                 drop(child);
@@ -718,39 +499,6 @@ impl Init {
                 let delay = self.bitsjournal_backoff.next(0);
                 self.bitsjournal_next = Instant::now() + Duration::from_millis(delay);
                 self.log_repeat("bitsjournalspawn", &format!("cannot start {path} ({e}); retrying in {} s", delay / 1000));
-            }
-        }
-    }
-
-    /// PK-6f: starts `/bin/bitspkgd serve` (uid 0, no terminal; its events go to /dev/kmsg) once settingsd runs,
-    /// restarted with a back-off. Only on a real boot as pid 1, as the other services.
-    fn bitspkgd(&mut self) {
-        if !self.opts.root.is_empty() || self.opts.once || std::process::id() != 1 || self.bitspkgd.is_some() || !self.services_may_start() || Instant::now() < self.bitspkgd_next {
-            return;
-        }
-        let path = self.opts.at("/bin/bitspkgd");
-        if !usys::stat(&path).is_ok_and(|s| s.file_type() == "regular" && s.mode & 0o111 != 0) {
-            self.log_repeat("nobitspkgd", &format!("no {path}: programs can only be changed with bitspkg on the console"));
-            self.bitspkgd_next = Instant::now() + Duration::from_secs(60);
-            return;
-        }
-        self.dedup.clear("nobitspkgd");
-        let mut cmd = Command::new(&path);
-        usys::power::unblock_in_child(&mut cmd, initlib::power::signal_mask());
-        cmd.arg("serve").env_clear().env("PATH", SHELL_PATH).env("HOME", "/root").current_dir(self.opts.at("/"));
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        match cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id() as usize;
-                drop(child);
-                self.dedup.clear("bitspkgdspawn");
-                self.log(&format!("started the program service {path} (pid {pid})"));
-                self.bitspkgd = Some(Shell { pid, path, started: Instant::now() });
-            }
-            Err(e) => {
-                let delay = self.bitspkgd_backoff.next(0);
-                self.bitspkgd_next = Instant::now() + Duration::from_millis(delay);
-                self.log_repeat("bitspkgdspawn", &format!("cannot start {path} ({e}); retrying in {} s", delay / 1000));
             }
         }
     }
@@ -793,7 +541,7 @@ impl Init {
             cmd.env("LANG", lang);
         }
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        match cmd.spawn() {
+        match initlib::harvest::spawn(&mut cmd) {
             Ok(child) => {
                 let pid = child.id() as usize;
                 drop(child);
@@ -816,46 +564,6 @@ impl Init {
         initlib::pick_lang(|d| usys::stat(&self.opts.at(&format!("{d}/LC_CTYPE"))).is_ok_and(|s| s.file_type() == "regular"))
     }
 
-    fn shell(&mut self) {
-        if self.shell.is_some() || Instant::now() < self.shell_next {
-            return;
-        }
-        let found = self.opts.shells.iter().map(|s| self.opts.at(s)).find(|p| usys::stat(p).is_ok_and(|s| s.file_type() == "regular" && s.mode & 0o111 != 0));
-        let Some(path) = found else {
-            let names = self.opts.shells.join(", ");
-            self.log_repeat("noshell", &format!("no console shell ({names} missing; busybox: user/ports/busybox/build.sh): starting nothing"));
-            self.shell_next = Instant::now() + Duration::from_secs(10);
-            return;
-        };
-        self.dedup.clear("noshell");
-        let mut cmd = Command::new(&path);
-        usys::power::unblock_in_child(&mut cmd, initlib::power::signal_mask());
-        if path.ends_with("/busybox") {
-            cmd.arg("sh");
-        }
-        cmd.env_clear().env("PATH", SHELL_PATH).env("HOME", "/root").env("TERM", "linux").env("HOSTNAME", &self.hostname).env("XDG_RUNTIME_DIR", RUNTIME_DIR).current_dir(self.opts.at("/"));
-        if let Some(lang) = self.lang() {
-            cmd.env("LANG", lang);
-        }
-        // A session of its own with the console as controlling terminal, so ash turns job control on (Ctrl+C,
-        // Ctrl+Z, fg/bg); taking the console from an older session is fine, init is its only giver.
-        usys::session::console_session(&mut cmd, true);
-        match cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id() as usize;
-                // The handle is dropped without waiting: init's own wait4(-1) collects the shell.
-                drop(child);
-                self.dedup.clear("shellspawn");
-                self.log(&format!("started the console shell {path} (pid {pid})"));
-                self.shell = Some(Shell { pid, path, started: Instant::now() });
-            }
-            Err(e) => {
-                let delay = self.shell_backoff.next(0);
-                self.shell_next = Instant::now() + Duration::from_millis(delay);
-                self.log_repeat("shellspawn", &format!("cannot start the console shell {path} ({e}); retrying in {} s", delay / 1000));
-            }
-        }
-    }
 }
 
 /// The file system type of a mount point when statfs answers (else nothing).
@@ -865,7 +573,7 @@ fn fs_name(path: &str) -> String {
         Ok((0x6265_6572, _)) => " (sysfs)".to_string(),
         Ok((0x0102_1994, _)) => " (tmpfs)".to_string(),
         Ok((t, _)) => format!(" (fs type {t:#x})"),
-        Err(_) => String::new(),
+        Err(e) => format!(" (statfs: {e})"),
     }
 }
 
@@ -876,6 +584,7 @@ fn write_all(fd: usize, mut b: &[u8]) {
             Ok(0) => tries += 1,
             Ok(n) => b = &b[n.min(b.len())..],
             Err(usys::EINTR) | Err(usys::EAGAIN) => tries += 1,
+            // Every line goes to stdout and /dev/kmsg; a target that fails still leaves the other copy.
             Err(_) => return,
         }
     }
@@ -885,10 +594,16 @@ fn write_all(fd: usize, mut b: &[u8]) {
 /// mode exactly, sticky bit included (Linux keeps S_ISVTX in mkdir, linux-7.3.1/fs/namei.c:5396), without a chmod
 /// (which a young kernel may not have).
 fn mkdir_p(path: &str, mode: u32) -> Result<(), usys::Errno> {
-    let old = usys::umask(0).unwrap_or(0o022);
+    let old = set_umask(0);
     let r = mkdir_parents(path, mode);
-    let _ = usys::umask(old);
+    set_umask(old);
     r
+}
+
+/// umask(2) only swaps this process's mask and has no error path on Linux or BitsOS (crates/vfs/src/sys.rs
+/// `umask`): the old mask.
+pub(crate) fn set_umask(m: usize) -> usize {
+    usys::umask(m).expect("umask cannot fail")
 }
 
 fn mkdir_parents(path: &str, mode: u32) -> Result<(), usys::Errno> {
@@ -917,8 +632,10 @@ fn write_if_changed(path: &str, text: &str) -> std::io::Result<bool> {
     let tmp = format!("{path}.init-new.{}", std::process::id());
     std::fs::write(&tmp, text)?;
     if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(match std::fs::remove_file(&tmp) {
+            Ok(()) => e,
+            Err(left) => std::io::Error::new(e.kind(), format!("{e}; {tmp} is left ({left})")),
+        });
     }
     Ok(true)
 }
@@ -956,8 +673,8 @@ fn main() {
             if let Some((action, from)) = w.wait(&mut init, interval) {
                 shutdown::shut_down(&mut init, action, &from);
             }
-        } else if let Some(why) = pause(interval) {
-            init.log_repeat("pause", &format!("nanosleep failed ({why}); pausing with poll/sched_yield instead"));
+        } else {
+            init.pause_logged(interval);
         }
     }
 }
@@ -973,10 +690,11 @@ fn pause(d: Duration) -> Option<String> {
     let Some(start) = now() else {
         // No clock to measure the rest: one try per way, never a loop.
         if let Err(e) = usys::nanosleep(d.as_secs() as i64, d.subsec_nanos() as i64) {
+            let mut why = format!("{e}; no monotonic clock");
             if e != usys::EINTR && usys::poll(&mut [], d.as_millis().clamp(1, i32::MAX as u128) as i32).is_err() {
-                let _ = usys::sched_yield();
+                yield_now(&mut why);
             }
-            return Some(format!("{e}; no monotonic clock"));
+            return Some(why);
         }
         return None;
     };
@@ -995,10 +713,20 @@ fn pause(d: Duration) -> Option<String> {
         }
         match usys::poll(&mut [], left.as_millis().clamp(1, i32::MAX as u128) as i32) {
             Ok(_) | Err(usys::EINTR) => {}
-            Err(_) => {
-                let _ = usys::sched_yield();
-            }
+            // `failed` is set here: poll is reached only after nanosleep failed.
+            Err(_) => yield_now(failed.get_or_insert_default()),
         }
+    }
+}
+
+/// The last way to wait. sched_yield(2) has no error path on Linux or BitsOS (crates/syscall/src/info.rs
+/// `sys_sched_yield`), but this runs only when nanosleep and poll have both failed, on a kernel that already
+/// answers calls it should not: a failure is added to the pause's reason once, never a panic in PID 1.
+fn yield_now(why: &mut String) {
+    if let Err(e) = usys::sched_yield()
+        && !why.contains("sched_yield")
+    {
+        why.push_str(&format!("; sched_yield failed too ({e})"));
     }
 }
 

@@ -4,6 +4,10 @@
 # the start's arguments and clean environment, RADV only (the caller's MESA_VK_DRIVERS is not read), the pid stays (exec all the
 # way), no desktop = no start but the server starts without one, root hands over to uid 1000 or refuses, the home on the data
 # volume or in RAM, a RAM folder someone else planted, a device node the game's user cannot open. Then the shell scripts' syntax.
+# proves: the vkquake launcher checks its tree, starts RADV only with a clean environment as uid 1000, keeps its pid, and refuses a missing desktop, planted folder or unopenable node
+# run: gate
+# vcpus: 0
+# mem: 0
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 ROOT=$PWD

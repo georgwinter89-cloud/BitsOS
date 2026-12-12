@@ -4,8 +4,14 @@
 # 10.0.2.2; the program is larger than one MCP request) and started by `run`, for correctness only: it ends normally and
 # prints its numbers, mm.thp.fault_alloc rises while it runs, no counter mismatch, underflow or failed split is
 # logged. QEMU timing is never judged (the numbers go to the run dir for the desk). FD1_FRAME overrides the path.
+# proves: FD-1's frame test runs on V2 to its end with huge-page faults rising and no counter mismatch, underflow or failed split
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mm-70-thp-frame}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -21,7 +27,7 @@ TOKEN="mm-thp-frame-token-5d21"
 LOG="$RUN_DIR/serial.log"
 NAME=mm-thp
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 rm -f "$LOG"
 mkdir -p "$RUN_DIR/www"
 cp "$FRAME" "$RUN_DIR/www/frame"

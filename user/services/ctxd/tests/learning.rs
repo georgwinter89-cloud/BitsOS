@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use ctxd::api;
 use ctxd::config::{Config, RootCfg};
-use ctxd::engine::{Caller, Engine, EngineOpts};
+use ctxd::engine::{Caller, Engine, EngineOpts, Worker};
 use serde_json::{Value, json};
 use std::process::Command;
 
@@ -47,7 +47,7 @@ fn engine(name: &str) -> (Engine, std::path::PathBuf) {
     let mut cfg = Config::default();
     cfg.context.roots = vec![RootCfg { path: eval_docs(), private: false }];
     cfg.context.embedder.kind = "fake".into();
-    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker_exe: Some(bin()) }).unwrap();
+    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker: Worker::Exe(bin()) }).unwrap();
     e.index_now().unwrap();
     (e, d)
 }
@@ -108,7 +108,7 @@ fn edges_decay_dismissals_count_and_the_why_says_it() {
     let mut cfg = Config::default();
     cfg.context.roots = vec![RootCfg { path: eval_docs(), private: false }];
     cfg.context.embedder.kind = "fake".into();
-    let e2 = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker_exe: Some(bin()) }).unwrap();
+    let e2 = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker: Worker::Exe(bin()) }).unwrap();
     assert!(e2.learn.events() >= 6);
     for f in std::fs::read_dir(d.join("data/usage")).unwrap().flatten() {
         let t = String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).to_string();
@@ -130,7 +130,7 @@ fn co_use_with_a_private_document_stays_off_the_mcp_answer() {
     let mut cfg = Config::default();
     cfg.context.roots = vec![RootCfg { path: eval_docs(), private: false }, RootCfg { path: private.clone(), private: true }];
     cfg.context.embedder.kind = "fake".into();
-    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker_exe: Some(bin()) }).unwrap();
+    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker: Worker::Exe(bin()) }).unwrap();
     e.index_now().unwrap();
     let (a, p) = (doc(&e, "steuer-07.txt"), doc(&e, "zebrafink-steuer.txt"));
     search(&e, "Steuer");

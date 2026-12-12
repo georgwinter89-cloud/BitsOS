@@ -30,7 +30,7 @@ pub const SETTLE_NS: u64 = 1_000_000_000;
 /// `busy`: `usb_busy()`; `usb_disks`: USB disks registered now. A USB boot waits for its stick (at least one disk,
 /// then 2 s of quiet, as before GP-R3); an NVMe boot needs no USB disk: done once nobody brings one up and the
 /// list stood still for Linux's settle time.
-pub fn done_waiting(nvme_boot: bool, quiet_ns: u64, busy: Option<bool>, usb_disks: usize) -> bool {
+pub(crate) fn done_waiting(nvme_boot: bool, quiet_ns: u64, busy: Option<bool>, usb_disks: usize) -> bool {
     if nvme_boot {
         busy != Some(true) && quiet_ns >= SETTLE_NS
     } else {

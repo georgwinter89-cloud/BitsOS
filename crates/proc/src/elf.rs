@@ -21,6 +21,7 @@ pub const PATH_MAX: u64 = 4096;
 /// `load_elf_phdrs`: the program header table is at most `ELF_MIN_ALIGN` (one page) large.
 pub const MAX_PHDRS_SIZE: u64 = PAGE;
 
+/// Program header types and flags (elf.h), all of the ones Linux's loader knows: not every one has a reader.
 pub const PT_LOAD: u32 = 1;
 pub const PT_INTERP: u32 = 3;
 pub const PT_PHDR: u32 = 6;

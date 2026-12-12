@@ -1,4 +1,4 @@
-// push.mjs (V2, MC-push): a package tree (\BITSOS2\<name>\, e.g. cobalt or bin) onto the running BitsOS's boot
+// push.mjs (V2, MC-push): a package tree (\BITSOS2\<name>\, e.g. brave or bin) onto the running BitsOS's boot
 // stick over MCP, without plugging the stick over. Only changed files travel; a half-pushed package never
 // replaces a working one; an interrupted push is finished by running the same command again.
 //
@@ -6,17 +6,17 @@
 //        [--port <8770-8799>] [--via fetch|write] [--dry-run] [--timeout-ms N] [--wait-ms N] [--token-file <path>] [--tls <key store>|auto]
 //   node push.mjs <BitsOS host[:port]> --file <local file> --to /boot/BITSOS2/<package>/<path> --bind ... (the same options)
 //
-// --tree: the package as `cargo xtask image` or the YT stage script leaves it, e.g.
-// target/xtask/esp-ktest/BITSOS2/cobalt; --name: the folder below \BITSOS2\ (default: the tree's own name; never
+// --tree: the package as `cargo xtask image` or a program's stage script leaves it, e.g.
+// target/xtask/esp-ktest/BITSOS2/brave; --name: the folder below \BITSOS2\ (default: the tree's own name; never
 // SYS, CONFIG.TXT, STICK.ID, home, EFI or a hidden name). --bind/--me/--port: the HTTP server the kernel fetches
 // from, as install.mjs has them (GET/HEAD of <random dir>/<n> only, only while this runs; 127.0.0.1 + 10.0.2.2
 // for QEMU's slirp). --via write: no HTTP server, the files go up with write_file in 128 KiB pieces (slower, for
 // when no port is open). --dry-run: compare and print the plan, change nothing.
-// --home (MC-push2): the tree goes into the user's home \BITSOS2\home\ (--name home, e.g. Georg's Cobalt profile
-// unpacked from cobalt_files.tar): files are added and replaced, never removed (the home holds more than one
+// --home (MC-push2): the tree goes into the user's home \BITSOS2\home\ (--name home, e.g. a program's profile
+// unpacked from a tar): files are added and replaced, never removed (the home holds more than one
 // tree); BitsOS gives them the user's owner (uid/gid 1000, 0700/0600) as they move in.
 // --add (GP-R2): as --home for any other package: the tree's files are added and replaced, nothing is removed.
-// --file/--to (MC-push2): one file to one place (e.g. --to /boot/BITSOS2/bin/cobalt), staged and committed the same
+// --file/--to (MC-push2): one file to one place (e.g. --to /boot/BITSOS2/bin/brave), staged and committed the same
 // way through \BITSOS2\.push-<package>\; nothing else in that package changes. Below home only with --home.
 //
 // The steps, each checked on the BitsOS side:
@@ -39,8 +39,7 @@ import { randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { basename, resolve } from 'node:path';
-import { connect, McpError, readToken, upload } from './mcp-call.mjs';
-import { tokenFileFor } from './token.mjs';
+import { connect, deskOpts, McpError, upload } from './mcp-call.mjs';
 import { compare, FAT_MAX, fileTarget, isHome, journalProblem, makePlan, nameProblem, scanTree, sha256File } from './push-plan.mjs';
 
 let PORT_LO = 8770, PORT_HI = 8799;
@@ -136,10 +135,11 @@ else try { local = await scanTree(tree); } catch (e) { fail(`${tree} cannot go o
 const localBytes = local.files.reduce((n, f) => n + f.size, 0);
 console.log(`${fileMode ? 'file' : 'tree'}: ${tree}: ${local.files.length} files, ${(localBytes / 1e6).toFixed(1)} MB -> ${fileMode ? label : target}${home ? ' (the user\'s home: nothing there is removed)' : add ? ' (--add: nothing there is removed)' : ''}`);
 
-let token;
-try { token = readToken(tokenFileFor(opts['token-file'], opts['gaming-pc'])); } catch (e) { fail(e.message, 2); }
+// The token, --tls and the key store's place, once (token.mjs deskFiles).
+let desk;
+try { desk = deskOpts(opts); } catch (e) { fail(e.message, 2); }
 let session;
-try { session = await connect(host, { token, tls: opts.tls, tokenFile: opts['token-file'] }); } catch (e) {
+try { session = await connect(host, desk); } catch (e) {
   if (!(e instanceof McpError)) throw e;
   fail(`${e.message}: is BitsOS running with its MCP server (CONFIG.TXT token=...)?`, 2);
 }

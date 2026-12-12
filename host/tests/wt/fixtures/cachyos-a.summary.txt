@@ -1,0 +1,14 @@
+Version 6
+- activeds activeds 73 0 0 0 0 dlls/activeds/tests/activeds.c
+- adsldp ldap 21 0 0 0 2 dlls/adsldp/tests/ldap.c
+- adsldp sysinfo 20 2 0 0 0 dlls/adsldp/tests/sysinfo.c
+- advapi32 cred 349 4 0 0 1 dlls/advapi32/tests/cred.c
+- advapi32 crypt_lmhash 75 0 0 0 0 dlls/advapi32/tests/crypt_lmhash.c
+- advapi32 crypt_md4 11 0 0 0 0 dlls/advapi32/tests/crypt_md4.c
+- advapi32 crypt_md5 5 0 0 0 0 dlls/advapi32/tests/crypt_md5.c
+- advapi32 crypt_sha 1 0 0 0 0 dlls/advapi32/tests/crypt_sha.c
+- cmd.exe batch 2743 12 0 0 0 programs/cmd/tests/batch.c
+- cmd.exe console 42 4 0 0 0 programs/cmd/tests/console.c
+- conhost.exe tty 8354 4 54 0 0 programs/conhost/tests/tty.c
+- cryptext cryptext 0 0 0 0 1 dlls/cryptext/tests/cryptext.c
+- dnsapi cache 4 0 0 0 0 dlls/dnsapi/tests/cache.c

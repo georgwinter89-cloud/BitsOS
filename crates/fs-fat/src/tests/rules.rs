@@ -207,7 +207,7 @@ fn generations_only_through_the_api() {
 fn a_read_only_mount_refuses_everything() {
     let dir = scratch("ro");
     let dev = Arc::new(crate::MemDev::new(stick_image(&dir, false), 512));
-    let vol = Volume::mount(dev.clone(), Options { writable: false, stick: true }, Clock::UTC_EPOCH).unwrap();
+    let vol = Volume::mount(dev.clone(), Options { writable: false, stick: true, owner: (0, 0) }, Clock::UTC_EPOCH).unwrap();
     let ns = view(&vol);
     let c = Ctx::kernel(&ns);
     dev.record();
@@ -222,7 +222,7 @@ fn a_read_only_mount_refuses_everything() {
     let mut one = dev.image();
     one[40] = 0x80;
     let d1 = Arc::new(crate::MemDev::new(one, 512));
-    let v1 = Volume::mount(d1, Options { writable: true, stick: true }, Clock::UTC_EPOCH).unwrap();
+    let v1 = Volume::mount(d1, Options { writable: true, stick: true, owner: (0, 0) }, Clock::UTC_EPOCH).unwrap();
     assert!(!v1.writable());
     let _ = String::new();
     let _ = format!("");

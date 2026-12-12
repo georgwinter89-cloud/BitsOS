@@ -533,3 +533,14 @@ impl State {
         sum
     }
 }
+
+/// Who commits a running transaction that is due (`State::journal_need_commit`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CommitDue {
+    /// It holds a quarter of the log (W67): the flusher's commit, kicked.
+    Flusher,
+    /// Space runs out while blocks freed in the running (or flying) one stay busy, or the running one holds half the
+    /// log: a change commits first, the volume lock released (`lock_change`), not the allocator under it
+    /// (`alloc.commit_for_busy`).
+    Now,
+}

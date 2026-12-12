@@ -87,7 +87,7 @@ pub fn controllers() -> Vec<Arc<Hda>> {
     DEVICES.lock().clone()
 }
 
-pub fn is_hda(f: &pci::PciFunction) -> bool {
+pub(crate) fn is_hda(f: &pci::PciFunction) -> bool {
     MATCHES.iter().any(|m| m.hits(f.vendor, f.device, f.class))
 }
 
@@ -213,7 +213,7 @@ impl Hda {
     }
 
     /// The MSI set's mode and deliveries (ktests).
-    pub fn irq_info(&self) -> Option<(pci::IrqMode, u64)> {
+    pub(crate) fn irq_info(&self) -> Option<(pci::IrqMode, u64)> {
         let g = self.irqs.lock();
         g.as_ref().map(|s| (s.mode(), s.count(0)))
     }

@@ -30,8 +30,12 @@ struct Kbd {
 
 impl Drop for Kbd {
     fn drop(&mut self) {
-        if self.grabbed {
-            let _ = usys::dev::ioctl_val(self.f.as_raw_fd() as usize, EVIOCGRAB, 0);
+        // A keyboard that went away (ENODEV) holds no grab any more.
+        if self.grabbed
+            && let Err(e) = usys::dev::ioctl_val(self.f.as_raw_fd() as usize, EVIOCGRAB, 0)
+            && e.0 != 19
+        {
+            crate::report("keyboard.ungrab_failed", &format!("err={}", e.name()));
         }
     }
 }
@@ -40,19 +44,44 @@ fn text(f: &std::fs::File, req: u32) -> String {
     let mut b = vec![0u8; 256];
     match usys::dev::ioctl_buf(f.as_raw_fd() as usize, req, &mut b) {
         Ok(_) => String::from_utf8_lossy(b.split(|&c| c == 0).next().unwrap_or(&[])).into_owned(),
-        Err(_) => String::new(),
+        // No name is judged like an empty name; the physical-keyboard check below still decides.
+        Err(e) => {
+            crate::report("keyboard.name_failed", &format!("req={req:#x} err={}", e.name()));
+            String::new()
+        }
     }
 }
 
 /// The real keyboards, filtered and grabbed.
 fn keyboards() -> Vec<Kbd> {
-    let Ok(rd) = std::fs::read_dir("/dev/input") else { return Vec::new() };
+    let rd = match std::fs::read_dir("/dev/input") {
+        Ok(rd) => rd,
+        Err(e) => {
+            crate::report_io("keyboards.failed", std::path::Path::new("/dev/input"), &e);
+            return Vec::new();
+        }
+    };
     let mut v = Vec::new();
-    for e in rd.flatten() {
+    for e in rd {
+        let e = match e {
+            Ok(e) => e,
+            Err(e) => {
+                crate::report_io("keyboards.failed", std::path::Path::new("/dev/input"), &e);
+                continue;
+            }
+        };
         if !e.file_name().to_string_lossy().starts_with("event") {
             continue;
         }
-        let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(e.path()) else { continue };
+        let f = match std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(e.path()) {
+            Ok(f) => f,
+            // Unplugged since the listing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(19) => continue,
+            Err(err) => {
+                crate::report_io("keyboards.open_failed", &e.path(), &err);
+                continue;
+            }
+        };
         let fd = f.as_raw_fd() as usize;
         let mut bits = vec![0u8; 0x300 / 8];
         // A keyboard has the letters of the code.
@@ -69,7 +98,14 @@ fn keyboards() -> Vec<Kbd> {
         if usys::dev::ioctl_buf(fd, EVIOC_BITSOS_PHYSICAL, &mut one).is_err() {
             continue;
         }
-        let grabbed = usys::dev::ioctl_val(fd, EVIOCGRAB, 1).is_ok();
+        // Without the grab the keyboard still counts; other programs then see its keys too.
+        let grabbed = match usys::dev::ioctl_val(fd, EVIOCGRAB, 1) {
+            Ok(_) => true,
+            Err(err) => {
+                crate::report_io("keyboards.grab_failed", &e.path(), &std::io::Error::from_raw_os_error(err.0));
+                false
+            }
+        };
         let mut k = Kbd { f, grabbed };
         let mut junk = [0u8; EVENT * 64];
         while matches!(k.f.read(&mut junk), Ok(n) if n > 0) {}
@@ -128,36 +164,11 @@ pub fn ask(wait: Duration, show: &mut dyn FnMut(&str)) -> Answer {
         return Answer::Nothing("keine echte Tastatur gefunden");
     }
     show(&letters(&code));
-    let start = Instant::now();
-    let mut armed_at = start + ARM;
     let mut t = Typing::new(code);
-    let mut buf = [0u8; EVENT * 32];
-    while start.elapsed() < wait {
-        for k in kbds.iter_mut() {
-            while let Ok(n) = k.f.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                for ev in buf[..n - n % EVENT].chunks_exact(EVENT) {
-                    let (kind, code, value) = (u16::from_ne_bytes([ev[16], ev[17]]), u16::from_ne_bytes([ev[18], ev[19]]), i32::from_ne_bytes([ev[20], ev[21], ev[22], ev[23]]));
-                    if kind != 1 || value != 1 {
-                        continue;
-                    }
-                    let now = Instant::now();
-                    let armed = now >= armed_at;
-                    if !armed {
-                        // A key before the code was armed moves the arming (bitscomp's ACCESS_ARM).
-                        armed_at = now + ARM;
-                    }
-                    if let Some(a) = t.press(code, armed) {
-                        return a;
-                    }
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(30));
+    match pressed(&mut kbds, wait, &mut |key, armed| t.press(key, armed)) {
+        Some(a) => a,
+        None => Answer::Nothing("die Zeit ist um"),
     }
-    Answer::Nothing("die Zeit ist um")
 }
 
 /// The rule of one answer key (pure, VB-1's `bitsupdate frage`): Esc or N is "later" (Some(None)), a key of
@@ -176,6 +187,13 @@ pub fn one_key(wait: Duration, keys: &[u16]) -> Result<Option<u16>, &'static str
     if kbds.is_empty() {
         return Err("keine echte Tastatur gefunden");
     }
+    Ok(pressed(&mut kbds, wait, &mut |key, armed| one(key, armed, keys)).flatten())
+}
+
+/// Reads the real keyboards for at most `wait` and hands each key press to `on_key` with whether it is armed:
+/// `ARM` after the call, and again `ARM` after every key before that (bitscomp's ACCESS_ARM). The first answer
+/// of `on_key` ends the wait; None: the time ran out.
+fn pressed<T>(kbds: &mut [Kbd], wait: Duration, on_key: &mut dyn FnMut(u16, bool) -> Option<T>) -> Option<T> {
     let start = Instant::now();
     let mut armed_at = start + ARM;
     let mut buf = [0u8; EVENT * 32];
@@ -195,15 +213,15 @@ pub fn one_key(wait: Duration, keys: &[u16]) -> Result<Option<u16>, &'static str
                     if !armed {
                         armed_at = now + ARM;
                     }
-                    if let Some(a) = one(code, armed, keys) {
-                        return Ok(a);
+                    if let Some(a) = on_key(code, armed) {
+                        return Some(a);
                     }
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    Ok(None)
+    None
 }
 
 #[cfg(test)]

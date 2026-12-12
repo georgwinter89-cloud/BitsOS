@@ -22,16 +22,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mp  # noqa: E402
+from mp import need  # noqa: E402
 
 OPTS = mp.options(sys.argv[1:], positional=2, flags=("--back",))
 REL = OPTS.rest[1]
 BACK = OPTS.flags["--back"]
-
-
-def need(cond, what, detail=""):
-    if not cond:
-        raise SystemExit(f"RED: {what}\n{detail}")
-    print(f"ok: {what}", flush=True)
 
 
 def sh(cmd, ms=120000):

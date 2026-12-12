@@ -5,6 +5,10 @@
 # --host under drmtrace.so (calls that make nothing on the GPU: GET_CAP, INFO into bad pointers, a 'd' ioctl on
 # /dev/null, fork while a thread is in a DRM call) and drmreplay of that trace and of a damaged copy. No GEM, no
 # context, no CS on the host: its GPU drives the desk's display.
+# proves: drmtrace.py lists cut, bad-hex and differing trace lines with exit 1 and no traceback, and drmhostile, drmtrace.so and drmreplay work on a host render node without GPU work
+# run: gate
+# vcpus: 0
+# mem: 0
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/gm-30-drmtrace-tools}"

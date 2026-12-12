@@ -1,0 +1,37 @@
+Version 4
+Tests from build 23d161d8c6b7b26ffa23666956bace3adc677976
+Tag: gitlab-debian-wow64
+Build info:
+    Compiler: gcc 14.0.0 (14-win32)
+Operating system version:
+    Platform=i386 (WOW64)
+    bRunningUnderWine=1
+    bRunningOnVisibleDesktop=1
+    Account=admin, not elevated
+    URL=https://gitlab.winehq.org/wine/wine/-/jobs/330291
+    dwMajorVersion=10
+    dwMinorVersion=0
+    dwBuildNumber=19045
+    PlatformId=2
+    szCSDVersion=
+    UBR=5796
+    WineBuild=wine-11.23-33-g23d161d8c6b
+    Host system=Linux
+    Host version=6.12.90+deb13.1-amd64
+    wServicePackMajor=0
+    wServicePackMinor=0
+    wSuiteMask=0
+    wProductType=1
+    wReserved=0
+    SystemDefaultLCID=0409
+    UserDefaultLCID=0409
+    ThreadLocale=0409
+    UserDefaultUILanguage=0409
+    ThreadUILanguage=0409
+    KeyboardLayout=04090409
+    Country=244
+    ACP=1252
+Test output:
+advapi32:crypt_lmhash start dlls/advapi32/tests/crypt_lmhash.c
+0544:crypt_lmhash: 75 tests executed (0 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+advapi32:crypt_lmhash:0544 done (0) in 0s 93B

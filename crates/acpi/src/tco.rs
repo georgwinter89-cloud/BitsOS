@@ -25,7 +25,8 @@ pub const CLASS_SMBUS: u32 = 0x0C05;
 pub const CFG_TCOBASE: u8 = 0x50;
 pub const CFG_TCOCTL: u8 = 0x54;
 pub const TCOCTL_EN: u32 = 1 << 8;
-/// iTCO_wdt.c:72, :76-78, :80.
+/// iTCO_wdt.c:72, :76-78, :80. These registers and the status bits below are the chipset's whole set: not every
+/// one has a reader.
 pub const TCO_RLD: u16 = 0x00;
 pub const TCO1_STS: u16 = 0x04;
 pub const TCO2_STS: u16 = 0x06;

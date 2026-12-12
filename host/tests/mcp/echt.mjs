@@ -21,10 +21,14 @@
 // anything is fetched) and, with --http and --install-bundle <dir> (KERNEL + INITRD, e.g. the running generation's
 // files), `install.dry_run`: BitsOS fetches the bundle from http://<me:port>/echt-install/, checks it and plans the
 // generation, writes nothing (the stick's SYS listing is the same before and after), and names the local hashes.
-// `install.proof_counter`: wrong-token requests move hw_info's "mcp requests=" but not "answered=" (RB-6's proof).
+// `install.proof_counter`: wrong-token requests are refused at the gate (svc.auth_failed) and never move hw_info's
+// "answered=" (RB-6's proof).
+// `svc.places_kept` (last): mcp_conns - 2 calls wait on a hung service (mcp-fakesvc hang), the next is refused, and
+// the kernel's own tools still find a connection; it wants the machine's other connections free meanwhile.
 // An install check that cannot run is FAIL (Georg 30.10.: nothing is skipped), so a run against a target passes all of these.
 import { readFileSync } from 'node:fs';
-import { createServer, request } from 'node:http';
+import { createServer } from 'node:http';
+import { postTls } from '../../mcp/mcp-call.mjs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const PROTOCOL = '2025-06-18';
@@ -54,20 +58,10 @@ const INSTALL_BUNDLE = arg('--install-bundle');
 // ---------------------------------------------------------------------------------------------------------
 // Transport: one connection per request (as V1's mcp-call.mjs; no keep-alive surprises).
 
+// Wave 65: over bitsmcp's pinned TLS (host/mcp/mcp-call.mjs postTls; the store as --tls auto finds it, the
+// scenarios' BITSOS_MCP_STORE).
 function post(body, { token = TOKEN, ms = 30000 } = {}) {
-  return new Promise((done, failed) => {
-    const data = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
-    const req = request({ host: HOST, port: PORT, path: '/mcp', method: 'POST', agent: false, signal: AbortSignal.timeout(ms), headers: {
-      'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': PROTOCOL,
-      Authorization: `Bearer ${token}`, 'Content-Length': data.length } }, (res) => {
-      const parts = [];
-      res.on('data', (d) => parts.push(d));
-      res.on('end', () => done({ status: res.statusCode, headers: res.headers, text: Buffer.concat(parts).toString('utf8') }));
-      res.on('error', failed);
-    });
-    req.on('error', failed);
-    req.end(data);
-  });
+  return postTls(`${HOST}:${PORT}`, token, typeof body === 'string' ? body : JSON.stringify(body), { ms });
 }
 
 let nextId = 1;
@@ -275,7 +269,9 @@ async function main() {
     console.log(`  errors in the log: ${(e.text.match(/^#\d+ /gm) ?? []).length}`);
   });
   await check('tool.sched_locks', async () => {
-    for (const [n, a, re] of [['sched', { max: 3 }, /^sched cpus=\d+/], ['locks', { max: 3 }, /^locks classes=\d+/]]) {
+    // RV-15: only a ktest kernel keeps lock statistics; every other kernel (mcp/30's image too) says so.
+    const locks = /^locks (classes=\d+ |statistics=off: kept only in the test kernel)/;
+    for (const [n, a, re] of [['sched', { max: 3 }, /^sched cpus=\d+/], ['locks', { max: 3 }, locks]]) {
       if (!tools.some((t) => t.name === n)) continue;
       const r = await call(n, a);
       want(!r.isError && re.test(r.text), n, r.text);
@@ -533,25 +529,31 @@ async function main() {
   }
   // A2 (MC-4b): install_kernel, RB-6's tool, only checks that write nothing.
   if (!tools.length) tools = (await rpc('tools/list')).j.result?.tools ?? [];  // --only without tools.list
-  // RB-6's proof counter: a peer without the token moves mcp.requests, never mcp.answered (MC-4b: the boot
-  // confirmation counts mcp.answered, so wrong-token traffic must not confirm a new generation).
+  // RB-6's proof counter: a request without the token never moves mcp.answered (MC-4b: the boot confirmation
+  // counts mcp.answered, so wrong-token traffic must not confirm a new generation). Wave 65: bitsmcp asks the
+  // gate for every token (`auth`; a wrong one is the event svc.auth_failed) and reports an answer only after an
+  // authenticated one (`answered`). The kernel listener's own "requests" count went with it.
   await check('install.proof_counter', async () => {
-    const read = async () => {
+    const answered = async () => {
       const t = ok1(await call('hw_info', { section: 'kernel' }), 'hw_info kernel');
-      const m = /mcp requests=(\d+) answered=(\d+)/.exec(t);
-      want(m, 'hw_info kernel names "mcp requests=N answered=N"', t);
-      return { req: Number(m[1]), ans: Number(m[2]) };
+      const m = /\bmcp [^\n]*answered=(\d+)/.exec(t);
+      want(m, 'hw_info kernel names "mcp ... answered=N"', t);
+      return Number(m[1]);
     };
-    const a = await read();
+    const failed = async () => (ok1(await call('log', { name: 'svc.auth_failed', max: 500 }), 'log svc.auth_failed').match(/svc\.auth_failed/g) ?? []).length;
+    const a = await answered();
+    const f1 = await failed();
     const WRONG = 3;
     for (let i = 0; i < WRONG; i++) {
       const r = await post({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'version', arguments: {} } }, { token: `wrong-token-echt-${i}` });
       want(r.status === 401, `wrong token: HTTP ${r.status}`);
     }
-    const b = await read();
-    // Every request counts in requests, only authenticated answers in answered (other clients add to both).
-    const dReq = b.req - a.req, dAns = b.ans - a.ans;
-    want(dReq >= WRONG + 1 && dAns >= 1 && dAns <= dReq - WRONG, `requests +${dReq}, answered +${dAns}: the ${WRONG} wrong-token requests must count in requests only`);
+    const f2 = await failed();
+    const b = await answered();
+    // Between the two reads three authenticated answers went out (a's, f1's, f2's); other clients add, never less.
+    const dAns = b - a;
+    want(f2 - f1 === WRONG, `the gate refused the ${WRONG} wrong tokens (svc.auth_failed +${f2 - f1})`);
+    want(dAns >= 3 && dAns < 3 + WRONG, `answered +${dAns}: the ${WRONG} wrong-token requests must not count`);
   });
   if (!tools.some((t) => t.name === 'install_kernel')) {
     cannot('install.refusals', 'this kernel has no install_kernel');
@@ -602,6 +604,46 @@ async function main() {
     want(!l.includes(`echt-${process.pid}`), 'folder gone', l);
   });
   if (defaultDeadline) await defaultDeadline;
+
+  // MC-6 since wave 65: a call waiting on a service holds its bitsmcp connection busy, so at most mcp_conns - 2
+  // wait at once and two connections stay for the kernel's own tools whatever services do (net.md §11.3). Run
+  // last, after run's 30 s check let its connection go: it wants every other connection free.
+  await check('svc.places_kept', async () => {
+    const name = `echh${Date.now() % 100000}`;
+    const r = await call('run', { path: '/bin/mcp-fakesvc', args: ['hang', name], timeout_ms: 1000 });
+    want(r.isError && /^Still running/.test(r.text), 'the hung service runs on', r.text);
+    const pid = Number((/pid (\d+) /.exec(r.text) ?? [])[1]);
+    const n = callNumber(r.text);
+    let listed = false;
+    for (let i = 0; i < 50 && !listed; i++) {
+      listed = (await rpc('tools/list')).j.result.tools.some((x) => x.name === `${name}_hang`);
+      if (!listed) await sleep(100);
+    }
+    want(listed, `${name}_hang is listed`);
+    // One hung call after the other until one is refused at once; each settles only when the service ends.
+    const waiting = [];
+    let refused;
+    for (let i = 0; i < 64 && !refused; i++) {
+      const p = call(`${name}_hang`, { timeout_ms: 60000 }).then((a) => ({ a }), (e) => ({ e }));
+      const first = await Promise.race([p, sleep(1500).then(() => null)]);
+      if (first) refused = first;
+      else waiting.push(p);
+    }
+    want(refused?.a?.isError && refused.a.text.includes(`${waiting.length} calls to user-space services are waiting already`), `refused at once after ${waiting.length} waiting calls`, refused?.a?.text ?? refused?.e?.message);
+    // A kernel tool that holds a connection (run answers at its 3 s deadline) and one more beside it: both have one.
+    let slowDone = false;
+    const slow = call('run', { elf_b64: PROGS.sleeploop, path: 'sleeploop', timeout_ms: 3000 }).finally(() => { slowDone = true; });
+    await sleep(500);
+    const v = await call('version');
+    want(!v.isError && v.text.startsWith('BitsOS V2') && !slowDone, 'version answers while the services wait and run holds a connection', v.text);
+    const sr = await slow;
+    want(/^Still running/.test(sr.text), 'run answered at its deadline', sr.text);
+    await stopped(callNumber(sr.text));
+    const s = await call('stop', { pid, grace_ms: 1000 });
+    if (/still running/.test(s.text.split('\n')[0])) await resultOf(n);
+    const ended = await Promise.race([Promise.all(waiting), sleep(20000).then(() => null)]);
+    want(ended && ended.every((w) => w.a?.isError), 'the waiting calls end with the service', JSON.stringify(ended?.map((w) => w.a?.text ?? w.e?.message)));
+  });
 
   const failed = results.filter((r) => !r.ok);
   console.log(`echt ${HOST}:${PORT}: ${results.length - failed.length} of ${results.length} ok${failed.length ? `; failed: ${failed.map((f) => f.name).join(', ')}` : ''}`);

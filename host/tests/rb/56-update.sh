@@ -1,5 +1,6 @@
 #!/bin/bash
 # slow
+# time-limit: 2700
 # UPDATE: a version from the (fake) workshop repository under QEMU (KVM, igb, the stick on usb-storage, a USB
 # keyboard and mouse), on files of this run only. Driver: update_scenario.py (its docstring lists every check).
 #   A test key (bitsupdate keygen) signs versions 164 and 165 built by `cargo xtask update-release` (dry run).
@@ -14,8 +15,14 @@
 # 165's and 166's FILES name their parts (the same fake tree), STORE holds both bin parts and the one fake tree
 # sealed, 166's fake piece never left the storage port, the stick's own folders are 164's still, the token never
 # reached the storage port and every API request carried it.
+# proves: a signed version from the fake workshop repository installs with its parts, shares unchanged trees, never sends the token to the storage, and leaves a clean stick
+# run: fullrun
+# vcpus: 2
+# mem: 4G
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/rb-56-update}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -102,7 +109,7 @@ grep -aq "BITSOS-VERSION=" "$OLD/KERNEL" && fail "the old kernel carries a versi
 
 # ---- the stick: version 164 as slot 164 (OK), the old kernel as 103 beside it, the UPDATE folder ----
 BITSOS_VERSION=164 BITSOS_VERSION_DATE="$(date -u +%F)" BITSOS_UPDATE_PUBKEY_FILE="$RUN_DIR/key/release.pub" V2_LEAN=1 \
-    cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=4;stick_write=off" | tail -1
+    mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=4;stick_write=off" | tail -1
 ESP="target/xtask/esp-$NAME"
 rm -rf "$ESP/BITSOS2/SYS"
 mkdir -p "$ESP/BITSOS2/SYS/164" "$ESP/BITSOS2/SYS/103" "$ESP/BITSOS2/UPDATE"

@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree};
+use smithay::backend::renderer::element::utils::CropRenderElement;
 use smithay::backend::renderer::element::{AsRenderElements, Kind};
 use smithay::backend::renderer::{ImportAll, Renderer};
 use smithay::desktop::space::SpaceElement;
@@ -15,7 +16,7 @@ use smithay::desktop::utils::{
     OutputPresentationFeedback, bbox_from_surface_tree, send_frames_surface_tree,
     take_presentation_feedback_surface_tree, under_from_surface_tree, with_surfaces_surface_tree,
 };
-use smithay::desktop::WindowSurfaceType;
+use smithay::desktop::{PopupManager, WindowSurfaceType};
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::Resource;
@@ -212,6 +213,8 @@ impl Window {
     pub fn surface_under<P: Into<Point<f64, Logical>>>(&self, p: P, ty: WindowSurfaceType) -> Option<(WlSurface, Point<i32, Logical>)> {
         match self {
             Window::Wl(w) => w.surface_under(p, ty),
+            // An X11 window's tree is its toplevel (its menus are windows of their own): no popup to find.
+            Window::X(_) if !ty.contains(WindowSurfaceType::TOPLEVEL) => None,
             Window::X(x) => under_from_surface_tree(&x.wl_surface()?, p.into(), (0, 0), ty),
         }
     }
@@ -294,6 +297,31 @@ impl SpaceElement for Window {
         if let Window::Wl(w) = self {
             w.refresh();
         }
+    }
+}
+
+impl Window {
+    /// Wave 63: the window's popups (first: they lie above it, and a menu may hang out of the frame) and its own
+    /// surface tree cut to `clip`, so a client whose buffer is larger than its frame paints nothing past it.
+    pub fn render_clipped<R, C>(&self, renderer: &mut R, at: Point<i32, Physical>, scale: Scale<f64>, clip: Rectangle<i32, Physical>) -> Vec<C>
+    where
+        R: Renderer + ImportAll,
+        R::TextureId: Clone + 'static,
+        C: From<WaylandSurfaceRenderElement<R>> + From<CropRenderElement<WaylandSurfaceRenderElement<R>>>,
+    {
+        let Some(surface) = self.surface() else { return Vec::new() };
+        let mut out: Vec<C> = Vec::new();
+        if let Window::Wl(w) = self {
+            // Placed as smithay's own `Window::render_elements` places them (it cannot cut the tree alone).
+            for (popup, offset) in PopupManager::popups_for_surface(&surface) {
+                let o = (w.geometry().loc + offset - popup.geometry().loc).to_physical_precise_round(scale);
+                out.extend(render_elements_from_surface_tree(renderer, popup.wl_surface(), at + o, scale, 1.0, Kind::Unspecified));
+            }
+        }
+        let own: Vec<WaylandSurfaceRenderElement<R>> =
+            render_elements_from_surface_tree(renderer, &surface, at, scale, 1.0, Kind::Unspecified);
+        out.extend(own.into_iter().filter_map(|e| CropRenderElement::from_element(e, scale, clip)).map(C::from));
+        out
     }
 }
 

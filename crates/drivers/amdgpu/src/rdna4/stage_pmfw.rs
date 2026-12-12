@@ -271,6 +271,7 @@ fn summary(script: &Script, out: &mut Vec<String>) {
 }
 
 /// The stage.
+#[inline(never)]
 pub(super) fn pmfw(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, r: &Regs14, out: &mut Vec<String>) -> Result<(), Stop> {
     let plan = ready(s, c)?;
     let (gen_cap, width_cap) = plan.caps;

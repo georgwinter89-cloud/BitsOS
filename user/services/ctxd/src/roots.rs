@@ -106,6 +106,7 @@ pub fn check_root(path: &Path, forbidden: &[PathBuf], mounts: &[Mount]) -> Resul
         return Err("forbidden_prefix /mnt/windows*".into());
     }
     for f in forbidden {
+        // A forbidden root that cannot be resolved (not there) is compared as it was given.
         let f = fs::canonicalize(f).unwrap_or_else(|_| f.clone());
         if canon.starts_with(&f) {
             return Err(format!("forbidden_root {}", f.display()));
@@ -123,7 +124,12 @@ pub fn check_root(path: &Path, forbidden: &[PathBuf], mounts: &[Mount]) -> Resul
 }
 
 pub fn system_mounts() -> Vec<Mount> {
-    let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    // decision for Georg, cleanup-survey.md: a mountinfo that cannot be read leaves no mount known, so no
+    // Windows or removable file system is recognised under a root; the right thing may be not to index then.
+    let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_else(|e| {
+        crate::event!("warn", "roots.mountinfo_unreadable", error = e.to_string());
+        String::new()
+    });
     text.lines()
         .filter_map(parse_mount_line)
         .map(|(mut m, src)| {
@@ -135,6 +141,7 @@ pub fn system_mounts() -> Vec<Mount> {
 
 /// The partition type udev recorded for a `/dev/...` source, found through sysfs (major:minor). Nothing on
 /// the device itself is opened.
+/// None: not a block device under /dev, or udev keeps no record of it.
 fn part_type(source: &str) -> Option<String> {
     let name = source.strip_prefix("/dev/")?;
     let name = Path::new(name).file_name()?.to_str()?;

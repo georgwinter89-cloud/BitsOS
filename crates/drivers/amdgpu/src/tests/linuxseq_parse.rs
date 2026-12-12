@@ -91,4 +91,31 @@ fn the_kernels_sections_hold_what_the_trace_shows() {
     let waits = smu.lines.iter().filter(|l| matches!(l.what, What::Wait { name: "MP1_SMN_C2PMSG_90", cond: crate::gpucore::psp::Cond::Changed { from: 0 }, max: 2_000_000, .. })).count();
     assert_eq!(waits, 125 + 124);
     assert!(section("display").is_err(), "later waves' sections are not in the kernel");
+    // Wave 45: the display's two fixtures (linuxseq/dcn/) are no sections; the fake display reads lit.txt itself.
+    assert!(section("flip").is_err() && section("dcn-lit").is_err() && section("lit").is_err());
+}
+
+/// `name_of` is a table made once; it must answer what a scan of the sections gives (the first section, then the
+/// first line, that names the dword), for every dword the sections name and for the unnamed dword after each.
+#[test]
+fn name_of_answers_as_a_scan_of_the_sections() {
+    fn named(w: What<'_>) -> Option<(u32, &str)> {
+        match w {
+            What::Write { name, dword, .. } | What::Read { name, dword, .. } | What::Wait { name, dword, .. } => Some((dword, name)),
+            What::Hdp { mem_name, mem, .. } => Some((mem, mem_name)),
+            _ => None,
+        }
+    }
+    let sections: Vec<Section<'static>> = SECTIONS.iter().map(|(n, t)| parse(n, t).unwrap()).collect();
+    let scan = |dword: u32| sections.iter().find_map(|s| s.lines.iter().find_map(|l| named(l.what).filter(|n| n.0 == dword).map(|n| n.1)));
+    let mut dwords: Vec<u32> = sections.iter().flat_map(|s| s.lines.iter().filter_map(|l| named(l.what).map(|n| n.0))).collect();
+    dwords.sort_unstable();
+    dwords.dedup();
+    assert!(dwords.len() > 500 && dwords.binary_search(&0xde3).is_ok(), "the sections name {} dwords, the HDP's memory size among them", dwords.len());
+    for &d in &dwords {
+        assert_eq!(linuxseq::name_of(d), scan(d), "dword {d:#x}");
+        if dwords.binary_search(&(d + 1)).is_err() {
+            assert_eq!(linuxseq::name_of(d + 1), None, "dword {:#x} is named nowhere", d + 1);
+        }
+    }
 }

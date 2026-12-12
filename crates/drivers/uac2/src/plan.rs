@@ -17,9 +17,6 @@ pub struct Want {
     pub full_speed: bool,
 }
 
-/// What the V2 mixer would first ask of the board's speaker jack.
-pub const SPEAKER_S16_48K: Want = Want { jack: terminal::SPEAKER, rate: 48_000, channels: 2, bits: 16, full_speed: false };
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanError {
     /// The device has no terminal of this type.

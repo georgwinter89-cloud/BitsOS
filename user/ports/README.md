@@ -6,13 +6,12 @@ musl) for CachyOS and V2 alike.
 | Port | What | Built by |
 |---|---|---|
 | `busybox/` | BusyBox 1.36.1: the console shell (ash) and the small Unix tools (UL-3a) | `busybox/build.sh` |
-| `cobalt-launcher/` | YouTube TV (Cobalt) for the framebuffer (YT lane) | its own README |
 | `bubblewrap/` | bubblewrap 0.13.1 as `/bin/bwrap` (SX-3b; xtask puts it into every image), plus GNU bash 5.3 (static) and small helpers for its own test suite (scenario only) | `bubblewrap/build.sh` |
 | `xwayland/` | Xwayland 24.1.14 and xkbcomp 1.5.0 in software, the tree `\BITSOS2\xwayland\` on the stick (WY-3; glibc build on the Mesa tree's loader, not musl) | `xwayland/scripts/build-v2.sh` |
 | `brave-launcher/` | the `brave` launcher in `\BITSOS2\bin\` and the script that stages CachyOS's Brave as the glibc tree `\BITSOS2\brave\` (BR-2, BR-7) | `brave-launcher/scripts/stage-v2.sh` |
 | `libreoffice-launcher/` | the `libreoffice` launcher in `\BITSOS2\bin\` and the script that stages CachyOS's signed libreoffice-fresh package as the glibc tree `\BITSOS2\libreoffice\` (LO-1) | `libreoffice-launcher/scripts/stage-v2.sh` |
+| `wine-launcher/` | the `wine` launcher in `\BITSOS2\bin\` and the script that stages CachyOS's signed wine package (the WoW64 build) as the glibc tree `\BITSOS2\wine\` (WN-1); the Windows folder is /data/windows | `wine-launcher/scripts/stage-v2.sh` |
 | `brave/` | `brave-act`, Brave's actions for Claude over the DevTools pipe (AC-3; a Rust crate of the user/ workspace) | `cargo` (user/ workspace) |
-| `ffmpeg-min/` | FFmpeg 7.1 (LGPL, decoders only) as shared libraries for Cobalt (VP9, H.264, AAC) | `ffmpeg-min/build.sh` |
 | `mesa/` | the distribution's Mesa and Vulkan with their tools as the glibc tree `\BITSOS2\mesa\` | `mesa/scripts/stage-v2.sh` (its own README) |
 | `vkquake/` | vkQuake 1.37.0 on SDL 2.32.10 with LibreQuake's free data as the glibc tree `\BITSOS2\vkquake\`, on the Mesa tree, and its `vkquake` launcher (GM-8) | `vkquake/scripts/stage-v2.sh` (its own README) |
 | `steam/` | Valve's Steam client (publicbeta, pinned; 64-bit path up to the login window) with its bootstrap and the graphics provider of `steamrt/`, as the glibc tree `\BITSOS2\steam\`, on the Mini-PC only (GM-2a; tree never in git, Georg logs in himself) | `steam/scripts/stage-v2.sh` |

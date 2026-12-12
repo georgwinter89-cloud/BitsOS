@@ -78,7 +78,7 @@ fn configure_rb7(get: &dyn Fn(&str) -> Option<String>) {
     if let Some(v) = get("trace")
         && let Err(bad) = crate::trace::set_kinds(&v)
     {
-        event!(Warn, "klog", "config.bad", key = "trace", part = bad; "want all, off or switch,irq,syscall,lock,fault,mark");
+        event!(Warn, "klog", "config.bad", key = "trace", part = bad; "want all, off or switch,irq,syscall,lock,fault,mark,hold");
     }
     if let Some(v) = get("trace_buf") {
         match parse_size(&v).filter(|b| (4096..=(64 << 20)).contains(b)) {

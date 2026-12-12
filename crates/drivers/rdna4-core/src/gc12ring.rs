@@ -34,6 +34,23 @@ pub const CP_ME1_PIPE1_INT_CNTL: Reg = gc("CP_ME1_PIPE1_INT_CNTL", 0, 0x1E26);
 /// What shows a busy or hung engine without a write (`gfx_v12_0_is_idle` :3938 reads GUI_ACTIVE, the
 /// `wait_for_idle` and devcoredump lists :80-215 name both).
 pub const GRBM_STATUS: Reg = gc("GRBM_STATUS", 0, 0x0DA4);
+
+/// Round 3's debug line (25.11.2026, Georg's yes): what the gfx CP works on when a page fault comes, read by the
+/// IH thread right as the fault's entry arrives (gc_12_0_0_offset.h: the header dumps hold the last packet
+/// headers the ME and the PFP took, IB1 and IB2 the indirect buffers they read from).
+pub const CP_LOOK: [Reg; 11] = [
+    GRBM_STATUS,
+    crate::regmap::GC_CP_STAT,
+    gc("CP_ME_HEADER_DUMP", 0, 0x0F41),
+    gc("CP_PFP_HEADER_DUMP", 0, 0x0F42),
+    gc("CP_IB1_BASE_LO", 1, 0x20CC),
+    gc("CP_IB1_BASE_HI", 1, 0x20CD),
+    gc("CP_IB1_BUFSZ", 1, 0x20CE),
+    gc("CP_IB1_CMD_BUFSZ", 1, 0x20C0),
+    gc("CP_IB2_BASE_LO", 1, 0x20CF),
+    gc("CP_IB2_BASE_HI", 1, 0x20D0),
+    gc("CP_IB2_BUFSZ", 1, 0x20D1),
+];
 pub use crate::gc12::CP_STAT;
 
 /// `adev->gfx.config.max_hw_contexts` (gfx_v12_0.c:961).

@@ -53,23 +53,25 @@ pub struct App {
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
-    #[allow(dead_code)] // owns the global for the whole run
-    pub xdg_decoration_state: XdgDecorationState,
+    // Fields named `_..._state` only own their Wayland global for the whole run; nothing reads them.
+    pub _xdg_decoration_state: XdgDecorationState,
     pub shm_state: ShmState,
-    #[allow(dead_code)] // owns the global for the whole run
-    pub output_manager_state: OutputManagerState,
+    pub _output_manager_state: OutputManagerState,
     pub seat_state: SeatState<App>,
     pub data_device_state: DataDeviceState,
     /// EINGABE: text-input-v3 with bitscomp as the input method, the private paste, the write in progress.
     pub text_in: crate::text_in::TextIn,
+    /// Wave 62: xdg-foreign's exported toplevels (a file dialog's parent) and the file dialog's requests.
+    pub foreign: crate::xdg_foreign::Foreign,
+    pub dialogs: crate::portal_link::Dialogs,
     pub paste: crate::desk_paste::Paste,
+    /// Wave 62: the clipboard's owner, its room and kinds (paths pasted across rooms).
+    pub clip: crate::clip_rooms::ClipOwner,
     pub writing: crate::desk_write_app::Desk,
-    #[allow(dead_code)] // owns the global for the whole run
-    pub viewporter_state: ViewporterState,
-    #[allow(dead_code)] // owns the global for the whole run
-    pub fractional_scale_state: FractionalScaleManagerState,
-    #[allow(dead_code)] // owns the global for the whole run
-    pub presentation_state: PresentationState,
+    // Owners of Wayland globals again (see `_xdg_decoration_state`).
+    pub _viewporter_state: ViewporterState,
+    pub _fractional_scale_state: FractionalScaleManagerState,
+    pub _presentation_state: PresentationState,
     pub popups: PopupManager,
 
     pub seat: Seat<App>,
@@ -117,7 +119,7 @@ pub struct App {
     pub stats: Stats,
     pub spawn_env: Vec<(String, String)>,
     /// Started programs with their start time (for the first-frame event's startup time). Each one leads its
-    /// own process group, so the end of bitscomp reaches what it started in turn (end_children in main.rs).
+    /// own process group, so the end of bitscomp reaches what it started in turn (spawn::end_children).
     pub children: Vec<(std::process::Child, std::time::Instant)>,
     /// The argv each started program got (WY-5 session: restarted with exactly that, never with what
     /// /proc/PID/cmdline shows of another client).
@@ -162,6 +164,10 @@ pub struct App {
     /// REWIND: the rewind view and bitssnap's client (None only in host tests).
     pub rewind: crate::rewind::Rewind,
     pub snap_client: Option<crate::snap_client::Client>,
+    /// Wave 60: the file views' links and images (files_page).
+    pub files: crate::files_page::FilesPages,
+    /// FP-1: the program windows' lines (pw).
+    pub pwin: crate::pwin::Pwin,
     /// CL-5: the page "KI": its rows, the form, the tests.
     pub ki: crate::ki_app::Ki,
     /// SELFOPT-1: physical input for `ctl idle`, the morning line, the page "Leistung"'s data.
@@ -176,6 +182,8 @@ pub struct App {
     pub wer: crate::werhatwas_app::WerHatWas,
     /// UPDATE: the page "Aktualisieren" (update_app).
     pub upd: crate::update_app::Upd,
+    /// Wave 70 (TB): the TV item and the page "Fernseher-Sperre" (tv_app, tv_page_app).
+    pub tv: crate::tv_app::Tv,
     /// VB-1: the question "Version N läuft. Bestätigen?" (confirm_note).
     pub confirm: crate::confirm_note::Confirm,
     /// SYS-A: the program "System" (samples, history, the task manager's rows, open questions).
@@ -193,6 +201,8 @@ pub struct App {
     pub assist_route: crate::assist_route::Route,
     pub act: crate::db_act_app::Acting,
     pub settings_writer: Option<crate::settings_write::Writer>,
+    /// STB: the root helper for system settings (`sudo_helper`).
+    pub sudo_helper: Option<crate::sudo_helper::Helper>,
     /// CR DS-3-4: Absicht keys sent to settingsd for registration since it last came up (not sent twice).
     pub absicht_sent: std::collections::BTreeSet<String>,
     /// WY-5b: foot's colours from the theme.
@@ -202,9 +212,12 @@ pub struct App {
     pub anim: crate::anim::Anim,
     /// WY-19: the gpu effect level's state.
     pub fx: crate::fx::Fx,
-    /// Programs opened from the address bar or the start page: pid, the window whose stack gets the new tab
-    /// (`None`: a new tile), argv.
-    pub pending_open: Vec<(u32, Option<Window>, Vec<String>)>,
+    /// AS-1: the animation sets' runner.
+    pub sets: crate::animset::runner::Runner,
+    /// AS-3: the sets on the settings page and settingsd's list of them.
+    pub anim_page: crate::page_anim_app::AnimPage,
+    /// Programs opened from the address bar or the start page whose first window has not come yet.
+    pub pending_open: Vec<crate::room_place::PendingOpen>,
     pub restoring: Vec<crate::place::Restore>,
     pub anchors: crate::place::Anchors,
     pub next_group: u64,
@@ -212,6 +225,8 @@ pub struct App {
     pub grant: Option<crate::grant::Grant>,
     /// MC-9b: the installer's overlay, its link and the grants it reported.
     pub install: crate::install_app::Install,
+    /// PM-3: the link to permd (its questions are shown as `install.ask`).
+    pub perm: crate::perm_app::Perm,
     /// The origin of the input event being handled (R8c), and what the control socket's events count as
     /// (`Injected`; only unit tests set `Physical` there).
     pub input_origin: crate::input::Origin,
@@ -231,6 +246,8 @@ pub struct App {
     pub lib: crate::library_ui::Overlay,
     /// FELD: the Feld (the Bühne's bottom bar and Win+Space).
     pub feld: crate::feld::Feld,
+    /// Wave 53: a Windows room's Alt+Tab strip.
+    pub switcher: crate::switcher::Switcher,
     /// PK-L1c: the pads (never grabbed) and their state machines.
     pub pads: crate::pad_app::Pads,
     /// GM-6a: the sofa mode (its layer, the switch, the focus).
@@ -239,42 +256,111 @@ pub struct App {
     pub crash_watch: Option<crate::crash_note::Watch>,
 }
 
-impl App {
-    pub fn new(dh: DisplayHandle, socket_name: String, size: (i32, i32)) -> Self {
+/// The Wayland protocols' states, made in this order (each makes its global, so clients see them in it).
+struct Globals {
+    compositor_state: CompositorState,
+    xdg_shell_state: XdgShellState,
+    xdg_decoration_state: XdgDecorationState,
+    shm_state: ShmState,
+    output_manager_state: OutputManagerState,
+    seat_state: SeatState<App>,
+    data_device_state: DataDeviceState,
+    viewporter_state: ViewporterState,
+    fractional_scale_state: FractionalScaleManagerState,
+    presentation_state: PresentationState,
+    cursor_shape_state: smithay::wayland::cursor_shape::CursorShapeManagerState,
+    lock: crate::lock::Lock,
+}
+
+impl Globals {
+    fn create(dh: &DisplayHandle) -> Globals {
         // presentation_time's clock: CLOCK_MONOTONIC, the clock `pacer` reads for every frame time.
         let clock = Clock::<Monotonic>::new();
-        let compositor_state = CompositorState::new::<App>(&dh);
-        let xdg_shell_state = XdgShellState::new::<App>(&dh);
-        let xdg_decoration_state = XdgDecorationState::new::<App>(&dh);
-        let shm_state = ShmState::new::<App>(&dh, vec![]);
-        let output_manager_state = OutputManagerState::new_with_xdg_output::<App>(&dh);
-        let mut seat_state = SeatState::new();
-        let data_device_state = DataDeviceState::new::<App>(&dh);
-        crate::text_in::global(&dh);
-        let viewporter_state = ViewporterState::new::<App>(&dh);
-        let fractional_scale_state = FractionalScaleManagerState::new::<App>(&dh);
-        let presentation_state = PresentationState::new::<App>(&dh, clock.id() as u32);
+        let compositor_state = CompositorState::new::<App>(dh);
+        let xdg_shell_state = XdgShellState::new::<App>(dh);
+        let xdg_decoration_state = XdgDecorationState::new::<App>(dh);
+        let shm_state = ShmState::new::<App>(dh, vec![]);
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<App>(dh);
+        let seat_state = SeatState::new();
+        let data_device_state = DataDeviceState::new::<App>(dh);
+        crate::text_in::global(dh);
+        crate::xdg_foreign::global(dh);
+        let viewporter_state = ViewporterState::new::<App>(dh);
+        let fractional_scale_state = FractionalScaleManagerState::new::<App>(dh);
+        let presentation_state = PresentationState::new::<App>(dh, clock.id() as u32);
         // WY-11: wp_cursor_shape_v1, so browsers name their pointer shapes and bitscomp draws them from its theme.
-        let cursor_shape_state = smithay::wayland::cursor_shape::CursorShapeManagerState::new::<App>(&dh);
-        let lock = crate::lock::Lock::new(&dh);
+        let cursor_shape_state = smithay::wayland::cursor_shape::CursorShapeManagerState::new::<App>(dh);
+        let lock = crate::lock::Lock::new(dh);
+        Globals {
+            compositor_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            shm_state,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            viewporter_state,
+            fractional_scale_state,
+            presentation_state,
+            cursor_shape_state,
+            lock,
+        }
+    }
+}
 
-        let mut seat = seat_state.new_wl_seat(&dh, "seat0");
-        // German keyboard (V2-PLAN §8a.2).
-        let xkb = XkbConfig { layout: "de", ..Default::default() };
-        seat.add_keyboard(xkb, KEY_REPEAT.delay_ms, KEY_REPEAT.rate).expect("German xkb keymap (xkeyboard-config installed?)");
-        seat.add_pointer();
+/// seat0 with the German keyboard and a pointer.
+fn seat_with_keyboard(seat_state: &mut SeatState<App>, dh: &DisplayHandle) -> Seat<App> {
+    let mut seat = seat_state.new_wl_seat(dh, "seat0");
+    // German keyboard (V2-PLAN §8a.2).
+    let xkb = XkbConfig { layout: "de", ..Default::default() };
+    seat.add_keyboard(xkb, KEY_REPEAT.delay_ms, KEY_REPEAT.rate).expect("German xkb keymap (xkeyboard-config installed?)");
+    seat.add_pointer();
+    seat
+}
 
-        let output = Output::new(
-            "BITS-1".into(),
-            PhysicalProperties {
-                size: (0, 0).into(),
-                subpixel: Subpixel::Unknown,
-                make: "BitsOS".into(),
-                model: "bitscomp".into(),
-            },
-        );
-        let _global = output.create_global::<App>(&dh);
-        let mut app = Self {
+/// The one output and its global (the mode comes with `set_mode`).
+fn output(dh: &DisplayHandle) -> Output {
+    let output = Output::new(
+        "BITS-1".into(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "BitsOS".into(),
+            model: "bitscomp".into(),
+        },
+    );
+    let _global = output.create_global::<App>(dh);
+    output
+}
+
+impl App {
+    pub fn new(dh: DisplayHandle, socket_name: String, size: (i32, i32)) -> Self {
+        let mut g = Globals::create(&dh);
+        let seat = seat_with_keyboard(&mut g.seat_state, &dh);
+        let output = output(&dh);
+        let mut app = Self::with(dh, socket_name, g, seat, output.clone());
+        app.space.map_output(&output, (0, 0));
+        app.set_mode(size);
+        app
+    }
+
+    /// Every field's first value: one flat table (the protocol states, the seat and the output come made).
+    fn with(dh: DisplayHandle, socket_name: String, g: Globals, seat: Seat<App>, output: Output) -> Self {
+        let Globals {
+            compositor_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            shm_state,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            viewporter_state,
+            fractional_scale_state,
+            presentation_state,
+            cursor_shape_state,
+            lock,
+        } = g;
+        Self {
             dh,
             socket_name,
             start: Instant::now(),
@@ -283,20 +369,23 @@ impl App {
             theme_auto_next: None,
             compositor_state,
             xdg_shell_state,
-            xdg_decoration_state,
+            _xdg_decoration_state: xdg_decoration_state,
             shm_state,
-            output_manager_state,
+            _output_manager_state: output_manager_state,
             seat_state,
             data_device_state,
             text_in: crate::text_in::TextIn::default(),
+            foreign: crate::xdg_foreign::Foreign::default(),
+            dialogs: crate::portal_link::Dialogs::default(),
             paste: crate::desk_paste::Paste::default(),
+            clip: crate::clip_rooms::ClipOwner::default(),
             writing: crate::desk_write_app::Desk::default(),
-            viewporter_state,
-            fractional_scale_state,
-            presentation_state,
+            _viewporter_state: viewporter_state,
+            _fractional_scale_state: fractional_scale_state,
+            _presentation_state: presentation_state,
             popups: PopupManager::default(),
             seat,
-            output: output.clone(),
+            output,
             space: Space::default(),
             ws: Workspace::default(),
             deco: HashMap::new(),
@@ -353,6 +442,8 @@ impl App {
             prog_client: None,
             rewind: Default::default(),
             snap_client: None,
+            files: Default::default(),
+            pwin: Default::default(),
             ki: Default::default(),
             leistung: Default::default(),
             habit: Default::default(),
@@ -360,6 +451,7 @@ impl App {
             db: Default::default(),
             wer: Default::default(),
             upd: Default::default(),
+            tv: Default::default(),
             confirm: Default::default(),
             sys: Default::default(),
             assist: crate::assist::Model::new("Claude"),
@@ -370,18 +462,22 @@ impl App {
             assist_route: Default::default(),
             act: Default::default(),
             settings_writer: None,
+            sudo_helper: None,
             absicht_sent: Default::default(),
             foot: Default::default(),
             status: Default::default(),
             session: Default::default(),
             anim: Default::default(),
             fx: Default::default(),
+            sets: Default::default(),
+            anim_page: Default::default(),
             pending_open: Vec::new(),
             restoring: Vec::new(),
             anchors: Default::default(),
             next_group: 0,
             grant: None,
             install: Default::default(),
+            perm: Default::default(),
             input_origin: crate::input::Origin::Injected,
             pointer_origin: crate::input::Origin::Injected,
             ctl_origin: crate::input::Origin::Injected,
@@ -391,13 +487,11 @@ impl App {
             library: std::sync::Arc::new(crate::library::Index::builtin()),
             lib: Default::default(),
             feld: Default::default(),
+            switcher: Default::default(),
             pads: Default::default(),
             sofa: Default::default(),
             crash_watch: None,
-        };
-        app.space.map_output(&output, (0, 0));
-        app.set_mode(size);
-        app
+        }
     }
 
     /// The output's physical size follows the window (nested) or the framebuffer (fbdev); the scale stays.

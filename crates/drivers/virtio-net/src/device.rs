@@ -56,35 +56,8 @@ klog::counter!(TX_RING_FULL, "net.virtio.tx_ring_full");
 klog::counter!(POLL_TX_DROPPED, "net.virtio.poll_tx_dropped");
 klog::counter!(RESTARTS, "net.virtio.restarts");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum State {
-    Down = 0,
-    Running = 1,
-    /// Stopped by `Quiesce` (Reload, reboot, panic): stays stopped until `restart` is called explicitly.
-    Quiesced = 2,
-    /// The device or the driver found an error; the poller restarts it with back-off.
-    Failed = 3,
-}
-
-impl State {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            State::Down => "down",
-            State::Running => "running",
-            State::Quiesced => "quiesced",
-            State::Failed => "failed",
-        }
-    }
-    fn from(v: u8) -> State {
-        match v {
-            1 => State::Running,
-            2 => State::Quiesced,
-            3 => State::Failed,
-            _ => State::Down,
-        }
-    }
-}
+/// `Failed`: the device or the driver found an error; the poller restarts it with back-off.
+pub use devmodel::RunState as State;
 
 struct Queue {
     vq: VirtQueue<DmaBuffer>,
@@ -215,7 +188,7 @@ impl VirtioNet {
     }
 
     pub fn state(&self) -> State {
-        State::from(self.state.load(Ordering::Acquire))
+        State::from_u8(self.state.load(Ordering::Acquire))
     }
     pub fn features(&self) -> u64 {
         self.features.load(Ordering::Relaxed)
@@ -224,7 +197,7 @@ impl VirtioNet {
         &self.pci
     }
     /// The device status register (for checks: 0 after a reset / quiesce).
-    pub fn device_status(&self) -> u8 {
+    pub(crate) fn device_status(&self) -> u8 {
         self.t.status()
     }
     /// (RX size, RX buffers with the device, TX size, TX buffers free).
@@ -479,7 +452,7 @@ impl VirtioNet {
     fn log_quiesce_note(&self) {
         let n = self.quiesce_note.swap(0, Ordering::AcqRel);
         if n & 0x80 != 0 {
-            klog::event!(Info, "net", "virtio.quiesce", ifname = self.name.as_str(), was = State::from(n & 0x3f).as_str(),
+            klog::event!(Info, "net", "virtio.quiesce", ifname = self.name.as_str(), was = State::from_u8(n & 0x3f).as_str(),
                 reset_done = n & 0x40 != 0);
         }
     }

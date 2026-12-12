@@ -5,6 +5,10 @@
 #     mixcheck.py: the two-client mix sample-exact with saturation, every frame exactly once across
 #     hda0 -> hda1 -> hda0, the 44.1 kHz client as a clean 1 kHz sine at 48 kHz.
 #  B: 16 CPUs, polled (the test key ktest_poll=hda), 20 ms latency: switch and two again.
+# proves: the mixer mixes two clients sample-exact with saturation, plays every frame exactly once across controller switches, and resamples 44.1 kHz cleanly
+# run: fullrun
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

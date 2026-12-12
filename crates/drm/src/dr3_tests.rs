@@ -270,11 +270,10 @@ fn wait_errors_as_linux_7_3() {
     let w = drm_syncobj_wait { handles: BASE + 1024, timeout_nsec: 0, count_handles: 1 << 20, flags: 0, first_signaled: 0, pad: 0, deadline_nsec: 0 };
     m.put(0, &w);
     assert_eq!(fx.io(DRM_IOCTL_SYNCOBJ_WAIT, &m), Err(EFAULT));
-    // The largest count: ENOMEM before any user memory is read (a host with room for 48 GB reads and faults).
+    // The largest count: ENOMEM before any user memory is read (kmalloc's 4 MiB, not the host's memory: RV-7).
     let w = drm_syncobj_wait { count_handles: u32::MAX, ..w };
     m.put(0, &w);
-    let r = fx.io(DRM_IOCTL_SYNCOBJ_WAIT, &m);
-    assert!(r == Err(ENOMEM) || r == Err(EFAULT), "{r:?}");
+    assert_eq!(fx.io(DRM_IOCTL_SYNCOBJ_WAIT, &m), Err(ENOMEM));
     // A killed caller stops between two steps of a long read: EINTR, not ENOENT for the zero handles past it.
     m.u32s(1024, &[sig; 512]);
     let w = drm_syncobj_wait { count_handles: 512, ..w };

@@ -171,9 +171,10 @@ pub fn take(app: &mut App, comp: &mut dyn Composer) {
     let made = std::thread::Builder::new().name("bitscomp-db-png".into()).spawn(move || {
         let shot = picture.map(Raw::shot);
         eprintln!("bitscomp: durchblick: picture of the window taken ({} bytes, kept in memory only)", shot.as_ref().map_or(0, |s| s.png.len()));
-        let _ = tx.send((generation, crate::db_worker::Msg::Shot(shot)));
+        crate::report::receiver_may_be_gone(tx.send((generation, crate::db_worker::Msg::Shot(shot))));
     });
-    if made.is_err() {
+    if let Err(e) = made {
+        crate::report::failed("thread.spawn_failed", "bitscomp-db-png", &e);
         app.db_shot_taken();
     }
 }
@@ -192,8 +193,8 @@ fn take_desk(app: &mut App, comp: &mut dyn Composer) {
         // Taken once: the call waits for its PNG now, never for a second one.
         s.taken = true;
         let (call, picture, tx) = (s.call.clone(), raw(px, stride, size, s.rect), tx.clone());
-        let _ = std::thread::Builder::new().name("bitscomp-desk-png".into()).spawn(move || {
-            let _ = tx.send((crate::db_app::ACT_GEN, crate::db_worker::Msg::DeskShot(call, picture.map(Raw::shot))));
+        crate::report::spawn("bitscomp-desk-png", move || {
+            crate::report::receiver_may_be_gone(tx.send((crate::db_app::ACT_GEN, crate::db_worker::Msg::DeskShot(call, picture.map(Raw::shot)))));
         });
     }
 }

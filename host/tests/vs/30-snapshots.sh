@@ -10,9 +10,14 @@
 #  2. Boot 2 of the same stick, ktest=snap.: the 100 snapshots of boot 1 are still listed after the reboot
 #     (snap.data), snap.private, snap.rename_over, snap.load (deletes its own), snap.fsyncs (VS-2b), snap.user (/bin/bitssnap: take, restore of a file
 #     and a folder, undo, refusals, uid 1000, serve --once); afterwards e2fsck again on every snapshot.
+# proves: 100 snapshots taken under a writer are each whole and e2fsck-clean, survive a reboot, and bitssnap takes, restores and undoes as uid 1000
+# run: gate
+# vcpus: 4
+# mem: 2G
 set -eu
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+. host/tests/lib-wait.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/vs-30-snapshots}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -23,7 +28,7 @@ fail() { echo "RED: $*"; exit 1; }
 # VS-H: where the script is when a bound ends it. W32a gate 1 read as a hang of the guest because its log just stopped;
 # it was the gate's 1200 s, of which 18.5 min had gone before boot 2 began.
 stage() { echo "vs/30 at ${SECONDS} s: $* ($(date +%H:%M:%S))"; }
-for t in mcopy mtype mkfs.fat e2fsck; do command -v $t > /dev/null || { echo "SKIP: $t missing"; exit 0; }; done
+for t in mcopy mtype mkfs.fat e2fsck; do command -v $t > /dev/null || fail "$t missing"; done
 
 QPID=""
 stop_own() {
@@ -41,7 +46,9 @@ boot() {
     local log="$1"
     for attempt in 1 2; do
         rm -f "$log"
-        cargo xtask qemu --name "$NAME" --timeout 900 --serial-log "$log" -- -smp 4 &
+        # The boot ends on progress (W62 KR: boot 1 of 100 snapshots took 918 s of guest time at host load 29, past
+        # the old 900 s ceiling): no new serial line for QUIET_S (lib-wait.bash), the ceiling only a guard.
+        cargo xtask qemu --name "$NAME" --timeout "$CEILING_S" --quiet "$QUIET_S" --serial-log "$log" -- -smp 4 &
         QPID=$!
         for _ in $(seq 1 600); do grep -aq "$BOOT_LINE" "$log" 2>/dev/null && break; sleep 0.1; done
         if grep -aq "$BOOT_LINE" "$log" 2>/dev/null; then break; fi

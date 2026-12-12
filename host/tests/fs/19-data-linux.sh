@@ -4,6 +4,10 @@
 # VFS-level: flock, fcntl locks, symlinks, rename over, fsync, fallocate, utimensat, statfs, the same on ext4).
 # On V2 host/tests/fs/50-data.sh runs /bin/fs-data in /data (ext4 on the bitsvol volume) over MCP and compares it
 # with the same file.
+# proves: Linux itself gives exactly the lock, rename, fsync, fallocate and statfs answers of host/tests/fs/data-linux.txt, which V2's /data is checked against
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "$BITSOS_ROOT"
 RUN="${BITSOS_RUN_DIR:-$(mktemp -d)}"

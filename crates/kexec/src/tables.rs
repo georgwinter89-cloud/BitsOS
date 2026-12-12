@@ -1,5 +1,5 @@
-//! The new kernel's first page tables, built as an image in memory (pure) and then copied into frames the
-//! running kernel gives Reload. Same shape as bitsboot's (`boot/bitsboot/src/paging.rs`), so the new kernel
+//! The new kernel's first page tables, built as an image in memory (pure) and then copied into single frames
+//! the running kernel gives Reload (anywhere: the PML4 in the first frame given to `Tables::new`, page `i` in the `i`-th). Same shape as bitsboot's (`boot/bitsboot/src/paging.rs`), so the new kernel
 //! finds exactly the entry contract a cold boot gives it: the kernel span at its ELF addresses (4 KiB pages, W
 //! only for PF_W, NX unless PF_X), every RAM range at `DIRECT_MAP_BASE + phys` (2 MiB pages where a whole aligned
 //! block is RAM, write-back, NX), the framebuffer at `VMAP_BASE` (PWT: PAT entry 1 = WC once the kernel set the
@@ -32,10 +32,11 @@ pub const DIRECT: Perm = Perm { write: true, exec: false, pat1: false };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Full;
 
-/// Table pages, all at known physical addresses `base + i * 4096` (one contiguous block).
+/// Table pages; page `i` lives at `frames[i]` (the PML4 is page 0).
 pub struct Tables {
-    base: u64,
-    limit: usize,
+    frames: Vec<u64>,
+    /// `(frame, page index)` sorted by frame: an entry's address back to its page.
+    by_frame: Vec<(u64, usize)>,
     nx: u64,
     pages: Vec<[u64; 512]>,
 }
@@ -53,36 +54,43 @@ fn idx(virt: u64, shift: u32) -> usize {
 }
 
 impl Tables {
-    /// `limit` table pages at `base` (the PML4 is the first).
-    pub fn new(base: u64, limit: usize, nx: bool) -> Self {
-        Tables { base, limit: limit.max(1), nx: if nx { NX } else { 0 }, pages: vec![[0u64; 512]] }
+    /// The PML4 in `pml4`, then at most `rest.len()` more table pages, page `i` in `rest[i - 1]` (page-aligned,
+    /// distinct).
+    pub fn new(pml4: u64, rest: Vec<u64>, nx: bool) -> Self {
+        let mut frames = Vec::with_capacity(rest.len() + 1);
+        frames.push(pml4);
+        frames.extend(rest);
+        let mut by_frame: Vec<(u64, usize)> = frames.iter().copied().zip(0..).collect();
+        by_frame.sort_unstable();
+        Tables { frames, by_frame, nx: if nx { NX } else { 0 }, pages: vec![[0u64; 512]] }
     }
 
     pub fn pml4(&self) -> u64 {
-        self.base
+        self.frames[0]
     }
     pub fn used(&self) -> usize {
         self.pages.len()
     }
-    /// The table pages in order, page `i` at `pml4() + i * 4096`.
-    pub fn pages(&self) -> &[[u64; 512]] {
-        &self.pages
+    /// The frames of the pages in use, page `i` in the `i`-th (a page is only made with a frame for it).
+    pub fn frames_used(&self) -> &[u64] {
+        &self.frames[..self.pages.len()]
     }
 
     fn index_of(&self, phys: u64) -> Option<usize> {
-        let i = (phys.checked_sub(self.base)? / PAGE) as usize;
+        let k = self.by_frame.binary_search_by_key(&phys, |&(f, _)| f).ok()?;
+        let i = self.by_frame[k].1;
         (i < self.pages.len()).then_some(i)
     }
 
     fn next(&mut self, t: usize, i: usize) -> Result<Option<usize>, Full> {
         let e = self.pages[t][i];
         if e & P == 0 {
-            if self.pages.len() >= self.limit {
+            if self.pages.len() >= self.frames.len() {
                 return Err(Full);
             }
             self.pages.push([0; 512]);
             let n = self.pages.len() - 1;
-            self.pages[t][i] = (self.base + n as u64 * PAGE) | P | W;
+            self.pages[t][i] = self.frames[n] | P | W;
             return Ok(Some(n));
         }
         if e & PS != 0 {
@@ -171,7 +179,7 @@ impl Tables {
         None
     }
 
-    /// The table pages as bytes (little endian), page `i` at offset `i * 4096`.
+    /// The table pages as bytes (little endian), page `i` at offset `i * 4096` (it goes to `frames_used()[i]`).
     pub fn bytes(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.pages.len() * PAGE as usize);
         for p in &self.pages {

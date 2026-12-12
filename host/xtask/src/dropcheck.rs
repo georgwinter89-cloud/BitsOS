@@ -3,6 +3,7 @@
 //! `T: 'static`) can be handed a borrowed value and keep it past its lifetime, in safe Rust. Every `Drop` impl whose
 //! generics carry a bound (anything but `?Sized`) or a where clause is red until the desk has read it and listed it
 //! in `ALLOWED`. Remove this gate once rustc rejects the pattern.
+use crate::util::list_dir_if_there;
 use std::path::Path;
 
 /// (file relative to the repo, type name) the desk has checked: its `drop` does not rely on the bounds.
@@ -88,9 +89,10 @@ pub fn risky_drop_impls(src: &str) -> Vec<Risky> {
     out
 }
 
-fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+/// The `.rs` files below `dir` (none when it is not there). A folder or entry that cannot be read is an error: the
+/// gate would check fewer files and stay green.
+fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+    for e in list_dir_if_there(dir)?.unwrap_or_default() {
         let p = e.path();
         let name = e.file_name();
         let name = name.to_string_lossy();
@@ -98,22 +100,23 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
             continue;
         }
         if p.is_dir() {
-            rust_files(&p, out);
+            rust_files(&p, out)?;
         } else if name.ends_with(".rs") {
             out.push(p);
         }
     }
+    Ok(())
 }
 
 pub fn drop_bounds_gate(root: &Path) -> Result<(), String> {
     let mut files = Vec::new();
     for t in TREES {
-        rust_files(&root.join(t), &mut files);
+        rust_files(&root.join(t), &mut files)?;
     }
     files.sort();
     let mut bad = Vec::new();
     for f in &files {
-        let Ok(src) = std::fs::read_to_string(f) else { continue };
+        let src = std::fs::read_to_string(f).map_err(|e| format!("drop-bounds gate: {}: {e}", f.display()))?;
         if !src.contains("Drop for ") {
             continue;
         }
@@ -171,5 +174,22 @@ mod tests {
         let r = risky_drop_impls("/* a\nb\n*/\nimpl<T: Send>\n Drop for Z<T> {}");
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].line, 4);
+    }
+
+    /// Made honest: a folder or source the gate cannot read is red, not fewer files checked green.
+    #[test]
+    fn an_unreadable_tree_is_red() {
+        let root = std::env::temp_dir().join(format!("xt-drop-{}", std::process::id()));
+        crate::util::unstick(&root);
+        std::fs::create_dir_all(root.join("crates/a")).unwrap();
+        std::fs::write(root.join("crates/a/lib.rs"), "struct A;\n").unwrap();
+        assert!(drop_bounds_gate(&root).is_ok(), "user/, host/ and kernel/ are not there: nothing to check there");
+        crate::util::unreadable(&root.join("crates/a/lib.rs"));
+        assert!(drop_bounds_gate(&root).unwrap_err().contains("lib.rs"));
+        std::fs::set_permissions(root.join("crates/a/lib.rs"), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        crate::util::unreadable_dir(&root.join("user/x"));
+        assert!(drop_bounds_gate(&root).unwrap_err().contains("user/x"));
+        std::fs::set_permissions(root.join("user/x"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::util::unstick(&root);
     }
 }

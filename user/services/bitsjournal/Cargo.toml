@@ -5,12 +5,15 @@ edition = "2024"
 description = "BitsOS journal (RB-8, B6): kernel events and metrics from /dev/bitsos/events, compressed on /data/system/journal with retention, MCP tool journal"
 publish = false
 
-# settingsd: its JSON for the journal.* keys; mcpreg: the MCP tool. miniz_oxide (zlib blocks, the Adler-32 in
+# settingsd: its JSON for the journal.* keys; mcpreg: the MCP tool; fieldfilter: the kernel's field filter terms. miniz_oxide (zlib blocks, the Adler-32 in
 # them finds a torn or damaged block): plan/spec/rust-ecosystem.md §2.5, the kernel workspace's pin =0.9.1.
 [dependencies]
 settingsd = { path = "../settingsd" }
 mcpreg = { path = "../../lib/mcpreg" }
+fieldfilter = { path = "../../../crates/fieldfilter" }
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+# W49: the shared event and line writers (path dependency, std only).
+svcevents = { path = "../../lib/svcevents" }
 
 [lib]
 path = "src/lib.rs"

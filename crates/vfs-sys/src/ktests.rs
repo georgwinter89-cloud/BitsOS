@@ -141,13 +141,23 @@ fn freeze() -> TestResult {
 }
 ktest!("fs.vfs.freeze", Safe, freeze);
 
-/// R8: the tmpfs budget is measured from the frame allocator (half of its memory, Linux's tmpfs default) and
-/// covers what is in use (the initramfs copy included).
+/// R8: a tmpfs mount's size is measured from the frame allocator (half of its memory, Linux's tmpfs default
+/// `shmem_default_max_blocks`), for the root (the initramfs copy) as for a new mount(2) without `size=`, whose
+/// /proc/mounts line then shows no size; the root's copy fits into it.
 fn tmpfs_budget() -> TestResult {
-    let limit = vfs::pool::system_limit();
-    let used = vfs::inode::tmpfs_pages_used();
-    kassert!(limit != u64::MAX, "no budget: the frame allocator was not measured");
-    kassert!(used < limit, "used {used} pages of {limit}");
+    let ram = vfs::pool::ram_pages().ok_or("the frame allocator was not measured")?;
+    let root = vfs::root_ns().root_path().mnt;
+    let size = root.sb.pool.size().ok_or("the root tmpfs has no size")?;
+    kassert!(size <= ram / 2 && root.sb.pool.used() < size, "root: {} pages used of {size}, RAM {ram}", root.sb.pool.used());
+    let id = |x: u32| Some(x);
+    let who = vfs::mount_fs::Mounter { fsuid: 0, fsgid: 0, uid_in: &id, gid_in: &id, init_ns: true, ns_root: Some((0, 0)) };
+    let t = vfs::mount_fs::tmpfs_opts(&vfs::mount_fs::split(b"").map_err(|e| format!("split: {e}"))?, &who, ram * 4096).map_err(|e| format!("options: {e}"))?;
+    let (sb, _root) = vfs::mount_fs::tmpfs(&t);
+    kassert!(sb.pool.size() == Some(ram / 2), "a new mount: {:?} pages, half of RAM {}", sb.pool.size(), ram / 2);
+    kassert!(!sb.options().contains("size="), "default size shown: {}", sb.options());
+    let t = vfs::mount_fs::tmpfs_opts(&vfs::mount_fs::split(b"size=64m").map_err(|e| format!("split: {e}"))?, &who, ram * 4096).map_err(|e| format!("options: {e}"))?;
+    let (sb, _root) = vfs::mount_fs::tmpfs(&t);
+    kassert!(sb.pool.size() == Some(16384) && sb.options().contains("size=65536k"), "size=64m: {:?} {}", sb.pool.size(), sb.options());
     Ok(())
 }
 ktest!("fs.vfs.tmpfs_budget", Safe, tmpfs_budget);

@@ -241,7 +241,7 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
     if !(s.len() == 40 || s.len() == 64) || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    Some((0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex digits, checked above")).collect())
 }
 
 #[cfg(test)]

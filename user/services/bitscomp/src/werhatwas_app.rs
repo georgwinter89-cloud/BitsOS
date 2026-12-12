@@ -132,7 +132,8 @@ impl App {
 
     fn wer_load(&mut self) {
         if let Some(a) = &self.wer.ask {
-            let _ = a.send(self.wer.range.clone());
+            // The loader ends only when the desktop's receiver is gone.
+            crate::report::receiver_may_be_gone(a.send(self.wer.range.clone()));
         }
     }
 

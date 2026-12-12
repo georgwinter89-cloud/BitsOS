@@ -107,7 +107,7 @@ impl Report {
     }
 
     /// The first stage that failed, if any.
-    pub fn failed_at(&self) -> Option<Stage> {
+    pub(crate) fn failed_at(&self) -> Option<Stage> {
         self.lines.lock().iter().filter(|x| x.verdict == Verdict::Failed).map(|x| x.stage).min()
     }
 

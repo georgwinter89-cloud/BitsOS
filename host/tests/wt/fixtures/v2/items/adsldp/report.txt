@@ -1,0 +1,46 @@
+Version 4
+Tests from build 23d161d8c6b7b26ffa23666956bace3adc677976
+Tag: gitlab-debian-wow64
+Build info:
+    Compiler: gcc 14.0.0 (14-win32)
+Operating system version:
+    Platform=i386 (WOW64)
+    bRunningUnderWine=1
+    bRunningOnVisibleDesktop=1
+    Account=admin, not elevated
+    URL=https://gitlab.winehq.org/wine/wine/-/jobs/330291
+    dwMajorVersion=10
+    dwMinorVersion=0
+    dwBuildNumber=19045
+    PlatformId=2
+    szCSDVersion=
+    UBR=5796
+    WineBuild=wine-11.23-33-g23d161d8c6b
+    Host system=Linux
+    Host version=6.12.90+deb13.1-amd64
+    wServicePackMajor=0
+    wServicePackMinor=0
+    wSuiteMask=0
+    wProductType=1
+    wReserved=0
+    SystemDefaultLCID=0409
+    UserDefaultLCID=0409
+    ThreadLocale=0409
+    UserDefaultUILanguage=0409
+    ThreadUILanguage=0409
+    KeyboardLayout=04090409
+    Country=244
+    ACP=1252
+Test output:
+adsldp:ldap start dlls/adsldp/tests/ldap.c
+ldap.c:647: Tests skipped: Computer is not part of an Active Directory Domain
+ldap.c:118: Tests skipped: server is down
+ldap.c:212: Test failed: ldap_connect returned 0x51
+051c:ldap: 21 tests executed (0 marked as todo, 0 as flaky, 1 failures), 2 skipped.
+adsldp:ldap:051c done (1) in 0s 207B
+adsldp:sysinfo start dlls/adsldp/tests/sysinfo.c
+sysinfo.c:127: Test marked todo: got 0x80004001
+sysinfo.c:168: Test marked todo: got 0x80004001
+sysinfo.c:127: Test failed: got 0x80004001
+Unhandled exception: page fault on read access to 0x00000000 in 64-bit code (0x00006ffffc1a2b3c).
+adsldp:sysinfo:0530 done (-1073741819) in 0s 186B

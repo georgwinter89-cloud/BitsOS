@@ -1,9 +1,13 @@
 #!/bin/bash
 # FS-14: checks host/tests/fs/memfd-lazy-linux.txt against Linux itself. Builds host/tests/fs/progs/fs-memfd-lazy.c
 # for this machine and runs the modes pools, blocks and limit on CachyOS as a normal user (limit needs unprivileged
-# user namespaces; without them the test says so and checks the other two). On V2 ktest fs.memfd.lazy runs pools and
+# user namespaces; without them it is red). On V2 ktest fs.memfd.lazy runs pools and
 # blocks, fs.memfd.lazy.limit runs `at DIR` on a 64-page tmpfs the kernel mounts and compares it with the limit block;
 # `cargo xtask abi-diff abi-memfd-lazy` compares pools and blocks (user/abi-tests/c/memfd-lazy.c is the same file).
+# proves: Linux itself gives exactly the lazy memfd answers (pools, blocks, size limit) of host/tests/fs/memfd-lazy-linux.txt, which V2's fs.memfd.lazy ktests are checked against
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "$BITSOS_ROOT"
 RUN="${BITSOS_RUN_DIR:-$(mktemp -d)}"
@@ -19,12 +23,8 @@ for mode in pools blocks limit; do
     rc=$?
     set -e
     if [ "$mode" = limit ] && head -1 "$RUN/stdout" | grep -q '^setup: E'; then
-        echo "fs-memfd-lazy: no user namespaces here ($(head -1 "$RUN/stdout")); limit block not checked"
-        sed -i '$d' "$out"
-        want_cut="$RUN/want.txt"
-        sed '/^=== limit$/,$d' "$want" > "$want_cut"
-        want="$want_cut"
-        break
+        echo "RED: fs-memfd-lazy: unprivileged user namespaces missing here ($(head -1 "$RUN/stdout")): the limit block cannot be checked"
+        exit 1
     fi
     if [ "$rc" -gt 128 ]; then echo "end: signal $((rc - 128))" >> "$out"; else echo "end: exit $rc" >> "$out"; fi
     cat "$RUN/stdout" >> "$out"

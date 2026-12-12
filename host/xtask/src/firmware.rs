@@ -12,6 +12,7 @@
 //! the lists marked `early` into the initramfs too (`/usr/lib/firmware/<name>`, where the driver looks first), with
 //! their licence. Without the variable every initramfs is byte for byte what it was.
 
+use crate::util::env_var;
 use std::path::Path;
 use std::process::Command;
 
@@ -71,7 +72,7 @@ pub fn parse_sets(sets: &str) -> Result<Vec<String>, String> {
 fn asked() -> Result<Vec<String>, String> {
     match ASKED.get() {
         Some(v) => Ok(v.clone()),
-        None => parse_sets(&std::env::var("V2_FW_EXTRA").unwrap_or_default()).map_err(|e| format!("V2_FW_EXTRA: {e}")),
+        None => parse_sets(&env_var("V2_FW_EXTRA").unwrap_or_default()).map_err(|e| format!("V2_FW_EXTRA: {e}")),
     }
 }
 

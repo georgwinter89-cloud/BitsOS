@@ -56,15 +56,20 @@ impl VecIndex {
             return;
         }
         let me = Arc::clone(self);
-        let _ = std::thread::Builder::new().name("ctxd-hnsw".into()).spawn(move || {
+        // Without the thread the exact scan answers, as it does until the graph is ready; the next call tries again.
+        let spawned = std::thread::Builder::new().name("ctxd-hnsw".into()).spawn(move || {
             let t = std::time::Instant::now();
             let pts: Vec<VPoint> = (0..me.len()).map(|c| VPoint(me.vector(c).into())).collect();
             let vals: Vec<u32> = (0..me.len() as u32).collect();
             // M is fixed by instant-distance (32); efConstruction 200, efSearch from the index.
             let map = Builder::default().ef_construction(200).ef_search(me.ef_search).seed(7).build(pts, vals);
+            // Two calls may race to build: the second finds the first's graph, built from the same seed.
             let _ = me.hnsw.set(map);
             crate::event!("info", "index.hnsw_ready", chunks = me.len(), ms = t.elapsed().as_millis() as u64);
         });
+        if let Err(e) = spawned {
+            crate::event!("warn", "index.hnsw_thread_failed", error = e.to_string());
+        }
     }
 
     pub fn hnsw_ready(&self) -> bool {

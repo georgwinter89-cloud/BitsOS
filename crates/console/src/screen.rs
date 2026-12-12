@@ -457,7 +457,8 @@ impl Screen {
     }
 
     /// The text of the open line (from its first wrapped row up to the cursor), for tests.
-    pub fn open_line(&self) -> String {
+    #[cfg(test)]
+    pub(crate) fn open_line(&self) -> String {
         let b = self.base();
         let cur = b + self.row as usize;
         let first = cur.saturating_sub(self.line_rows as usize).max(b);

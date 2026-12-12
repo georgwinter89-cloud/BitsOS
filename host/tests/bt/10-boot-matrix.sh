@@ -5,6 +5,10 @@
 # huge CONFIG.TXT, a second disk carrying \BITSOS2\KERNEL that must be ignored, the ExitBootServices
 # retry on a stale map key (test hook, honoured only under a hypervisor), boot modules from \BITSOS2\fw\,
 # an empty fw directory, and no CONFIG.TXT. (BT-2's generation and screen cases: 30-generations, 40-screen.)
+# proves: bitsboot reaches the kernel in OVMF with 2560x1440, another display, a huge CONFIG.TXT, a decoy second disk, a stale map key, fw modules and no CONFIG.TXT
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 . "$(dirname "$0")/lib.bash"
 
 ALL_RECORDS="BootInfo records: HANDOVER GENERATION KERNEL_IMAGE MODULE CONFIG("

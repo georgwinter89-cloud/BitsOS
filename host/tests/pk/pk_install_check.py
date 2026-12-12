@@ -13,6 +13,9 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 sys.dont_write_bytecode = True
 PORT, TOKEN, QMP_PATH, LOG, HTTP = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
@@ -47,7 +50,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "pk6a", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -219,13 +222,14 @@ def main():
     put(c, W + "/go", GO.encode())
     put(c, W + "/go2", GO2.encode())
 
-    wait_serial(r"init: started the console shell", "the console shell", 120)
+    wait_serial(r"init: (started the console shell|first start: asking)", "the console shell", 120)
     q = Qmp(QMP_PATH)
-    q.type("\n")
+    # STB: the first start's answer, then root's console shell through Alt+Up and sudo (as before wave 64).
+    sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[1])
     root_phase(q, c, "go", "out")
     o = {n: read(c, f"{W}/out/{n}.txt") or "" for n in ["refresh", "gc", "before", "jq", "foot", "scripts", "verify1", "flip", "badpkg", "snap2", "tiny", "snap3", "id"]}
     need("uid=0" in o["id"], "the run was root's", o["id"])
-    need(o["refresh"].rstrip().endswith("exit 0") and "fixture: aktualisiert, 38 Pakete" in o["refresh"], "refresh from the fixture mirror", o["refresh"])
+    need(o["refresh"].rstrip().endswith("exit 0") and "fixture: aktualisiert, 44 Pakete" in o["refresh"], "refresh from the fixture mirror", o["refresh"])
     jq = o["jq"]
     need(jq.rstrip().endswith("exit 0") and "Installiert: jq 1.8.2-1.1+1" in jq, "jq installed from the fixture mirror as root", jq)
     need("Geprüft: sha256 und Signatur von 7 Paketen" in jq and "Hook 11-glibc-ldconfig: emuliert (ldconfig): root/etc/ld.so.cache" in jq,

@@ -91,26 +91,6 @@ fn kernel_checks() -> TestResult {
 }
 ktest!("fs.mountflags.kernel", Safe, kernel_checks);
 
-/// The tmpfs block of mountflags-linux.txt without its setup line: (end line, stdout lines).
-fn linux_block() -> Option<(&'static str, Vec<&'static str>)> {
-    let mut inside = false;
-    let mut end = None;
-    let mut v = Vec::new();
-    for l in LINUX.lines().filter(|l| !l.starts_with('#')) {
-        if let Some(m) = l.strip_prefix("=== ") {
-            if inside {
-                break;
-            }
-            inside = m == "tmpfs";
-        } else if inside && end.is_none() {
-            end = Some(l);
-        } else if inside && !l.starts_with("setup:") {
-            v.push(l);
-        }
-    }
-    end.map(|e| (e, v))
-}
-
 /// Lines another lane's change request decides: (prefix, what V2 says until then, why). Strict both ways: V2 must
 /// say exactly the pending answer, and once it says Linux's answer the test fails until the entry is removed
 /// here, so a merged change request cannot stay hidden behind this list.
@@ -157,7 +137,7 @@ fn programs() -> TestResult {
     if vfs::root_ns().lookup(PROG).is_err() {
         return ktest::fail("/bin/fs-mountflags is not in this image (xtask builds host/tests/fs/progs into every image)");
     }
-    let (end, lines) = linux_block().ok_or("mountflags-linux.txt has no tmpfs block")?;
+    let (end, lines) = crate::linux_txt::block(LINUX, "tmpfs").ok_or("mountflags-linux.txt has no tmpfs block")?;
     let m = NoexecMount::new()?;
     let out = proc::stdio::Capture::new(1 << 16);
     let argv = ["fs-mountflags", "at", m.path.as_str()];

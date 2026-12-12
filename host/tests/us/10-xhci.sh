@@ -3,6 +3,10 @@
 # it), a second qemu-xhci with a USB keyboard and an nec-usb-xhci are added, so the driver must take three
 # controllers, run the US ktests on all of them and record the keyboard's port at takeover.
 # Fails if a controller did not come up, failed, reported HSE, or fewer than the five us.xhci tests passed.
+# proves: the xHCI driver takes three controllers at once, passes the us.xhci ktests on all of them, and records the keyboard's port at takeover
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/us-10-xhci}"

@@ -5,7 +5,7 @@
 //! ones MMHUB was told; and the stops and answers no other test reaches.
 
 use super::rdna4fix::*;
-use super::rdna4gc::loaded;
+use super::rdna4gc::{chain_before, loaded};
 use super::rdna4nb::regs;
 use super::rdna4nbmodel::n;
 use crate::gpucore::psp::{self, Hw, LINUX_POLLS};
@@ -55,9 +55,14 @@ impl Hw for Fixed {
 
 impl Host for Fixed {}
 
-/// The whole chain, the ring's destroy, and a second ring up to the stage before `fw`.
+/// The whole chain, the ring's destroy, and a second ring up to the stage before `fw`. The DMUB is fused off: its
+/// stage passes with nothing written, so the second `fw` is not refused for it (`dmubstage::before_fw`, wave 46).
 fn second_ring() -> (Rig, Session, Model) {
-    let (rig, mut s, m) = loaded();
+    let rig = Rig::new();
+    let mut s = Session::default();
+    let mut m = model();
+    m.fuse_dmub_off();
+    let (_, m) = rig.pass(&mut s, m, &mut Stick::full(), chain_before(Stage::GcBoot));
     let (_, m) = rig.pass(&mut s, m, &mut Stick::full(), &[Stage::GcBoot, Stage::GcHub]);
     let n = n(&rig);
     // The destroy leaves the block and its hub: they are the card's state, not the ring's.
@@ -89,16 +94,22 @@ fn a_second_fw_switches_gfxhub_off_first_and_voids_both_stages() {
     assert!(!s.passed(Stage::Pmfw) && !s.pmfw.gc_powered() && !m.gc_powered() && !m.gc_awake());
     let (d, m) = rig.run(&mut s, Stage::GcHub, m, &mut Stick::full());
     assert!(!d.pass && d.trail.is_empty() && d.lines.last().unwrap().contains("gchub needs the gcboot stage of this boot"), "{:?}", d.lines);
-    // Without the power controller's second start the graphics block's stage is refused before any access.
+    // Without the power controller's second start the graphics block's stage is refused before any access; since
+    // wave 46 the stage before it is the DMUB's start, which `fwrest` made due again (it loaded the DMUB's program
+    // anew over the fused-off DMUB), and which stands on the power controller's.
     let (_, m) = rig.pass(&mut s, m, &mut Stick::full(), &[Stage::Autoload, Stage::FwRest, Stage::Ta]);
     let (d, m) = rig.run(&mut s, Stage::GcBoot, m, &mut Stick::full());
-    assert!(!d.pass && d.trail.is_empty() && d.lines.last().unwrap().contains("gcboot needs the pmfw stage of this boot"), "{:?}", d.lines);
-    // The chain to the hub again: the power controller's start and both stages run anew, each Linux's section
-    // on a block the autoload restarted.
-    let (again, m) = rig.pass(&mut s, m, &mut Stick::full(), &[Stage::Pmfw, Stage::GcBoot, Stage::GcHub]);
+    assert!(!d.pass && d.trail.is_empty() && d.lines.last().unwrap().contains("gcboot needs the dmub stage of this boot"), "{:?}", d.lines);
+    let (d, m) = rig.run(&mut s, Stage::Dmub, m, &mut Stick::full());
+    assert!(!d.pass && d.trail.is_empty() && d.lines.last().unwrap().contains("dmub needs the pmfw stage of this boot"), "{:?}", d.lines);
+    // The chain to the hub again: the power controller's start, the DMUB's and both stages run anew, each Linux's
+    // section on a block the autoload restarted.
+    let (again, m) = rig.pass(&mut s, m, &mut Stick::full(), &[Stage::Pmfw, Stage::Dmub, Stage::GcBoot, Stage::GcHub]);
     assert_eq!(again[0].lines.last().unwrap(), "linuxseq smu: equal");
-    assert_eq!(again[1].lines.last().unwrap(), "linuxseq gc-boot: equal");
-    assert_eq!(again[2].lines.last().unwrap(), "linuxseq gc-hub: equal");
+    // The fused-off DMUB: one read, where Linux's card goes on into its start.
+    assert!(again[1].lines.last().unwrap().starts_with("linuxseq dmub: differs: dmub.txt line 4"), "{:?}", again[1].lines.last());
+    assert_eq!(again[2].lines.last().unwrap(), "linuxseq gc-boot: equal");
+    assert_eq!(again[3].lines.last().unwrap(), "linuxseq gc-hub: equal");
     assert!(s.next() == Stage::CHAIN.iter().skip_while(|x| **x != Stage::GcHub).nth(1).copied() && m.gc_awake() && m.gc.context0 && s.flush_regs(&n).unwrap().gc.is_some() && m.gc.pulses == [2, 2, 2], "{:?}", m.gc.pulses);
 }
 
@@ -122,14 +133,19 @@ fn a_second_fw_that_stops_at_its_first_image_makes_the_power_controllers_start_d
         m.refused.clear();
         let (d, mut m) = rig.run(&mut s, Stage::GcBoot, m, &mut Stick::full());
         assert!(!d.pass && d.trail.is_empty() && m.writes.is_empty() && m.refused.is_empty(), "{kind}: {} {:?}", d.line, d.trail);
-        assert!(d.line.contains("zuerst die Energieverwaltung der Karte starten") && d.lines.last().unwrap().contains("gcboot needs the pmfw stage of this boot"), "{kind}: {:?}", d.lines);
+        // The DMUB's start stands on the power controller's start before it (wave 46), so it does not carry the
+        // chain either.
+        assert!(d.line.contains("zuerst das Steuerprogramm der Anzeige starten") && d.lines.last().unwrap().contains("gcboot needs the dmub stage of this boot"), "{kind}: {:?}", d.lines);
+        let (d, m2) = rig.run(&mut s, Stage::Dmub, m, &mut Stick::full());
+        m = m2;
+        assert!(!d.pass && d.trail.is_empty() && d.line.contains("zuerst die Energieverwaltung der Karte starten") && d.lines.last().unwrap().contains("dmub needs the pmfw stage of this boot"), "{kind}: {:?}", d.lines);
         if kind == "status" {
             // The same ring's `fw` with the image the card expects comes through: a new PMFW, its start asked
             // again, and the chain goes on to the hub as after any second `fw`.
             m.expect.images[0].1[0] ^= 0xFF;
             let (_, m) = rig.pass(&mut s, m, &mut Stick::full(), &[Stage::Fw]);
             assert!(!s.pmfw.passed && !s.pmfw.reload_began && !s.pmfw.gc_powered() && s.next() == Some(Stage::Autoload));
-            let (_, m) = rig.pass(&mut s, m, &mut Stick::full(), &[Stage::Autoload, Stage::FwRest, Stage::Ta, Stage::Pmfw, Stage::GcBoot, Stage::GcHub]);
+            let (_, m) = rig.pass(&mut s, m, &mut Stick::full(), &[Stage::Autoload, Stage::FwRest, Stage::Ta, Stage::Pmfw, Stage::Dmub, Stage::GcBoot, Stage::GcHub]);
             assert!(s.passed(Stage::Pmfw) && s.next() == Stage::CHAIN.iter().skip_while(|x| **x != Stage::GcHub).nth(1).copied() && m.gc_awake() && m.gc.context0);
         }
     }
@@ -253,7 +269,7 @@ fn gfxhub_must_be_told_exactly_what_mmhub_was_told() {
         assert!(e.contains(name) && e.contains("does not hold") && e.contains("is not inside"), "{which}: {e}");
     }
     // The stage's line: the same, and no comparison without a GART on record.
-    let ask = |told: Option<&gcstage::Told>| chainseq::verdict(&mut chainseq::Seen::new(), Stage::GcHub, true, &done[hub].trail, 0, &r, rig.att.vram_bytes, Chosen { l: Some(&l), taken: s.bump.as_ref(), told, irq: &[], mes: None, sdma: None }).unwrap();
+    let ask = |told: Option<&gcstage::Told>| chainseq::verdict(&mut chainseq::Seen::new(), Stage::GcHub, true, &done[hub].trail, 0, &r, rig.att.vram_bytes, Chosen { l: Some(&l), taken: s.bump.as_ref(), told, irq: &[], mes: None, sdma: None, doorbells: None }).unwrap();
     let told = gcstage::Told::of(&gart);
     assert_eq!(ask(Some(&told)), "linuxseq gc-hub: equal");
     assert!(ask(Some(&gcstage::Told { dummy: told.dummy + 0x1000, ..told })).starts_with("linuxseq gc-hub: differs: gc-hub.txt line "));

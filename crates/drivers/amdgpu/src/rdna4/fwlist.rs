@@ -132,17 +132,12 @@ impl Image {
     }
 }
 
-fn le32(b: &[u8], at: usize) -> Result<u32, Why> {
-    let s = b.get(at..at + 4).ok_or(Why::HeaderSize { header: b.len() as u32, need: at as u64 + 4 })?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
 /// A header field: it must lie inside the header the file declares.
 fn field(b: &[u8], h: &Header, at: usize) -> Result<u32, Why> {
     if at + 4 > h.header_size_bytes as usize {
         return Err(Why::HeaderSize { header: h.header_size_bytes, need: at as u64 + 4 });
     }
-    le32(b, at)
+    ucode::le32_in(b, at)
 }
 
 fn version(h: &Header, major: u16, minor: Option<u16>, kind: ucode::Kind) -> Result<(), Why> {
@@ -179,6 +174,35 @@ pub fn mes_start(b: &[u8]) -> Result<(u32, u32), Why> {
 /// version (`amdgpu_gfx_cp_init_microcode`, amdgpu_gfx.c:1500-1595).
 pub fn ucode_version(b: &[u8]) -> Result<u32, Why> {
     Ok(ucode::header(b)?.ucode_version)
+}
+
+/// Wave 46 (GD): one file's version as INFO's FW_VERSION answers it (`amdgpu_firmware_info`,
+/// amdgpu_kms.c:222-370): `ucode_version` of the common header and, for the GFX v2, RLC v2 and SDMA v3 headers,
+/// their `ucode_feature_version`, the dword right after the common header (amdgpu_ucode.h:189, :236, :289; Linux
+/// keeps both, amdgpu_gfx.c:1500-1595, gfx_v12_0.c's RLC init, amdgpu_sdma.c's init_microcode). The other files'
+/// feature Linux answers 0 (IMU :365-367, DMCUB :343-345; MES and SMC come from the engines, not the files).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub role: Role,
+    pub ucode: u32,
+    pub feature: u32,
+}
+
+/// The versions of the stick's files in `FILES`' order (`files[i]` is `FILES[i]`'s); a file whose header does not
+/// read is left out.
+pub fn versions(files: &[&[u8]]) -> Vec<Version> {
+    FILES
+        .iter()
+        .zip(files)
+        .filter_map(|((_, role), b)| {
+            let h = ucode::header(b).ok()?;
+            let feature = match role {
+                Role::Sdma | Role::Pfp | Role::Me | Role::Mec | Role::Rlc => field(b, &h, ucode::COMMON_BYTES).ok()?,
+                _ => 0,
+            };
+            Some(Version { role: *role, ucode: h.ucode_version, feature })
+        })
+        .collect()
 }
 
 /// The parts one file gives (`amdgpu_ucode_init_single_fw`'s sizes and offsets, amdgpu_ucode.c:851-1122).

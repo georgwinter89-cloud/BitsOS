@@ -11,6 +11,10 @@
 # BL-1: three more boots run nv.mq.* (queues per CPU, 64 in flight, a timeout on one queue, every CPU at once) and
 # the pattern reads with -smp 1/4/16 and NVQ0's max_ioqpairs 1/8/64; CONFIG ktest_nv_mq_queues= tells nv.mq.queues the
 # queue count to expect (min of the two), ktest_nv_mq_irq= the interrupt mode (msix, or polled in the ktest_poll=nvme boot).
+# proves: the read-only NVMe driver reads every namespace and partition layout right, reports injected errors, runs multi-queue on 1 to 16 CPUs, and writes no byte
+# run: gate
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nv-10-nvme}"

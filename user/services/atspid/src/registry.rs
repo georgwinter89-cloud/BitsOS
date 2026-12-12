@@ -30,20 +30,20 @@ pub struct Apps {
 
 impl Apps {
     pub fn embed(&self, bus: &str, root: &str) {
-        self.roots.lock().unwrap_or_else(|e| e.into_inner()).insert(bus.to_string(), root.to_string());
+        crate::lock(&self.roots).insert(bus.to_string(), root.to_string());
     }
 
     pub fn forget(&self, bus: &str) {
-        self.roots.lock().unwrap_or_else(|e| e.into_inner()).remove(bus);
-        self.pids.lock().unwrap_or_else(|e| e.into_inner()).remove(bus);
+        crate::lock(&self.roots).remove(bus);
+        crate::lock(&self.pids).remove(bus);
     }
 
     fn root(&self, bus: &str) -> Option<String> {
-        self.roots.lock().unwrap_or_else(|e| e.into_inner()).get(bus).cloned()
+        crate::lock(&self.roots).get(bus).cloned()
     }
 
     pub fn count(&self) -> usize {
-        self.roots.lock().unwrap_or_else(|e| e.into_inner()).len()
+        crate::lock(&self.roots).len()
     }
 }
 
@@ -58,7 +58,7 @@ impl Socket {
         if let Some(s) = hdr.sender() {
             self.apps.embed(s.as_str(), plug.1.as_str());
         }
-        let me = conn.unique_name().map(|n| n.to_string()).unwrap_or_default();
+        let me = conn.unique_name().expect("a bus connection has a unique name").to_string();
         (Ref(me, OwnedObjectPath::try_from(atspi::ROOT_PATH).expect("a valid path")),)
     }
 
@@ -96,15 +96,15 @@ const DBUS: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
 async fn pid_of(bus: &Bus, apps: &Apps, name: &str) -> Option<u32> {
-    if let Some(p) = apps.pids.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
+    if let Some(p) = crate::lock(&apps.pids).get(name) {
         return Some(*p);
     }
-    let p: u32 = bus.call(DBUS, DBUS_PATH, DBUS, "GetConnectionUnixProcessID", &(name,)).await.ok()?;
-    apps.pids.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), p);
+    let p: u32 = bus.or(bus.call(DBUS, DBUS_PATH, DBUS, "GetConnectionUnixProcessID", &(name,)).await.map(Some), name, "GetConnectionUnixProcessID", None)?;
+    crate::lock(&apps.pids).insert(name.to_string(), p);
     Some(p)
 }
 
-/// The parent process of `pid` from /proc (None at the top or when it is unreadable).
+/// The parent process of `pid` from /proc (None at the top or when it is unreadable: a process that ended).
 fn ppid(pid: u32) -> Option<u32> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     s.lines().find_map(|l| l.strip_prefix("PPid:")).and_then(|v| v.trim().parse().ok()).filter(|p| *p > 1)
@@ -128,9 +128,9 @@ fn ancestor(a: u32, b: u32) -> bool {
 /// viewer must not show the tree of the program that started it. A descendant is only taken by `tree` when the
 /// caller's title is exactly one of its windows (c3.rs), so an unrelated child cannot answer either.
 pub async fn find(bus: &Bus, apps: &Apps, pid: u32) -> Vec<App> {
-    let Ok(names) = bus.call::<_, Vec<String>>(DBUS, DBUS_PATH, DBUS, "ListNames", &()).await else { return Vec::new() };
-    let me = bus.conn.unique_name().map(|n| n.to_string()).unwrap_or_default();
-    let known: Vec<String> = apps.roots.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+    let names: Vec<String> = bus.or(bus.call(DBUS, DBUS_PATH, DBUS, "ListNames", &()).await, DBUS, "ListNames", Vec::new());
+    let me = bus.conn.unique_name().expect("a bus connection has a unique name").to_string();
+    let known: Vec<String> = crate::lock(&apps.roots).keys().cloned().collect();
     for k in known.iter().filter(|k| !names.contains(k)) {
         apps.forget(k);
     }
@@ -156,7 +156,7 @@ async fn root_of(bus: &Bus, apps: &Apps, name: &str) -> Option<String> {
     if let Some(r) = apps.root(name) {
         return Some(r);
     }
-    let r: u32 = bus.call(name, atspi::ROOT_PATH, atspi::ACCESSIBLE, "GetRole", &()).await.ok()?;
+    let r: u32 = bus.or(bus.call(name, atspi::ROOT_PATH, atspi::ACCESSIBLE, "GetRole", &()).await.map(Some), name, "GetRole", None)?;
     if r != atspi::role::APPLICATION {
         return None;
     }

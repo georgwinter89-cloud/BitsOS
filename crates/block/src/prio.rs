@@ -28,8 +28,7 @@ pub const IOPRIO_CLASS_BE: u32 = 2;
 pub const IOPRIO_CLASS_IDLE: u32 = 3;
 /// Levels per class (`IOPRIO_NR_LEVELS`).
 pub const IOPRIO_NR_LEVELS: u32 = 8;
-/// `IOPRIO_BE_NORM`.
-pub const IOPRIO_NORM: u32 = 4;
+// ioprio_set/get's `which`, the whole list (include/uapi/linux/ioprio.h).
 pub const IOPRIO_WHO_PROCESS: i32 = 1;
 pub const IOPRIO_WHO_PGRP: i32 = 2;
 pub const IOPRIO_WHO_USER: i32 = 3;

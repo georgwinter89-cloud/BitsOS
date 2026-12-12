@@ -20,7 +20,8 @@ const BASE: u64 = 0x2000_0000;
 const NR_READ: usize = 0;
 const NR_PREAD: usize = 17;
 
-/// Memory standing in for a program's: writable from `BASE` below `bad`, a fault from there on.
+/// Memory standing in for a program's: writable from `BASE` below `bad`, a fault from there on. fs-fat's and
+/// vfs-sys's PF-4 tests have the same one: a shared copy would be a pub test helper in vfs's real code.
 struct FaultMem {
     bytes: RefCell<Vec<u8>>,
     bad: Cell<u64>,

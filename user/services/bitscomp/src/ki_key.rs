@@ -60,7 +60,7 @@ pub fn key_lines(p: &Provider, max: i32, width: impl Fn(&str) -> i32) -> Result<
     let lines: Vec<String> = parts.iter().flat_map(|t| crate::install_dialog::wrap(t, max, &width)).collect();
     if lines.len() > LINES_MAX || lines.iter().any(|l| width(l) > max) {
         return Err(format!(
-            "Die Adresse von „{0}“ ist zu lang, um sie hier ganz zu zeigen (ein breiteres Fenster hilft vielleicht). Sonst den Schlüssel in der Konsole eingeben: assist --key {0}",
+            "Die Adresse von „{0}“ ist zu lang, um sie hier ganz zu zeigen (ein breiteres Fenster hilft vielleicht).",
             p.id
         ));
     }

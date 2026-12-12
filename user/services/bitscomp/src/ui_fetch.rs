@@ -7,7 +7,6 @@
 //! to C3 `act` the same way, off the main loop.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc::SyncSender;
@@ -86,8 +85,8 @@ pub enum Then {
     CtlList(String, UnixStream),
     /// MCP `ui_list` of this window (None: the focused one's elements).
     McpList(Option<String>, SyncSender<mcpreg::Reply>),
-    /// An act: its answer, and what goes into the history once it is done. `fields`: the window's fields before (B).
-    Act { to: To, window: Box<UiWindow>, element: Box<Element>, kind: String, text: Option<String>, since: Instant, fields: Vec<crate::desk_write_app::FieldBefore> },
+    /// An act: its answer, and what goes into the history once it is done.
+    Act(crate::desk_write_app::Act),
     /// The popup of this generation asked for its window (`db_app`).
     Panel(u64),
     /// EINGABE: the desktop's write of this number checks that its field still has the focus.
@@ -95,7 +94,7 @@ pub enum Then {
     /// EINGABE2: the desktop's write of this number had all of its field's text selected.
     Selected(u64),
     /// EINGABE2 (B): an agent's write is answered once the window was read again.
-    Verify { to: To, window: String, element: String, name: String, text: String, fields: Vec<crate::desk_write_app::FieldBefore>, secret: bool },
+    Verify(crate::desk_write_app::Verify),
     /// EINS-B: the desktop tool `sehen` (call id, window, with a picture), answered with the window read again.
     Desk(String, String, bool),
     /// EINS-B: the acting task of this number read its step's window again (`db_act_listed`).
@@ -292,12 +291,12 @@ impl App {
         self.ui_fetch.waiting.insert(token, then);
         let path = socket();
         let spawned = std::thread::Builder::new().name("bitscomp-c3".into()).spawn(move || {
-            let _ = tx.send((token, work(&path, w)));
+            crate::report::receiver_may_be_gone(tx.send((token, work(&path, w))));
         });
         if let Err(e) = spawned {
             eprintln!("bitscomp: ui: no thread for the provider: {e}");
             let done = match self.ui_fetch.waiting.get(&token) {
-                Some(Then::Act { .. }) => Done::Act(Err("Gerade geht das nicht.".into())),
+                Some(Then::Act(_)) => Done::Act(Err("Gerade geht das nicht.".into())),
                 Some(Then::Focused(_)) => Done::Focused(false),
                 Some(Then::Selected(_)) => Done::Selected(false),
                 _ => Done::Trees(Vec::new()),
@@ -368,9 +367,8 @@ impl App {
                 self.ui_fetch.pending = Some(To::Ctl(stream));
                 let r = crate::ui_ctl::ctl(self, &words, cmd).unwrap_or_else(|| Err("ui-act".into()));
                 match self.ui_fetch.pending.take() {
-                    Some(To::Ctl(mut s)) => {
-                        let answer = r.unwrap_or_else(|e| format!("error: {e}"));
-                        let _ = s.write_all(format!("{answer}\n").as_bytes());
+                    Some(To::Ctl(s)) => {
+                        crate::ctl_bits::reply(s, &r.unwrap_or_else(|e| format!("error: {e}")));
                         None
                     }
                     // Taken by an act that went to its thread.
@@ -395,7 +393,8 @@ impl App {
         if matches!(action, "type" | "submit") {
             self.desk_write_prewatch(&w.window);
         }
-        let then = Then::Act { to, window: Box::new(window), element: Box::new(e.clone()), kind: action.into(), text: text.map(str::to_string), since: Instant::now(), fields };
+        let act = crate::desk_write_app::Act { to, window: Box::new(window), element: Box::new(e.clone()), kind: action.into(), text: text.map(str::to_string), since: Instant::now(), fields };
+        let then = Then::Act(act);
         self.ui_job(Work::Act { pid: w.pid as i32, args }, then);
         Ok(LATER.into())
     }
@@ -446,12 +445,12 @@ impl App {
                 }
             }
             Done::Act(r) => {
-                let Then::Act { to, window, element, kind, text, since, fields } = then else { return };
+                let Then::Act(act) = then else { return };
                 // EINGABE: the field has the keyboard; the desktop writes (or presses Enter), then answers.
                 if r == Ok(true) {
-                    let k = if kind == "submit" { crate::desk_write::Kind::Enter } else { crate::desk_write::Kind::Text };
-                    return self.desk_write(to, window, element, text, since, k, fields);
+                    return self.desk_write(act);
                 }
+                let crate::desk_write_app::Act { to, window, element, kind, text, .. } = act;
                 if matches!(kind.as_str(), "type" | "submit") {
                     self.desk_write_unprewatch();
                 }
@@ -468,27 +467,27 @@ impl App {
             }
         }
         match then {
-            Then::CtlList(cmd, mut s) => {
+            Then::CtlList(cmd, s) => {
                 let words: Vec<&str> = cmd.split_whitespace().collect();
                 let r = crate::ui_ctl::ctl(self, &words, &cmd).unwrap_or_else(|| Err("ui".into()));
-                let _ = s.set_nonblocking(false);
-                let _ = s.write_all(format!("{}\n", r.unwrap_or_else(|e| format!("error: {e}"))).as_bytes());
+                crate::report::socket_option("control socket", s.set_nonblocking(false));
+                crate::ctl_bits::reply(s, &r.unwrap_or_else(|e| format!("error: {e}")));
             }
             Then::McpList(w, tx) => {
-                let _ = tx.try_send(self.ui_mcp_list(w));
+                crate::mcp::answer(&tx, self.ui_mcp_list(w));
             }
             Then::Panel(generation) => self.db_list_ready(generation),
-            Then::Act { to: To::Db(g), .. } => {
+            Then::Act(crate::desk_write_app::Act { to: To::Db(g), .. }) => {
                 self.desk_write_unprewatch();
                 self.db_act_done(g, Err("Gerade geht das nicht.".into()))
             }
-            Then::Act { to, .. } => {
+            Then::Act(crate::desk_write_app::Act { to, .. }) => {
                 self.desk_write_unprewatch();
                 answer(to, Err("Gerade geht das nicht.".into()))
             }
             Then::Focused(seq) => self.desk_write_focused(seq, false),
             Then::Selected(seq) => self.desk_write_selected(seq, false),
-            Then::Verify { to, window, element, name, text, fields, secret } => self.desk_write_verified(to, &window, &element, &name, &text, &fields, secret),
+            Then::Verify(v) => self.desk_write_verified(v),
             Then::Desk(call, window, picture) => self.desk_see_ready(&call, &window, picture),
             Then::ActRead(seq) => self.db_act_listed(seq),
         }
@@ -497,15 +496,14 @@ impl App {
 
 pub(crate) fn answer(to: To, r: Result<String, String>) {
     match to {
-        To::Ctl(mut s) => {
-            let _ = s.write_all(format!("{}\n", r.unwrap_or_else(|e| format!("error: {e}"))).as_bytes());
-        }
-        To::Mcp(tx) => {
-            let _ = tx.try_send(match r {
+        To::Ctl(s) => crate::ctl_bits::reply(s, &r.unwrap_or_else(|e| format!("error: {e}"))),
+        To::Mcp(tx) => crate::mcp::answer(
+            &tx,
+            match r {
                 Ok(t) => mcpreg::Reply::text(t),
                 Err(e) => mcpreg::Reply::error(e),
-            });
-        }
+            },
+        ),
         To::Db(_) => {}
     }
 }

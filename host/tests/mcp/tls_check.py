@@ -2,6 +2,7 @@
 
   tls_check.py plain  PORT TOKEN   a plain HTTP request with the right token: the service closes, no byte back
   tls_check.py nocert PORT TOKEN   TLS 1.3 without a client key, then the same request: no HTTP byte back
+  tls_check.py forbidden PORT TOKEN   before any pairing: the plain request with the right token gets HTTP 403
 
 Exit 0 when nothing came back, 1 otherwise (the bytes are printed).
 """
@@ -34,6 +35,12 @@ def drain(s):
 def main():
     mode, port, token = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     raw = socket.create_connection(("127.0.0.1", port), timeout=15)
+    if mode == "forbidden":
+        raw.sendall(request(token))
+        got, how = drain(raw)
+        ok = got.startswith(b"HTTP/1.1 403")
+        print("%s: %s (%s): %r" % (mode, "403 as it must be" if ok else "RED: not 403", how, got[:120]))
+        return 0 if ok else 1
     if mode == "plain":
         s = raw
         s.sendall(request(token))

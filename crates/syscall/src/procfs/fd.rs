@@ -183,6 +183,10 @@ impl FdInfo {
         // `file->f_flags`: a pidfd's carry PIDFD_THREAD and PIDFD_AUTOKILL (linux-7.3.1/fs/pidfs.c:961), as F_GETFL.
         let flags = f.status_flags() | proc::pidfd::shown_flags(&f).unwrap_or(0) | if cloexec { O_CLOEXEC } else { 0 };
         let mut s = fdinfo_head(f.pos_racy(), flags, a.mnt_id, a.ino);
+        // `show_fd_locks` (linux-7.3.1/fs/proc/fd.c:63): the locks set through this file, before `show_fdinfo`;
+        // pids as this proc instance's namespace numbers them (`proc_pid_ns` of its super block).
+        let ns = self.t.ns.clone();
+        s.push_str(&proc::locks::fdinfo(&f, &p.fds, &|pid| ns.nr(pid).unwrap_or(0)));
         // `f_op->show_fdinfo` of the objects this lane owns.
         if let Some(extra) = crate::timerfd::fdinfo(&f).or_else(|| crate::signalfd::fdinfo(&f)).or_else(|| proc::pidfd::fdinfo(&f)) {
             s.push_str(&extra);

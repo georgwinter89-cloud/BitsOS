@@ -20,10 +20,15 @@ use bitsupdate::flow::{self, Ctx, Fail, Installed, Offer};
 use bitsupdate::confirm::{self as ask, Ask, Done};
 use bitsupdate::{source, text};
 use settingsd::json::Json;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 /// The newest offer `update_check` found (what `update_do` installs; checked again before).
 static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
+
+/// The offer kept; nothing panics while holding OFFER (a clone, an assignment), so a poisoned lock still holds it.
+fn offer_now() -> Option<Offer> {
+    OFFER.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 static RUN: Mutex<()> = Mutex::new(());
 
 pub const OPS: &[&str] = &["update_status", "update_check", "update_do", "update_back", "update_forward", "update_token", "update_confirm"];
@@ -45,7 +50,7 @@ fn fail(f: &Fail) -> Json {
     if let Some(d) = f.detail() {
         crate::event("pkg.update.failed", &[("error", code), ("detail", d)]);
     }
-    let a = Json::obj().with("ok", false).with("error", code).with("message", f.text());
+    let a = Json::obj().with("ok", false).with("error", code).with("kind", code).with("message", f.text());
     match f.detail() {
         Some(d) => a.with("detail", d),
         None => a,
@@ -99,7 +104,7 @@ fn note_question(q: &Json) {
 
 fn confirm_op(j: &Json) -> Json {
     let Some(g) = j.get("generation").and_then(Json::as_i64).filter(|&g| g > 0 && g <= u32::MAX as i64) else {
-        return Json::obj().with("ok", false).with("error", "bad_request").with("message", "generation fehlt");
+        return Json::obj().with("ok", false).with("error", "bad_request").with("kind", "bad_request").with("message", "generation fehlt");
     };
     crate::event("pkg.update.confirm", &[("generation", &g.to_string())]);
     match ask::yes(g as u32, std::time::Duration::from_secs(120)) {
@@ -107,7 +112,7 @@ fn confirm_op(j: &Json) -> Json {
         Ok(Done::Writing) => Json::obj().with("ok", true).with("confirmed", false).with("message", ask::still_writing(g as u32)),
         Err(d) => {
             crate::event("pkg.update.failed", &[("error", "confirm"), ("detail", &d)]);
-            Json::obj().with("ok", false).with("error", "confirm").with("message", ask::not_confirmed()).with("detail", d.as_str())
+            Json::obj().with("ok", false).with("error", "confirm").with("kind", "confirm").with("message", ask::not_confirmed()).with("detail", d.as_str())
         }
     }
 }
@@ -129,7 +134,7 @@ pub fn handle(op: &str, j: &Json, out: &mut dyn FnMut(&Json) -> bool) -> Json {
     match op {
         "update_status" => match flow::status() {
             Ok(i) => {
-                let o = OFFER.lock().ok().and_then(|g| g.clone()).filter(|o| o.release.version > i.newest.max(i.running));
+                let o = offer_now().filter(|o| o.release.version > i.newest.max(i.running));
                 let (q, asks) = question(&i);
                 note_question(&q);
                 Json::obj()
@@ -150,29 +155,25 @@ pub fn handle(op: &str, j: &Json, out: &mut dyn FnMut(&Json) -> bool) -> Json {
             crate::event("pkg.update.check", &[("running", &i.running.to_string()), ("newest", &i.newest.to_string())]);
             match flow::check(&Ctx::standard(), &i) {
                 Ok(None) => {
-                    if let Ok(mut g) = OFFER.lock() {
-                        *g = None;
-                    }
+                    *OFFER.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     Json::obj().with("ok", true).with("current", true).with("message", text::CURRENT)
                 }
                 Ok(Some(o)) => {
                     let a = Json::obj().with("ok", true).with("offer", offer(&o));
-                    if let Ok(mut g) = OFFER.lock() {
-                        *g = Some(o);
-                    }
+                    *OFFER.lock().unwrap_or_else(PoisonError::into_inner) = Some(o);
                     a
                 }
                 Err(f) => fail(&f),
             }
         }
         "update_do" => {
-            let Ok(_run) = RUN.try_lock() else { return Json::obj().with("ok", false).with("error", "busy").with("message", "Es läuft schon ein Aktualisieren.") };
+            let Ok(_run) = RUN.try_lock() else { return Json::obj().with("ok", false).with("error", "busy").with("kind", "busy").with("message", "Es läuft schon ein Aktualisieren.") };
             let cx = Ctx::standard();
             let i = match flow::status() {
                 Ok(i) => i,
                 Err(f) => return fail(&f),
             };
-            let o = match OFFER.lock().ok().and_then(|g| g.clone()) {
+            let o = match offer_now() {
                 Some(o) => o,
                 None => match flow::check(&cx, &i) {
                     Ok(Some(o)) => o,
@@ -194,9 +195,7 @@ pub fn handle(op: &str, j: &Json, out: &mut dyn FnMut(&Json) -> bool) -> Json {
             match flow::install(&b, &mut say) {
                 Ok(d) => {
                     crate::event("pkg.update.installed", &[("version", &d.slot.to_string())]);
-                    if let Ok(mut g) = OFFER.lock() {
-                        *g = None;
-                    }
+                    *OFFER.lock().unwrap_or_else(PoisonError::into_inner) = None;
                     Json::obj().with("ok", true).with("installed", d.slot as u64).with("message", text::done(d.slot))
                 }
                 Err(f) => fail(&f),
@@ -220,10 +219,10 @@ pub fn handle(op: &str, j: &Json, out: &mut dyn FnMut(&Json) -> bool) -> Json {
             crate::event("pkg.update.token", &[("stored", if r.is_ok() { "yes" } else { "no" })]);
             match r {
                 Ok(()) => Json::obj().with("ok", true).with("token", token_state()),
-                Err(t) => Json::obj().with("ok", false).with("error", "bad_request").with("message", t),
+                Err(t) => Json::obj().with("ok", false).with("error", "bad_request").with("kind", "bad_request").with("message", t),
             }
         }
-        _ => Json::obj().with("ok", false).with("error", "bad_request").with("message", "unbekannte op"),
+        _ => Json::obj().with("ok", false).with("error", "bad_request").with("kind", "bad_request").with("message", "unbekannte op"),
     }
 }
 

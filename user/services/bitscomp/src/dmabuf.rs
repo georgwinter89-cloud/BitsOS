@@ -189,7 +189,7 @@ pub fn init(app: &mut App, comp: &dyn crate::render::Composer, handle: smithay::
     app.dma.sync = crate::syncobj::Syncobj::start(&app.dh.clone(), node.as_deref(), handle);
 }
 
-/// WY-21: a new renderer took over after a GPU reset (`main.rs` `leave_gpu`). The global stays; its default feedback and
+/// WY-21: a new renderer took over after a GPU reset (`gpu_side.rs` `leave_gpu`). The global stays; its default feedback and
 /// every surface's feedback say what the new renderer takes (main device, format table), so a client already bound hears it
 /// and allocates its next buffers to fit (Mesa's EGL and Vulkan WSI follow a feedback's `done`). A buffer made before
 /// it heard can still be refused by the new renderer: a `create_immed` that fails ends that client, as linux-dmabuf

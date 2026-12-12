@@ -1,12 +1,12 @@
 //! Network (owner: NW; contracts `C: NetDevice` back ends, `C: KSocket`, V2-PLAN §6, §9.1).
 //!
-//! `KSocket` is the kernel-internal socket API the MCP server, the mirror, `fetch` and Reload use. It exists
+//! `KSocket` is the kernel-internal socket API the mirror, `fetch` and Reload use. It exists
 //! twice: `host::StdSockets` (std::net, for host tests of MC-1 and others; built only off-target) and the
 //! kernel implementation: `stack::Stack` (NW-3), smoltcp interfaces on every network card plus the loopback for
 //! 127.0.0.1, installed by `init()`. Every connection over a card is recorded for the connection view (B3);
-//! every listener of the kernel's stack takes private networks only (spec §2.4, B8, NW-4), and the lifeline (MCP)
-//! listens with `tcp_listen_private`, which adds the reserve: kept listening sockets a memory-hungry program
-//! cannot take away. Memory for socket buffers is asked for, never assumed: a refusal is `NetError::NoMemory` to
+//! every listener of the kernel's stack takes private networks only (spec §2.4, B8, NW-4): a peer outside 10/8,
+//! 172.16/12 and 192.168/16 (`Ipv4::is_rfc1918`; link-local too) gets RST before any connection state exists.
+//! Memory for socket buffers is asked for, never assumed: a refusal is `NetError::NoMemory` to
 //! the caller (R2). Cards wake the stack by interrupt where they can (`netdev::irq_wake`, NW-4).
 #![cfg_attr(target_os = "none", no_std)]
 #![forbid(unsafe_code)]
@@ -28,6 +28,7 @@ pub mod procnet;
 mod ring;
 pub mod route;
 pub mod sock;
+mod sockq;
 pub mod stack;
 pub mod wireless;
 #[cfg(not(target_os = "none"))]
@@ -112,22 +113,15 @@ pub trait TcpListener: Send + Sync {
 pub trait UdpSocket: Send + Sync {
     fn send_to(&self, buf: &[u8], to: SockAddr) -> Result<(), NetError>;
     fn recv_from(&self, buf: &mut [u8], timeout_ns: Option<u64>) -> Result<(usize, SockAddr), NetError>;
+    /// The bytes of the datagrams `send_to` accepted that no card has taken yet (the stack's queue: a next hop
+    /// still being resolved, its poll thread not run yet). 0 means every one is in a card's send ring, in order;
+    /// what a sender writes raw to that card after it then goes out after them (klogd's mirror, RB-15).
+    fn queued_bytes(&self) -> usize;
 }
 
 /// `C: KSocket`.
 pub trait KSocket: Send + Sync {
     fn tcp_listen(&self, addr: SockAddr, backlog: usize) -> Result<Box<dyn TcpListener>, NetError>;
-    /// The lifeline's listener (MCP): private networks only (spec §2.4; B8: every BitsOS service): a peer on a card
-    /// outside 10/8, 172.16/12 and 192.168/16 (RFC 1918, `Ipv4::is_rfc1918`; link-local too) never gets a
-    /// connection; loopback peers are local. The kernel's stack answers such a SYN with RST before any
-    /// connection state exists (since NW-4 it does so for `tcp_listen` too) and adds the **reserve** (NW-4,
-    /// V2-PLAN §6): at least 3 listening sockets per card, made at once and refilled after each accept from a
-    /// kept pool whose sockets return after their connection, so MCP still accepts with the heap exhausted. The
-    /// default (loopback, host sockets, test doubles) is `tcp_listen`: they reach no public peer, and the
-    /// listener's owner still checks `peer()`.
-    fn tcp_listen_private(&self, addr: SockAddr, backlog: usize) -> Result<Box<dyn TcpListener>, NetError> {
-        self.tcp_listen(addr, backlog)
-    }
     fn tcp_connect(&self, to: SockAddr, timeout_ns: Option<u64>) -> Result<Box<dyn TcpStream>, NetError>;
     fn udp_bind(&self, addr: SockAddr) -> Result<Box<dyn UdpSocket>, NetError>;
 }
@@ -142,7 +136,7 @@ pub fn set_stack(s: &'static dyn KSocket) {
 static CONFIG: ksync::OnceRef<dyn Fn(&str) -> Option<alloc::string::String> + Sync> = ksync::OnceRef::new();
 
 /// A CONFIG.TXT value (None before `init` or when the key is missing). Keys read by NW's tests: `net_test_url`,
-/// `net_test_host`, `net_test_sink`.
+/// `net_test_host`, `net_test_sink` (nw/50's sink for `nw.reserve.pressure`).
 pub fn config(key: &str) -> Option<alloc::string::String> {
     CONFIG.get().and_then(|f| f(key))
 }

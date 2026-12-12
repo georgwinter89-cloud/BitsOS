@@ -350,10 +350,6 @@ fn cache_leaves_as_cacheinfo_shows_them() {
 #[test]
 fn sysctl_and_net_writes_as_linux() {
     use super::sys_net::{duplex_text, kstrtoul, speed_text, store_result, uevent_store};
-    use super::sysctl::ratio_of;
-    assert_eq!(ratio_of(0, 0), 50);
-    assert_eq!(ratio_of(3_800, 4_000), 95);
-    assert_eq!(ratio_of(9, 4), 100);
     assert_eq!(kstrtoul(b"1500\n"), Ok(1500));
     assert_eq!(kstrtoul(b"0x10"), Ok(16));
     assert_eq!(kstrtoul(b"010"), Ok(8));

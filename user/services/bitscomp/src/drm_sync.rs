@@ -1,10 +1,8 @@
-//! WY-16: the DRM sync object ioctls bitscomp (wp_linux_drm_syncobj_v1) and wyclient (`--syncobj`) use, on a DRM
-//! node (the render node). Struct layouts and numbers as in Linux 7.3.1's uapi (linux-7.3.1/include/uapi/drm/drm.h:939
+//! WY-16: the DRM sync object ioctls bitscomp's wp_linux_drm_syncobj_v1 uses, on a DRM node (the render node). Struct layouts and numbers as in Linux 7.3.1's uapi (linux-7.3.1/include/uapi/drm/drm.h:939
 //! `drm_syncobj_handle` with `point`, :980 `drm_syncobj_timeline_wait` with `deadline_nsec`: 24 and 48 bytes, so the
 //! numbers are 7.3.1's; older kernels zero-extend the shorter structs, newer sizes are what they copy); every ioctl
 //! answers an `io::Error` with the kernel's errno, nothing panics.
 //! Only syncobj objects: no GPU work is ever submitted through this file.
-#![allow(dead_code)] // bitscomp and wyclient (`#[path]`) use different parts
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -17,13 +15,6 @@ const WAIT_FOR_SUBMIT: u32 = 1 << 1;
 struct GetCap {
     capability: u64,
     value: u64,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct Create {
-    handle: u32,
-    flags: u32,
 }
 
 #[repr(C)]
@@ -83,9 +74,7 @@ const fn iowr<T>(nr: u64) -> u64 {
 }
 
 const GET_CAP: u64 = iowr::<GetCap>(0x0c);
-const CREATE: u64 = iowr::<Create>(0xbf);
 const DESTROY: u64 = iowr::<Destroy>(0xc0);
-const HANDLE_TO_FD: u64 = iowr::<Handle>(0xc1);
 const FD_TO_HANDLE: u64 = iowr::<Handle>(0xc2);
 const TIMELINE_WAIT: u64 = iowr::<TimelineWait>(0xca);
 const TIMELINE_SIGNAL: u64 = iowr::<TimelineArray>(0xcd);
@@ -133,23 +122,9 @@ impl Drm {
         }
     }
 
-    pub fn create(&self) -> io::Result<u32> {
-        let mut a = Create::default();
-        self.ioctl(CREATE, &mut a)?;
-        Ok(a.handle)
-    }
-
     pub fn destroy(&self, handle: u32) {
         let mut a = Destroy { handle, pad: 0 };
         let _ = self.ioctl(DESTROY, &mut a);
-    }
-
-    /// The syncobj file of `handle` (HANDLE_TO_FD without flags), what import_timeline sends.
-    pub fn export(&self, handle: u32) -> io::Result<OwnedFd> {
-        let mut a = Handle { handle, fd: -1, ..Default::default() };
-        self.ioctl(HANDLE_TO_FD, &mut a)?;
-        // SAFETY: the kernel just installed this fd for us; nobody else owns it.
-        Ok(unsafe { OwnedFd::from_raw_fd(a.fd) })
     }
 
     /// A handle on this file for a syncobj fd (FD_TO_HANDLE without flags).
@@ -204,27 +179,14 @@ fn new_eventfd() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// The render node of the char device `rdev` (226:128 -> /dev/dri/renderD128), found by stat as libdrm does.
-pub fn node_of(rdev: u64) -> Option<String> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let dir = std::fs::read_dir("/dev/dri").ok()?;
-    let mut names: Vec<String> = dir.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    names.sort();
-    names.into_iter().filter(|n| n.starts_with("renderD")).map(|n| format!("/dev/dri/{n}")).find(|p| {
-        std::fs::metadata(p).is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == rdev)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
     fn ioctl_numbers_are_linux_ones() {
-        // Linux 7.3.1's sizes (CachyOS's /usr/include/drm/drm.h: DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD 0xc01864c1,
+        // Linux 7.3.1's sizes (CachyOS's /usr/include/drm/drm.h: DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE 0xc01864c2,
         // DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT 0xc03064ca); V2's dispatcher takes these and 6.6's shorter ones
         // (linux-7.3.1/drivers/gpu/drm/drm_ioctl.c:874-916 zero-fills, crates/drm l7_syncobj_sizes).
         assert_eq!(super::GET_CAP, 0xc010_640c);
-        assert_eq!(super::CREATE, 0xc008_64bf);
-        assert_eq!(super::HANDLE_TO_FD, 0xc018_64c1);
         assert_eq!(super::FD_TO_HANDLE, 0xc018_64c2);
         assert_eq!(super::TIMELINE_WAIT, 0xc030_64ca);
         assert_eq!(super::TIMELINE_SIGNAL, 0xc018_64cd);

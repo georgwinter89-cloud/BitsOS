@@ -138,7 +138,7 @@ fn key_row(key: &str, title: &str, line: &str, i: &Input) -> SRow {
         // CL-5: the last three are rows of the page "KI" only (never in the registry's rows).
         Kind::Fixed(_) | Kind::Pills { .. } | Kind::Secret { .. } | Kind::Buttons(_) | Kind::Link(_) | Kind::Chart => Ctl::Value(DOTS.into()),
         // WY-SET: rows of the settings tabs only (never in the registry's rows).
-        Kind::Fold { .. } | Kind::Subs(_) => Ctl::Value(DOTS.into()),
+        Kind::Fold { .. } | Kind::Subs(_) | Kind::Sets(_) => Ctl::Value(DOTS.into()),
         Kind::Field { .. } | Kind::Accent => Ctl::Value(shown(&r.kind)),
     };
     SRow { title: title.into(), line: line.into(), ctl, act }
@@ -234,17 +234,6 @@ fn generation_text(g: Option<u32>) -> String {
     }
 }
 
-/// `generation=<n> ...` -> n.
-fn parse_generation(line: &str) -> Option<u32> {
-    line.split_whitespace().find_map(|w| w.strip_prefix("generation="))?.parse().ok()
-}
-
-/// Read once: the generation does not change while the system runs.
-fn running_generation() -> Option<u32> {
-    static GEN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *GEN.get_or_init(|| std::fs::read_to_string("/proc/bitsos/generation").ok().and_then(|t| parse_generation(&t)))
-}
-
 impl App {
     pub fn sofa_set_input(&self) -> Input<'_> {
         let date = self.status.clock.split(" · ").next().unwrap_or("").to_string();
@@ -255,7 +244,8 @@ impl App {
             link: self.status.blocks.iter().find(|b| b.label == "Netz").map(|b| b.value.as_str()),
             pads: self.pads.list.iter().map(|(_, d)| (d.name.trim().to_string(), source_word(d.pad.map.source))).collect(),
             date: if date.is_empty() { "Heute".into() } else { date },
-            generation: running_generation(),
+            // 0 reads as unknown there too (generation_text).
+            generation: crate::leistung::generation(),
         }
     }
 

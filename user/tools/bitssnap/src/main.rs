@@ -75,24 +75,16 @@ fn main() {
         ["restore", _, path] => {
             let i = id(args.get(1));
             let r = restore::restore(&mut dev(), i, path).unwrap_or_else(|e| fail(e));
-            println!(
-                "{} restored from snapshot {i}: {} files, {} folders, {} links, {} hard links, {}",
-                r.path,
-                r.files,
-                r.dirs,
-                r.links,
-                r.hardlinks,
-                human(r.bytes)
-            );
-            for s in &r.special {
-                println!("not restored (socket, FIFO or device node): {s}");
+            for l in restore_lines(&r, i, path) {
+                println!("{l}");
             }
-            println!("the state before is snapshot {} (undo: bitssnap restore {} {path})", r.before, r.before);
+            exit(restore::problems::exit_code(&r.problems))
         }
         ["restore-program", _, name] | ["restore-program", _, name, "--root", _] => {
             let root = std::path::PathBuf::from(a.get(4).copied().unwrap_or("/"));
             let r = restore::program::restore_program(&mut dev(), id(args.get(1)), name, &root).unwrap_or_else(|e| fail(e));
             println!("{}", r.text());
+            exit(restore::problems::exit_code(r.problems()))
         }
         ["rollback"] | ["rollback", _] => {
             use restore::volume;
@@ -136,12 +128,28 @@ fn main() {
             let sock = std::env::var("BITSSNAP_SOCKET").unwrap_or_else(|_| local::SOCKET.into());
             let (ok, out) = local::ask(&sock, line).unwrap_or_else(|e| fail(e));
             println!("{out}");
-            exit(if ok { 0 } else { 1 })
+            exit(ask_code(ok, &out))
         }
         ["serve"] => exit(serve::serve(false)),
         ["serve", "--once"] => exit(serve::serve(true)),
         _ => usage(),
     }
+}
+
+/// What `bitssnap restore` prints: the restored counts, what was not copied on purpose, the folders not made
+/// safe (way A), the snapshot that undoes it.
+fn restore_lines(r: &restore::Report, i: u64, path: &str) -> Vec<String> {
+    let mut v = vec![format!("{} restored from snapshot {i}: {} files, {} folders, {} links, {} hard links, {}", r.path, r.files, r.dirs, r.links, r.hardlinks, human(r.bytes))];
+    v.extend(r.special.iter().map(|s| format!("not restored (socket, FIFO or device node): {s}")));
+    v.extend(restore::problems::lines(&r.problems));
+    v.push(format!("the state before is snapshot {} (undo: bitssnap restore {} {path})", r.before, r.before));
+    v
+}
+
+/// `bitssnap ask`'s exit status: 0 only for an answer that is ok and not "finished with problems" (way A).
+fn ask_code(ok: bool, out: &str) -> i32 {
+    let problems = mcpreg::Json::parse(out).is_ok_and(|j| bitssnap::restore_tool::has_problems(&j));
+    if ok && !problems { 0 } else { 1 }
 }
 
 /// `bitssnap status`: the pool, the snapshots by kind, the pauses and the space warning (VS-6).
@@ -151,5 +159,37 @@ fn status() {
     let l = d.list(false).unwrap_or_else(|e| fail(e));
     for line in space::status_lines(&st, &l, &sp) {
         println!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use restore::problems::{Lack, Problem};
+
+    #[test]
+    fn a_restore_with_problems_says_so_between_the_counts_and_the_undo() {
+        let mut r = restore::Report { from: 4, before: 9, path: "/data/home/u/a".into(), files: 2, dirs: 1, bytes: 10, ..Default::default() };
+        let plain = restore_lines(&r, 4, "/data/home/u/a");
+        assert_eq!(plain, ["/data/home/u/a restored from snapshot 4: 2 files, 1 folders, 0 links, 0 hard links, 10 B", "the state before is snapshot 9 (undo: bitssnap restore 9 /data/home/u/a)"]);
+        r.problems.push(Problem { path: "/data/home/u/a".into(), lack: Lack::NotSynced, why: "errno 5".into() });
+        let l = restore_lines(&r, 4, "/data/home/u/a");
+        assert_eq!(&l[1..3], ["finished with problems: 1 folder(s) not safe", "  /data/home/u/a: not written safely (fsync failed) (errno 5)"]);
+        assert_eq!(l[3], plain[1]);
+    }
+
+    /// Way A: `restore`, `restore-program` and `ask` exit non-zero for "finished with problems", 0 only for the
+    /// everyday restore.
+    #[test]
+    fn finished_with_problems_is_no_success_exit() {
+        let p = [Problem { path: "/data/home/u/a".into(), lack: Lack::NotSynced, why: "errno 5".into() }];
+        assert_eq!((restore::problems::exit_code(&[]), restore::problems::exit_code(&p)), (0, 1));
+        let r = restore::Report { problems: p.to_vec(), ..Default::default() };
+        let pr = restore::program::ProgramReport { data: Some(r.clone()), ..Default::default() };
+        assert_eq!(restore::problems::exit_code(pr.problems()), 1, "restore-program");
+        let answer = |r: &restore::Report| bitssnap::restore_tool::report_json(r).to_string().replacen('{', r#"{"ok":true,"#, 1);
+        assert_eq!(ask_code(true, &answer(&restore::Report::default())), 0);
+        assert_eq!(ask_code(true, &answer(&r)), 1);
+        assert_eq!(ask_code(false, r#"{"ok":false,"error":"busy"}"#), 1);
     }
 }

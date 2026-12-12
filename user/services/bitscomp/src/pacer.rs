@@ -125,8 +125,8 @@ mod tests {
         }
     }
 
-    /// What the main loop does with a repeating effect, on a virtual clock (`fx::plan::top` asks for the next step
-    /// from the frame's time). `wait`: the flip blocks in `present` until just past the next vblank.
+    /// What the main loop does with a repeating effect, on a virtual clock (`animset::app::frame_end` asks for the next
+    /// step from the frame's time). `wait`: the flip blocks in `present` until just past the next vblank.
     fn frames_in_a_second(render: Duration, wait: bool, start: Duration) -> u32 {
         let period = Duration::from_nanos(16_666_667);
         let after_vblank = Duration::from_micros(500);

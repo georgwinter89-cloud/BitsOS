@@ -9,7 +9,7 @@
 //! - `ul.tools.fbtest`: `info` (does not take the screen), `check` (pan/var/mmap/pwrite rules), `draw` held
 //!   while the screen is compared pixel by pixel with abi-fbdev's pattern, the console back after the kill,
 //!   `demo` for two seconds.
-//! - `ul.tools.memstress_enomem` (QemuOnly: it empties the commit pool for a moment): commit until ENOMEM, which
+//! - `ul.tools.memstress_enomem` (QemuOnly: under vm.overcommit_memory 2 it empties the commit pool for a moment): commit until ENOMEM, which
 //!   comes as an errno, then the same amount again (nothing leaked).
 //! - `ul.tools.memstress_truncate`: SIGBUS past the end of a shrunk shared memfd map (skips while CR3 is open).
 //! All rerunnable: own scratch dirs (removed), every started program has ended or was killed before the return.
@@ -228,6 +228,19 @@ ktest!("ul.tools.fbtest", Screen, fbtest);
 
 fn memstress_enomem() -> TestResult {
     need("/bin/memstress")?;
+    // The stop by ENOMEM is OVERCOMMIT_NEVER's promise. The default is Linux's OVERCOMMIT_GUESS (wave 64), which grants
+    // 256 GiB in 64 MiB steps as Linux does: __vm_enough_memory refuses only one request past RAM plus swap. So the
+    // rounds run under mode 2, and the mode goes back before any verdict.
+    let mode = mm::overcommit::mode();
+    kassert!(mm::overcommit::set_mode(mm::overcommit::NEVER), "vm.overcommit_memory 2 refused");
+    let r = memstress_rounds();
+    let back = mm::overcommit::set_mode(mode);
+    r?;
+    kassert!(back, "vm.overcommit_memory {mode} not restored");
+    Ok(())
+}
+
+fn memstress_rounds() -> TestResult {
     // 256 GiB asked: far past a QEMU guest's memory, inside the user address space.
     for extra in [None, Some("--mmap")] {
         let mut argv = alloc::vec!["memstress", "commit", "--mb", "262144", "--step-mb", "64"];

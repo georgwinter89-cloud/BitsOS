@@ -3,8 +3,14 @@
 # range: tools/list (owners, safety classes, no power-off), hw_info (generation and next start), net_info (the
 # QEMU lease), cpus, msr_read, read_phys, ktest, output, reboot dry run; then reboot for real: the answer comes
 # first, then the reset (QEMU runs with -no-reboot, so the reset ends it).
+# proves: MCP over the network lists its tools with owners and safety classes and no power-off, answers hw_info, net_info, cpus, msr_read, read_phys, ktest and output, and reboots after answering
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-10-tools}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -16,14 +22,7 @@ FWD=$((LO + 100))
 TOKEN="mc2-scenario-token-7f3a"
 LOG="$RUN_DIR/serial.log"
 
-# Needs two kernel lines the desk applies (mcp::set_boot_info and net::init): without net::init the MCP
-# server listens on the loopback only, without mcp::set_boot_info the generation is unknown.
-if ! grep -q "mcp::set_boot_info" kernel/src/main.rs || ! grep -q "net::init" kernel/src/main.rs; then
-    echo "SKIP: kernel/src/main.rs lacks mcp::set_boot_info or net::init (desk change request 1 of MC-2 / NW-3); MCP is not reachable from the host yet"
-    exit 0
-fi
-
-cargo xtask image --name mc-tools --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name mc-tools --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 # A QEMU left over from an earlier run of this script (killed wrapper) still holds the port and the socket.
 stop_qemu mc-tools
 rm -f "$LOG"
@@ -36,8 +35,8 @@ python3 -I "$HERE/mcp_client.py" "$FWD" "$TOKEN" check
 python3 -I "$HERE/mcp_client.py" "$FWD" "$TOKEN" reboot
 for _ in $(seq 1 60); do kill -0 "$QPID" 2>/dev/null || break; sleep 0.5; done
 if kill -0 "$QPID" 2>/dev/null; then echo "RED: QEMU still runs 30 s after the reboot answer"; tail -20 "$LOG"; exit 1; fi
-grep -a "tool.after_answer tool=reboot\|reboot\.\(synced\|quiesced\|step\|refused\|failed\)" "$LOG" || true
-grep -aq "mcp tool.after_answer tool=reboot" "$LOG" || { echo "RED: no after_answer event"; exit 1; }
+grep -a "after_answer tool=reboot\|reboot\.\(synced\|quiesced\|step\|refused\|failed\)" "$LOG" || true
+grep -aq "mcp svc.after_answer tool=reboot" "$LOG" || { echo "RED: no after_answer event"; exit 1; }
 # The reset is acpi's `power reboot.step` (CP-5); QEMU's exit above shows it happened, and the serial printer may
 # lose the last lines to a fast reset, so the reboot path's own steps before it count too (INT-W3).
 grep -aqE "power reboot.step n=|mcp reboot.(synced|quiesced)" "$LOG" || { echo "RED: no reboot step logged"; exit 1; }

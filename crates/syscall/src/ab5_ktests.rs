@@ -9,11 +9,10 @@ use crate::fcntl;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use hal::entry::UserContext;
 use ktest::{TestResult, kassert, ktest};
-use proc::Process;
+use crate::ktest_kit::{diff_known, have, Held as T};
 use uapi::ab::errno_more::ECANCELED;
 use uapi::ab::fcntl::*;
 use uapi::ab::nr_more;
@@ -24,8 +23,6 @@ use uapi::nr;
 
 const SEC: u64 = 1_000_000_000;
 const MS: u64 = 1_000_000;
-const EXIT0: [u8; 9] = [0xb8, 0xe7, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05];
-const SCRATCH: u64 = 1 << 16;
 const KERNEL_ADDR: u64 = 0xffff_8880_0000_0000;
 const CLOCK_MONOTONIC: u64 = 1;
 const CLOCK_REALTIME: u64 = 0;
@@ -34,51 +31,13 @@ const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
 const AT_FDCWD: u64 = -100i64 as u64;
 
-struct T {
-    p: Arc<Process>,
-    th: Arc<proc::Thread>,
-    ctx: UserContext,
-    mem: u64,
-    _pin: proc::MmPin,
-}
-
 impl T {
-    fn new(name: &str) -> Result<T, String> {
-        let image = crate::ktests::elf(&EXIT0);
-        let argv = [name];
-        let mut o = proc::SpawnOptions::new(&argv, &[], policy::ProgramId(1));
-        o.held = true;
-        let p = proc::spawn_image_with(name, &image, &o).map_err(|e| format!("spawn {name}: {e}"))?;
-        let mem = p.mm.sys_mmap(0, SCRATCH, 3, 0x22, 0).map_err(|e| format!("mmap: {e:?}"))?;
-        let th = p.threads().into_iter().next().ok_or("the held process has no main thread")?;
-        let _pin = proc::pin_mm(&p);
-        Ok(T { p, th, ctx: UserContext::new(0x40_0078, hal::USER_TOP - 4096), mem, _pin })
-    }
-    fn call(&mut self, n: usize, args: &[u64]) -> i64 {
-        let mut a = [0u64; 6];
-        a[..args.len()].copy_from_slice(args);
-        let r = &mut self.ctx.regs;
-        (r.rax, r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9) = (n as u64, a[0], a[1], a[2], a[3], a[4], a[5]);
-        crate::dispatch(&self.p, &self.th, &mut self.ctx);
-        self.ctx.regs.rax as i64
-    }
     /// fcntl through AB-5's handler, registered or not (the integration patch moves the registration).
     fn fcntl(&mut self, args: &[u64]) -> i64 {
         let mut a = [0u64; 6];
         a[..args.len()].copy_from_slice(args);
         let mut c = crate::SysCtx { proc: &self.p, thread: &self.th, user: &mut self.ctx, args: a };
         fcntl::sys_fcntl(&mut c)
-    }
-    fn a(&self, at: u64) -> u64 {
-        self.mem + at
-    }
-    fn put(&self, at: u64, b: &[u8]) {
-        let _ = self.p.mm.copy_to_user(self.mem + at, b);
-    }
-    fn get(&self, at: u64, len: usize) -> Vec<u8> {
-        let mut v = vec![0u8; len];
-        let _ = self.p.mm.copy_from_user(&mut v, self.mem + at);
-        v
     }
     fn u64_at(&self, at: u64) -> u64 {
         u64::from_le_bytes(self.get(at, 8).try_into().unwrap_or([0; 8]))
@@ -115,13 +74,6 @@ impl T {
             return r;
         }
         u16::from_le_bytes([self.get(0x806, 2)[0], self.get(0x806, 2)[1]]) as i64
-    }
-}
-
-impl Drop for T {
-    fn drop(&mut self) {
-        self.p.kill(9);
-        let _ = self.p.wait(Some(10 * SEC));
     }
 }
 
@@ -299,6 +251,27 @@ fn prctl_calls() -> TestResult {
     expect("PR_SET_SECCOMP(3)", t.call(nr_more::PRCTL, &[PR_SET_SECCOMP as u64, 3]), -EINVAL)?;
     expect("PR_GET_SECCOMP", t.call(nr_more::PRCTL, &[PR_GET_SECCOMP as u64]), 0)?;
     expect("unknown option", t.call(nr_more::PRCTL, &[0x7fff_ffff]), -EINVAL)?;
+    // Linux's answers with BitsOS's mitigations (no store-bypass control, no IBPB/STIBP, no L1D flush): a CPU
+    // with the bug lets the program speculate (2), the flush is off (8); this CPU's bugs as Linux decides them.
+    let bugs = hal::cpu::spec_bugs::live();
+    // The Gaming-PC's 265K (GenuineIntel family 6 model 0xC6) pinned to what its CachyOS reports in
+    // /sys/devices/system/cpu/vulnerabilities ("Mitigation: ..." for both: both bugs set): live() reads the running
+    // CPU, which the host tests of spec_bugs cannot.
+    let v0 = hal::cpu::cpuid(0, 0);
+    let (family, model, _) = hal::cpu::decode_fms(hal::cpu::cpuid(1, 0).eax);
+    if [v0.ebx, v0.edx, v0.ecx] == [0x756E_6547, 0x4965_6E69, 0x6C65_746E] && (family, model) == (6, 0xC6) {
+        kassert!(bugs.spectre_v2 && bugs.store_bypass, "the 265K has both bugs as its Linux says, got {bugs:?}");
+    }
+    let open = |bug: bool| if bug { PR_SPEC_ENABLE } else { PR_SPEC_NOT_AFFECTED };
+    let spec = |t: &mut T, op: i32, which: u64, ctrl: u64| t.call(nr_more::PRCTL, &[op as u64, which, ctrl]);
+    expect("PR_GET_SPECULATION_CTRL(STORE_BYPASS)", spec(&mut t, PR_GET_SPECULATION_CTRL, 0, 0), open(bugs.store_bypass))?;
+    expect("PR_GET_SPECULATION_CTRL(INDIRECT_BRANCH)", spec(&mut t, PR_GET_SPECULATION_CTRL, 1, 0), open(bugs.spectre_v2))?;
+    expect("PR_GET_SPECULATION_CTRL(L1D_FLUSH)", spec(&mut t, PR_GET_SPECULATION_CTRL, 2, 0), PR_SPEC_FORCE_DISABLE)?;
+    expect("PR_SET_SPECULATION_CTRL(STORE_BYPASS, DISABLE)", spec(&mut t, PR_SET_SPECULATION_CTRL, 0, 4), -ENXIO)?;
+    expect("PR_SET_SPECULATION_CTRL(INDIRECT_BRANCH, ENABLE)", spec(&mut t, PR_SET_SPECULATION_CTRL, 1, 2), 0)?;
+    expect("PR_SET_SPECULATION_CTRL(INDIRECT_BRANCH, DISABLE)", spec(&mut t, PR_SET_SPECULATION_CTRL, 1, 4), -EPERM)?;
+    expect("PR_SET_SPECULATION_CTRL(L1D_FLUSH, ENABLE)", spec(&mut t, PR_SET_SPECULATION_CTRL, 2, 2), -EPERM)?;
+    klog::event!(Info, "ab", "ktest.spec_bugs", spectre_v2 = bugs.spectre_v2, store_bypass = bugs.store_bypass);
     Ok(())
 }
 
@@ -728,25 +701,6 @@ fn timerfd_churn() -> TestResult {
 // ---------------------------------------------------------------------------------------------------------
 // The program against CachyOS
 
-fn have(path: &str) -> bool {
-    vfs::root_ns().lookup(path).is_ok()
-}
-
-fn diff(got: &str, want: &str) -> Vec<String> {
-    let g: Vec<&str> = got.lines().collect();
-    let mut d = Vec::new();
-    for (i, w) in want.lines().enumerate() {
-        let gl = g.get(i).copied().unwrap_or("<missing>");
-        if gl != w {
-            d.push(format!("line {}: linux '{w}' got '{gl}'", i + 1));
-        }
-    }
-    if g.len() > want.lines().count() {
-        d.push(format!("{} extra lines", g.len() - want.lines().count()));
-    }
-    d
-}
-
 ktest!("ab.ab5.programs", Safe, programs);
 fn programs() -> TestResult {
     if !have("/bin/abi-ab5") {
@@ -764,17 +718,11 @@ fn programs() -> TestResult {
         // L7-RESTE-FS: CachyOS's transcript (vfs records FMODE_CREATED at the open that made the file).
         ("created", include_str!("../../../user/abi-tests/expected/ab5-created.txt")),
     ];
-    let mut skipped = Vec::new();
     for (mode, want) in modes {
-        if mode == "fcntl" && crate::fcntl_is_ab5() {
-            // The integration patch moves four registrations together: fcntl without the close/dup2/dup3
-            // wrappers would leave POSIX locks behind at a close.
-            kassert!(crate::close_dup_are_ab5(), "fcntl is AB-5's but close/dup2/dup3 are not: the integration patch is half applied");
-        }
-        if mode == "fcntl" && !crate::fcntl_is_ab5() {
-            // Until the desk applies AB-5's integration patch, fcntl is FS's (no lock table, no owners).
-            skipped.push(mode);
-            continue;
+        if mode == "fcntl" {
+            // The four registrations belong together: fcntl without the close/dup2/dup3 wrappers would leave
+            // POSIX locks behind at a close.
+            kassert!(crate::fcntl_is_ab5() && crate::close_dup_are_ab5(), "fcntl, close, dup2 and dup3 are not all AB-5's lock-aware handlers");
         }
         let out = proc::stdio::Capture::new(1 << 20);
         let argv = ["abi-ab5", mode];
@@ -793,12 +741,9 @@ fn programs() -> TestResult {
             }
         };
         let text = String::from_utf8_lossy(&out.contents()).into_owned();
-        let d = diff(&text, want);
+        let d = diff_known(&text, want, &|_, _| false);
         kassert!(code == 0 && d.is_empty(), "abi-ab5 {mode} differs from CachyOS (exit {code}):\n{}", d.join("\n"));
         klog::event!(Info, "ktest", "ab5.program", mode = mode, lines = text.lines().count());
-    }
-    if !skipped.is_empty() {
-        klog::event!(Info, "ktest", "ab5.program_skipped", modes = format!("{skipped:?}").as_str(); "fcntl is FS's until the AB-5 integration patch");
     }
     Ok(())
 }

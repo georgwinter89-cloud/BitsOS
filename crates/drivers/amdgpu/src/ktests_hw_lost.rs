@@ -42,8 +42,10 @@ fn flushes(r: &Rig, ty: RingType) -> usize {
     r.fake(|f| f.hubs.requests.iter().filter(|(h, e, _)| *h == Hub::Gfx && *e == ty.q().engine()).count())
 }
 
-/// A gang whose first member gets the VMID's flush and then no frame: the member behind it flushes in its place. Its grant
-/// said no flush, and without one its IB runs on stale TLB entries, translations of freed memory among them.
+/// A gang whose first frame finds the chain's lock taken waits whole and goes on once it is free (W67: until then the
+/// first member ended EIO, and an EIO on a desktop's context became a lost GL context in the Steam jam of 03.12.). Both
+/// members run, and the first one flushes its VMID on the second try: the grant of the first try, written down as
+/// flushed, was given back and forgotten. Fails if the waiting gang ends EIO, or if the retry runs on stale TLB entries.
 pub(crate) fn gang_flush() -> ktest::TestResult {
     let r = rig(JobCfg::default())?;
     let g = &r.gpu;
@@ -55,26 +57,119 @@ pub(crate) fn gang_flush() -> ktest::TestResult {
     let (b, eb) = job(cx.entity(RingType::Compute), vec![m.ib(&write_ib(RingType::Compute, DATA + 4, 2), 0)]);
     {
         let _held = jobs.no_round();
-        r.chain_busy.store(1, Ordering::Release);
+        r.chain.busy.store(1, Ordering::Release);
         g.submit(sub(g, &m, vec![a, b], Vec::new(), None)).map_err(|x| format!("submit: errno {x}"))?;
     }
     g.kick();
     kassert_end(g, &ea, RingType::Gfx)?;
     kassert_end(g, &eb, RingType::Compute)?;
-    kassert!(status(&ea) == -(EIO as i32) && status(&eb) == 1, "fates {} {}", status(&ea), status(&eb));
-    kassert!(m.gtt_u32(0) == 0 && m.gtt_u32(4) == 2, "writes {} {}", m.gtt_u32(0), m.gtt_u32(4));
+    kassert!(status(&ea) == 1 && status(&eb) == 1, "fates {} {}", status(&ea), status(&eb));
+    kassert!(m.gtt_u32(0) == 1 && m.gtt_u32(4) == 2, "writes {} {}", m.gtt_u32(0), m.gtt_u32(4));
+    kassert!(r.chain.busy.load(Ordering::Acquire) == 0, "the chain was never asked while it was busy");
+    kassert!(flushes(&r, RingType::Gfx) > before.0, "the first member ran with no flush after its wait");
     kassert!(flushes(&r, RingType::Compute) > before.1, "the gang's second member ran with no flush");
-    kassert!(flushes(&r, RingType::Gfx) == before.0, "a frame that never was flushed");
-    // The VM forgot the flush that never ran: its next job on that ring does it.
-    let (j, e) = job(cx.entity(RingType::Gfx), vec![m.ib(&write_ib(RingType::Gfx, DATA, 3), 0)]);
-    g.submit(sub(g, &m, vec![j], Vec::new(), None)).map_err(|x| format!("submit: errno {x}"))?;
-    g.kick();
-    kassert_end(g, &e, RingType::Gfx)?;
-    kassert!(status(&e) == 1 && flushes(&r, RingType::Gfx) > before.0, "the next job did not flush: {}", status(&e));
     drop(m);
     r.finish_jobs()
 }
 ktest::ktest!("gx.hw.job_gang_flush", Safe, gang_flush);
+
+/// A desktop's frame whose chain stays taken for many looks (a holder of `amdgpu.psp_live` in a jam) is written once the
+/// lock is free and ends well, and the next job of its context runs too; the round comes back at the poll's pace, not
+/// after the idle nap. Fails while such a job ended EIO (`gx hw.chain_busy_at_submit`), which made the context's next
+/// CS fail and Mesa report a reset, or if a round that left a job waiting for the chain sleeps `IDLE_NS` (1 s a look).
+///
+/// Judges time: the job's end within half of what ten idle naps take (5 s against 10 s); the rounds between are the
+/// poll's naps of milliseconds, so the margin holds for QEMU under load as well.
+pub(crate) fn chain_wait() -> ktest::TestResult {
+    const LOOKS: u32 = 10;
+    let r = rig(JobCfg::default())?;
+    let g = &r.gpu;
+    let m = Mem::new(g)?;
+    let cx = Cx::new(g);
+    let jobs = g.jobs().ok_or("no jobs")?;
+    let e = cx.entity(RingType::Gfx);
+    let (a, ea) = job(e.clone(), vec![m.ib(&write_ib(RingType::Gfx, DATA, 7), 0)]);
+    {
+        let _held = jobs.no_round();
+        r.chain.busy.store(LOOKS, Ordering::Release);
+        g.submit(sub(g, &m, vec![a], Vec::new(), None)).map_err(|x| format!("submit: errno {x}"))?;
+    }
+    let t0 = clock();
+    g.kick();
+    kassert_end(g, &ea, RingType::Gfx)?;
+    // The waits this bounds: one idle nap of 1 s per busy look would be 10 s; the poll's naps are milliseconds.
+    let took = clock() - t0;
+    kassert!(took < u64::from(LOOKS) / 2 * SECOND_NS, "the job waited {} ms for {LOOKS} busy looks: the round slept the idle nap", took / 1_000_000);
+    kassert!(status(&ea) == 1 && m.gtt_u32(0) == 7, "after the wait: status {}, write {}", status(&ea), m.gtt_u32(0));
+    kassert!(r.chain.busy.load(Ordering::Acquire) == 0, "the chain was never asked while it was busy");
+    let (b, eb) = job(e, vec![m.ib(&write_ib(RingType::Gfx, DATA, 8), 0)]);
+    g.submit(sub(g, &m, vec![b], Vec::new(), None)).map_err(|x| format!("submit: errno {x}"))?;
+    g.kick();
+    kassert_end(g, &eb, RingType::Gfx)?;
+    kassert!(status(&eb) == 1 && m.gtt_u32(0) == 8, "the next job: status {}, write {}", status(&eb), m.gtt_u32(0));
+    kassert!(!cx.is_guilty(), "the context was blamed for the wait");
+    drop(m);
+    r.finish_jobs()
+}
+ktest::ktest!("gx.hw.job_chain_wait", Safe, chain_wait);
+
+/// A gang whose first member is on its ring when the second finds the chain's lock taken: the second waits for the lock
+/// and runs, as its partner may wait on it (RADV's ACE and GFX pair through a memory semaphore). Fails while that
+/// member ended EIO (`gx hw.chain_busy_at_submit`): its partner then waited on the ring until the hang ladder ended
+/// it, and the game got VK_ERROR_DEVICE_LOST.
+pub(crate) fn gang_member_waits() -> ktest::TestResult {
+    let r = rig(JobCfg::default())?;
+    let g = &r.gpu;
+    let m = Mem::new(g)?;
+    let cx = Cx::new(g);
+    let jobs = g.jobs().ok_or("no jobs")?;
+    let (a, ea) = job(cx.entity(RingType::Gfx), vec![m.ib(&write_ib(RingType::Gfx, DATA, 1), 0)]);
+    let (b, eb) = job(cx.entity(RingType::Compute), vec![m.ib(&write_ib(RingType::Compute, DATA + 4, 2), 0)]);
+    {
+        let _held = jobs.no_round();
+        r.chain.pass.store(1, Ordering::Release);
+        r.chain.busy.store(3, Ordering::Release);
+        g.submit(sub(g, &m, vec![a, b], Vec::new(), None)).map_err(|x| format!("submit: errno {x}"))?;
+    }
+    g.kick();
+    kassert_end(g, &ea, RingType::Gfx)?;
+    kassert_end(g, &eb, RingType::Compute)?;
+    kassert!(status(&ea) == 1 && status(&eb) == 1, "fates {} {}", status(&ea), status(&eb));
+    kassert!(m.gtt_u32(0) == 1 && m.gtt_u32(4) == 2, "writes {} {}", m.gtt_u32(0), m.gtt_u32(4));
+    kassert!(r.chain.pass.load(Ordering::Acquire) == 0 && r.chain.busy.load(Ordering::Acquire) == 0, "the second member never met the taken lock");
+    kassert!(!cx.is_guilty(), "the context was blamed for the wait");
+    drop(m);
+    r.finish_jobs()
+}
+ktest::ktest!("gx.hw.job_gang_member_waits", Safe, gang_member_waits);
+
+/// A round whose first submission finds the chain's lock taken places nothing else: the next submission (another
+/// context's, on the same ring) would wait for the same lock, and the waiting one keeps its place. Fails if the pump
+/// goes on past it: the second runs first, and the first's write lands last.
+pub(crate) fn chain_wait_keeps_order() -> ktest::TestResult {
+    let r = rig(JobCfg::default())?;
+    let g = &r.gpu;
+    let m = Mem::new(g)?;
+    let (cx, cy) = (Cx::new(g), Cx::new(g));
+    let jobs = g.jobs().ok_or("no jobs")?;
+    let (a, ea) = job(cx.entity(RingType::Gfx), vec![m.ib(&write_ib(RingType::Gfx, DATA, 1), 0)]);
+    let (b, eb) = job(cy.entity(RingType::Gfx), vec![m.ib(&write_ib(RingType::Gfx, DATA, 2), 0)]);
+    {
+        let _held = jobs.no_round();
+        r.chain.busy.store(1, Ordering::Release);
+        g.submit(sub(g, &m, vec![a], Vec::new(), None)).map_err(|x| format!("submit a: errno {x}"))?;
+        g.submit(sub(g, &m, vec![b], Vec::new(), None)).map_err(|x| format!("submit b: errno {x}"))?;
+    }
+    g.kick();
+    kassert_end(g, &ea, RingType::Gfx)?;
+    kassert_end(g, &eb, RingType::Gfx)?;
+    kassert!(status(&ea) == 1 && status(&eb) == 1, "fates {} {}", status(&ea), status(&eb));
+    kassert!(r.chain.busy.load(Ordering::Acquire) == 0, "the chain was never asked while it was busy");
+    kassert!(m.gtt_u32(0) == 2, "the later submission ran first: the write left is {}", m.gtt_u32(0));
+    drop(m);
+    r.finish_jobs()
+}
+ktest::ktest!("gx.hw.job_chain_wait_keeps_order", Safe, chain_wait_keeps_order);
 
 /// A doorbell that does not land: the frame is on the ring with its write pointer published, so it may run. The job ends EIO
 /// with everything it reaches kept until the engines are halted; the gang's next member gets no words on a lost device.

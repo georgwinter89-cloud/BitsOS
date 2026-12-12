@@ -80,8 +80,9 @@ enum Src {
     Bytes(Vec<u8>),
 }
 
+/// An entry that cannot be read is an error with its path: the part would lack the file without a word.
 fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, Src)>) -> Result<(), String> {
-    let mut es: Vec<_> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten().collect();
+    let mut es = list_dir(dir)?;
     es.sort_by_key(|e| e.file_name());
     for e in es {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -204,7 +205,8 @@ pub fn write(esp: &Path, list_file: &Path, o: &PartsOpts, out: &Path) -> Result<
     let bin = esp.join("BITSOS2/bin");
     let mut bins: BTreeMap<String, PathBuf> = BTreeMap::new();
     if bin.is_dir() {
-        for e in std::fs::read_dir(&bin).map_err(|e| format!("{}: {e}", bin.display()))?.flatten() {
+        // An entry that cannot be read is an error: the bin part would lack that program.
+        for e in list_dir(&bin)? {
             if e.path().is_file() {
                 bins.insert(e.file_name().to_string_lossy().into_owned(), e.path());
             }

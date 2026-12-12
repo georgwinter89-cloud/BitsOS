@@ -9,7 +9,7 @@ use klog::shutdown::PauseReport;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use klog::{Level, Sink};
 use ksync::SpinLock;
 use net::{NetError, SockAddr, UdpSocket};
@@ -31,10 +31,27 @@ fn now() -> u64 {
 struct FakeSock {
     sent: SpinLock<Vec<Vec<u8>>>,
     fail: AtomicBool,
+    /// The stack's queue (`queued_bytes`): `drain` bytes leave it every `every`-th look.
+    queue: AtomicUsize,
+    drain: AtomicUsize,
+    every: AtomicUsize,
+    looks: AtomicUsize,
+    /// The card's frame count when the queue was first seen empty.
+    frames_when_empty: SpinLock<Option<usize>>,
+    card: SpinLock<Option<Arc<FakeCard>>>,
 }
 impl Default for FakeSock {
     fn default() -> Self {
-        FakeSock { sent: SpinLock::new(Vec::new()), fail: AtomicBool::new(false) }
+        FakeSock {
+            sent: SpinLock::new(Vec::new()),
+            fail: AtomicBool::new(false),
+            queue: AtomicUsize::new(0),
+            drain: AtomicUsize::new(0),
+            every: AtomicUsize::new(1),
+            looks: AtomicUsize::new(0),
+            frames_when_empty: SpinLock::new(None),
+            card: SpinLock::new(None),
+        }
     }
 }
 impl UdpSocket for FakeSock {
@@ -48,6 +65,16 @@ impl UdpSocket for FakeSock {
     }
     fn recv_from(&self, _: &mut [u8], _: Option<u64>) -> Result<(usize, SockAddr), NetError> {
         Err(NetError::WouldBlock)
+    }
+    fn queued_bytes(&self) -> usize {
+        let look = self.looks.fetch_add(1, Ordering::AcqRel) + 1;
+        let q = self.queue.load(Ordering::Acquire);
+        let q = if look.is_multiple_of(self.every.load(Ordering::Acquire)) { q.saturating_sub(self.drain.load(Ordering::Acquire)) } else { q };
+        self.queue.store(q, Ordering::Release);
+        if q == 0 && self.frames_when_empty.lock().is_none() {
+            *self.frames_when_empty.lock() = Some(self.card.lock().as_ref().map_or(0, |c| c.frames.lock().len()));
+        }
+        q
     }
 }
 
@@ -481,6 +508,51 @@ fn a_pause_waits_for_the_thread_inside_its_send_and_gives_up_bounded() {
     m.stop();
 }
 
+/// A pause on a mirror whose stack still queues `held` bytes of the thread's datagrams.
+fn paused_with_a_queue(held: usize, drain: usize, every: usize) -> (Arc<FakeCard>, Arc<FakeSock>, PauseReport, u64) {
+    let card = FakeCard::new();
+    let m = mirror(64 << 10);
+    let sock = Arc::new(FakeSock::default());
+    *sock.card.lock() = Some(card.clone());
+    m.set_route(Some(fake_route(&card)));
+    start(m, &sock);
+    m.set_stack(sock.clone() as Arc<dyn UdpSocket>);
+    m.write_line(Level::Info, "queued in the stack");
+    m.flush(&*sock, 10).unwrap();
+    sock.queue.store(held, Ordering::Release);
+    sock.drain.store(drain, Ordering::Release);
+    sock.every.store(every, Ordering::Release);
+    m.write_line(Level::Info, "logged before the pause");
+    let t0 = now();
+    let p = m.pause(&sleep);
+    let took = now() - t0;
+    m.stop();
+    (card, sock, p, took)
+}
+
+/// rb/30-mirror and rb/60-reboot-park's leads (W61 KR): a raw frame that reaches the card before the stack's
+/// datagrams reaches the listener first; it then drops the stack's later ones as old and shows a gap as lost.
+#[test]
+fn the_pause_sends_raw_only_after_the_stack_handed_its_queue_to_the_card() {
+    let (card, sock, p, _) = paused_with_a_queue(3000, 500, 1);
+    assert!(p.was_live && p.frames >= 1 && p.stack_left == 0 && p.done, "{p:?}");
+    assert_eq!(*sock.frames_when_empty.lock(), Some(0), "no raw frame before the stack's queue was empty");
+    assert!(card.frames.lock().len() >= 1);
+    // A queue that shrinks slowly is waited for however long it moves (here 150 ms per step, 6 steps).
+    let (_, sock, p, took) = paused_with_a_queue(600, 100, 150);
+    assert!(p.stack_left == 0 && took > super::STACK_STUCK_NS, "{p:?} after {took} ns");
+    assert_eq!(*sock.frames_when_empty.lock(), Some(0));
+}
+
+/// A stack queue that stops shrinking ends the mirror's pause after STACK_STUCK_NS, and the pause says so.
+#[test]
+fn a_stack_queue_that_stops_shrinking_ends_the_wait_and_is_reported() {
+    let (card, sock, p, took) = paused_with_a_queue(4000, 0, 1);
+    assert!(p.was_live && p.stack_left == 4000 && p.frames >= 1, "{p:?}");
+    assert!((super::STACK_STUCK_NS..super::STACK_STUCK_NS + 50_000_000).contains(&took), "waited {took} ns");
+    assert!(card.frames.lock().len() >= 1 && sock.frames_when_empty.lock().is_none());
+}
+
 #[test]
 fn a_card_that_never_finishes_or_cannot_say_costs_a_bounded_wait() {
     let card = FakeCard::new();
@@ -600,4 +672,23 @@ fn crumbs_join_the_screen_stream_then_follow_the_end_under_their_own_id() {
     // A card that refuses: false, counted.
     card.refuse.store(true, Ordering::Release);
     assert!(!m.leave(&Crumb { seq: 6, stage: Stage::Reset, what: "" }));
+}
+
+/// A card that refuses every raw frame: the pause's round runs out of its budget and says so (W62 KR: the
+/// round's end was dropped before, so a loss on the listener had no line in the log).
+#[test]
+fn a_pause_whose_round_runs_out_of_its_budget_says_so() {
+    let card = FakeCard::new();
+    let m = mirror(64 << 10);
+    let sock = FakeSock::default();
+    m.set_route(Some(fake_route(&card)));
+    start(m, &sock);
+    m.write_line(Level::Info, "logged before the pause");
+    card.refuse.store(true, Ordering::Release);
+    let p = m.pause(&sleep);
+    assert!(p.was_live && p.timed_out && p.dropped && p.frames == 0, "{p:?}");
+    card.refuse.store(false, Ordering::Release);
+    let c = m.checkpoint(&sleep);
+    assert!(c.was_live && !c.timed_out && c.frames >= 1, "{c:?}");
+    m.stop();
 }

@@ -378,13 +378,22 @@ pub struct Task {
     pub stopped: Option<String>,
 }
 
+/// Where a step acts, as it is now: its window and element (None: gone). `own` says the element is the desktop's
+/// that only Georg answers (a question's buttons, the assistant's own views); `hidden` that the window's program is
+/// on the never-see list.
+#[derive(Clone, Copy)]
+pub struct Target<'a> {
+    pub window: Option<&'a Window>,
+    pub element: Option<&'a Element>,
+    pub own: bool,
+    pub hidden: bool,
+}
+
 impl Task {
-    /// The decision for step `s` on element `e` of window `w` (both as they are now; None: gone). `own` says the
-    /// element is the desktop's that only Georg answers (a question's buttons, the assistant's own views);
-    /// `hidden` that the window's program is on the never-see list. Any other window of any program may be
-    /// acted in (EINS-B); the level decides whether a step asks (F2: one that cannot be undone always does).
-    #[allow(clippy::too_many_arguments)]
-    pub fn decide(&mut self, now: Instant, w: Option<&Window>, e: Option<&Element>, own: bool, hidden: bool, s: &Step, level: Level) -> (Next, Risk) {
+    /// The decision for step `s` on its target. Any other window of any program may be acted in (EINS-B); the level
+    /// decides whether a step asks (F2: one that cannot be undone always does).
+    pub fn decide(&mut self, now: Instant, at: Target, s: &Step, level: Level) -> (Next, Risk) {
+        let Target { window: w, element: e, own, hidden } = at;
         if let Some(why) = &self.stopped {
             return (Next::Stop(why.clone()), Risk::Normal);
         }

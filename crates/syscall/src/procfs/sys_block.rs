@@ -103,7 +103,7 @@ fn counts(d: &Disk) -> Counts {
 }
 
 /// Every disk with its partitions behind it, numbered (see the module text).
-fn devices() -> Vec<Dev> {
+pub(super) fn devices() -> Vec<Dev> {
     let all = block::disks();
     let parts_of = |d: &Disk| d.scan().parts;
     // Stacked disks that are a partition of a listed disk appear under it.
@@ -186,7 +186,9 @@ const COMMON: [(&str, fn(&Dev) -> String); 4] = [
 ];
 
 fn files(name: &str, extra: &[(&str, fn(&Dev) -> String)]) -> Vec<SynthEntry> {
-    COMMON.iter().chain(extra).map(|(n, f)| SynthEntry::file(n, 0o444, Arc::new(attr(name, *f)))).collect()
+    let mut v: Vec<SynthEntry> = COMMON.iter().chain(extra).map(|(n, f)| SynthEntry::file(n, 0o444, Arc::new(attr(name, *f)))).collect();
+    v.extend(super::sys_class_block::mounted_files(name));
+    v
 }
 
 struct QueueDir(String);
@@ -206,7 +208,7 @@ impl DirSource for QueueDir {
     }
 }
 
-struct PartDir(String);
+pub(super) struct PartDir(pub(super) String);
 
 impl DirSource for PartDir {
     fn entries(&self) -> Result<Vec<SynthEntry>, Errno> {
@@ -218,7 +220,7 @@ impl DirSource for PartDir {
     }
 }
 
-struct DiskDir(String);
+pub(super) struct DiskDir(pub(super) String);
 
 impl DirSource for DiskDir {
     fn entries(&self) -> Result<Vec<SynthEntry>, Errno> {

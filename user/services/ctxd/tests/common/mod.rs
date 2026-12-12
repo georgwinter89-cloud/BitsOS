@@ -1,6 +1,6 @@
 //! Shared helpers of the integration tests: temp folders under the target dir, the built binary, a served
 //! ctxd with its socket and MCP port (ports from the CX range 29500-29999), plain HTTP and socket clients.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary that includes this module uses a part of it")]
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};

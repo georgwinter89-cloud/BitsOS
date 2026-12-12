@@ -16,9 +16,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::assist_peer::Guard;
-use crate::sofa_music_serve::next_wait;
+use crate::sofa_music_serve::{next_wait, unmasked};
 
-pub const EXE: &str = "/bin/assist";
+pub const EXE: &str = usys::label::ASSIST_EXE;
 /// How often the keeper looks whether the helper that answers instead of its own is still there.
 const LOOK: Duration = Duration::from_secs(5);
 
@@ -44,7 +44,9 @@ fn keep(exe: &Path, guard: &Guard) {
     let mut last = None::<Option<i32>>;
     loop {
         let began = Instant::now();
-        let code = match std::process::Command::new(exe).arg("serve").stdin(std::process::Stdio::null()).spawn() {
+        let mut cmd = unmasked(std::process::Command::new(exe));
+        cmd.arg("serve").stdin(std::process::Stdio::null());
+        let code = match cmd.spawn() {
             Ok(mut c) => {
                 // The socket's guard accepts this very process as the one that listens.
                 guard.set_helper(c.id());

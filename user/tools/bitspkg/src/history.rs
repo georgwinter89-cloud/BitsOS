@@ -35,8 +35,9 @@ impl SnapRoot {
 /// The package part of a program in the snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Then {
-    /// The snapshot holds no package store (apps/ was not on that volume, or it is not a real folder): which
-    /// version ran is not known. Not an error and never a guess.
+    /// The snapshot holds no package store (apps/ was not on that volume, or it is not a real folder), or the
+    /// look into it or into the program's folder failed: which version ran is not known. Never a guess: the
+    /// step is blocked with the reason.
     Unknown(String),
     /// The store is in the snapshot; the program was not installed then.
     NotInstalled,
@@ -96,25 +97,32 @@ impl ProgramAt {
     }
 }
 
-fn real_dir(p: &Path) -> bool {
-    fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)
+/// Whether `p` is a real folder (never through a symlink); not there is false. A look that fails otherwise is
+/// the error: "not installed" read from it would turn the step into Remove or Install.
+fn real_dir(p: &Path) -> Result<bool, String> {
+    match crate::fsx::try_look(p) {
+        Ok(m) => Ok(m.is_some_and(|m| m.is_dir())),
+        Err(e) => Err(format!("{} cannot be looked into: {e}", p.display())),
+    }
 }
 
-fn link(p: &Path) -> Option<String> {
-    let md = fs::symlink_metadata(p).ok()?;
+/// The version the link `p` in the snapshot names: None when it is not there, no link or no legal version. A
+/// look or read that fails otherwise is the error.
+fn link(p: &Path) -> std::io::Result<Option<String>> {
+    let Some(md) = crate::fsx::try_look(p)? else { return Ok(None) };
     if !md.file_type().is_symlink() {
-        return None;
+        return Ok(None);
     }
-    crate::fsx::read_link(p).filter(|v| check_version(v).is_ok())
+    Ok(crate::fsx::link_target(p)?.filter(|v| check_version(v).is_ok()))
 }
 
 /// A small regular file's text, never through a symlink and never a FIFO (a snapshot may hold anything).
 fn small_text(p: &Path) -> Option<String> {
-    let md = fs::symlink_metadata(p).ok()?;
+    let md = crate::fsx::look(p, "history.unreadable")?;
     if !md.is_file() || md.len() > 64 {
         return None;
     }
-    fs::read_to_string(p).ok()
+    fs::read_to_string(p).map_err(|e| crate::fsx::io_event("history.unreadable", p, &e)).ok()
 }
 
 /// What the snapshot at `snap` says about program `name`, compared with the live store `live`. Read-only.
@@ -122,55 +130,79 @@ pub fn program_at(snap: &SnapRoot, live: &Store, name: &str) -> Result<ProgramAt
     check_name(name)?;
     let then = then(snap, name);
     let data = snap.data.join(name);
-    let current_now = live.current(name);
+    let current_now = live.current_read(name)?;
     let step = step(&then, live, name, current_now.as_deref());
     Ok(ProgramAt {
         name: name.to_string(),
-        data_then: (real_dir(&snap.data) && real_dir(&data)).then_some(data),
+        data_then: (real_dir(&snap.data)? && real_dir(&data)?).then_some(data),
         data_now: live.data_dir(name),
         current_now,
-        id_now: live.program_id(name),
+        id_now: live.program_id(name)?,
         then,
         step,
     })
 }
 
 fn then(snap: &SnapRoot, name: &str) -> Then {
-    if !real_dir(&snap.apps) {
-        return Then::Unknown(format!("{} is not in the snapshot (the package store is not on that volume)", snap.apps.display()));
+    match real_dir(&snap.apps) {
+        Ok(true) => {}
+        Ok(false) => return Then::Unknown(format!("{} is not in the snapshot (the package store is not on that volume)", snap.apps.display())),
+        Err(e) => return Then::Unknown(e),
     }
     let pkg = snap.apps.join(name);
-    if !real_dir(&pkg) {
-        return Then::NotInstalled;
+    match real_dir(&pkg) {
+        Ok(true) => {}
+        Ok(false) => return Then::NotInstalled,
+        Err(e) => return Then::Unknown(e),
     }
-    let mut versions: Vec<String> = fs::read_dir(&pkg)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .filter(|v| check_version(v).is_ok())
-                .collect()
-        })
-        .unwrap_or_default();
+    // The snapshot's versions as far as they can be read; what cannot be is said, and left out as before.
+    let mut versions: Vec<String> = Vec::new();
+    match fs::read_dir(&pkg) {
+        Ok(rd) => {
+            for e in rd {
+                match e.and_then(|e| Ok((e.file_type()?, e))) {
+                    Ok((t, e)) if t.is_dir() => versions.push(e.file_name().to_string_lossy().to_string()),
+                    Ok(_) => {}
+                    Err(x) => crate::fsx::io_event("history.unreadable", &pkg, &x),
+                }
+            }
+        }
+        Err(x) => crate::fsx::io_event("history.unreadable", &pkg, &x),
+    }
+    versions.retain(|v| check_version(v).is_ok());
     versions.sort();
-    let current = link(&pkg.join("current"));
-    let (mut current_dir, mut problem) = (None, None);
+    let at = pkg.join("current");
+    let (current, mut problem) = match link(&at) {
+        Ok(c) => (c, None),
+        Err(e) => (None, Some(format!("{} cannot be looked into: {e}", at.display()))),
+    };
+    let mut current_dir = None;
     match &current {
-        None => problem = Some(format!("{name}: no valid current link in the snapshot")),
+        None => {
+            problem.get_or_insert_with(|| format!("{name}: no valid current link in the snapshot"));
+        }
         Some(v) => {
             let d = pkg.join(v);
-            if !real_dir(&d) {
-                problem = Some(format!("{name}: current {v} has no version folder in the snapshot"));
-            } else if let Err(e) = read_manifest_text(&d.join(FILE_NAME)) {
-                problem = Some(format!("{name} {v} in the snapshot: {e}"));
-            } else {
-                current_dir = Some(d);
+            match real_dir(&d) {
+                Err(e) => problem = Some(e),
+                Ok(false) => problem = Some(format!("{name}: current {v} has no version folder in the snapshot")),
+                Ok(true) => {
+                    if let Err(e) = read_manifest_text(&d.join(FILE_NAME)) {
+                        problem = Some(format!("{name} {v} in the snapshot: {e}"));
+                    } else {
+                        current_dir = Some(d);
+                    }
+                }
             }
         }
     }
     Then::Installed {
         current,
-        previous: link(&pkg.join("previous")),
+        // Only shown: one that cannot be read is said and shows as none.
+        previous: link(&pkg.join("previous")).unwrap_or_else(|e| {
+            crate::fsx::io_event("history.unreadable", &pkg.join("previous"), &e);
+            None
+        }),
         versions,
         program_id: small_text(&pkg.join("id")).and_then(|s| s.trim().parse().ok()),
         current_dir,
@@ -179,16 +211,25 @@ fn then(snap: &SnapRoot, name: &str) -> Then {
 }
 
 fn step(then: &Then, live: &Store, name: &str, now: Option<&str>) -> Step {
-    let installed_now = real_dir(&live.pkg(name));
+    let installed_now = || real_dir(&live.pkg(name));
     match then {
         Then::Unknown(why) => Step::Blocked(why.clone()),
-        Then::NotInstalled if installed_now => Step::Remove,
-        Then::NotInstalled => Step::Absent,
+        Then::NotInstalled => match installed_now() {
+            Ok(true) => Step::Remove,
+            Ok(false) => Step::Absent,
+            Err(e) => Step::Blocked(e),
+        },
         Then::Installed { current: Some(v), current_dir: Some(dir), .. } => {
-            let snap_text = read_manifest_text(&dir.join(FILE_NAME)).unwrap_or_default();
+            // Read a moment ago in `then`; a read that fails now shows as other content (Blocked below), and is said.
+            let snap_text = read_manifest_text(&dir.join(FILE_NAME)).unwrap_or_else(|e| {
+                crate::fsx::io_event("history.unreadable", dir, &e);
+                String::new()
+            });
             let live_dir = live.version_dir(name, v);
-            if !installed_now || !real_dir(&live_dir) {
-                return Step::Install(dir.clone());
+            match installed_now().and_then(|i| if i { real_dir(&live_dir) } else { Ok(false) }) {
+                Ok(false) => return Step::Install(dir.clone()),
+                Err(e) => return Step::Blocked(e),
+                Ok(true) => {}
             }
             match read_manifest_text(&live_dir.join(FILE_NAME)) {
                 Ok(t) if t == snap_text && now == Some(v.as_str()) => Step::Nothing,
@@ -213,7 +254,7 @@ pub fn bring_back(live: &Store, at: &ProgramAt) -> Result<String, String> {
     check_name(&at.name)?;
     let writes = matches!(at.step, Step::Switch(_) | Step::Install(_));
     let lock = if writes { Some(live.lock()?) } else { None };
-    let now = step(&at.then, live, &at.name, live.current(&at.name).as_deref());
+    let now = step(&at.then, live, &at.name, live.current_read(&at.name)?.as_deref());
     if now != at.step {
         return Err(format!("{}: the live store changed since the snapshot was looked at (step now {now:?}, was {:?}); ask again", at.name, at.step));
     }

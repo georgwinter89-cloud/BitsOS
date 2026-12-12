@@ -14,7 +14,7 @@
 # (Mesa's radeonsi_drv_video), all from the tree's lib/ (stage-v2.sh).
 # The profile (bookmarks, cookies, settings): on the data volume, /data/appdata/brave, when one is mounted writable
 # at /data (ext4, FS-8); else as one file on the stick, \BITSOS2\home\brave_profile.tar (+ the copy before it, .old),
-# unpacked into RAM at the start and packed back after a clean end, as Cobalt's sign-in: FAT holds neither the
+# unpacked into RAM at the start and packed back after a clean end: FAT holds neither the
 # SingletonLock symlink nor SQLite's locks. The page cache stays in RAM then. The first start on a data volume
 # takes the stick's tar profile over into the empty /data/appdata/brave once and renames it .imported (INT-W11).
 # One Brave per profile: a second `brave URL` hands the URL to the running one (Chromium's own singleton).
@@ -77,6 +77,11 @@ if [ -S "$A11Y_BUS" ]; then
 else
   A11Y_ENV=NO_AT_BRIDGE=1
 fi
+# Wave 62: the person's session bus while portald runs: Brave's file dialogs ("Öffnen", "Speichern unter") go to its
+# portal and show in the look of the room (Chromium asks the bus for org.freedesktop.portal.Desktop at version 3 or
+# later; no switch). Without the bus: no session bus, Brave's own dialog, as before.
+SESSION_BUS=${BRAVE_SESSION_BUS:-$USER_RUN/session/bus}
+if [ -S "$SESSION_BUS" ]; then BUS_ENV="DBUS_SESSION_BUS_ADDRESS=unix:path=$SESSION_BUS"; else BUS_ENV=DBUS_SESSION_BUS_ADDRESS=disabled:; fi
 
 say() { echo "brave: $*"; }
 # PE-1: a line for the person at the screen. The desktop's card about a failed start shows only these ("» " marks
@@ -124,7 +129,7 @@ fonts_line() {
 desk_pids() {
   ps_=
   for p in $(pidof bitscomp); do
-    case "$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" in
+    case "$(tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline")" in
       *" page "* | *" ctl "* | *" page" | *" ctl") ;;
       *) ps_="$ps_${ps_:+ }$p" ;;
     esac
@@ -142,11 +147,11 @@ find_desk() {
   [ $# -gt 0 ] || { why="none runs (start the desktop first)"; return 1; }
   [ $# = 1 ] || { why="$# desktops run"; return 1; }
   sock=wayland-bits-0 prev=
-  for a in $(tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null); do
+  for a in $(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline"); do
     [ "$prev" != --socket ] || sock=$a
     prev=$a
   done
-  xdg=$(tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null | sed -n 's/^XDG_RUNTIME_DIR=//p' | head -n 1)
+  xdg=$(tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | sed -n 's/^XDG_RUNTIME_DIR=//p' | head -n 1)
   [ -n "$xdg" ] || { why="its XDG_RUNTIME_DIR cannot be read (/proc/$1/environ)"; return 1; }
   WD=$xdg/$sock
   [ -S "$WD" ] || { why="its socket $WD is missing"; WD=; return 1; }
@@ -367,7 +372,7 @@ running() {
   for p in $(pidof brave); do
     [ -r "/proc/$p/cmdline" ] || continue
     # shellcheck disable=SC2016
-    tr '\0 ' '\n\n' <"/proc/$p/cmdline" 2>/dev/null | awk -v t="$T/brave" -v p="$p" '
+    tr '\0 ' '\n\n' 2>/dev/null <"/proc/$p/cmdline" | awk -v t="$T/brave" -v p="$p" '
       $0 == t { exe = 1 } /^--type=/ { helper = 1 } /^--user-data-dir=/ { dir = substr($0, 17) }
       END { if (exe && !helper && dir != "") { print p " " dir; exit 0 } exit 1 }' && return 0
   done
@@ -378,7 +383,7 @@ running() {
 LOCK= LOCKED= HOLDER=
 holder_alive() {
   [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] || return 1
-  for a in $(tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null); do
+  for a in $(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline"); do
     case $a in "${0##*/}" | */"${0##*/}") return 0 ;; esac
   done
   return 1
@@ -405,8 +410,8 @@ unlock() { [ -z "$LOCKED" ] || u rm -rf "$LOCK"; LOCKED=; }
 # libva's radeonsi driver: the names Mesa's own `run` sets, plan/spec/programs.md 4), fontconfig, cursors and icons, GTK's schemas (memory backend: no dconf), the MIME database and
 # gdk-pixbuf's loaders (BR-7: glycin's loader program from the tree; a real bwrap on PATH, /bin/bwrap on V2, comes
 # first; $T/libexec/bwrap, last, tells glycin without one that no sandbox can be made, so it runs the loader
-# directly; Chromium's own sandbox does not depend on it), no D-Bus or PulseAudio (Chromium then uses ALSA); the
-# accessibility bus only as A11Y_ENV says. run_brave LOG ARGS: replaces the calling shell (call it with & or as the last step).
+# directly; Chromium's own sandbox does not depend on it), no system bus or PulseAudio (Chromium then uses ALSA); the
+# accessibility bus only as A11Y_ENV says, the session bus as BUS_ENV. run_brave LOG ARGS: replaces the calling shell (call it with & or as the last step).
 # shellcheck disable=SC2086,SC2016
 run_brave() {
   log=$1; shift
@@ -418,7 +423,7 @@ run_brave() {
     FONTCONFIG_FILE="$T/etc/fonts/fonts.conf" XCURSOR_PATH="$T/share/icons" XCURSOR_THEME=Adwaita XCURSOR_SIZE="${XCURSOR_SIZE:-32}" \
     XDG_DATA_DIRS="$T/share:/usr/share" GSETTINGS_SCHEMA_DIR="$T/share/glib-2.0/schemas" GSETTINGS_BACKEND=memory \
     GDK_PIXBUF_MODULE_FILE="$T/etc/gdk-pixbuf/loaders.cache" \
-    GTK_USE_PORTAL=0 $A11Y_ENV DBUS_SESSION_BUS_ADDRESS=disabled: DBUS_SYSTEM_BUS_ADDRESS=disabled: \
+    GTK_USE_PORTAL=0 $A11Y_ENV $BUS_ENV DBUS_SYSTEM_BUS_ADDRESS=disabled: \
     PULSE_SERVER=none $DROP sh -c 'exec "$@" >"$0" 2>&1' "$log" "$T/brave" $FLAGS "$@"
 }
 # The URL (or a new window) to the running Brave $1 with profile $2: Chromium's second start hands it over and ends.
@@ -473,6 +478,7 @@ case "$1" in
     if [ "$MODE" = data ]; then say "downloads: $DL_DATA (data volume)"; else say "downloads: $RUN/home/Downloads (in RAM)"; fi
     if b=$(running); then say "running: pid ${b%% *} (profile ${b#* }); a start hands its URL to it"; else say "running: no"; fi
     if [ -r "$ALSA_SYS" ]; then say "sound: ALSA configuration $ALSA_SYS"; else say "sound: no ALSA configuration ($ALSA_SYS)"; fi
+    if [ -S "$SESSION_BUS" ]; then say "session bus: $SESSION_BUS (file dialogs through the portal)"; else say "session bus: none (Brave's own file dialog)"; fi
     exit $rc ;;
 esac
 

@@ -1,6 +1,7 @@
 //! The plan of one install as the page shows it (plan 1.5): packages in install order, sizes, every provider
 //! choice, the Zusätze, notes and refusals; German, one fact per line (report.rs style).
 
+use crate::kind::Refusal;
 use crate::space::human;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +62,21 @@ pub struct Planned {
     pub isize: u64,
     pub why: String,
     pub rust: bool,
+    /// The source's file list for this package was known to the plan (files.rs): the check after the download
+    /// must agree with it.
+    pub listed: bool,
+}
+
+/// A package the closure leaves out (PACKAGES.md 6.7 step 1): only system services, or needed only by such.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LeftOut {
+    pub repo: String,
+    pub name: String,
+    pub version: String,
+    /// In German: why it stays out.
+    pub why: String,
+    /// The packages whose dependency it was (that dependency counts as met).
+    pub needed_by: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -70,8 +86,12 @@ pub struct Plan {
     pub packages: Vec<Planned>,
     pub choices: Vec<Choice>,
     pub optional: Vec<Optional>,
-    /// (name, reason): anything here refuses the whole install.
-    pub refused: Vec<(String, String)>,
+    /// (name, reason with its kind): anything here refuses the whole install.
+    pub refused: Vec<(String, Refusal)>,
+    /// The Zusätze asked for that the closure took (CR-PK-7a-2), as the program lists them.
+    pub with: Vec<String>,
+    /// What stays out of the closure, in the order the walk met it.
+    pub left_out: Vec<LeftOut>,
     pub notes: Vec<String>,
     pub download: u64,
     pub installed: u64,
@@ -108,12 +128,18 @@ impl Plan {
                 o.push_str(&format!("  {} (für {}): {}/{} gewählt, {}{pacman}{others}\n", c.dep, c.needed_by, c.repo, c.chosen, c.rule.de()));
             }
         }
+        if !self.with.is_empty() {
+            o.push_str(&format!("Zusätze dabei: {}\n", self.with.join(", ")));
+        }
         let add: Vec<&Optional> = self.optional.iter().filter(|x| !x.present).collect();
         if !add.is_empty() {
             o.push_str("Zusätze (nicht dabei, einzeln hinzufügbar):\n");
             for x in add {
                 o.push_str(&format!("  {}{}\n", x.dep, if x.reason.is_empty() { String::new() } else { format!(": {}", x.reason) }));
             }
+        }
+        for l in &self.left_out {
+            o.push_str(&format!("Hinweis: {}/{} {} bleibt draußen: {} (gebraucht von {})\n", l.repo, l.name, l.version, l.why, l.needed_by.join(", ")));
         }
         for n in &self.notes {
             o.push_str(&format!("Hinweis: {n}\n"));

@@ -1,8 +1,10 @@
-//! The `bitsmcp` command (MC-8a): `bitsmcp serve` is what init starts under CONFIG.TXT mcp=both|service.
+//! The `bitsmcp` command (MC-8a): `bitsmcp serve` is what init starts under CONFIG.TXT mcp=service, the one remote
+//! way into BitsOS since wave 65 (TLS, pairing at the keyboard, the full-access grant MC-10).
 //!
-//! Setup, in this order, while the process has one thread: /dev/kmsg, the gate's sessions (root-only node;
-//! `hello` names the mode, the port and the connection count), the listening socket, the TLS keys on the stick
-//! (MC-8b, `bitsmcp::keys`: made at the first start), a private mount view if the kernel has one, then root is
+//! Setup, in this order, while the process has one thread: /dev/kmsg, the TLS keys on the stick (MC-8b,
+//! `bitsmcp::keys`: made at the first start), the gate's sessions (root-only node; `hello` names the port and the
+//! connection count; the gate grants the class Interactive then), the listening socket with the kernel's reserve,
+//! the OOM killer's protection, a private mount view if the kernel has one, then root is
 //! given up for the service's own user, no_new_privs and the seccomp filter (`bitsmcp::filter`). From there it
 //! only serves.
 
@@ -10,11 +12,11 @@ mod sys;
 
 use bitsmcp::link::{DevLink, Link, Pool};
 use bitsmcp::{filter, keys, log, serve, tls};
-use mcp_wire::gate::{self, Mode};
+use mcp_wire::gate;
 use std::process::exit;
 
 const USAGE: &str = "usage: bitsmcp serve [--user UID[:GID]] [--node PATH] [--keys DIR]
-  serve      the MCP service (init starts it under CONFIG.TXT mcp=both or mcp=service)
+  serve      the MCP service (init starts it under CONFIG.TXT mcp=service)
   --user     the user it runs as after the setup (default 961:961; 0 keeps root, for a test only)
   --node     the gate (default /dev/bitsos/mcp)
   --keys     the TLS keys: the server's, made at the first start, and the paired clients' (default
@@ -52,13 +54,18 @@ fn serve(args: &[String]) -> ! {
             }
         }
     }
+    // False: no /dev/kmsg here, the lines go to stderr (that is their way then).
     log::open();
-    let mut first = DevLink::open(&node).unwrap_or_else(|e| fail(&format!("{node}: {e} (ENXIO: CONFIG.TXT says mcp=kernel, the kernel serves MCP itself)")));
-    let hello = first.command(&gate::encode_hello()).ok().and_then(|t| gate::decode_hello_answer(&t)).unwrap_or_else(|| fail(&format!("{node}: no hello answer")));
-    if hello.mode == Mode::Kernel {
-        log::info("mcp=kernel: the kernel serves MCP; nothing to do");
-        exit(0);
-    }
+    // The keys first: before the filter (it forbids open), and before the gate's hello makes this process
+    // Interactive (B4: no thread of that class waits for a disk without a deadline, and the stick is one). No TLS
+    // this start (the stick not mounted in time, a paired file unreadable, the server key unusable): no plain
+    // fallback, the service ends and init starts it again with its back-off; the screen is untouched.
+    let (tls, tls_line) = open_tls(&key_dir);
+    let mut first = DevLink::open(&node).unwrap_or_else(|e| fail(&format!("{node}: {e} (ENXIO: no mcp=service in CONFIG.TXT, nothing remote listens this boot)")));
+    let hello = match first.command(&gate::encode_hello()) {
+        Ok(t) => gate::decode_hello_answer(&t).unwrap_or_else(|| fail(&format!("{node}: the hello answer {t:?} was not understood"))),
+        Err(errno) => fail(&format!("{node}: no hello answer (errno {errno})")),
+    };
     // One session per connection served at once, one spare. All are opened now (the filter forbids open later);
     // when the process runs out of descriptors or memory (a huge mcp_conns), it serves with what it has.
     let mut links: Vec<Box<dyn Link>> = vec![Box::new(first)];
@@ -72,42 +79,16 @@ fn serve(args: &[String]) -> ! {
         }
     }
     let conns = hello.conns.min(links.len());
-    let listener = std::net::TcpListener::bind(("0.0.0.0", hello.port)).unwrap_or_else(|e| fail(&format!("listen on port {}: {e}", hello.port)));
-    // The keys before the filter (it forbids open). No TLS this start: plain HTTP with the token (as MC-8a) only
-    // when no client can be paired on the stick, the state before the pairing anyway; when one may be (the stick
-    // not mounted in time, a paired file unreadable, the server key unusable), no plain fallback: once paired,
-    // the service's plain path stays off. The service ends then and init starts it again with its back-off; the
-    // kernel's own server (mcp=both/kernel) and the console mirror are untouched.
-    let kd = std::path::Path::new(&key_dir);
-    let opened = if key_dir == keys::DIR { keys::open_on_stick(kd, std::path::Path::new(keys::MOUNT), keys::STICK_WAIT) } else { keys::open(kd) };
-    let (tls, tls_line) = match opened.and_then(|k| {
-        let made = k.made;
-        let unpaired = k.paired.is_empty();
-        tls::Tls::new(k).map(|t| (t, made)).map_err(|text| keys::OpenError { text, unpaired })
-    }) {
-        Ok((t, made)) => {
-            let state = match (t.on(), hello.mode) {
-                (true, _) => format!("{} paired client(s), TLS only", t.paired()),
-                (false, Mode::Service) => String::from("no client paired yet: plain HTTP only for the pairing, which Georg confirms at the keyboard (host/mcp/pair.mjs)"),
-                (false, _) => String::from("no client paired yet: plain HTTP with the token until the one-time pairing (host/mcp/pair.mjs)"),
-            };
-            let line = format!("TLS server key sha256 {}{}, {state}", t.fingerprint(), if made { " (made now)" } else { "" });
-            (Some(std::sync::Arc::new(t)), line)
-        }
-        // MC-10: under mcp=service there is no plain fallback at all (a token alone opens nothing).
-        Err(e) if hello.mode == Mode::Service => fail(&format!(
-            "no TLS this start ({key_dir}: {}); under mcp=service the service serves TLS only: ending (init starts it again; mcp=kernel on the stick is the rescue)",
-            e.text
-        )),
-        Err(e) if e.unpaired => {
-            log::warn(&format!("no TLS this start ({key_dir}: {}); no client is paired, so plain HTTP with the token", e.text));
-            (None, String::from("no TLS"))
-        }
-        Err(e) => fail(&format!(
-            "no TLS this start ({key_dir}: {}) and a client may be paired: not serving plain HTTP instead; ending (init starts the service again)",
-            e.text
-        )),
-    };
+    let listener = sys::listen_reserved(hello.port).unwrap_or_else(|e| fail(&format!("listen on port {} with the reserve: {e}", hello.port)));
+    // W67 MR: the OOM killer never picks the remote access (-1000, `oom_badness`'s OOM_SCORE_ADJ_MIN): under memory
+    // pressure the game or the download goes, and stop and reboot still get through. Written while root: going
+    // below the floor (`oom_score_adj_min`, inherited from init) needs CAP_SYS_RESOURCE. The privileged write sets
+    // the floor to -1000, which pins nothing (an unprivileged write may still raise the value and lower it back);
+    // what keeps it at -1000 is the filter below, which forbids open from here on. No memory is held for it: its
+    // sockets have the reserve, the rest waits for the killer.
+    if let Err(e) = std::fs::write("/proc/self/oom_score_adj", "-1000") {
+        fail(&format!("/proc/self/oom_score_adj: {e}"));
+    }
     let view = match sys::private_mounts() {
         Ok(()) => String::from("own mount view"),
         Err(e) => format!("no own mount view ({e}, SX-2)"),
@@ -122,17 +103,32 @@ fn serve(args: &[String]) -> ! {
     }
     // Two lines: the kernel keeps a kmsg line to about 240 bytes.
     log::info(&tls_line);
-    log::info(&format!(
-        "serving MCP on port {} (mcp={}), uid {}, seccomp on, {} gate sessions, {view}",
-        hello.port,
-        hello.mode.name(),
-        user.0,
-        links.len()
-    ));
-    let svc = serve::Service::with_tls(Pool::new(links), serve::Limits::new(conns), tls);
-    svc.set_strict(hello.mode == Mode::Service);
+    log::info(&format!("serving MCP on port {} (mcp=service, reserve), uid {}, seccomp on, oom_score_adj -1000, {} gate sessions, {view}", hello.port, user.0, links.len()));
+    let svc = serve::Service::new(Pool::new(links), serve::Limits::new(conns), tls);
     serve::run(listener, svc);
     exit(0)
+}
+
+/// The keys and the TLS of this start (before the filter: it forbids open), with the start line that says so.
+/// Without them the service ends (MC-10: no plain fallback at all, a token alone opens nothing).
+fn open_tls(key_dir: &str) -> (std::sync::Arc<tls::Tls>, String) {
+    let kd = std::path::Path::new(&key_dir);
+    let opened = if key_dir == keys::DIR { keys::open_on_stick(kd, std::path::Path::new(keys::MOUNT), keys::STICK_WAIT) } else { keys::open(kd) };
+    match opened.and_then(|k| {
+        let made = k.made;
+        tls::Tls::new(k).map(|t| (t, made)).map_err(|text| keys::OpenError { text })
+    }) {
+        Ok((t, made)) => {
+            let state = if t.on() {
+                format!("{} paired client(s), TLS only", t.paired())
+            } else {
+                String::from("no client paired yet: plain HTTP only for the pairing, which Georg confirms at the keyboard (host/mcp/pair.mjs)")
+            };
+            let line = format!("TLS server key sha256 {}{}, {state}", t.fingerprint(), if made { " (made now)" } else { "" });
+            (std::sync::Arc::new(t), line)
+        }
+        Err(e) => fail(&format!("no TLS this start ({key_dir}: {}); under mcp=service the service serves TLS only: ending (init starts it again)", e.text)),
+    }
 }
 
 /// `bitsmcp filter-probe exec|fork`: proves the filter on the running kernel (V2 through MCP `run`, Linux in
@@ -165,7 +161,7 @@ fn filter_probe(args: &[String]) -> ! {
     }
     println!("open: {}", said(std::fs::File::open("/proc/self/status")));
     println!("socket: {}", said(std::net::TcpListener::bind(("127.0.0.1", 0))));
-    println!("thread: {}", if std::thread::spawn(|| 7).join().ok() == Some(7) { "ok" } else { "failed" });
+    println!("thread: {}", if std::thread::spawn(|| 7).join().is_ok_and(|v| v == 7) { "ok" } else { "failed" });
     if last == "exec" {
         let e = std::process::Command::new("/bin/true").exec();
         println!("exec: returned ({e})");

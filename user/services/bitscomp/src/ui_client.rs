@@ -30,10 +30,9 @@ const STALE_SLACK: Duration = Duration::from_secs(2);
 
 /// When `pid` started: /proc/<pid>/stat field 22 (ticks after boot) after /proc/stat's btime.
 fn started(pid: i32) -> Option<SystemTime> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name in parentheses may hold spaces and ')': the fields are counted after the last ')' (field 3 first).
-    let ticks: u64 = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
-    let btime: u64 = std::fs::read_to_string("/proc/stat").ok()?.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+    let ticks = crate::ending::start_time(pid)?;
+    let all = crate::report::text::read(Path::new("/proc/stat"), u64::MAX)?;
+    let btime: u64 = crate::report::text::shape("/proc/stat", all.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok())?;
     Some(UNIX_EPOCH + Duration::from_secs(btime) + Duration::from_millis(ticks * 1000 / USER_HZ))
 }
 
@@ -52,9 +51,11 @@ fn own_file_of(dir: &Path, pid: i32) -> Option<(std::fs::File, Result<(), String
         return None;
     }
     let path = uilist::own_file(dir, pid as u32);
-    let f = std::fs::File::open(&path).ok()?;
-    let owner = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
-    let meta = f.metadata().ok()?;
+    // No file: the program publishes none (opt-in); no /proc entry: it ended.
+    let f = crate::report::text::found(&path, std::fs::File::open(&path))?;
+    let proc = format!("/proc/{pid}");
+    let owner = crate::report::text::found(Path::new(&proc), std::fs::metadata(&proc))?.uid();
+    let meta = crate::report::text::found(&path, f.metadata())?;
     if meta.uid() != owner || !meta.is_file() {
         return Some((f, Err(format!("{} does not belong to the program's user", path.display()))));
     }
@@ -166,6 +167,13 @@ mod tests {
         assert!(started(pid as i32).is_some_and(|s| s > UNIX_EPOCH + Duration::from_secs(1000)));
         assert!(own_elements(&d, pid as i32).is_none(), "a file from before the process started is a dead program's");
         assert!(own_file_of(&d, pid as i32).is_none());
+        // A folder that cannot hold the file (here: a file) gives none, as a missing file, and is said.
+        let c = crate::report::tests::capture();
+        let plain = d.join("plain");
+        std::fs::write(&plain, "").unwrap();
+        assert!(own_file_of(&plain, pid as i32).is_none());
+        let said = crate::report::tests::lines(&c);
+        assert!(said.len() == 1 && said[0].starts_with("bitscomp file.read_failed path=") && said[0].contains("plain"), "{said:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

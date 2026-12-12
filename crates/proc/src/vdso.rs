@@ -11,8 +11,8 @@
 //! processes, never copied on fork or written by a program (the pseudo fd is read-only, so even mprotect cannot
 //! add PROT_WRITE; Linux lets gdb COW the text, V2 answers EACCES there), and they stay for the kernel's
 //! life. Placement: where mmap finds room top-down below the mmap base after the program and its interpreter,
-//! the slot Linux's `get_unmapped_area` gives the vDSO with randomization off (V2 randomizes no mapping:
-//! `randomize_va_space` is 0).
+//! the slot Linux's `get_unmapped_area(NULL, 0, ...)` gives the vDSO; it is random because the mmap base is
+//! (W53 AS, `aslr`), with no draw of its own, as in Linux 7.3.1.
 //!
 //! The data: the time crate's clock (TSC since boot, the same `ns = base_ns + (tsc - base_tsc) * mult >> 32`
 //! as `time::clock::Snapshot::ns_at`) plus the wall clock's offset, published with a sequence count. `refresh`
@@ -30,6 +30,7 @@ use core::sync::atomic::{AtomicU8, AtomicU32, Ordering, compiler_fence};
 use layout::*;
 use mm::device::{Aperture, DeviceMap, DeviceOps, DevicePage};
 use mm::dma::{DmaBuffer, DmaConstraints};
+use mm::linux::MmapArgs;
 use mm::{AddressSpace, FileRef};
 use vfs::pagecache::PageFault;
 use vfs::{Errno, OpenFile};
@@ -177,7 +178,7 @@ pub fn is_vdso(f: &FileRef) -> bool {
 pub(crate) fn map_into(mm: &AddressSpace) -> Option<u64> {
     let v = get()?;
     let text = image_pages() * PAGE;
-    let at = match mm.sys_mmap_device(0, PAGE + text, PROT_READ, MAP_PRIVATE, 0, &v.file, &v.map) {
+    let at = match mm.sys_mmap_device(MmapArgs { addr: 0, len: PAGE + text, prot: PROT_READ, flags: MAP_PRIVATE, off: 0 }, &v.file, &v.map) {
         Ok(a) => a,
         Err(e) => {
             klog::event!(Warn, "proc", "vdso.map_failed", errno = e; "this program runs without a vDSO");
@@ -340,13 +341,13 @@ fn publish_after(wait_ns: u64) {
 }
 
 /// ktests: a publisher that reads the clock, then sleeps `wait_ns` before it writes (see `publish_after`).
-pub fn publish_slow_for_test(wait_ns: u64) {
+pub(crate) fn publish_slow_for_test(wait_ns: u64) {
     publish_after(wait_ns);
 }
 
 /// ktests: runs `f` with the page's count held odd (a writer stuck mid-update): readers must fall back to the
 /// syscall. Other publishers wait on `PUB` meanwhile; interrupts stay on. The page is republished after.
-pub fn hold_odd_for_test<R>(f: impl FnOnce() -> R) -> Option<R> {
+pub(crate) fn hold_odd_for_test<R>(f: impl FnOnce() -> R) -> Option<R> {
     let b = &VDSO.get()?.as_ref()?.buf;
     let r = {
         let _g = PUB.lock();
@@ -385,7 +386,7 @@ pub fn refresh() {
 
 /// ktests: Some(false) marks the TSC unusable for the vDSO (every call makes the syscall), Some(true) lets it
 /// answer, None restores the rule; publishes at once.
-pub fn set_tsc_usable_for_test(v: Option<bool>) {
+pub(crate) fn set_tsc_usable_for_test(v: Option<bool>) {
     TSC_OVERRIDE.store(
         match v {
             None => 0,

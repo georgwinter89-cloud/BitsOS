@@ -10,7 +10,7 @@
 //! 4. the pid in the caller's pid namespace (a thread id works too): ESRCH, also for a process whose memory
 //!    is gone (`get_task_mm` NULL: it ended);
 //! 5. `mm_access(PTRACE_MODE_ATTACH_REALCREDS)`: the caller's own memory needs no check, else
-//!    `Process::may_ptrace(target, false)`, EPERM (Linux maps EACCES to EPERM).
+//!    `Process::may_attach(target, false)` (ptrace rights, then Yama, RV-2), EPERM (Linux maps EACCES to EPERM).
 //!
 //! The copy goes through a page-sized kernel buffer in pieces that never cross a page edge on either side, so
 //! no two address-space locks are held at once (the same address space on both sides is fine) and a fault
@@ -70,7 +70,7 @@ fn process_vm_rw(c: &mut SysCtx<'_>, write: bool) -> i64 {
         return -ESRCH;
     }
     let same_mm = alloc::sync::Arc::ptr_eq(&target.mm, &c.proc.mm);
-    if !same_mm && !crate::pidfd::may_attach(c.proc, &target) {
+    if !same_mm && !c.proc.may_attach(&target, false) {
         klog::event!(Info, "syscall", "process_vm.refused", pid = c.proc.pid, uid = c.proc.cred().uid, target = target.pid, target_uid = target.cred().uid, write = write);
         return -EPERM;
     }

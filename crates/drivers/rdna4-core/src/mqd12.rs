@@ -97,7 +97,17 @@ pub struct Prop {
     /// more than one. It gives the queue `AMDGPU_GFX_PIPE_PRIO_HIGH` and `AMDGPU_GFX_QUEUE_PRIORITY_MAXIMUM`
     /// (A:amdgpu_ring.c:849-853).
     pub high_priority: bool,
+    /// The gfx queue's shadow, firmware work area and fence (`shadow_addr`, `csa_addr`, `fence_address`); 0 for
+    /// none, as Linux leaves all three for its kernel queue.
+    pub shadow: u64,
+    pub csa: u64,
+    pub fence: u64,
 }
+
+/// What the gfx queue's shadow and firmware work area take (`gfx_v12_0_get_gfx_shadow_info_nocheck`,
+/// A:gfx_v12_0.c:912-915).
+pub const GFX_SHADOW_BYTES: u64 = 73728;
+pub const GFX_CSA_BYTES: u64 = 484;
 
 fn lo(v: u64) -> u32 {
     v as u32
@@ -236,8 +246,9 @@ pub const RB_BLKSZ: Field = Field::new(8, 0x0000_3F00);
 pub const GFX_KMD_QUEUE: Field = Field::new(29, 0x2000_0000);
 
 /// `gfx_v12_0_gfx_mqd_init` (A:gfx_v12_0.c:3003-3100) for the kernel's gfx ring, into the MQD
-/// `gfx_v12_0_kgq_init_queue` cleared (:3109). A kernel queue has no shadow, no work area and no user fence
-/// (`amdgpu_ring_to_mqd_prop` sets none of them, A:amdgpu_ring.c:823-854): those fields stay 0.
+/// `gfx_v12_0_kgq_init_queue` cleared (:3109). Linux's kernel queue has no shadow, no work area and no fence
+/// (`amdgpu_ring_to_mqd_prop` sets none of them, A:amdgpu_ring.c:823-854), and its CP then writes at MC address 0,
+/// into whatever Linux's GART keeps there (round 4, 11.12.2026); BitsOS gives the three places of their own.
 pub fn gfx(p: &Prop) -> Vec<u32> {
     let mut m = alloc::vec![0u32; MQD_DW];
     (m[g::HQD_WPTR], m[g::HQD_WPTR_HI]) = (0, 0);
@@ -255,5 +266,8 @@ pub fn gfx(p: &Prop) -> Vec<u32> {
     m[g::RB_DOORBELL_CONTROL] = f::DOORBELL_EN.put(f::DOORBELL_OFFSET.put(0, p.doorbell), 1);
     m[g::HQD_RPTR] = 0;
     m[g::HQD_ACTIVE] = 1;
+    (m[g::SHADOW_BASE_LO], m[g::SHADOW_BASE_HI]) = (lo(p.shadow), hi(p.shadow));
+    (m[g::FW_WORK_AREA_BASE_LO], m[g::FW_WORK_AREA_BASE_HI]) = (lo(p.csa), hi(p.csa));
+    (m[g::FENCE_ADDRESS_LO], m[g::FENCE_ADDRESS_HI]) = (lo(p.fence), hi(p.fence));
     m
 }

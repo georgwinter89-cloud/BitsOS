@@ -1,19 +1,16 @@
-//! Shared pieces of the host tests: a server on 127.0.0.1 in the MC port range (25000-25499), a raw HTTP
-//! client like V1's `client()` in mcp-http-test.mjs, and test tools.
-#![allow(dead_code)]
+//! Shared pieces of the host tests: the kernel's call machinery with its real catalog (`mcp::testclient`, the
+//! way a gate call runs a tool), callers that send a request and take its answer later, and test tools. Since
+//! wave 65 there is no kernel listener: the HTTP side is bitsmcp's (its own tests) and mcp-wire's.
+#![allow(dead_code, reason = "every test binary includes this module and uses only a part of it")]
 
 use mcp::host::StdEnv;
-use mcp::{Json, ServerConfig, ServerHandle, ToolContext, ToolOutput, ToolResult};
-use net::host::StdSockets;
-use net::{Ipv4, SockAddr};
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use mcp::testclient::Client;
+use mcp::{Json, ToolContext, ToolOutput, ToolResult};
 use std::sync::{Arc, Mutex, Once};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const TOKEN: &str = "test-token-1234";
 pub const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-static STD: StdSockets = StdSockets;
 
 pub fn init() {
     static INIT: Once = Once::new();
@@ -23,88 +20,58 @@ pub fn init() {
     });
 }
 
-/// A port nobody listens on now (asked from the OS): fixed ports collided when several worktrees ran their
-/// gates at once (`Listen(AddrInUse)`).
-pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).expect("a free port")
-}
+/// A call machinery of the test's own over every registered tool (and `services`, MC-6).
+pub struct Srv(Client);
 
-pub fn start(port: u16, tweak: impl FnOnce(&mut ServerConfig)) -> ServerHandle {
-    init();
-    let mut cfg = ServerConfig::new(TOKEN);
-    cfg.addr = SockAddr { ip: Ipv4::LOCALHOST, port };
-    tweak(&mut cfg);
-    mcp::start(&STD, Arc::new(StdEnv), cfg, mcp::TOOLS.entries()).expect("server start")
-}
-
-/// A server on a port the OS called free: (port, server). `free_port` alone leaves a window between asking and
-/// binding in which another gate's test (the desk's checkout and the lane worktrees run the same tests) can take
-/// the port; a taken port is simply asked for again.
-pub fn serve(tweak: impl Fn(&mut ServerConfig)) -> (u16, ServerHandle) {
-    init();
-    for _ in 0..50 {
-        let port = free_port();
-        let mut cfg = ServerConfig::new(TOKEN);
-        cfg.addr = SockAddr { ip: Ipv4::LOCALHOST, port };
-        tweak(&mut cfg);
-        match mcp::start(&STD, Arc::new(StdEnv), cfg, mcp::TOOLS.entries()) {
-            Ok(h) => return (port, h),
-            Err(mcp::StartError::Listen(net::NetError::AddrInUse)) => continue,
-            Err(e) => panic!("server start: {e:?}"),
-        }
+impl Srv {
+    /// The same machinery, for another thread.
+    pub fn share(&self) -> Srv {
+        Srv(self.0.second().expect("a second caller of the test gate"))
     }
-    panic!("no free port in 50 tries");
+    pub fn tools_running(&self) -> usize {
+        self.0.tools_running()
+    }
+    pub fn workers(&self) -> usize {
+        self.0.workers()
+    }
+    pub fn calls(&self) -> usize {
+        self.0.calls()
+    }
+    pub fn stop(&self) {
+        self.0.stop()
+    }
+    pub fn wait_stopped(&self, ns: u64) -> bool {
+        self.0.wait_stopped(ns)
+    }
 }
 
-pub fn stop(s: ServerHandle) {
+pub fn serve(tweak: impl FnOnce(&mut mcp::Config)) -> Srv {
+    serve_with(None, tweak)
+}
+
+pub fn serve_with(services: Option<Arc<mcp::Registry>>, tweak: impl FnOnce(&mut mcp::Config)) -> Srv {
+    init();
+    // The test gate's grant is judged by the kernel's wall clock, which a host test has to set (once: a clock
+    // set again under a live grant would be a jump).
+    static WALL: Once = Once::new();
+    WALL.call_once(|| {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("the host's clock is after 1970");
+        time::wall::set_realtime(u64::try_from(now.as_nanos()).expect("the host's clock fits 64 bits of ns"));
+    });
+    Srv(Client::new(Arc::new(StdEnv), mcp::TOOLS.entries(), services, tweak).expect("a client of the test gate"))
+}
+
+pub fn stop(s: Srv) {
     s.stop();
-    assert!(s.wait_stopped(5_000_000_000), "server threads did not end");
-}
-
-pub struct Req<'a> {
-    pub method: &'a str,
-    pub path: &'a str,
-    pub token: Option<&'a str>,
-    pub body: Option<&'a str>,
-    pub headers: Vec<String>,
-    pub version: &'a str,
-    pub eol: &'a str,
-}
-
-impl Default for Req<'_> {
-    fn default() -> Self {
-        Req { method: "POST", path: "/mcp", token: Some(TOKEN), body: Some(PING), headers: vec![], version: "1.1", eol: "\r\n" }
-    }
-}
-
-impl Req<'_> {
-    pub fn text(&self) -> String {
-        let mut lines = vec![format!("{} {} HTTP/{}", self.method, self.path, self.version), "Host: bitsos".into()];
-        if let Some(t) = self.token {
-            lines.push(format!("Authorization: Bearer {t}"));
-        }
-        if let Some(b) = self.body {
-            lines.push("Content-Type: application/json".into());
-            lines.push(format!("Content-Length: {}", b.len()));
-        }
-        lines.extend(self.headers.iter().cloned());
-        format!("{}{}{}{}", lines.join(self.eol), self.eol, self.eol, self.body.unwrap_or(""))
-    }
-}
-
-pub fn req() -> String {
-    Req::default().text()
-}
-
-pub fn rpc(body: &str) -> String {
-    Req { body: Some(body), ..Default::default() }.text()
+    assert!(s.wait_stopped(5_000_000_000), "worker threads did not end");
 }
 
 #[derive(Debug, Clone)]
 pub struct Answer {
     pub status: u16,
-    pub head: String,
     pub body: String,
+    /// The tool asked for an action after its answer.
+    pub after: bool,
     pub at: Instant,
 }
 
@@ -112,81 +79,44 @@ impl Answer {
     pub fn json(&self) -> Json {
         Json::parse(&self.body).unwrap_or_else(|_| panic!("no JSON: {}", self.body))
     }
-    pub fn header(&self, name: &str) -> Option<String> {
-        self.head.split("\r\n").find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
-    }
-    /// V1's `mcpOk`: 200, keep-alive, JSON content type when there is a body.
-    pub fn mcp_ok(&self) -> bool {
-        self.status == 200 && self.head.to_ascii_lowercase().ends_with("\r\nconnection: keep-alive") && (self.body.is_empty() || self.header("content-type").as_deref() == Some("application/json"))
-    }
-    pub fn closes(&self) -> bool {
-        self.head.to_ascii_lowercase().ends_with("\r\nconnection: close")
-    }
 }
 
-/// A raw client on its own socket; a reader thread collects what comes, `answer` parses it in order.
-pub struct Client {
-    s: TcpStream,
-    rx: Arc<Mutex<(Vec<u8>, bool)>>,
+/// A caller of the machinery: `write` hands it a request (run in a thread of its own, as a client's request
+/// runs in bitsmcp's connection thread), `answer` takes the answers in order.
+pub struct Caller {
+    c: Arc<Mutex<Client>>,
+    sent: Vec<JoinHandle<Answer>>,
 }
 
-impl Client {
-    pub fn new(port: u16) -> Client {
-        let s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        s.set_nodelay(true).ok();
-        let rx = Arc::new(Mutex::new((Vec::new(), false)));
-        let (mut r, rx2) = (s.try_clone().unwrap(), rx.clone());
-        std::thread::spawn(move || {
-            let mut b = [0u8; 65536];
-            loop {
-                match r.read(&mut b) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => rx2.lock().unwrap().0.extend_from_slice(&b[..n]),
-                }
-            }
-            rx2.lock().unwrap().1 = true;
-        });
-        Client { s, rx }
+impl Caller {
+    pub fn new(s: &Srv) -> Caller {
+        Caller { c: Arc::new(Mutex::new(s.0.second().expect("a caller of the test gate"))), sent: Vec::new() }
     }
-    pub fn write(&mut self, d: impl AsRef<[u8]>) {
-        let _ = self.s.write_all(d.as_ref());
+    pub fn write(&mut self, body: impl Into<String>) {
+        let (c, body) = (self.c.clone(), body.into());
+        self.sent.push(std::thread::spawn(move || {
+            let a = c.lock().unwrap().request(&body);
+            Answer { status: a.status, body: a.body, after: a.after, at: Instant::now() }
+        }));
     }
-    pub fn ended(&self) -> bool {
-        self.rx.lock().unwrap().1
-    }
-    pub fn wait_ended(&self, ms: u64) -> bool {
-        until(ms, || self.ended())
-    }
-    fn parse(&self) -> Option<Answer> {
-        let mut g = self.rx.lock().unwrap();
-        let buf = &g.0;
-        let i = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let head = String::from_utf8_lossy(&buf[..i]).into_owned();
-        let n = head.split("\r\n").find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
-        if buf.len() < i + 4 + n {
-            return None;
-        }
-        let body = String::from_utf8_lossy(&buf[i + 4..i + 4 + n]).into_owned();
-        g.0.drain(..i + 4 + n);
-        let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-        Some(Answer { status, head, body, at: Instant::now() })
-    }
-    /// The next whole answer, or None after `ms`.
-    pub fn answer(&self, ms: u64) -> Option<Answer> {
+    /// The next answer, or None after `ms`.
+    pub fn answer(&mut self, ms: u64) -> Option<Answer> {
         let end = Instant::now() + Duration::from_millis(ms);
-        loop {
-            if let Some(a) = self.parse() {
-                return Some(a);
-            }
+        while !self.sent.first()?.is_finished() {
             if Instant::now() >= end {
                 return None;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        Some(self.sent.remove(0).join().expect("the request's thread panicked"))
     }
-    pub fn close(self) {
-        let _ = self.s.shutdown(std::net::Shutdown::Both);
-    }
+}
+
+/// One request through a caller of its own: the answer.
+pub fn ask(s: &Srv, body: &str, ms: u64) -> Option<Answer> {
+    let mut c = Caller::new(s);
+    c.write(body);
+    c.answer(ms)
 }
 
 pub fn until(ms: u64, mut f: impl FnMut() -> bool) -> bool {
@@ -204,16 +134,6 @@ pub fn until(ms: u64, mut f: impl FnMut() -> bool) -> bool {
 
 pub fn sleep(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
-}
-
-/// One request on a connection of its own (V1's `ask`): the answer and whether the server closed after it.
-pub fn ask(port: u16, data: &str, ms: u64) -> Option<(Answer, bool)> {
-    let mut c = Client::new(port);
-    c.write(data);
-    let a = c.answer(ms)?;
-    let closed = a.closes() && c.wait_ended(5000);
-    c.close();
-    Some((a, closed))
 }
 
 // Test tools (registered only in the test binaries).
@@ -264,10 +184,6 @@ pub fn b64_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// Log events `mcp http.request` whose text contains `needle`.
-pub fn request_events(needle: &str) -> Vec<String> {
-    klog::tail(100_000).into_iter().filter(|r| r.subsystem == "mcp" && r.name == "http.request" && r.text.contains(needle)).map(|r| r.text).collect()
-}
 pub fn events(name: &str) -> Vec<String> {
     klog::tail(100_000).into_iter().filter(|r| r.subsystem == "mcp" && r.name == name).map(|r| r.text).collect()
 }
@@ -316,7 +232,7 @@ pub fn after_ran(tag: &str) -> Option<Instant> {
 
 /// A tools/call request body.
 pub fn tool_call(id: u64, name: &str, args: &str) -> String {
-    rpc(&format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#))
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#)
 }
 
 /// The tools/call result object of an answer.

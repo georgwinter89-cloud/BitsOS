@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "Threads, scheduling classes (B4), run queues (owner: SC)"
 
+# RV-15: its ktests that read the lock statistics are built only into the test kernel (kernel feature `ktest`).
+[features]
+lockstat = ["ksync/lockstat"]
+
 [dependencies]
 hal = { path = "../hal" }
 ksync = { path = "../ksync" }

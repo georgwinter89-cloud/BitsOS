@@ -5,7 +5,9 @@ use crate::file::{FatFile, Ops};
 use crate::protect::Class;
 use crate::vol::{Child, Volume, ROOT};
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use uapi::errno::*;
 use vfs::abi::Time;
@@ -15,6 +17,9 @@ use vfs::setattr::{SetAttr, ATTR_ATIME, ATTR_CTIME, ATTR_GID, ATTR_MODE, ATTR_MT
 use vfs::{Dentry, SuperBlock};
 
 pub struct FatOps {
+    /// Audit B6: the volume's place on the list of those asked for memory (its FAT sectors). Declared above `vol`
+    /// so it is dropped first: the reclaim thread then never holds the volume's last reference (`vfs::meta_shrink`).
+    _shrink: vfs::meta_shrink::Registration,
     pub vol: Arc<Volume>,
 }
 
@@ -26,13 +31,18 @@ fn time(secs: i64) -> Time {
 pub const HOME_OWNER: Cred = Cred { uid: 1000, gid: 1000 };
 
 /// Who owns a node of class `c` and whether it is kept to its owner (dmask 077 / fmask 177): `\BITSOS2\home\`
-/// is the desktop user's, `\BITSOS2\mcp\` root's alone (INT-W17, MC-8b CR 3: the TLS key, pairings, grants).
-fn keep(c: Class) -> (Cred, bool) {
+/// is the desktop user's, `\BITSOS2\mcp\` root's alone (INT-W17, MC-8b CR 3: the TLS key, pairings, grants);
+/// every other node the volume's owner's (vfat's `uid=`/`gid=`: root on the boot stick, the person on a stick).
+fn keep(vol: &Volume, c: Class) -> (Cred, bool) {
     match c {
         Class::Home => (HOME_OWNER, true),
         Class::Private | Class::Crash => (Cred::ROOT, true),
-        _ => (Cred::ROOT, false),
+        _ => (owner(vol), false),
     }
+}
+
+fn owner(vol: &Volume) -> Cred {
+    Cred { uid: vol.owner.0, gid: vol.owner.1 }
 }
 
 /// The umask a node shows: 022 (Linux vfat's default), for a kept class dmask 077 / fmask 177
@@ -49,7 +59,7 @@ fn mask(kept: bool, dir: bool) -> u32 {
 /// read-only attribute (Linux vfat with the default umask 022 shows the same). Below `\BITSOS2\home\`: owner
 /// 1000:1000, directories 0700, files 0600 (0400 read-only); below `\BITSOS2\mcp\` the same modes, owner root.
 pub fn inode_of(vol: &Arc<Volume>, c: &Child) -> Arc<Inode> {
-    let (owner, kept) = keep(c.class);
+    let (owner, kept) = keep(vol, c.class);
     let m = mask(kept, c.dir);
     let (mode, data) = if c.dir {
         (uapi::S_IFDIR | (0o777 & !m), Data::Dir)
@@ -63,22 +73,6 @@ pub fn inode_of(vol: &Arc<Volume>, c: &Child) -> Arc<Inode> {
 }
 
 impl FatOps {
-    /// The whole content of a regular file (CONFIG.TXT checks: small files).
-    fn content(d: &Dentry) -> Result<Vec<u8>, i64> {
-        if d.inode.size() > crate::protect::CONFIG_MAX {
-            return Err(EFBIG);
-        }
-        let size = d.inode.size() as usize;
-        let mut v = Vec::new();
-        v.try_reserve_exact(size).map_err(|_| ENOMEM)?;
-        v.resize(size, 0);
-        let n = d.inode.read_at(0, &mut v)?;
-        v.truncate(n);
-        Ok(v)
-    }
-}
-
-impl FatOps {
     /// MC-push CR 4 (INT-W7): after a rename the volume has reclassed the moved node and its subtree
     /// (`Volume::reclass`); the cached inodes take the owner and mode their new class gives, as a fresh lookup
     /// would (`inode_of`), keeping the read-only attribute. Iterative over the cached part only.
@@ -87,7 +81,7 @@ impl FatOps {
         while let Some(d) = work.pop() {
             let Ok(class) = self.vol.class(d.inode.meta.ino) else { continue };
             let dir = d.is_dir();
-            let (owner, kept) = keep(class);
+            let (owner, kept) = keep(&self.vol, class);
             let m = &d.inode.meta;
             let ro = !dir && m.mode() & 0o200 == 0;
             let base: u32 = if dir || !kept { 0o777 } else { 0o666 };
@@ -165,23 +159,12 @@ impl vfs::FsOps for FatOps {
     }
 
     fn rename(&self, odir: &Arc<Dentry>, old: &Arc<Dentry>, ndir: &Arc<Dentry>, nname: &[u8], target: Option<&Arc<Dentry>>) -> Result<(), i64> {
-        let lands_on_config = match target {
-            Some(t) => self.vol.class(t.inode.meta.ino)? == Class::Config,
-            None => self.vol.class_for_name(ndir.inode.meta.ino, nname)? == Class::Config,
-        };
-        if lands_on_config && !old.is_dir() {
-            let before = match target {
-                Some(t) => Self::content(t)?,
-                None => Vec::new(),
-            };
-            let after = Self::content(old)?;
-            crate::protect::config_guard(&before, &after).map_err(|key| {
-                klog::event!(Warn, "fat", "config.refused", key = key; "rename onto CONFIG.TXT would add or change a guarded line (R8a/R8d)");
-                self.vol.refused("config", old.inode.meta.ino, EPERM)
-            })?;
-        }
-        // The moved file's dirty pages go first: its entry is rewritten with the size the disk holds.
+        // The moved file's dirty pages go first: its entry is rewritten with the size the disk holds, and the volume
+        // checks CONFIG.TXT's guarded lines on what the disk holds (`vol_config`), the replaced file's too.
         old.inode.sync(vfs::pagecache::SyncKind::Background)?;
+        if let Some(t) = target {
+            t.inode.sync(vfs::pagecache::SyncKind::Background)?;
+        }
         self.vol.rename(odir.inode.meta.ino, old.inode.meta.ino, ndir.inode.meta.ino, nname, target.map(|t| t.inode.meta.ino))?;
         self.reowner(old);
         Ok(())
@@ -198,7 +181,7 @@ impl vfs::FsOps for FatOps {
     fn setattr(&self, d: &Dentry, a: &mut SetAttr) -> Result<(), i64> {
         let ino = d.inode.meta.ino;
         let class = self.vol.class(ino)?;
-        let (owner, kept) = keep(class);
+        let (owner, kept) = keep(&self.vol, class);
         if (a.valid & ATTR_UID != 0 && a.uid != owner.uid) || (a.valid & ATTR_GID != 0 && a.gid != owner.gid) || (a.valid & ATTR_MODE != 0 && a.mode & !0o777 != 0) {
             klog::event!(Debug, "fat", "setattr.eperm", ino = ino, valid = a.valid, class = class.as_str(); "vfat keeps its fixed owner and no suid/sgid/sticky bits");
             return Err(EPERM);
@@ -255,11 +238,22 @@ impl vfs::FsOps for FatOps {
 
 /// A super block and root dentry for `vol` (fstype "vfat", as Linux names it).
 pub fn super_block(vol: &Arc<Volume>) -> (Arc<SuperBlock>, Arc<Dentry>) {
-    let sb = SuperBlock::with_ops("vfat", Arc::new(FatOps { vol: vol.clone() }));
-    // AB-7c: `fat_show_options` (linux-7.3.1/fs/fat/inode.c:980) for what V2 does: root-owned, masks 0022 (files
-    // and directories 0755), codepage 437 short names, long names as UTF-8, Linux's defaults otherwise.
-    sb.set_options(",fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro");
-    let root = Inode::new(ROOT, uapi::S_IFDIR | 0o755, Cred::ROOT, Data::Dir);
+    let weak: Weak<Volume> = Arc::downgrade(vol);
+    let sb = SuperBlock::with_ops("vfat", Arc::new(FatOps { _shrink: vfs::meta_shrink::register(weak), vol: vol.clone() }));
+    // AB-7c: `fat_show_options` (linux-7.3.1/fs/fat/inode.c:980) for what V2 does: the owner when it is not root
+    // (uid=/gid= first, as Linux prints them), masks 0022 (files and directories 0755), codepage 437 short names,
+    // long names as UTF-8, Linux's defaults otherwise.
+    let (uid, gid) = vol.owner;
+    let mut opts = String::new();
+    if uid != 0 {
+        opts.push_str(&format!(",uid={uid}"));
+    }
+    if gid != 0 {
+        opts.push_str(&format!(",gid={gid}"));
+    }
+    opts.push_str(",fmask=0022,dmask=0022,codepage=437,iocharset=ascii,shortname=mixed,utf8,errors=remount-ro");
+    sb.set_options(&opts);
+    let root = Inode::new(ROOT, uapi::S_IFDIR | 0o755, owner(vol), Data::Dir);
     let d = Dentry::new_root(sb.clone(), root);
     (sb, d)
 }

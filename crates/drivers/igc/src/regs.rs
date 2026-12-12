@@ -212,8 +212,6 @@ pub const IVAR0_Q0_TO_0: u32 = 0x8080;
 pub const EIMS_Q0_OTHER: u32 = 0x8000_0001;
 /// ICR cleared by every read.
 pub const GPIE_NSICR: u32 = 1 << 0;
-/// EITR interval: at most about 6000 interrupts a second (Linux's start value).
-pub const EITR_START: u32 = 648;
 /// TXDW, LSC, RXSEQ, RXDMT0, RXT0 (Linux igc `IMS_ENABLE_MASK`).
 pub const IMS_CAUSES: u32 = 0x9D;
 

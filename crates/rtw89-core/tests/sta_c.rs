@@ -18,9 +18,7 @@ use rtw89_core::sta::ra::RaInfo;
 use rtw89_core::tables::regs::*;
 
 fn wz() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"))
+    common::wlan_dir()
 }
 
 fn linux66() -> PathBuf {

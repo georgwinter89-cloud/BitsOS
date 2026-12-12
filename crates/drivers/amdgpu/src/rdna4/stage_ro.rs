@@ -20,6 +20,7 @@ pub const BOOTLOADER_IS_READY: Cond = Cond::Masked { mask: BOOTLOADER_READY, val
 /// flush's remap points. A look, with no place in Linux's chain and needed by no stage of it: the window is
 /// planned by `gmc` and the remap is written by `nbif` (Linux has both from the same two blocks), so the stage
 /// `sos` meets a card on which only Linux's own accesses were made.
+#[inline(never)]
 pub(super) fn alive(s: &Session, hw: &mut dyn Hw, r: &Regs14, c: &Ctx, out: &mut Vec<String>) -> Result<(), Stop> {
     let sol = read(hw, r.psp.c2pmsg_81)?;
     let [w, size, lo, hi] = ring_regs(hw, r);
@@ -39,6 +40,7 @@ pub(super) fn alive(s: &Session, hw: &mut dyn Hw, r: &Regs14, c: &Ctx, out: &mut
 
 /// Linux waits for the bootloader before and after each of its commands and never with a secure OS alive
 /// (psp_v14_0.c:136-142); this is that wait alone, in Linux's form, to see what the stage `sos` will meet.
+#[inline(never)]
 pub(super) fn bootloader(hw: &mut dyn Hw, r: &Regs14, out: &mut Vec<String>) -> Result<(), Stop> {
     let sol = read(hw, r.psp.c2pmsg_81)?;
     if sol != 0 {
@@ -53,6 +55,7 @@ pub(super) fn bootloader(hw: &mut dyn Hw, r: &Regs14, out: &mut Vec<String>) -> 
     })
 }
 
+#[inline(never)]
 pub(super) fn smu(s: &mut Session, hw: &mut dyn Hw, r: &Regs14, out: &mut Vec<String>) -> Result<(), Stop> {
     let (f, res) = smu14::read_out(hw, r, !s.smu_asked);
     s.smu_asked |= f.sent;
@@ -75,6 +78,7 @@ pub(super) fn smu(s: &mut Session, hw: &mut dyn Hw, r: &Regs14, out: &mut Vec<St
     res.map_err(smu_stop)
 }
 
+#[inline(never)]
 pub(super) fn state(s: &Session, hw: &mut dyn Hw, r: &Regs14, out: &mut Vec<String>) -> Result<(), Stop> {
     let [w, size, lo, hi] = ring_regs(hw, r);
     out.push(format!("psp: C2PMSG_81 {:#x}, ring registers 67 {w:#x} 71 {size:#x} 69 {lo:#x} 70 {hi:#x}", hw.reg_read(r.psp.c2pmsg_81).unwrap_or(u32::MAX)));

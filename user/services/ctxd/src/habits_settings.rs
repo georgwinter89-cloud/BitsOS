@@ -78,6 +78,7 @@ pub fn watch(e: Arc<Engine>, sock: PathBuf) {
 
 /// `learned_switch`: kept in settingsd when the service watches it; false when only this run knows it.
 pub fn store(part: &str, on: bool) -> bool {
+    // Poisoned only by a panic, which its message reported.
     let Some(sock) = SOCKET.lock().ok().and_then(|s| s.clone()) else { return false };
     crate::settings::ask(&sock, &json!({"op": "set", "key": format!("{PREFIX}.{part}"), "value": on, "source": "ctxd"}))
         .is_ok_and(|r| r["ok"] == json!(true))

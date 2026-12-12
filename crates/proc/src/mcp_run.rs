@@ -56,8 +56,8 @@ const KILL_RETRY_NS: u64 = 60_000_000_000;
 /// A killed program still in user mode after this long gets its CPU interrupted (`nudge`), and again after
 /// each further interval.
 const NUDGE_EVERY_NS: u64 = 200_000_000;
-/// Programs started over MCP until packages (PK) give them their own ids.
-pub const MCP_PROGRAM: ProgramId = ProgramId(1);
+/// The id an MCP start begins with (a package file takes its package's id); the origin itself is `Process::mcp`.
+pub const MCP_PROGRAM: ProgramId = ProgramId(uapi::mc::MCP_PROGRAM);
 /// init's and the console shell's PATH (userland INIT_PATH, UL-5): stick programs come last.
 /// WY-1a CR6: XDG_RUNTIME_DIR is the directory init makes for user 1000 (bitscomp's Wayland and control sockets).
 /// UL-6: the console shell's language too (glibc falls back to C when the locale is missing).
@@ -847,7 +847,7 @@ mod tests {
     const DENIED: ProgramId = ProgramId(4242);
     impl policy::Engine for DenyTestProgram {
         fn check(&self, s: &policy::Subject, a: &policy::Access<'_>) -> Result<(), policy::Denied> {
-            if s.program == DENIED { Err(policy::Denied { reason: format!("test rule denies {a:?}") }) } else { Ok(()) }
+            if s.program == DENIED { Err(policy::Denied { reason: format!("test rule denies {a:?}"), interrupted: false }) } else { Ok(()) }
         }
     }
     static DENY: DenyTestProgram = DenyTestProgram;

@@ -1,5 +1,11 @@
 //! GX-8b: what the job thread does each round: poll, end jobs, pick, write frames. `lost` holds the path of a fault or
 //! a hang. The chain's lock is taken for each step alone and never across a signal: a fence's callbacks can run anything.
+//!
+//! W67: a submission whose frame finds the chain's lock taken (`gx hw.chain_busy`, a holder that keeps
+//! `amdgpu.psp_live` past its wait) waits in the queue and goes on once the lock is free; it does not end with EIO. A
+//! gang's later member, whose first is on a ring already, waits for the lock in place (`later_member_waits`). In
+//! the Steam jam of 03.12. such an EIO was the path to a lost GL context: the entity's error refuses the context's next
+//! CS (`drm_sched_entity_error`), Mesa reports a reset, and bitscomp's desktop ended after its second rebuild.
 
 use super::chain::Chain;
 use super::frame::{FIXED_DW, Frame, HEAD_DW, RingType};
@@ -9,7 +15,6 @@ use super::heap::Heaps;
 use super::vm::{HwVm, VmIds, VmJob};
 use crate::gpucore::vmring::{Queue, VmError, VmInputs};
 use crate::ipmod::gmc11::CONTEXTS;
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -66,6 +71,17 @@ enum Tried {
     Done,
     /// Not now (a ring is full, no VMID): it stays queued.
     Later(Pend),
+    /// Its first frame found the chain's lock taken before anything of it reached a ring: it stays queued whole, and
+    /// the next round comes soon (`round`), not after the idle nap.
+    ChainBusy(Pend),
+}
+
+/// Why a frame did not go on its ring.
+enum NotPut {
+    /// The chain's lock was not to be had: nothing was written, the `VmJob` comes back.
+    ChainBusy(VmJob),
+    /// The job ends with this errno; the `VmJob` comes back when nothing reached the ring.
+    Failed(Errno, Option<VmJob>),
 }
 
 pub(super) fn now_us() -> u64 {
@@ -164,11 +180,14 @@ impl Inner {
             }
         }
         let mut moved = self.poll(now);
+        let mut chain_wait = false;
         let closing = self.shared.closing.load(Ordering::Acquire);
         if closing || self.shared.lost.load(Ordering::Acquire) {
             self.cancel_queued();
-        } else if self.pump(now) {
-            moved = true;
+        } else {
+            let (placed, waits) = self.pump(now);
+            moved |= placed;
+            chain_wait = waits;
         }
         let busy = self.rings.iter().any(|r| !r.jobs.is_empty());
         if closing {
@@ -181,10 +200,11 @@ impl Inner {
                 return Round::Exit;
             }
         }
-        // Ready but not placed (a VMID, a full ring): only a job's end can change that, and those end on a ring.
+        // Ready but not placed (a VMID, a full ring): only a job's end can change that, and those end on a ring. One
+        // that waits for the chain's lock has no end to wait for: the round comes again soon, as with jobs on a ring.
         // A stopped compute queue has no interrupt to come: its grace is the poll's business.
         let stalling = self.rings.iter().any(|r| r.stall.is_some());
-        if busy { Round::Busy { moved, stalling } } else { Round::Idle }
+        if busy || chain_wait { Round::Busy { moved, stalling } } else { Round::Idle }
     }
 
     /// What `submit` added since the last look; the lock only for the swap.
@@ -216,28 +236,8 @@ impl Inner {
         }
     }
 
-    /// The next submission to try: ready, not behind an earlier one of its entities, the highest priority, the oldest
-    /// among equals. A dependency on a job already on the only ring of a one-job submission counts as met, with a
-    /// pipeline sync in the frame: `drm_sched_entity_add_dependency_cb` waits only for "scheduled" there, and
-    /// `amdgpu_cs_sync_rings` makes it the job's explicit sync.
     fn pick(&self) -> Option<usize> {
-        let mut seen: BTreeSet<u64> = BTreeSet::new();
-        let mut best: Option<usize> = None;
-        for (i, p) in self.queue.iter().enumerate() {
-            let blocked = p.sub.jobs.iter().any(|j| seen.contains(&j.entity.id()));
-            seen.extend(p.sub.jobs.iter().map(|j| j.entity.id()));
-            if blocked || p.later || !self.deps_met(&p.sub) {
-                continue;
-            }
-            if best.is_none_or(|b| self.queue[b].prio < p.prio) {
-                best = Some(i);
-            }
-        }
-        best
-    }
-
-    fn deps_met(&self, s: &drm::job::Submission) -> bool {
-        s.deps.iter().all(|d| fence::is_signaled(d) || self.on_own_ring(s, d))
+        super::queue::pick(&self.queue, |p, d| self.on_own_ring(&p.sub, d))
     }
 
     fn on_own_ring(&self, s: &drm::job::Submission, d: &Arc<fence::Fence>) -> bool {
@@ -245,8 +245,8 @@ impl Inner {
         RingType::of_ip(only.entity.ip_type).is_some_and(|t| self.rings[t.index()].jobs.iter().any(|on| Arc::ptr_eq(&on.hold.sub.jobs[on.member].finished, d)))
     }
 
-    /// Everything ready goes on the rings; true when something did.
-    fn pump(&mut self, now: u64) -> bool {
+    /// Everything ready goes on the rings: whether something did, and whether a submission waits for the chain's lock.
+    fn pump(&mut self, now: u64) -> (bool, bool) {
         self.take_new();
         let mut any = false;
         for p in &mut self.queue {
@@ -260,9 +260,14 @@ impl Inner {
                     p.later = true;
                     self.queue.insert(i, p);
                 }
+                Tried::ChainBusy(p) => {
+                    // Every other submission would wait for the same lock, and could overtake this one.
+                    self.queue.insert(i, p);
+                    return (any, true);
+                }
             }
         }
-        any
+        (any, false)
     }
 
     /// The gang's members go on their rings together or, when one has no room or no VMID, not at all.
@@ -295,9 +300,15 @@ impl Inner {
             }
         }
         let same_ring = p.sub.deps.iter().any(|d| !fence::is_signaled(d));
-        let Pend { sub, regs, .. } = p;
-        drop(regs);
+        let Pend { sub, regs, prio, rings, .. } = p;
         let hold = Arc::new(Hold { sub });
+        let Some(fates) = self.put_gang(&hold, running, vms, same_ring, now) else {
+            // `put_on_ring` clones the hold only for a frame that was written, and that frame's fate makes `put_gang`
+            // answer Some: here nothing holds the submission but `hold`.
+            let Hold { sub } = Arc::into_inner(hold).expect("no frame of a gang that waits for the chain was written");
+            return Tried::ChainBusy(Pend { sub, regs, prio, later: true, rings });
+        };
+        drop(regs);
         let sub = &hold.sub;
         for (i, r) in refused.iter().enumerate() {
             if let Some(e) = r {
@@ -306,37 +317,96 @@ impl Inner {
                 sub.jobs[i].finished.signal_error(*e as i32);
             }
         }
+        for (member, errno) in fates {
+            let j = &sub.jobs[member];
+            j.scheduled.signal();
+            if let Some(e) = errno {
+                j.finished.signal_error(e as i32);
+            }
+        }
+        Tried::Done
+    }
+
+    /// The running members' frames on their rings, in order; what became of each (None: on its ring), told by the
+    /// caller once the gang is through. None: the first frame found the chain's lock taken, so nothing reached a ring
+    /// and every `VmJob` went back (`cancel`): the gang waits whole in the queue. A later member that finds it taken
+    /// waits for it here (`later_member_waits`): its first is on a ring, and a gang's IBs may wait on each other (RADV's
+    /// ACE and GFX pair), so an EIO would leave that one waiting on its ring until the hang ladder ends it.
+    fn put_gang(&mut self, hold: &Arc<Hold>, running: Vec<(usize, RingType)>, vms: Vec<Result<VmJob, Errno>>, same_ring: bool, now: u64) -> Option<Vec<(usize, Option<Errno>)>> {
+        let mut fates = Vec::new();
         // `grab` wrote a flush down as done for the member that got it, so a later member sharing the VMID was told none.
         // A member that fails took that flush with it: the rest of the gang must do it, `forget` only reaches later grabs.
         let mut flush_lost = false;
-        for ((member, ty), vm) in running.into_iter().zip(vms) {
-            let j = &sub.jobs[member];
+        let mut members = running.into_iter().zip(vms);
+        while let Some(((member, ty), vm)) = members.next() {
             let mut vm = match vm {
                 Ok(v) => v,
                 Err(e) => {
                     klog::event!(Warn, "gx", "hw.job_no_vmid", errno = e);
-                    j.scheduled.signal();
-                    j.finished.signal_error(e as i32);
+                    fates.push((member, Some(e)));
                     continue;
                 }
             };
-            j.scheduled.signal();
             if self.shared.lost.load(Ordering::Acquire) {
                 // A member's frame just lost the device: no more words on these queues.
-                j.finished.signal_error(CANCELED as i32);
+                fates.push((member, Some(CANCELED)));
                 vm.cancel();
                 continue;
             }
             vm.needs_flush |= flush_lost;
-            if let Err((e, unused)) = self.put_on_ring(&hold, member, ty, vm, same_ring, now) {
-                flush_lost = true;
-                j.finished.signal_error(e as i32);
-                if let Some(vm) = unused {
-                    vm.cancel();
+            let mut waited = 0u32;
+            let (e, unused) = loop {
+                match self.put_on_ring(hold, member, ty, vm, same_ring, if waited == 0 { now } else { now_us() }) {
+                    Ok(()) => break (None, None),
+                    Err(NotPut::ChainBusy(v)) if fates.is_empty() => {
+                        klog::event!(Debug, "gx", "hw.job_waits_for_chain", ring = ty.name());
+                        v.cancel();
+                        for (_, rest) in members {
+                            if let Ok(v) = rest {
+                                v.cancel();
+                            }
+                        }
+                        return None;
+                    }
+                    Err(NotPut::ChainBusy(v)) => match self.later_member_waits(ty, &mut waited) {
+                        true => vm = v,
+                        false => break (Some(CANCELED), Some(v)),
+                    },
+                    Err(NotPut::Failed(e, unused)) => break (Some(e), unused),
                 }
+            };
+            if waited > 0 && e.is_none() {
+                klog::event!(Warn, "gx", "hw.gang_member_went_on", ring = ty.name(), looks = waited);
+            }
+            let Some(e) = e else {
+                fates.push((member, None));
+                continue;
+            };
+            flush_lost = true;
+            fates.push((member, Some(e)));
+            if let Some(vm) = unused {
+                vm.cancel();
             }
         }
-        Tried::Done
+        Some(fates)
+    }
+
+    /// A gang's later member found the chain's lock taken while its first is on a ring: it waits for the lock, said once,
+    /// for as long as the holder keeps it. False: the job half is stopping (or the device was lost before the wait), and
+    /// it ends unrun. It waits inside the round, so the loss, which only the round sets, cannot come while it waits.
+    /// Each look waits for the lock itself (`Chain::with`); the nap only keeps a chain that answers at once (stopped)
+    /// from turning this into a spin.
+    fn later_member_waits(&self, ty: RingType, waited: &mut u32) -> bool {
+        if self.shared.lost.load(Ordering::Acquire) || self.shared.closing.load(Ordering::Acquire) {
+            klog::event!(Warn, "gx", "hw.gang_member_unrun", ring = ty.name(), looks = *waited; "the device is lost or going while a gang's member waited for the chain");
+            return false;
+        }
+        if *waited == 0 {
+            klog::event!(Warn, "gx", "hw.gang_member_waits", ring = ty.name(); "a gang's later member waits for the chain: its first is on a ring");
+        }
+        *waited = waited.saturating_add(1);
+        sched::sleep_ns(self.cfg.poll_max_ns);
+        true
     }
 
     /// The read pointer room is judged by. With no job on the ring it has read everything, whatever its last write-back
@@ -361,8 +431,8 @@ impl Inner {
 
     /// One frame: the flush this job's VMID wants, the ring's sync, the IBs, the fence. The watch hears of it after the
     /// doorbell: this thread is the only reader of the ring, so no poll falls between. An `Err` gives the `VmJob` back when
-    /// nothing reached the ring: the caller cancels it after the job's end.
-    fn put_on_ring(&mut self, hold: &Arc<Hold>, member: usize, ty: RingType, mut vm: VmJob, deps: bool, now: u64) -> Result<(), (Errno, Option<VmJob>)> {
+    /// nothing reached the ring: the caller cancels it.
+    fn put_on_ring(&mut self, hold: &Arc<Hold>, member: usize, ty: RingType, mut vm: VmJob, deps: bool, now: u64) -> Result<(), NotPut> {
         let ri = ty.index();
         let vmid = vm.vmid as u8;
         // Linux's rule (amdgpu_vmid_grab_used, amdgpu_ids.c): the flush of another ring that has not signaled is no flush
@@ -372,7 +442,7 @@ impl Inner {
         let j = &hold.sub.jobs[member];
         let (rid, fence_mc) = (self.rings[ri].id, self.rings[ri].fence);
         let Some(w) = self.domain.ring(rid) else {
-            return Err((ENODEV, Some(vm)));
+            return Err(NotPut::Failed(ENODEV, Some(vm)));
         };
         let (last, seq) = (w.timeline().emitted(), w.timeline().emitted().wrapping_add(1));
         let rptr = self.rptr_of(&self.rings[ri]);
@@ -394,7 +464,7 @@ impl Inner {
             Ok(h) => h,
             Err(e) => {
                 klog::event!(Error, "gx", "hw.frame_failed", why = format!("{e:?}").as_str());
-                return Err((EIO, Some(vm)));
+                return Err(NotPut::Failed(EIO, Some(vm)));
             }
         };
         let ndw = frame.bound(&head);
@@ -411,13 +481,10 @@ impl Inner {
             Some(Err(VmError::Ring(RingError::Full { need, free }))) => {
                 // `room_for` counted more than any frame takes: a bug, and the job must still end.
                 klog::event!(Error, "gx", "hw.ring_full", ring = ty.name(), need = need, free = free);
-                return Err((EIO, Some(vm)));
+                return Err(NotPut::Failed(EIO, Some(vm)));
             }
-            None => {
-                // The chain's lock was not to be had: nothing was written.
-                klog::event!(Warn, "gx", "hw.chain_busy_at_submit", ring = ty.name());
-                return Err((EIO, Some(vm)));
-            }
+            // The chain's lock was not to be had: nothing was written.
+            None => return Err(NotPut::ChainBusy(vm)),
             other => {
                 // A ring, doorbell or memory write that did not land: nothing can be said about the engine. The words and the
                 // write pointer's shadow come before the doorbell, and SDMA polls that shadow, so the frame may run: what it
@@ -425,7 +492,7 @@ impl Inner {
                 klog::event!(Error, "gx", "hw.submit_failed", ring = ty.name(), why = format!("{other:?}").as_str(); "the device counts as lost");
                 self.shared.lost.store(true, Ordering::Release);
                 self.grave.push(OnRing { seq, hold: hold.clone(), member, vm: Some(vm) });
-                return Err((EIO, None));
+                return Err(NotPut::Failed(EIO, None));
             }
         };
         let meta = JobMeta { owner: Owner::Client { ctx: j.entity.ctx_id(), entity: j.entity.id() }, vmid, pasid: vm.pasid };

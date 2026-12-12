@@ -55,11 +55,11 @@ fn present() -> Option<TestResult> {
 }
 
 /// Runs `f` with a started fake; ends the fake on every way out.
-fn with_fake(port: u16, args: &[&str], f: impl FnOnce(&mut Client, &Services, &Arc<Process>, &Stream) -> TestResult) -> TestResult {
+fn with_fake(args: &[&str], f: impl FnOnce(&mut Client, &Services, &Arc<Process>, &Stream) -> TestResult) -> TestResult {
     if let Some(r) = present() {
         return r;
     }
-    with_services(port, mcp::TOOLS.entries(), |_| {}, |c, s| {
+    with_services(args.get(1).copied().unwrap_or("fake"), mcp::TOOLS.entries(), |_| {}, |c, s| {
         let (p, out) = start(s, args)?;
         let r = f(c, s, &p, &out);
         end(&p);
@@ -68,7 +68,7 @@ fn with_fake(port: u16, args: &[&str], f: impl FnOnce(&mut Client, &Services, &A
 }
 
 fn user_echo() -> TestResult {
-    with_fake(25270, &["echo", "ufake"], |c, s, p, out| {
+    with_fake(&["echo", "ufake"], |c, s, p, out| {
         until("registered", 10, || s.reg.tool_count() == 2)?;
         until("stdout", 5, || text(out).contains("registered 2"))?;
         let t = c.ok("ufake_echo", r#"{"n":3,"text":"ä \"q\""}"#)?;
@@ -88,7 +88,7 @@ fn user_echo() -> TestResult {
 ktest!("mc.svc.user_echo", Safe, user_echo);
 
 fn user_hang() -> TestResult {
-    with_fake(25290, &["hang", "uhang"], |c, s, _p, out| {
+    with_fake(&["hang", "uhang"], |c, s, _p, out| {
         until("registered", 10, || s.reg.tool_count() == 1)?;
         let r = c.call("uhang_hang", r#"{"timeout_ms":400}"#)?;
         kassert!(r.error && r.text.contains("did not answer uhang_hang within"), "{}", r.text);
@@ -101,7 +101,7 @@ fn user_hang() -> TestResult {
 ktest!("mc.svc.user_hang", Safe, user_hang);
 
 fn user_crash() -> TestResult {
-    with_fake(25310, &["crash", "ucrash"], |c, s, p, _out| {
+    with_fake(&["crash", "ucrash"], |c, s, p, _out| {
         until("registered", 10, || s.reg.tool_count() == 1)?;
         let r = c.call("ucrash_crash", r#"{"timeout_ms":5000}"#)?;
         kassert!(r.error && r.text.contains("ended before it answered"), "{}", r.text);
@@ -113,7 +113,7 @@ fn user_crash() -> TestResult {
 ktest!("mc.svc.user_crash", Safe, user_crash);
 
 fn user_many() -> TestResult {
-    with_fake(25330, &["many", "umany", "100"], |c, s, _p, _out| {
+    with_fake(&["many", "umany", "100"], |c, s, _p, _out| {
         until("registered", 10, || s.reg.tool_count() == 100)?;
         let t = c.ok("umany_t042", r#"{"n":42}"#)?;
         kassert!(t == r#"echo {"n":42}"#, "{t}");
@@ -126,7 +126,7 @@ fn user_bad_schema() -> TestResult {
     if let Some(r) = present() {
         return r;
     }
-    with_services(25350, mcp::TOOLS.entries(), |_| {}, |_c, s| {
+    with_services("user-sock", mcp::TOOLS.entries(), |_| {}, |_c, s| {
         let (p, _out) = start(s, &["bad", "ubad"])?;
         let code = p.wait(Some(10 * SEC));
         if code.is_none() {
@@ -142,7 +142,7 @@ ktest!("mc.svc.user_bad_schema", Safe, user_bad_schema);
 /// A service that forks: the child holds the socket (no EOF comes), the parent exits; its tools still vanish
 /// (the watchdog asks the process table), and a call in between fails instead of running into its deadline.
 fn user_fork() -> TestResult {
-    with_fake(25370, &["fork", "ufork"], |_c, s, p, out| {
+    with_fake(&["fork", "ufork"], |_c, s, p, out| {
         until("registered", 10, || s.reg.tool_count() == 1)?;
         let code = p.wait(Some(10 * SEC));
         let child = text(out).lines().find_map(|l| l.strip_prefix("child ").and_then(|n| n.trim().parse::<u32>().ok()));

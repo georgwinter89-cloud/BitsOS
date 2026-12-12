@@ -17,7 +17,7 @@
 //! probe slot for good (`leaked_sessions`) instead of risking a kernel #PF.
 
 use super::PageFlags;
-use crate::idt::{self, TrapFrame};
+use crate::idt::{self, TrapFrame, PF_FETCH};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,9 +48,6 @@ pub enum Refused {
     NoSession,
 }
 
-pub const PF_PRESENT: u64 = 1;
-pub const PF_WRITE: u64 = 1 << 1;
-pub const PF_FETCH: u64 = 1 << 4;
 
 static FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
 static FAULT_ERROR: AtomicU64 = AtomicU64::new(0);

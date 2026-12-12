@@ -14,7 +14,7 @@
 //! compared on. A test of the fake card keeps the default, where such an answer is the first difference.
 
 use super::fold::{Bus, Did, fold};
-use super::rules::Rule;
+use super::rules::{Rule, updated};
 use super::{Line, Section, What, words};
 use crate::gpucore::psp::Bound;
 use crate::gpucore::trail::Access;
@@ -49,6 +49,9 @@ pub struct Compare<'a> {
     held_at: Vec<Option<u64>>,
     /// `answers_kept`: the answers that differ from the trace's, in order, instead of ending the comparison.
     answers: Option<Vec<Diff>>,
+    /// The stage's access right before the one compared now, when it was a read: (dword, answer). What a
+    /// `Rule::Update` holds the write after it against.
+    last_read: Option<(u32, Option<u32>)>,
 }
 
 /// What a rule puts right before one of Linux's writes.
@@ -65,7 +68,7 @@ impl<'a> Compare<'a> {
     /// Every rule must name a register this section writes, and a register has at most one rule of a kind.
     pub fn new(sec: &'a Section<'a>, rules: &'a [Rule]) -> Result<Compare<'a>, Diff> {
         let n = rules.len();
-        let mut c = Compare { sec, rules, hdp: super::hdp_pair(), next: 0, rep: 0, pre: 0, bind: Vec::new(), bind_both: Vec::new(), bind_mes: Vec::new(), bind_at: vec![None; n], used: vec![0; n], half: vec![(None, None); n], held_at: vec![None; n], answers: None };
+        let mut c = Compare { sec, rules, hdp: super::hdp_pair(), next: 0, rep: 0, pre: 0, bind: Vec::new(), bind_both: Vec::new(), bind_mes: Vec::new(), bind_at: vec![None; n], used: vec![0; n], half: vec![(None, None); n], held_at: vec![None; n], answers: None, last_read: None };
         if rules.iter().any(|r| matches!(r, Rule::BindBefore { .. })) {
             c.bind = super::bind_flush().map_err(|e| c.rule_diff(e))?;
         }
@@ -90,7 +93,33 @@ impl<'a> Compare<'a> {
                 }
             }
         }
+        for r in rules {
+            if let Rule::Update { reg, mask, set, why } = *r {
+                c.linux_updates(reg, mask, set, why)?;
+            }
+        }
         Ok(c)
+    }
+
+    /// Linux's own reads and writes of `reg` in the section follow the form a `Rule::Update` declares: at least one
+    /// write right after a read of it, each such write the read with the field set.
+    fn linux_updates(&self, reg: &str, mask: u32, set: u32, why: &str) -> Result<(), Diff> {
+        let mut pairs = 0;
+        for w in self.sec.lines.windows(2) {
+            if let (What::Read { name: a, value: read, .. }, What::Write { name: b, value, .. }) = (w[0].what, w[1].what)
+                && a == reg
+                && b == reg
+            {
+                pairs += 1;
+                if value != updated(read, mask, set) {
+                    return Err(self.rule_diff(format!("a rule declares Linux's update of {reg} ({why}), but at line {} Linux reads {read:#010x} and writes {value:#010x}, not that read with the bits {mask:#x} set to {:#x}", w[1].at, set & mask)));
+                }
+            }
+        }
+        if pairs == 0 {
+            return Err(self.rule_diff(format!("a rule declares Linux's update of {reg} ({why}), but Linux never writes it right after reading it in this section")));
+        }
+        Ok(())
     }
 
     /// From here an answer of the card that differs from the trace's does not end the comparison: it is kept
@@ -166,10 +195,15 @@ impl<'a> Compare<'a> {
                 if pre.get(self.pre).is_none_or(|n| n.0 != r) {
                     self.used[r] += 1;
                 }
+                self.last_read = None;
                 i += 1;
                 continue;
             }
             self.one(l, d, self.sec.lines.get(self.next + 1), did.get(i + 1))?;
+            self.last_read = match *d {
+                Did::Read { dword, value } => Some((dword, value)),
+                _ => None,
+            };
             let times = if let What::Read { times, .. } = l.what { times } else { 1 };
             self.rep += 1;
             if self.rep >= times {
@@ -316,6 +350,9 @@ impl<'a> Compare<'a> {
         if let Some(r) = self.argument(l, name, linux, value) {
             return r;
         }
+        if let Some(r) = self.update(l, name, value) {
+            return r;
+        }
         let rules = self.rules;
         let found = rules.iter().enumerate().find_map(|(i, r)| match r {
             Rule::Address(a) if a.lo == name || a.hi == Some(name) => Some((i, a)),
@@ -346,6 +383,34 @@ impl<'a> Compare<'a> {
             }
             Err(e) => Err(self.diff(Kind::Value, l, format!("Linux writes {linux:#010x} to {name}; the stage writes {value:#010x}, and the rule for it ({}) does not hold: {e}", a.why))),
         }
+    }
+
+    /// A write a `Rule::Update` speaks for (Linux reads `name` on the line right before): the stage's own read of it
+    /// right before, with the field set. None when no such rule names it or Linux's write follows no read of it.
+    fn update(&mut self, l: &Line, name: &str, value: u32) -> Option<Result<(), Diff>> {
+        let What::Write { dword, .. } = l.what else { return None };
+        let rules = self.rules;
+        let (i, mask, set, why) = rules.iter().enumerate().find_map(|(i, r)| match *r {
+            Rule::Update { reg, mask, set, why } if reg == name => Some((i, mask, set, why)),
+            _ => None,
+        })?;
+        let after_read = self.next.checked_sub(1).and_then(|p| self.sec.lines.get(p)).is_some_and(|p| matches!(p.what, What::Read { name: n, .. } if n == name));
+        if !after_read {
+            return None;
+        }
+        self.used[i] += 1;
+        let r = match self.last_read {
+            Some((at, Some(read))) if at == dword => {
+                let want = updated(read, mask, set);
+                if value == want {
+                    Ok(())
+                } else {
+                    Err(self.diff(Kind::Value, l, format!("Linux reads {name} and writes it back with the bits {mask:#x} set to {:#x} ({why}); the stage read {read:#010x} and writes {value:#010x}, not {want:#010x}", set & mask)))
+                }
+            }
+            _ => Err(self.diff(Kind::Value, l, format!("Linux reads {name} and writes it back with the bits {mask:#x} set to {:#x} ({why}); the stage's write of {value:#010x} follows no answered read of {name}", set & mask))),
+        };
+        Some(r)
     }
 
     /// Ends the comparison where it stands (a prefix of the section): every rule must have been used and no

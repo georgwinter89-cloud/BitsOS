@@ -21,8 +21,12 @@ use uapi::errno::*;
 const SEC: u64 = 1_000_000_000;
 const SERIAL: &str = "LEXARQEMUZY1234";
 
+/// The test controller and its disk once the window's verdict is in: it comes after the controllers settled (the
+/// partition table read), and /data waits for it, so this waits for /data (W63 KR: read at once after the settle,
+/// the window said `looking` under host load).
 fn lexar() -> Result<(Arc<Nvme>, Arc<Disk>), String> {
     kassert_settled()?;
+    data::wait_done(120_000);
     let c = controllers().into_iter().find(|c| c.info().ident.is_some_and(|i| i.serial == SERIAL)).ok_or("no controller with the test serial")?;
     let d = block::find(&format!("{}n1", c.name)).ok_or("no namespace disk")?;
     Ok((c, d))

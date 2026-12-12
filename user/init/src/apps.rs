@@ -50,13 +50,26 @@ impl Init {
         matches!(self.apps, Apps::Done)
     }
 
+    /// A file the kernel writes while it decides (/proc/bitsos/...): not there yet is `None`; a read that fails
+    /// otherwise is said (1st, 10th, 100th round) and counts as not there.
+    fn kernel_file(&mut self, rel: &str) -> Option<String> {
+        match std::fs::read_to_string(self.opts.at(rel)) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                self.log_repeat(rel, &format!("{rel}: cannot read it ({e}); counted as not there yet"));
+                None
+            }
+        }
+    }
+
     fn apps_wait(&self) -> Duration {
         let test = (!self.opts.root.is_empty()).then(|| std::env::var(APPS_WAIT_ENV).ok()).flatten();
         test.and_then(|v| v.parse().ok()).map_or(APPS_WAIT, Duration::from_secs)
     }
 
     fn apps_decide(&mut self) {
-        let text = std::fs::read_to_string(self.opts.at(st::DATA_STATE)).ok();
+        let text = self.kernel_file(st::DATA_STATE);
         let wait = self.apps_wait();
         match st::data(text.as_deref()) {
             Data::Pending(phase) if self.born.elapsed() < wait => self.apps_line(&st::line_waiting(&phase)),
@@ -90,7 +103,8 @@ impl Init {
             }
             Ok(s) if s.file_type() == "directory" => return Err(format!("{} belongs to uid {}, not root", st::DATA_APPS, s.uid)),
             Ok(s) => return Err(format!("{} is a {}, not a directory", st::DATA_APPS, s.file_type())),
-            Err(_) => {
+            Err(e) => {
+                self.missing(st::DATA_APPS, e);
                 mkdir_p(&src, 0o755).map_err(|e| format!("cannot make {} ({e})", st::DATA_APPS))?;
                 self.log(&format!("{}: made (mode 755)", st::DATA_APPS));
             }
@@ -98,7 +112,10 @@ impl Init {
         match usys::lstat(&dst) {
             Ok(s) if s.file_type() == "directory" => {}
             Ok(s) => return Err(format!("{} is a {}, not a directory", st::APPS, s.file_type())),
-            Err(_) => mkdir_p(&dst, 0o755).map_err(|e| format!("cannot make {} ({e})", st::APPS))?,
+            Err(e) => {
+                self.missing(st::APPS, e);
+                mkdir_p(&dst, 0o755).map_err(|e| format!("cannot make {} ({e})", st::APPS))?
+            }
         }
         if test {
             self.log(&format!("{}: bind mount of {} skipped under a test root", st::APPS, st::DATA_APPS));
@@ -114,8 +131,15 @@ impl Init {
     }
 
     fn apps_volume(&mut self, bound: Instant) {
-        let window = std::fs::read_to_string(self.opts.at(st::DATA_WINDOW)).ok();
-        let image = usys::stat(&self.opts.at(st::STICK_IMAGE)).ok().filter(|s| s.file_type() == "regular").map(|s| s.size.max(0) as u64);
+        let window = self.kernel_file(st::DATA_WINDOW);
+        let image = match usys::stat(&self.opts.at(st::STICK_IMAGE)) {
+            Ok(s) => (s.file_type() == "regular").then_some(s.size.max(0) as u64),
+            Err(usys::ENOENT) => None,
+            Err(e) => {
+                self.log_repeat("stickimage", &format!("{}: cannot look at it ({e}); counted as absent", st::STICK_IMAGE));
+                None
+            }
+        };
         let shown = mounted(&self.opts.at(st::STICK_DATA));
         match st::volume(window.as_deref(), image, shown, bound.elapsed() >= SETTLE) {
             Some(v) => {
@@ -134,8 +158,11 @@ impl Init {
 
     fn apps_line(&mut self, line: &str) {
         let p = self.opts.at(st::STATE_FILE);
-        if let Some(dir) = std::path::Path::new(&p).parent().and_then(|d| d.to_str()) {
-            let _ = mkdir_p(dir, 0o755);
+        // A folder that cannot be made fails the write below, which is said there; its own reason is said first.
+        if let Some(dir) = std::path::Path::new(&p).parent().and_then(|d| d.to_str())
+            && let Err(e) = mkdir_p(dir, 0o755)
+        {
+            self.log_repeat("appsdir", &format!("{dir}: cannot make it ({e})"));
         }
         match write_if_changed(&p, line) {
             Ok(true) => {
@@ -171,7 +198,7 @@ impl Init {
         cmd.arg("register").env_clear().env("PATH", SHELL_PATH).env("HOME", "/root").current_dir("/");
         let kmsg = || std::fs::OpenOptions::new().write(true).open("/dev/kmsg").map(Stdio::from).unwrap_or_else(|_| Stdio::null());
         cmd.stdin(Stdio::null()).stdout(kmsg()).stderr(kmsg());
-        match cmd.spawn() {
+        match initlib::harvest::spawn(&mut cmd) {
             Ok(child) => {
                 let pid = child.id() as usize;
                 drop(child);

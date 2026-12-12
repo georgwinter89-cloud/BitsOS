@@ -9,6 +9,14 @@ use alloc::vec::Vec;
 
 pub(crate) type Entry = (u64, u64);
 
+/// One `tree_walk`: which tree, the first key wanted, how many entries, and where they go.
+struct Walk<'a> {
+    tree: Tree,
+    from: u64,
+    limit: usize,
+    out: &'a mut Vec<(u64, Entry)>,
+}
+
 fn kind_of(level: u32) -> u8 {
     if level == 0 { KIND_LEAF } else { KIND_INNER }
 }
@@ -196,11 +204,11 @@ impl Pool {
         if root == 0 || depth == 0 || from >= capacity(depth) {
             return Ok(());
         }
-        self.walk_page(root, depth - 1, 0, tree, from, limit, out)
+        self.walk_page(root, depth - 1, 0, &mut Walk { tree, from, limit, out })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk_page(&mut self, p: u64, level: u32, base: u64, tree: Tree, from: u64, limit: usize, out: &mut Vec<(u64, Entry)>) -> Result<()> {
+    fn walk_page(&mut self, p: u64, level: u32, base: u64, w: &mut Walk<'_>) -> Result<()> {
+        let (tree, from, limit) = (w.tree, w.from, w.limit);
         let mut ents: Vec<(u64, Entry)> = Vec::new();
         {
             let b = self.checked_page(p, level, tree)?;
@@ -215,14 +223,14 @@ impl Pool {
             }
         }
         for (k, e) in ents {
-            if out.len() >= limit {
+            if w.out.len() >= limit {
                 return Ok(());
             }
             if level == 0 {
-                out.try_reserve(1).map_err(|_| VolError::NoMemory)?;
-                out.push((k, e));
+                w.out.try_reserve(1).map_err(|_| VolError::NoMemory)?;
+                w.out.push((k, e));
             } else {
-                self.walk_page(e.0, level - 1, k, tree, from, limit, out)?;
+                self.walk_page(e.0, level - 1, k, w)?;
             }
         }
         Ok(())

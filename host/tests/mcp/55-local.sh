@@ -5,8 +5,14 @@
 # /bin/assist (here /bin/mcp-fakesvc as uid 1000, started through the network side's `run`) gets one refusal
 # line and the refusal is in the log; the network side goes on answering; after a Reload (host/mcp/reload.mjs,
 # as mcp/50-reload.sh) the new kernel has made the socket again and refuses the same way.
+# proves: the local tools socket refuses every program but the boot's assist with one logged line, the network side answers on, and a Reloaded kernel makes the socket again
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-55-local}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -24,7 +30,7 @@ HOST="127.0.0.1:$FWD"
 SOCK=/run/bitsos/tools.sock
 export BITSOS_TOKEN="$TOKEN"
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 stop_qemu "$NAME"
 rm -f "$LOG"
 cargo xtask qemu --name "$NAME" --net igb --smp 4 --hostfwd "$FWD:8765" --timeout 500 --serial-log "$LOG" > "$RUN_DIR/qemu.out" 2>&1 &

@@ -54,9 +54,10 @@ fn results_round_trip() {
 
 #[test]
 fn hello_and_list_round_trip() {
-    let h = Hello { mode: Mode::Both, port: 8766, conns: 8, version: "0.1.0".into() };
+    let h = Hello { port: 8766, conns: 8, version: "0.1.0".into() };
     assert_eq!(decode_hello_answer(&encode_hello_answer(&h)), Some(h));
-    assert_eq!(decode_hello_answer(r#"{"mode":"nope","port":1,"conns":1}"#), None);
+    assert_eq!(decode_hello_answer(r#"{"mode":"service","port":0,"conns":1}"#), None, "port 0");
+    assert_eq!(decode_hello_answer(r#"{"mode":"service","conns":1}"#), None, "no port");
     let t = Listed { name: "hw_info".into(), description: "Facts \"quoted\".".into(), schema: r#"{"type":"object","properties":{}}"#.into(), owner: "MC".into(), safety: Safety::Read, verified: true, pid: None, service: false, installer: false };
     let s = Listed { name: "journal".into(), pid: Some(77), service: true, ..t.clone() };
     let i = Listed { name: "reload".into(), safety: Safety::Change, installer: true, ..t.clone() };
@@ -64,16 +65,13 @@ fn hello_and_list_round_trip() {
     assert_eq!(decode_list_answer(&encode_list_answer(&v)), Some(v));
 }
 
+/// Wave 65: `mode` is no longer a choice, but the answer still names `service`, the one word a bitsmcp from
+/// before the wave serves under (TLS only); the new decoder does not need it.
 #[test]
-fn modes_and_ports() {
-    assert_eq!(Mode::parse(" both "), Some(Mode::Both));
-    assert_eq!(Mode::parse("on"), None);
-    assert_eq!(Mode::Both.service_port(8765), Some(8766));
-    assert_eq!(Mode::Both.service_port(65535), None);
-    assert_eq!(Mode::Service.service_port(8765), Some(8765));
-    assert_eq!(Mode::Kernel.service_port(8765), None);
-    assert!(Mode::Both.kernel_serves() && Mode::Both.service_serves());
-    assert!(!Mode::Service.kernel_serves() && !Mode::Kernel.service_serves());
+fn hello_still_says_service() {
+    let t = encode_hello_answer(&Hello { port: 8765, conns: 3, version: "1".into() });
+    assert!(t.starts_with(r#"{"mode":"service","port":8765,"conns":3,"#), "{t}");
+    assert_eq!(decode_hello_answer(r#"{"port":8765,"conns":3}"#).map(|h| h.port), Some(8765));
 }
 
 #[test]

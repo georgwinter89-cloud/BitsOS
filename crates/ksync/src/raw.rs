@@ -1,5 +1,8 @@
 //! What every lock kind shares: its name, its class (resolved once), and the bookkeeping around taking and
-//! releasing it (statistics always, the order checker in debug builds, the per-CPU allocator-lock count).
+//! releasing it (statistics in the test kernel, the order checker in debug builds, the per-CPU allocator-lock
+//! count). RV-15: the everyday kernel (no feature `lockstat`) keeps no statistics, so taking and releasing a lock
+//! reads no clock, as Linux without CONFIG_LOCK_STAT; only a contended acquisition times its wait (the lock-wait
+//! trace, like Linux's contention tracepoints).
 //!
 //! Order of events for one lock: `before` (resolve, check the order, count an allocator lock) → the lock word
 //! is taken → `acquired` (statistics, held list) → ... → `release` (statistics, held list, then the word). The allocator
@@ -14,6 +17,7 @@
 use crate::class::{ClassCache, LockClass, PENDING};
 use crate::cpu::{IrqOff, with_cpu};
 use crate::lockdep::LockKind;
+use crate::lockstat::{self, Stamp};
 use core::sync::atomic::Ordering;
 
 pub(crate) struct Meta {
@@ -25,12 +29,12 @@ pub(crate) struct Meta {
 #[derive(Clone, Copy)]
 pub(crate) struct Acq {
     class: &'static LockClass,
-    t0: u64,
+    t0: Stamp,
     #[cfg(debug_assertions)]
     tracked: bool,
 }
 
-fn ticks() -> u64 {
+pub(crate) fn ticks() -> u64 {
     hal::cpu::rdtsc()
 }
 
@@ -144,24 +148,14 @@ impl Meta {
 
     /// The lock was not taken after `before`/`before_try` (try failed, timeout).
     pub fn abandoned(&self, c: &'static LockClass, timeout: bool) {
-        let s = c.stats.here();
-        if timeout {
-            s.timeouts.fetch_add(1, Ordering::Relaxed);
-        } else {
-            s.try_failed.fetch_add(1, Ordering::Relaxed);
-        }
+        lockstat::count_abandoned(c, timeout);
         Self::uncount_alloc(c);
     }
 
     /// The lock is taken; `wait_ticks` is Some when it had to wait.
     pub fn acquired(&self, c: &'static LockClass, addr: usize, kind: LockKind, wait_ticks: Option<u64>) -> Acq {
-        // PF-2: this CPU's slot of the class, so CPUs taking different locks of one class share no line.
-        let s = c.stats.here();
-        s.acquired.fetch_add(1, Ordering::Relaxed);
+        lockstat::count_acquired(c, wait_ticks);
         if let Some(w) = wait_ticks {
-            s.contended.fetch_add(1, Ordering::Relaxed);
-            s.wait_ticks.fetch_add(w, Ordering::Relaxed);
-            s.wait_max.fetch_max(w, Ordering::Relaxed);
             // RB-7a: the lock-wait trace (klog::trace::lock_wait takes no lock and never spins).
             if let Some(h) = SLOW_WAIT_HOOK.get() {
                 h(c.name(), addr, w);
@@ -172,7 +166,7 @@ impl Meta {
         let _ = (addr, kind);
         Acq {
             class: c,
-            t0: ticks(),
+            t0: lockstat::stamp(),
             #[cfg(debug_assertions)]
             tracked,
         }
@@ -181,10 +175,7 @@ impl Meta {
     /// Releases: statistics and the held list first (so the list never shows a lock that is free), then
     /// `unlock` stores the lock word, then the allocator count goes down.
     pub fn release(&self, a: Acq, addr: usize, unlock: impl FnOnce()) {
-        let held = ticks().wrapping_sub(a.t0);
-        let s = a.class.stats.here();
-        s.hold_ticks.fetch_add(held, Ordering::Relaxed);
-        s.hold_max.fetch_max(held, Ordering::Relaxed);
+        lockstat::count_released(a.class, a.t0);
         #[cfg(debug_assertions)]
         if a.tracked {
             crate::lockdep::imp::tracked_pop(addr);
@@ -210,4 +201,41 @@ static SLOW_WAIT_HOOK: crate::Once<fn(&'static str, usize, u64)> = crate::Once::
 /// Installs the contended-acquire hook once (klogd: `klog::trace::lock_wait`); later calls keep the first.
 pub fn set_slow_wait_hook(f: fn(&'static str, usize, u64)) {
     SLOW_WAIT_HOOK.get_or_init(|| f);
+}
+
+/// The holder of a lock a thread has slept a slice for (W67).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Holder {
+    /// Its thread id (`thread_id`).
+    pub id: u64,
+    pub state: crate::HolderState,
+}
+
+/// One report of a long wait (`mutex::HOLD_SLICE_NS`): the lock, who holds it and since when at least.
+/// No lock address: the trace entry has no word left for it, and the waiter's own `trace.lock_wait` line names it.
+#[derive(Clone, Copy, Debug)]
+pub struct LongWait {
+    /// The lock's class name.
+    pub name: &'static str,
+    /// None: the lock was held but its owner word empty (a hand-over in progress).
+    pub holder: Option<Holder>,
+    /// Where the holder took it; None before the first acquisition was recorded.
+    pub site: Option<&'static core::panic::Location<'static>>,
+    /// How long the holder has held it at least: since the waiter went to sleep or, if the lock changed hands
+    /// meanwhile, since the report that saw the change.
+    pub held_ns: u64,
+}
+
+/// W67: called with every long-wait report (klogd: `klog::trace::lock_hold`, lock-free and allocation-free).
+static LONG_WAIT_HOOK: crate::Once<fn(&LongWait)> = crate::Once::new();
+
+/// Installs the long-wait hook once; later calls keep the first.
+pub fn set_long_wait_hook(f: fn(&LongWait)) {
+    LONG_WAIT_HOOK.get_or_init(|| f);
+}
+
+pub(crate) fn long_wait(w: &LongWait) {
+    if let Some(h) = LONG_WAIT_HOOK.get() {
+        h(w);
+    }
 }

@@ -53,9 +53,9 @@ fn the_installer() -> Result<u32, String> {
 
 /// A gate whose installer holds seat 9.
 fn gate() -> Gate {
-    let mut cfg = ServerConfig::new(TOKEN);
-    cfg.addr.port = 8765;
-    let g = Gate::new(cfg, Arc::new(crate::host::StdEnv), &TOOLS, None, Mode::Service).with_check(the_installer).with_wall(fake_wall);
+    let mut cfg = Config::new(TOKEN);
+    cfg.port = 8765;
+    let g = Gate::new(cfg, Arc::new(crate::host::StdEnv), &TOOLS, None).with_check(the_installer).with_wall(fake_wall);
     g.command_as(9, &AtomicBool::new(false), &inst::encode_claim()).unwrap();
     g
 }
@@ -211,7 +211,7 @@ fn request_access_and_pair_client_are_questions_for_the_installer() {
     assert_eq!(h.join().unwrap().kind, Kind::Pair);
     assert!(pair.starts_with("yes"), "{pair}");
     // Without an installer: EPERM, as every installer request.
-    let lone = Gate::new(ServerConfig::new(TOKEN), Arc::new(crate::host::StdEnv), &TOOLS, None, Mode::Service).with_wall(fake_wall);
+    let lone = Gate::new(Config::new(TOKEN), Arc::new(crate::host::StdEnv), &TOOLS, None).with_wall(fake_wall);
     let la = authed(&lone);
     assert_eq!(lone.command(&la, &wire::encode_install(&req("request_access", "{}", &a()))).err(), Some(EPERM));
     std::thread::sleep(Duration::from_millis(1));

@@ -37,9 +37,9 @@ uapi = { path = "../uapi" }
 # (`bitsboot_pure::gens::choose`) starts next.
 fs-fat = { path = "../fs-fat" }
 bitsboot = { path = "../../boot/bitsboot" }
-# V2-LANES MC-3 names it for screen's PNG (no_std + alloc, pinned). Its inflate reads the PNG back in the
-# tests; the deflate side is src/deflate.rs (miniz's compressor needs more than a 64 KiB kernel stack, see there).
-miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+# screen's PNG writer and reader, shared with the boot screen's still pictures (AS-4; miniz_oxide 0.9.1 inside, as
+# V2-LANES MC-3 names it).
+bitspng = { path = "../bitspng" }
 
 [lints]
 workspace = true

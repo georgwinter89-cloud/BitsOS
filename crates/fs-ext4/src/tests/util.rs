@@ -46,7 +46,7 @@ pub fn opts() -> Options {
     Options { writable: true, now }
 }
 
-/// A scratch directory below the target directory, removed with the value.
+/// A scratch directory on tmpfs (`scratch::base`), removed with the value.
 pub struct Scratch {
     dir: PathBuf,
     _sync: SyncGuard,
@@ -70,11 +70,7 @@ impl Scratch {
     }
 
     fn with(g: SyncGuard) -> Scratch {
-        let base = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| {
-            let exe = std::env::current_exe().unwrap();
-            exe.ancestors().find(|a| a.file_name().is_some_and(|n| n == "target")).map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir)
-        });
-        let d = base.join("fs-ext4-tests").join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let d = super::scratch::base().join(format!("{}-{}", super::scratch::me(), N.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         Scratch { dir: d, _sync: g }
@@ -181,4 +177,31 @@ pub fn lookup(v: &Volume, path: &str) -> u32 {
         cur = v.list(cur).unwrap().into_iter().find(|(n, _, _)| n == part.as_bytes()).unwrap_or_else(|| panic!("{path}: no {part}")).1;
     }
     cur
+}
+
+/// A pool image file or a partition on the host, read only: every write is refused. `bs`: the device's block size
+/// (a pool keeps the block size it was made on: an NVMe partition's 512, an image's 4096).
+pub struct HostFile {
+    pub file: std::fs::File,
+    pub len: u64,
+    pub bs: u32,
+}
+
+impl devmodel::block::BlockDevice for HostFile {
+    fn name(&self) -> &str {
+        "host"
+    }
+    fn info(&self) -> devmodel::block::BlockInfo {
+        devmodel::block::BlockInfo { block_size: self.bs, blocks: self.len / u64::from(self.bs), read_only: true, max_blocks_per_request: (1 << 20) / self.bs, supports_discard: false, has_volatile_cache: false }
+    }
+    fn read_blocks(&self, lba: u64, buf: &mut [u8], _p: devmodel::block::IoPriority) -> Result<(), devmodel::DevError> {
+        use std::os::unix::fs::FileExt;
+        self.file.read_exact_at(buf, lba * u64::from(self.bs)).map_err(|_| devmodel::DevError::Io)
+    }
+    fn write_blocks(&self, _: u64, _: &[u8], _: bool, _: devmodel::block::IoPriority) -> Result<(), devmodel::DevError> {
+        Err(devmodel::DevError::Refused)
+    }
+    fn flush(&self) -> Result<(), devmodel::DevError> {
+        Ok(())
+    }
 }

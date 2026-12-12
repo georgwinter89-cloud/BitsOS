@@ -1,5 +1,5 @@
-// remote_desk_check.mjs (GP-R2): the remote desk's tools against a stand-in of the Gaming-PC's kernel MCP server on
-// this host, no QEMU. Checks:
+// remote_desk_check.mjs (GP-R2): the remote desk's tools against a stand-in of the Gaming-PC's MCP service on this
+// host, no QEMU (wave 65: bitsmcp over mutual TLS, the desk's key paired and the service's key pinned). Checks:
 //   1. every client tool given --gaming-pc finds the default token file as selftest/collect do (host/mcp/token.mjs):
 //      below USERPROFILE (where the Windows session of 15.11. put it), below HOME, BITSOS_TOKEN_FILE; paths with
 //      spaces; none -> exit 2 with the place named; without --gaming-pc no default file is read and nothing is sent;
@@ -7,16 +7,25 @@
 //   3. stage 8 and step 30: the card runs on its interrupt (no CONFIG line keeps it polled): a polled card, a failed
 //      stage or no vector is red; a reload_info error does not stop collect;
 //   4. the heartbeat: a ktest call that answers only after 3.5 s leaves no pause over the stand-in's 1.5 s gap, and
-//      collect waits until the stand-in's proof (3 s of answers, the kernel's rule in small) says confirmed.
+//      collect's own wait after the steps sees the stand-in's proof (3 s of answers from the slow ktest's answer on,
+//      the kernel's rule in small) say confirmed;
+//   6. wave 65: --tls auto finds the key store beside the token file (also --gaming-pc without --token-file); a key
+//      the stand-in has not paired, or another server key than the pinned one, stops collect at once (exit 2);
+//      without full access collect holds before the first step (exit 3), --request-access asks for it and runs;
+//      an access that ends during a phase holds at that step; a pin error is not retried while collect waits for a
+//      restart either; selftest checks the store and the pin (a store with this desk's key but no pin: pair first).
 // Usage: node remote_desk_check.mjs <run dir> <port>; prints "ok: ..." lines, exit 1 on the first red.
 import { spawn } from 'node:child_process';
-import { createServer } from 'node:http';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:https';
+import { chmodSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { holds, judge, list, readFact, shape } from '../../remote-desk/collect.mjs';
+import { holds, judge, Link, list, NO_ACCESS, readFact, retryable, shape } from '../../remote-desk/collect.mjs';
+import { accessState, hoursOf } from '../../mcp/access.mjs';
 import * as ph from '../../remote-desk/phase.mjs';
-import { defaultTokenFile, tokenFileCandidates, tokenFileFor } from '../../mcp/token.mjs';
+import { McpError } from '../../mcp/mcp-call.mjs';
+import { clientKey, writePin } from '../../mcp/mcp-keys.mjs';
+import { defaultTokenFile, deskFiles, storeBase, tokenFileCandidates, tokenFileFor } from '../../mcp/token.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..', '..', '..');
@@ -112,9 +121,24 @@ both('21-block', BLOCK(false, false), BLOCK(true, true), 'internal_disks.off/.on
 need(['26b-latency', '37-data-window', '38-data-moved'].every((id) => step(id)?.kind === 'read' && ['latency', 'read_file'].includes(step(id).tool)), 'the new steps only read');
 need(judge(step('26b-latency'), false, 'input-to-screen latency per frame (...)\nconsole: frames=12 min_us=1600').length === 0, '26b keeps the console path');
 
-// 4. A stand-in kernel MCP server: the token, the answers of a few steps, a slow ktest, and the proof in small.
+// 4. A stand-in of the MCP service: TLS with its own key, only the paired desk key, the token, the access (MC-10),
+// the answers of a few steps, a slow ktest, and the proof in small.
+// The stand-in's own key, made as the desk's are (mcp-keys.mjs clientKey: P-256, a self-signed certificate).
+const keyIn = (name) => { rmSync(join(runDir, name), { recursive: true, force: true }); return clientKey(join(runDir, name), { make: true }); };
+const serverKey = keyIn('stand-in key');
+// The desk's store beside each token file (USERPROFILE's and HOME's), the same key in both; the stand-in's key pinned.
+const storeIn = (h) => join(h, '.config', 'bitsos-gaming-pc', 'bitsos-mcp');
+const desk = clientKey(storeIn(prof), { make: true });
+cpSync(storeIn(prof), storeIn(home), { recursive: true });
+let paired = desk.der;
+// What the gate offers without full access (crates/mcp-wire gate.rs GATE); `granted`: Georg's yes at the keyboard.
+const NARROW = ['events', 'gpu', 'hw_info', 'ktest', 'log', 'metrics', 'output', 'reload_info', 'stop', 'system_list', 'version', 'access_status', 'request_access'];
+let granted = true, grantsAsked = 0;
+const DROPPED = (tool) => `${tool} is not offered by the user-space MCP service (bitsmcp): no full access for this client.`;
 const NEED_MS = 3000, GAP_MS = 1500;
-const proof = { first: null, last: null, gaps: 0, done: false, answers: [] };
+// The proof starts with the slow ktest's answer (`armed`), so a run whose last step is that ktest always ends in
+// collect's own wait after the steps, whatever the handshakes and access checks before it cost.
+const proof = { first: null, last: null, gaps: 0, done: false, answers: [], armed: false };
 let configGone = false, rtlLog = RTL, reloadFails = false, calls = 0, played = false;
 const asked = [];
 let msiSet = true, msiCount = 100, msiStep = 50, keysAll = true, typed = true, guardHash = '0x00000000deadbeef';
@@ -133,15 +157,19 @@ const answered = () => {
   const now = Date.now();
   proof.answers.push(now);
   if (proof.last !== null && now - proof.last > GAP_MS) { proof.first = null; proof.gaps++; }
-  proof.first ??= now;
   proof.last = now;
+  if (!proof.armed) return;
+  proof.first ??= now;
   if (now - proof.first >= NEED_MS) proof.done = true;
 };
 const text = (name, args) => {
+  if (name === 'access_status') return granted ? 'full access for this client until 2026-12-02 22:00 (local time, unix 1796248800), 8 h 0 min left' : 'no full access for this client: read tools only; installs need a yes at the Mini-PC\'s keyboard. Ask with request_access.';
+  if (name === 'request_access') { grantsAsked++; granted = true; return `full access for this client until 2026-12-02 22:00 (local time, unix 1796248800), ${args.hours} h 0 min left`; }
   // As the kernel: proven, then one answer while OK goes onto the stick, then confirmed.
   if (name === 'reload_info' && proof.done && !proof.wrote) { proof.wrote = true; return 'boot confirmation (RB-6): generation 9: writing OK to the stick'; }
   if (name === 'reload_info') return proof.done ? 'boot confirmation (RB-6): generation 9 confirmed (OK) in this boot' : 'boot confirmation (RB-6): generation 9 waits for its confirmation: MCP answers seen over 0 s of 3 s';
   if (name === 'log' && args.name === 'config') return configGone ? '(no lines)' : CONFIG();
+  if (name === 'hw_info' && args.section === 'kernel') return 'kernel BitsOS V2\nprofile=gaming-pc reason=dmi tiers=net,stick';
   if (name === 'log' && args.name === 'rtl8126.') return rtlLog;
   if (name === 'hw_info' && args.section === 'msi') return msiSet ? `msi: 1 sets\n83:00.0 rtl8126 msix #0: cpu 3 vector 0x41 count ${msiCount += msiStep} suppressed 0 storms 0` : 'msi: 0 sets';
   if (name === 'snd') return 'outputs n=5\ntarget=auto (write: auto|jack|hdmi|usb)';
@@ -156,10 +184,12 @@ const text = (name, args) => {
   if (name === 'ktest') return 'KTEST done passed=6 failed=0 skipped=0\npassed=6 failed=0 skipped=0 refused=0';
   return `(stand-in: no answer for ${name})`;
 };
-const server = createServer((req, res) => {
+const server = createServer({ key: serverKey.key, cert: serverKey.cert, requestCert: true, rejectUnauthorized: false, minVersion: 'TLSv1.3' }, (req, res) => {
   const parts = [];
   req.on('data', (d) => parts.push(d));
   req.on('end', () => {
+    const peer = req.socket.getPeerCertificate(true)?.raw;
+    if (!peer || Buffer.compare(peer, paired) !== 0) { req.socket.destroy(); return; }
     calls++;
     if (req.headers.authorization !== `Bearer ${TOKEN}`) { res.writeHead(401).end(); return; }
     const m = JSON.parse(Buffer.concat(parts).toString('utf8'));
@@ -168,18 +198,29 @@ const server = createServer((req, res) => {
     if (m.method === 'initialize') { reply({ protocolVersion: '2025-06-18', serverInfo: { name: 'stand-in', version: '1' } }); return; }
     const { name, arguments: args } = m.params;
     asked.push(name);
+    // Georg takes the access back while a phase runs (the stand-in's cue: a log read of this name).
+    if (name === 'log' && args?.name === 'revoke-here') granted = false;
+    if (!granted && !NARROW.includes(name)) { reply({ content: [{ type: 'text', text: DROPPED(name) }], isError: true }); return; }
     if (name === 'reload_info' && reloadFails) { res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: m.id, error: { code: -32000, message: 'stand-in: busy' } })); return; }
     // MCP's read_file runs on a kernel thread: /proc/mounts is self/mounts, and a kernel thread has no self.
     if (name === 'read_file' && /^\/proc\/(mounts|self\/)/.test(args?.path ?? '')) { reply({ content: [{ type: 'text', text: 'read_file: /proc/mounts: no such file or directory' }], isError: true }); return; }
     if (name === 'snd_ton') played = true;
     const body = { content: [{ type: 'text', text: text(name, args ?? {}) }] };
-    if (name === 'ktest') setTimeout(() => reply(body), 3500);
+    if (name === 'ktest') setTimeout(() => { proof.armed = true; reply(body); }, 3500);
     else if (name === 'input' && args?.since !== undefined && args.wait_ms > 0 && !eventsFrom(args.since).length) setTimeout(() => reply(body), Math.min(args.wait_ms, 1000));
     else reply(body);
   });
 });
+// As bitsmcp: a client key that is not the paired one is closed after the handshake.
+server.on('secureConnection', (sock) => {
+  const got = sock.getPeerCertificate(true)?.raw;
+  if (!got || Buffer.compare(got, paired) !== 0) sock.destroy();
+});
+let tcpSeen = 0;
+server.on('connection', () => { tcpSeen++; });
 await new Promise((r) => server.listen(port, '127.0.0.1', r));
 const host = `127.0.0.1:${port}`;
+for (const h of [prof, home]) writePin(storeIn(h), host, serverKey.der);
 const node = (args, env) => new Promise((done) => {
   const c = spawn(process.execPath, args, { cwd: ROOT, env: { PATH: process.env.PATH, ...env } });
   let out = '';
@@ -188,32 +229,45 @@ const node = (args, env) => new Promise((done) => {
   c.on('close', (code) => done({ code, out }));
 });
 const mcpCall = join(ROOT, 'host', 'mcp', 'mcp-call.mjs');
-let r = await node([mcpCall, host, 'reload_info', '--gaming-pc'], { USERPROFILE: prof, HOME: join(tmp, 'nowhere') });
-need(r.code === 0 && r.out.includes('generation 9'), `mcp-call.mjs --gaming-pc finds the token below USERPROFILE without --token-file (exit ${r.code}: ${r.out.trim()})`);
-r = await node([mcpCall, host, 'reload_info', '--gaming-pc'], { HOME: home });
-need(r.code === 0, `mcp-call.mjs --gaming-pc finds it below HOME (exit ${r.code})`);
+let r = await node([mcpCall, host, 'reload_info', '--gaming-pc', '--tls', 'auto'], { USERPROFILE: prof, HOME: join(tmp, 'nowhere') });
+need(r.code === 0 && r.out.includes('generation 9'), `mcp-call.mjs --gaming-pc --tls auto finds the token and the key store below USERPROFILE without --token-file (exit ${r.code}: ${r.out.trim()})`);
+r = await node([mcpCall, host, 'reload_info', '--gaming-pc', '--tls', 'auto'], { HOME: home });
+need(r.code === 0, `mcp-call.mjs --gaming-pc --tls auto finds both below HOME (exit ${r.code}: ${r.out.trim()})`);
+r = await node([mcpCall, host, 'reload_info', '--gaming-pc', '--tls', 'auto'], { USERPROFILE: prof, BITSOS_TOKEN: TOKEN });
+need(r.code === 0, `with BITSOS_TOKEN the store is still the one beside the Gaming-PC's token file (exit ${r.code}: ${r.out.trim()})`);
+need(storeBase(undefined, true, { USERPROFILE: prof }) === inProf && storeBase('t.txt', false, {}) === 't.txt' && storeBase(undefined, false, { USERPROFILE: prof }) === undefined,
+  'storeBase: the token file given, else the Gaming-PC\'s default place, else none');
 calls = 0;
 r = await node([mcpCall, host, 'reload_info'], { USERPROFILE: prof, HOME: home });
 need(r.code === 2 && r.out.includes('no token') && r.out.includes('--gaming-pc') && calls === 0,
   `without --gaming-pc (a call to the Mini-PC that forgot its token): exit 2 "no token", nothing sent (exit ${r.code}, ${calls} requests)`);
-for (const tool of ['push.mjs', 'install.mjs', 'reload.mjs', 'echt.mjs', 'access.mjs', 'pair.mjs']) {
-  const src = (await import('node:fs')).readFileSync(join(ROOT, 'host', 'mcp', tool), 'utf8');
-  need(src.includes("tokenFileFor(opts['token-file'], opts['gaming-pc'])") && src.includes('--gaming-pc'), `${tool} reads the default file only with --gaming-pc`);
+const files = (opts, env) => JSON.stringify(deskFiles(opts, undefined, env));
+need(files({ 'gaming-pc': true }, { USERPROFILE: prof }) === JSON.stringify({ token: inProf, store: inProf })
+  && files({ 'gaming-pc': true }, { USERPROFILE: prof, BITSOS_TOKEN: TOKEN }) === JSON.stringify({ store: inProf })
+  && files({}, { USERPROFILE: prof }) === JSON.stringify({})
+  && files({ 'token-file': 't.txt' }, { USERPROFILE: prof }) === JSON.stringify({ token: 't.txt', store: 't.txt' }),
+  'deskFiles: with --gaming-pc the default token file and the store beside it (also with BITSOS_TOKEN), without it none, --token-file wins');
+// Every tool takes both places from that one rule (mcp-call.mjs deskOpts or token.mjs deskFiles), none on its own.
+for (const tool of ['push.mjs', 'install.mjs', 'reload.mjs', 'echt.mjs', 'access.mjs', 'pair.mjs', 'mcp-call.mjs']) {
+  const src = readFileSync(join(ROOT, 'host', 'mcp', tool), 'utf8');
+  need(/\bdesk(Opts|Files)\(opts\)/.test(src) && !/tokenFileFor\(|storeBase\(/.test(src) && src.includes('--gaming-pc'), `${tool} finds its token and key store by the one rule (--gaming-pc)`);
 }
+r = await node([join(ROOT, 'host', 'mcp', 'access.mjs'), host, 'status', '--gaming-pc'], { USERPROFILE: prof, HOME: join(tmp, 'nowhere') });
+need(r.code === 0 && /^full access/m.test(r.out), `access.mjs --gaming-pc finds the token and the key store below USERPROFILE too (exit ${r.code}: ${r.out.trim()})`);
 r = await node([mcpCall, host, 'reload_info', '--gaming-pc'], { HOME: join(tmp, 'nowhere'), USERPROFILE: join(tmp, 'nowhere either') });
 need(r.code === 2 && r.out.includes(join(tmp, 'nowhere either', '.config', 'bitsos-gaming-pc', 'token.txt')) && !r.out.includes(TOKEN), `no token: exit 2 naming the place (${r.out.trim()})`);
 writeFileSync(join(tmp, 'wrong.txt'), 'not-the-token-at-all\n');
-r = await node([mcpCall, host, 'reload_info', '--gaming-pc'], { BITSOS_TOKEN_FILE: join(tmp, 'wrong.txt'), USERPROFILE: prof });
-need(r.code === 2 && r.out.includes('401'), 'BITSOS_TOKEN_FILE is the one file read');
+r = await node([mcpCall, host, 'reload_info', '--gaming-pc', '--tls', 'auto'], { BITSOS_TOKEN_FILE: join(tmp, 'wrong.txt'), USERPROFILE: prof, BITSOS_MCP_STORE: storeIn(prof) });
+need(r.code === 2 && r.out.includes('401'), `BITSOS_TOKEN_FILE is the one file read (${r.out.trim()})`);
 
 const collect = join(ROOT, 'host', 'remote-desk', 'collect.mjs');
-proof.first = proof.last = null; proof.done = false; proof.wrote = false; proof.gaps = 0; proof.answers = [];
+proof.first = proof.last = null; proof.done = false; proof.wrote = false; proof.gaps = 0; proof.answers = []; proof.armed = false;
 const out1 = join(runDir, 'collect out 1');
 r = await node([collect, host, '--only', '05,28,30,50', '--ktest', '--heartbeat-s', '1', '--confirm-wait-s', '20', '--out', out1], { USERPROFILE: prof });
 writeFileSync(join(runDir, 'collect-1.txt'), r.out);
 need(r.code === 0, `collect is green on the card's interrupt (exit ${r.code}):\n${r.out}`);
 need(/^ok {3}05-config/m.test(r.out) && /^ok {3}28-rtl-log/m.test(r.out) && /^ok {3}30-msi/m.test(r.out), 'steps 05, 28 and 30 are green');
-need(/^ok {3}50-ktest-rtl/m.test(r.out) && /^ok {3}confirm: generation 9 confirmed/m.test(r.out) && proof.wrote, 'the slow ktest ran; collect waited through the stick write until the generation confirmed itself');
+need(/^ok {3}50-ktest-rtl/m.test(r.out) && /^ok {3}confirm: generation 9 confirmed/m.test(r.out) && proof.wrote, 'the slow ktest ran; collect kept MCP answering through the stick write until the generation confirmed itself');
 const pauses = proof.answers.slice(1).map((t, i) => t - proof.answers[i]);
 need(proof.gaps === 0 && Math.max(...pauses) <= GAP_MS, `no pause over ${GAP_MS} ms between answers while a call took 3.5 s (longest ${Math.max(...pauses)} ms)`);
 
@@ -274,10 +328,10 @@ need(ph.phase(checks, 'C').steps.filter((x) => x.kind === 'sound').length === 1 
   'the one sound of the round is phase C\'s snd_ton');
 need(!ids.filter((i) => i !== 'C').some((i) => ph.phase(checks, i).steps.some((x) => x.kind === 'sound' || x.tool === 'snd_ton')), 'no other phase plays');
 need(ph.needs(ph.phase(checks, 'A')).bundle && !ph.needs(ph.phase(checks, 'B3')).bundle && ph.needs(ph.phase(checks, 'C')).sound, 'A needs the bundle, B3 takes it optionally, C has the tone');
-const a06 = ph.installArgv(ph.phase(checks, 'A').steps.find((x) => x.id === 'A06-install'), 'h:1', 'b dir');
-need(a06.includes('--upload') && a06.includes('--reboot') && !a06.includes('--bind') && !a06.includes('--dry-run') && a06[a06.indexOf('--bundle') + 1] === 'b dir',
-  `A06 runs install.mjs --upload --reboot (no --bind: Windows opens no port): ${a06.slice(1).join(' ')}`);
-need(ph.installArgv(ph.phase(checks, 'A').steps.find((x) => x.id === 'A05-install-dry'), 'h', 'b').includes('--dry-run'), 'A05 is the dry run');
+const a06 = ph.installArgv(ph.phase(checks, 'A').steps.find((x) => x.id === 'A06-install'), 'h:1', 'b dir', 's dir');
+need(a06.includes('--upload') && a06.includes('--reboot') && !a06.includes('--bind') && !a06.includes('--dry-run') && a06[a06.indexOf('--bundle') + 1] === 'b dir' && a06[a06.indexOf('--tls') + 1] === 's dir',
+  `A06 runs install.mjs --upload --reboot over TLS with collect's store (no --bind: Windows opens no port): ${a06.slice(1).join(' ')}`);
+need(ph.installArgv(ph.phase(checks, 'A').steps.find((x) => x.id === 'A05-install-dry'), 'h', 'b', 's').includes('--dry-run'), 'A05 is the dry run');
 // KL: GP-CPU2's steps at phase A's end, judged on lines as the kernel writes them (platform smp.rs, mcp msr.rs,
 // sched cstate.rs, sched-mcp's idle line, MCP ktest), and the fact that turns them (cpu_policy=performance).
 const aStep = (id, facts) => ph.withPlus(shape(ph.phase(checks, 'A').steps.find((x) => x.id === id), facts));
@@ -419,5 +473,76 @@ need(r.code === 1 && /^RED {2}T2-same nvme: differs from what lexar-guard kept/m
 keysAll = true; msiStep = 0;
 r = await phaseRun(['--checks', miniFile, '--phase', 'T', '--from', 'T4-still'], 't-still');
 need(r.code === 1 && /^RED {2}T4-still hw_info: the count did not rise in 1 s \(\d+ -> \d+\)/m.test(r.out), `a vector whose count stands still is red (exit ${r.code})`);
+// 6. Wave 65: TLS, the pairing and the full access.
+const st = (text, isError = false) => accessState({ isError, text });
+need(st('full access for this client until x') === 'full' && st('grants not loaded yet (...)') === 'loading' && st('no full access for this client') === 'none' && st('full access', true) === 'none',
+  'access_status read as full, loading, none (an error answer is none)');
+need(hoursOf('1') === 1 && hoursOf('168') === 168 && [undefined, '0', '169', '1.5', 'x'].every((h) => hoursOf(h) === undefined), '--hours: a whole number 1 to 168');
+need(NO_ACCESS.test(DROPPED('read_file')) && !NO_ACCESS.test('read_file: /x: no such file or directory'), 'a tool dropped for no access is told from a tool error');
+need(!retryable(new McpError('pin', 'another key')) && retryable(new McpError('unreachable', 'down')) && !retryable(new Error('x')), 'a pin error is never retried, an unreachable machine is');
+const access = async (args, what, env = {}) => {
+  asked.length = 0;
+  const res = await node([collect, host, '--heartbeat-s', '1', '--confirm-wait-s', '0', '--out', join(runDir, `access ${what}`), ...args], { USERPROFILE: prof, BITSOS_DESK_KEEP: keepDir, ...env });
+  writeFileSync(join(runDir, `access-${what}.txt`), res.out);
+  return res;
+};
+rtlLog = RTL; msiStep = 50; granted = false; grantsAsked = 0;
+r = await access(['--only', '28,30'], 'none');
+need(r.code === 3 && /^ASK {2}access: this desk has no full access/m.test(r.out) && /--request-access/.test(r.out) && !asked.includes('log') && grantsAsked === 0,
+  `without full access collect holds before the first step and names --request-access, nothing asked of Georg (exit ${r.code})`);
+r = await access(['--only', '28,30', '--request-access', '--hours', '1'], 'request');
+need(r.code === 0 && grantsAsked === 1 && /^ok {3}access: full access for this client until .* 1 h/m.test(r.out) && /^ok {3}28-rtl-log/m.test(r.out),
+  `--request-access asks Georg once (1 h) and then runs the steps (exit ${r.code})`);
+r = await access(['--only', '28', '--request-access'], 'had');
+need(r.code === 0 && grantsAsked === 1, 'a running access is not asked for again');
+const ends = { facts: [], steps: [], phases: [{ id: 'R', title: 'r', before: ['b'], never: ['n'], steps: [
+  { id: 'R1-log', kind: 'read', tool: 'log', args: { name: 'revoke-here' } },
+  { id: 'R2-file', kind: 'read', tool: 'read_file', args: { path: '/proc/bitsos/mcp', encoding: 'text' } },
+  { id: 'R3-file', kind: 'read', tool: 'read_file', args: { path: '/proc/bitsos/mcp', encoding: 'text' } },
+] }] };
+writeFileSync(join(runDir, 'ends checks.json'), JSON.stringify(ends));
+r = await access(['--checks', join(runDir, 'ends checks.json'), '--phase', 'R'], 'ended');
+need(r.code === 3 && /^ok {3}R1-log/m.test(r.out) && /^ASK {2}R2-file: the full access ended/m.test(r.out) && /--request-access --from R2-file/.test(r.out) && !/^RED/m.test(r.out)
+  && asked.filter((n) => n === 'read_file').length === 1, `an access that ends during a phase holds at that step, not red, and asks nothing more (exit ${r.code})`);
+granted = true;
+const other = join(runDir, 'other store');
+rmSync(other, { recursive: true, force: true });
+clientKey(other, { make: true });
+writePin(other, host, serverKey.der);
+calls = 0;
+r = await access(['--only', '01', '--tls', other], 'unpaired');
+need(r.code === 2 && calls === 0 && asked.length === 0, `a desk key the service has not paired gets nothing: exit 2, no request answered (exit ${r.code}: ${r.out.trim().split('\n').pop()})`);
+writePin(other, host, keyIn('stand-in other key').der);
+paired = readFileSync(join(other, 'client.crt'), 'utf8');
+paired = new (await import('node:crypto')).X509Certificate(paired).raw;
+const t0 = Date.now();
+r = await access(['--only', '01', '--tls', other], 'pin');
+need(r.code === 2 && /ANOTHER KEY/.test(r.out) && /pair once first/.test(r.out) && Date.now() - t0 < 10000, `another server key than the pinned one: exit 2 at once, never retried (exit ${r.code}, ${Date.now() - t0} ms)`);
+// Also where collect waits for BitsOS after an install step's reboot (open with 240 s to wait): one connection, the
+// pin error at once.
+const link = new Link(host, TOKEN, other, 1, () => {});
+const tcp0 = tcpSeen, t1 = Date.now();
+const opened = await Promise.race([link.open(240000).then(() => 'opened', (e) => e), new Promise((done) => setTimeout(() => done('still waiting'), 8000))]);
+link.close();
+need(opened instanceof McpError && opened.kind === 'pin' && tcpSeen - tcp0 === 1 && Date.now() - t1 < 5000,
+  `a pin error while waiting for a restart is not retried: ${opened?.kind ?? opened}, ${tcpSeen - tcp0} connection(s), ${Date.now() - t1} ms`);
+paired = desk.der;
+const selftest = join(ROOT, 'host', 'remote-desk', 'selftest.mjs');
+chmodSync(inProf, 0o600);
+r = await node([selftest, '--host', host], { USERPROFILE: prof });
+// The stand-in's token lies below the run folder, inside the repository: the one thing selftest must say.
+const fixes = r.out.split('\n').filter((l) => l.startsWith('FIX'));
+need(r.code === 1 && fixes.length === 1 && fixes[0].includes('outside the repository') && /^ok {3}this desk's key is in /m.test(r.out) && /^ok {3}the Gaming-PC's key for 127\.0\.0\.1:\d+ is pinned/m.test(r.out) && /^ok {3}MCP at .* answers over TLS/m.test(r.out) && /^ok {3}access: full access/m.test(r.out),
+  `selftest --host: the store, the pin, one call over TLS and the access; only the token's place inside the repository to fix (exit ${r.code}):\n${r.out}`);
+r = await node([selftest, '--host', host], { USERPROFILE: join(tmp, 'C Users', 'unpaired'), HOME: join(tmp, 'nowhere'), BITSOS_TOKEN: TOKEN });
+need(r.code === 1 && /^FIX {2}no key of this desk in .*pair\.mjs .* --gaming-pc --expect/m.test(r.out), `selftest without a pairing says how to pair (exit ${r.code})`);
+// This desk's key but no pin for the address (a pair.mjs that was cut off): selftest says to pair, and calls nothing.
+const nopin = join(runDir, 'no pin store');
+rmSync(nopin, { recursive: true, force: true });
+clientKey(nopin, { make: true });
+calls = 0;
+r = await node([selftest, '--host', host, '--tls', nopin], { USERPROFILE: prof });
+need(r.code === 1 && /^ok {3}this desk's key is in /m.test(r.out) && /^FIX {2}no pinned key for 127\.0\.0\.1:\d+ .*pair\.mjs/m.test(r.out) && calls === 0,
+  `selftest with this desk's key but no pin says to pair and sends nothing (exit ${r.code}, ${calls} requests)`);
 server.close();
 console.log('remote desk check: green');

@@ -5,7 +5,7 @@
 use uilist::{Action, Element, Role, State};
 
 use crate::sofa_focus::{Item, Screen};
-use crate::sofa_layout::SECTIONS;
+use crate::sofa_layout::{HitCard, SECTIONS};
 use crate::state::App;
 
 impl App {
@@ -68,11 +68,10 @@ impl App {
         } else if let Some(i) = n("hit:") {
             role = Role::Item;
             let hits = &self.sofa.search.hits;
-            match i {
-                0 => hits.first().map_or_else(|| "Programm".into(), |h| h.tile.name.clone()),
-                1 => "YouTube".into(),
-                2 => "Brave-Suche".into(),
-                i => hits.get(i - 2).map_or_else(|| id.to_string(), |h| h.tile.name.clone()),
+            match crate::sofa_layout::hit_card(i) {
+                HitCard::Best => hits.first().map_or_else(|| "Programm".into(), |h| h.tile.name.clone()),
+                HitCard::Brave => "Brave-Suche".into(),
+                HitCard::More(i) => hits.get(i).map_or_else(|| id.to_string(), |h| h.tile.name.clone()),
             }
         } else if let Some(k) = id.strip_prefix("key:") {
             k.to_string()
@@ -88,7 +87,6 @@ impl App {
                     return Element::new(role, self.sofa_start_model().0.name, rect).key(id).acts(&[Action::Press, Action::Focus]);
                 }
                 "hero:details" => "Details",
-                "card:youtube" => "YouTube",
                 "card:musik" => "Musik",
                 "alle" => "Alle ansehen",
                 "steam" => "Steam",

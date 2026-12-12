@@ -8,6 +8,18 @@ from gx_messung_ring import ring_unit
 # The sections of several stages and the stage that ends each: a stage before it is "equal so far" (the rest are
 # one stage each, which ends its section when it passes).
 LAST = {"psp-ring": "ta", "mes": "mesq"}
+# rdna4::lateseq::PARTS: the init.txt lines of the section late that the stage late makes (the rest of the section
+# is declared no part of it there).
+LATE_PARTS = ((9823, 9893), (9908, 9950))
+
+
+def late_unit(root):
+    return [a for a in fixture(root, "late") if any(lo <= a["init"] <= hi for lo, hi in LATE_PARTS)]
+
+
+# What a stage passed over with a warning, as Linux does (the DMUB that never said ready, row dmub-stop): the stage
+# stays passed, the line is shown under it.
+WARNED = r"goes on without it, as Linux"
 
 
 def card_list(st):
@@ -44,7 +56,7 @@ def evaluate_stages(p, root, fake):
                 mine, mine_ok = (f"equal: {len(diffs)} flushes through MES" if not bad else f"differs: {bad[0]}"), not bad
         elif name == "ringtest":
             # rdna4::ringseq: the end-of-pipe enables (only in the call that set them, which begins with the gfx
-            # pipe's read), the IB page's bind flush, the remap's HDP flush and ring test, the unbind flush.
+            # pipe's read), the IB page's bind flush, the unbind flush.
             c = card_list(st)
             eop = bool(c) and c[0]["k"] == "R" and c[0].get("name") == "CP_INT_CNTL_RING0"
             d, answers = compare(ring_unit(root, eop), c, st.passed)
@@ -58,7 +70,7 @@ def evaluate_stages(p, root, fake):
             whole = st.passed and LAST.get(sec, name) == name
             rules = Rules(p.rules.get(sec, []))
             c, notes, problem = apply_rules(root, before + card_list(st), rules)
-            fix = fixture(root, sec)
+            fix = late_unit(root) if sec == "late" else fixture(root, sec)
             if problem:
                 mine, mine_ok = f"differs: {problem}", False
             else:
@@ -70,8 +82,10 @@ def evaluate_stages(p, root, fake):
                 else:
                     mine = ("equal" if whole else "equal so far") + (f"; {len(answers)} answers of the card are not Linux's, the first: {answers[0]}" if answers else "")
                 p.eval.setdefault("answers", {})[name] = answers
+                # Parsed once: building the list per WAIT made the evaluator quadratic in a stage's accesses.
+                own = card_list(st)
                 for f, x in zip(fix, c):
-                    if f["k"] == "WAIT" and x["k"] == "WAIT" and x in card_list(st):
+                    if f["k"] == "WAIT" and x["k"] == "WAIT" and x in own:
                         waits.append((f, x))
             if notes:
                 mine += " (" + "; ".join(notes) + ")"
@@ -92,6 +106,8 @@ def evaluate_stages(p, root, fake):
         words += f"\n          fake card: {fakesay}; time {st.zeit} us; {stack}"
         if st.stopp:
             words += f"\n          STOPP (line {st.stopp[0]}): {st.stopp[1]}"
+        for n, t in st.has(WARNED):
+            words += f"\n          WARNING (line {n}): {t}"
         rows.append((name, words, ok))
     return rows
 

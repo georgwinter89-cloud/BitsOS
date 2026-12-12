@@ -9,10 +9,21 @@ publish = false
 # prctl, seccomp(2) and SO_PEERCRED in src/sys.rs (the pin already in user/Cargo.lock, no new download).
 [dependencies]
 mcp-wire = { path = "../../../crates/mcp-wire" }
+seccompbpf = { path = "../../lib/seccompbpf" }
+gatelink = { path = "../../lib/gatelink" }
 libc = "=0.2.190"
 # MC-10: SHA-256 of the paired client certificates (their keys name the full-access grants). The pin bitsmcp
 # already uses (user/Cargo.lock; Apache-2.0 AND ISC), no new download.
 ring = { version = "=0.17.14", default-features = false }
+# STB: the sudo password's hash (yescrypt, path dependency) and wiping it from memory (zeroize, the pin in
+# user/Cargo.lock already).
+yescrypt = { path = "../../lib/yescrypt" }
+zeroize = "=1.9.1"
+# W49: the shared event and line writers (path dependency, std only).
+svcevents = { path = "../../lib/svcevents" }
+# PM-3: the text console's ioctls and poll without unsafe code in the lib (`console_tty`, shared with permd); the
+# seccomp filter's install (`usys::seccomp::set_filter`, shared with ctxd's extract worker).
+usys = { path = "../../tools/usys" }
 
 [lib]
 path = "src/lib.rs"

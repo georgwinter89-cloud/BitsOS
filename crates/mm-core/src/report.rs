@@ -240,13 +240,15 @@ impl Reports {
     }
 
     /// The reason of the last refused free (tests).
+    /// Ktest seam: used by mm's ktests.
     pub fn last_bad_free(&self) -> Option<(u64, BadFree)> {
         (self.bad_frees.load(Relaxed) > 0)
             .then(|| (self.bad_last_phys.load(Relaxed), BadFree::from_u8((self.bad_last_info.load(Relaxed) >> 8) as u8)))
     }
 
     /// The last accepted free with a wrong kind: (phys, given kind, recorded kind) (tests).
-    pub fn last_kind_mismatch(&self) -> Option<(u64, usize, usize)> {
+    #[cfg(test)]
+    pub(crate) fn last_kind_mismatch(&self) -> Option<(u64, usize, usize)> {
         (self.kind_mismatches.load(Relaxed) > 0).then(|| {
             let i = self.kind_last_info.load(Relaxed);
             (self.kind_last_phys.load(Relaxed), ((i >> 8) & 0xFF) as usize, (i >> 16) as usize)

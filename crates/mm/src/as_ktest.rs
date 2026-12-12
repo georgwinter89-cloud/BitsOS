@@ -150,6 +150,22 @@ fn brk() -> TestResult {
 }
 ktest!("mm.as.brk", Safe, brk);
 
+/// W53 AS: an exec's mmap base (proc's `aslr`) is where top-down placement starts, and a fork keeps it.
+fn mmap_top() -> TestResult {
+    let a = lazy()?;
+    let top = crate::MMAP_TOP - (0x1234_5678 << 12);
+    a.set_mmap_top(top);
+    let m = a.sys_mmap(0, P, RW, AP, 0).map_err(e)?;
+    kassert!(m == top - P, "first mapping at {m:#x}, the base is {top:#x}");
+    let c = a.fork().map_err(e)?;
+    let n = c.sys_mmap(0, P, RW, AP, 0).map_err(e)?;
+    kassert!(n == top - 2 * P, "the child's next mapping at {n:#x}: the fork lost the base");
+    let fresh = lazy()?.sys_mmap(0, P, RW, AP, 0).map_err(e)?;
+    kassert!(fresh == crate::MMAP_TOP - P, "a space nobody exec'd into: {fresh:#x}");
+    Ok(())
+}
+ktest!("mm.as.mmap_top", Safe, mmap_top);
+
 /// `crates/mm/abi/touch.asm` assembled with NASM 2.16 (`nasm -f bin`).
 const TOUCH: [u8; 180] = [
     0xb8, 0x09, 0x00, 0x00, 0x00, 0x31, 0xff, 0xbe, 0x00, 0x00, 0x01, 0x00, 0xba, 0x03, 0x00, 0x00, 0x00, 0x41, 0xba, 0x22,
@@ -187,7 +203,7 @@ fn run_touch(a: &AddressSpace) -> Touch {
                     9 => a.sys_mmap(x0, x1, x2, x3, x5).map(|v| v as i64).unwrap_or_else(|e| -e.code()),
                     10 => a.sys_mprotect(x0, x1, x2).map(|_| 0).unwrap_or_else(|e| -e.code()),
                     11 => a.sys_munmap(x0, x1).map(|_| 0).unwrap_or_else(|e| -e.code()),
-                    12 => a.sys_brk(x0) as i64,
+                    12 => a.brk(x0) as i64,
                     1000 => {
                         t.sum = Some((x0, x1));
                         0
@@ -269,7 +285,7 @@ impl MemApi for AddressSpace {
         self.sys_mprotect(addr, len, prot)
     }
     fn brk(&mut self, addr: u64) -> u64 {
-        self.sys_brk(addr)
+        self.sys_brk_by(&crate::limits::Caller::KERNEL, addr, 0)
     }
     fn store(&mut self, addr: u64, byte: u8) -> bool {
         self.copy_to_user(addr, &[byte]).is_ok()
@@ -285,7 +301,7 @@ impl MemApi for AddressSpace {
         Some(self.sys_madvise(addr, len, advice))
     }
     fn mremap(&mut self, addr: u64, old: u64, new: u64, flags: u64, new_addr: u64) -> Option<Result<u64, Errno>> {
-        Some(self.sys_mremap(addr, old, new, flags, new_addr))
+        Some(self.sys_mremap_by(&crate::limits::Caller::KERNEL, addr, old, new, flags, new_addr))
     }
     /// The vector lands in a scratch page of the same space (`MINCORE_VEC`, outside the script's window).
     fn mincore(&mut self, addr: u64, len: u64) -> Option<Result<Vec<u8>, Errno>> {

@@ -16,6 +16,7 @@ pub fn read(dir: &Path) -> Result<Json, String> {
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
+        // An entry that went while listed is no version.
         let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
         if !m.is_dir() || name.starts_with('.') || matches!(name.as_str(), "current" | "previous" | "id") {
             continue;
@@ -30,7 +31,13 @@ pub fn read(dir: &Path) -> Result<Json, String> {
             tables(&String::from_utf8_lossy(&text))
         }
         Ok(_) => return Err(format!("{}: länger als 16 MiB", manifest.display())),
-        Err(_) => (Vec::new(), Vec::new()),
+        // No manifest (a folder without a current version) has no origins; another failure reads the same, said.
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::report::failed("library.manifest_failed", &manifest.to_string_lossy(), &e);
+            }
+            (Vec::new(), Vec::new())
+        }
     };
     let origins = origins.into_iter().map(|o| Json::obj(o.iter().map(|(k, v)| (k.as_str(), Json::str(v))).collect())).collect();
     Ok(Json::obj(vec![

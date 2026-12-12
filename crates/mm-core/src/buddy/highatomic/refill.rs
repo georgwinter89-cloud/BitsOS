@@ -7,7 +7,10 @@
 //! has less free than `LOW` of its size (or misses a pageblock), a pass brings in wholly free pageblocks, one for
 //! each pageblock it hands over: the reserve pageblock with the least free goes to the type living in it
 //! (Unmovable: only such kinds take), its free blocks with it, so the number of reserve pageblocks never passes the
-//! zone's target. A pass stops at `HIGH`.
+//! zone's target. A pass stops at `HIGH`; a refill that began at `LOW` goes on over the next passes until `HIGH`
+//! (kswapd's low and high watermarks): a pass is bounded and may come up short, and one that left the reserve
+//! between the two marks must not end the refill (wave 62's gate: one pageblock in, the next pass short, 1768 of
+//! 2048 frames free, and no pass ever again).
 //!
 //! No allocation waits for this: a take below the low mark only rings kcompactd (`ask`), which runs the pass
 //! (`Buddy::refill_reserve`, crate mm's `highatomic`); where no pageblock is free it makes one by compaction, as
@@ -72,36 +75,68 @@ impl Buddy {
     /// Whether some zone's reserve misses a pageblock or is below its low mark (two zone locks: the background's
     /// question, never an allocation's).
     pub fn reserve_low(&self) -> bool {
-        (0..ZONES).any(|z| {
-            let (pbs, free) = self.reserve_now(z);
-            pbs < self.ha.target[z].load(Relaxed) || free < self.reserve_low_mark(z)
-        })
+        (0..ZONES).any(|z| self.zone_low(z))
     }
 
-    /// kswapd's look: a low reserve rings kcompactd for a pass (a take rang already, unless its wake was lost or
-    /// the pass before found nothing to make a pageblock of). True: it is low.
+    fn zone_low(&self, zone: usize) -> bool {
+        let (pbs, free) = self.reserve_now(zone);
+        pbs < self.ha.target[zone].load(Relaxed) || free < self.reserve_low_mark(zone)
+    }
+
+    fn zone_high(&self, zone: usize) -> bool {
+        let (pbs, free) = self.reserve_now(zone);
+        pbs >= self.ha.target[zone].load(Relaxed) && free >= self.reserve_size(zone) * HIGH.0 / HIGH.1
+    }
+
+    /// Whether zone `zone`'s reserve wants a pass: it is low (a refill begins), or a refill began and has not
+    /// reached `HIGH` (it ends there).
+    fn refill_due(&self, zone: usize) -> bool {
+        let refilling = &self.ha.refilling[zone];
+        if self.ha.target[zone].load(Relaxed) == 0 {
+            return false;
+        }
+        if self.zone_low(zone) {
+            refilling.store(true, Relaxed);
+            return true;
+        }
+        if self.zone_high(zone) {
+            refilling.store(false, Relaxed);
+            return false;
+        }
+        refilling.load(Relaxed)
+    }
+
+    /// Whether some zone's reserve wants a pass (`refill_due`; two zone locks per zone: the background's
+    /// question, never an allocation's).
+    pub fn reserve_due(&self) -> bool {
+        (0..ZONES).fold(false, |due, z| self.refill_due(z) | due)
+    }
+
+    /// kswapd's look: a reserve that wants a pass rings kcompactd (a take rang already, unless its wake was lost,
+    /// the pass before found nothing to make a pageblock of, or the refill is past the low mark and not yet at the
+    /// high one). True: a pass is due.
     pub fn reserve_check(&self) -> bool {
-        let low = self.reserve_low();
-        if low {
+        let due = self.reserve_due();
+        if due {
             ask();
         }
-        low
+        due
     }
 
-    /// One pass over every zone whose reserve is low: up to a quarter of the reserve (at least one pageblock) is
-    /// replaced, so a pass is bounded and the next wake does the rest. `between` is called between the slices of
-    /// a compaction run (kcompactd yields there). For a background thread: it may reclaim and compact.
+    /// One pass over every zone whose reserve wants one (`refill_due`): up to a quarter of the reserve (at least
+    /// one pageblock) is replaced, so a pass is bounded and the next wake does the rest. `between` is called
+    /// between the slices of a compaction run (kcompactd yields there). For a background thread: it may reclaim
+    /// and compact.
     pub fn refill_reserve(&self, between: &mut dyn FnMut()) -> Refill {
         let mut out = Refill::default();
         for zone in 0..ZONES {
-            let want = self.ha.target[zone].load(Relaxed);
-            let (pbs, free) = self.reserve_now(zone);
-            if want == 0 || (pbs >= want && free >= self.reserve_low_mark(zone)) {
+            if !self.refill_due(zone) {
                 continue;
             }
+            let want = self.ha.target[zone].load(Relaxed);
             for _ in 0..want / 4 + 1 {
-                let (pbs, free) = self.reserve_now(zone);
-                if pbs >= want && free >= self.reserve_size(zone) * HIGH.0 / HIGH.1 {
+                if self.zone_high(zone) {
+                    self.ha.refilling[zone].store(false, Relaxed);
                     break;
                 }
                 let mut step = self.replace_pageblock(zone, want);

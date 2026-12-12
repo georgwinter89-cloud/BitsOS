@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 
 pub const LINUX_PAT: u64 = 0x0407_0506_0007_0106;
 
-/// Memory type encodings (PAT entries and MTRRs share them).
+/// Memory type encodings (PAT entries and MTRRs share them), the whole table (SDM 13.12.3): not every type has a
+/// reader.
 pub const MT_UC: u8 = 0;
 pub const MT_WC: u8 = 1;
 pub const MT_WT: u8 = 4;

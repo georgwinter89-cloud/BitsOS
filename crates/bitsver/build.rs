@@ -1,10 +1,14 @@
 //! Stamps the version the desk gave the build (`BITSOS_VERSION`, `BITSOS_VERSION_DATE`) into `$OUT_DIR/stamp.rs`.
 //! Unset or empty: 0, a development build without a number. Anything else that is no number in 1..=99999999 (the
 //! largest generation folder the boot medium's rules allow) or no date YYYY-MM-DD stops the build: a typo must not
-//! become a version.
+//! become a version. Only with the `stamp` feature (Cargo.toml): xtask builds without it and watches no variable.
 use std::io::Write;
 
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_STAMP").is_none() {
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
     println!("cargo:rerun-if-env-changed=BITSOS_VERSION");
     println!("cargo:rerun-if-env-changed=BITSOS_VERSION_DATE");
     let n: u32 = match std::env::var("BITSOS_VERSION").ok().filter(|v| !v.trim().is_empty()) {

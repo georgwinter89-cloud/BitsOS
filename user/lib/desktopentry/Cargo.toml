@@ -1,0 +1,9 @@
+[package]
+name = "desktopentry"
+version = "0.1.0"
+edition = "2024"
+description = "The .desktop file reader (Desktop Entry Specification 1.5) and how BitsOS starts a program of one: shared by bitscomp's program library and the file view's engine (bitsfiles)"
+publish = false
+
+[lib]
+path = "src/lib.rs"

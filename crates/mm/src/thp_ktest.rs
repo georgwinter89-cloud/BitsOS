@@ -282,11 +282,11 @@ fn split() -> TestResult {
         let Some(m) = fresh(4)? else { return no_block() };
         let to = BASE + 40 * M2;
         let splits = thp::SPLIT_PMD.get();
-        let n = a.sys_mremap(m, M2, M2, MREMAP_MAYMOVE | MREMAP_FIXED, to).map_err(e)?;
+        let n = a.sys_mremap_by(&crate::limits::Caller::KERNEL, m, M2, M2, MREMAP_MAYMOVE | MREMAP_FIXED, to).map_err(e)?;
         kassert!(n == to && huge(&a, to) && size(&a, m).is_none() && thp::SPLIT_PMD.get() == splits, "mremap whole");
         stamped(&a, to, M2, 4 << 32, "mremap whole")?;
         let odd = BASE + 44 * M2 + 16 * P;
-        a.sys_mremap(to, M2, M2, MREMAP_MAYMOVE | MREMAP_FIXED, odd).map_err(e)?;
+        a.sys_mremap_by(&crate::limits::Caller::KERNEL, to, M2, M2, MREMAP_MAYMOVE | MREMAP_FIXED, odd).map_err(e)?;
         kassert!(size(&a, odd) == Some(PageSize::Size4K) && thp::SPLIT_PMD.get() > splits, "mremap to another offset");
         stamped(&a, odd, M2, 4 << 32, "mremap moved page by page")?;
         // A whole huge page unmapped: no split, the block freed whole.

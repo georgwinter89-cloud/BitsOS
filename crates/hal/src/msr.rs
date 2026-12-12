@@ -60,6 +60,7 @@ pub const AMD_TOM2: u32 = 0xC001_001D;
 /// AMD Scalable MCA: bank i's registers at 0xC000_2000 + 0x10 * i (IPID at +5).
 pub const AMD_SMCA_BASE: u32 = 0xC000_2000;
 
+/// EFER's bits (SDM 2.2.1); LMA is only read, by ktests.
 pub const EFER_SCE: u64 = 1 << 0;
 pub const EFER_LME: u64 = 1 << 8;
 pub const EFER_LMA: u64 = 1 << 10;
@@ -432,6 +433,7 @@ impl core::fmt::Display for Faults {
 static FAULTS: FaultLog = FaultLog::new();
 
 /// How many `try_read`s and `try_write`s faulted (ktests).
+/// Ktest seam: used by platform's ktests.
 pub fn try_read_faults() -> u64 {
     FAULTS.count.load(Ordering::Relaxed)
 }

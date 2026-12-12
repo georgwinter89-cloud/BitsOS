@@ -236,3 +236,32 @@ fn format_2_round_trip_and_rules() {
     let dup = text.replace("root/usr/share/terminfo/a/x", "root/usr/share/terminfo/A/x");
     assert!(Manifest::from_text(&dup).unwrap_err().contains("listed twice"));
 }
+
+/// CR-PK-7a-2: the Zusätze a program was installed with (`with`, format 2 only) round-trip; each is written as
+/// a dependency (name, then an optional constraint), never with a description; other unknown keys stay refused.
+#[test]
+fn format_2_with_round_trips_and_is_checked() {
+    let sha = "ab".repeat(32);
+    let head = "format = 2\nname = \"foot\"\nversion = \"1.28.0-2+2\"\n";
+    let body = format!("\n[[origin]]\nrepo = \"fixture\"\nname = \"foot\"\nversion = \"1.28.0-2\"\nfilename = \"foot-1.28.0-2-x86_64.pkg.tar.zst\"\nsha256 = \"{sha}\"\n");
+    let text = format!("{head}with = [\"foot-terminfo\", \"libnotify>=0.8\"]\n{body}");
+    let m = Manifest::from_text(&text).unwrap();
+    assert_eq!(m.with, ["foot-terminfo", "libnotify>=0.8"]);
+    assert_eq!(Manifest::from_text(&m.to_text()).unwrap(), m, "round trip");
+    assert!(m.to_text().contains("with = [\"foot-terminfo\", \"libnotify>=0.8\"]"), "{}", m.to_text());
+    let without = Manifest::from_text(&format!("{head}{body}")).unwrap();
+    assert!(without.with.is_empty() && !without.to_text().contains("with"), "no Zusätze, no key");
+    for (bad, want) in [
+        ("with = [\"foot-terminfo: for ssh\"]", "not written as a dependency"),
+        ("with = [\"\"]", "with"),
+        ("with = [\"a b\"]", "with"),
+        ("with = \"foot-terminfo\"", "array of strings"),
+        ("with = [1]", "array of strings"),
+        ("withh = [\"x\"]", "unknown key withh"),
+    ] {
+        let e = Manifest::from_text(&format!("{head}{bad}\n{body}")).unwrap_err();
+        assert!(e.contains(want), "{bad}: {e}");
+    }
+    let one = "format = 1\nname = \"foot\"\nversion = \"1.0\"\nwith = [\"x\"]\n";
+    assert!(Manifest::from_text(one).unwrap_err().contains("only in format 2"), "format 1 has no Zusätze");
+}

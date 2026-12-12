@@ -3,6 +3,10 @@
 # host/tests/fs/progs/fs-pipe.c (a 1 MB pipeline, 8 writers of records on one pipe that are never torn, SIGPIPE
 # default/ignored/blocked, a FIFO open that waits for a writer). The single-process cases are checked by 10-cases-linux.sh (cases.txt) and `cargo xtask abi-diff
 # abi-pipe` (the same program as user/abi-tests/c/pipe.c).
+# proves: Linux itself behaves as the fs.pipe ktests expect of fs-pipe.c: a 1 MB pipeline, untorn records of 8 writers, SIGPIPE cases and a FIFO open that waits
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "$BITSOS_ROOT"
 RUN="${BITSOS_RUN_DIR:-$(mktemp -d)}"

@@ -18,6 +18,16 @@ pub struct Restore {
     pub group: u64,
 }
 
+/// The start slot a window took (W53). A program's first window may go again while the program runs (an
+/// updater's or a splash window before the real one, as Steam and Wine open them): the slot is given back then, so
+/// the real window lands where the start or the restore asked for it.
+enum Took {
+    Open(crate::room_place::PendingOpen),
+    Restore(Restore),
+}
+
+struct TookSlot(std::cell::RefCell<Option<Took>>);
+
 /// The first window of each restored group that has mapped (the others stack onto its tile).
 pub type Anchors = HashMap<u64, Window>;
 
@@ -28,7 +38,7 @@ pub fn slot(started: impl Iterator<Item = u32> + Clone, pid: u32, group: u32) ->
     started.clone().position(|p| p == pid).or_else(|| started.into_iter().position(|p| p == group))
 }
 
-fn stack_onto(ws: &mut Workspace<Window>, w: &Window, target: &Window) {
+pub fn stack_onto(ws: &mut Workspace<Window>, w: &Window, target: &Window) {
     if let Some(Place::Tiled { tile, .. }) = ws.find(target) {
         ws.move_window(w, Drop::Stack(tile));
         ws.focus_window(w);
@@ -37,16 +47,19 @@ fn stack_onto(ws: &mut Workspace<Window>, w: &Window, target: &Window) {
 
 impl App {
     pub fn place_new(&mut self, w: Window) {
+        // AS-1: its first frame with a picture starts the set's window-open.
+        self.anim_placed(&w);
+        // Wave 62: a file dialog floats over its program's window.
+        if self.dialog_place(&w) {
+            return self.note_opened(&w);
+        }
         let pid = self.pid_of(&w).max(0) as u32;
         // LO-1: a launcher's program (soffice.bin under bitscomp's `sh libreoffice`) is in the launcher's group.
         let group = Self::group_of(pid);
-        if let Some(i) = slot(self.pending_open.iter().map(|p| p.0), pid, group) {
-            let (_, target, _) = self.pending_open.remove(i);
-            self.ws.add(w.clone());
-            if let Some(t) = target {
-                stack_onto(&mut self.ws, &w, &t);
-            }
-            self.ws.focus_window(&w);
+        if let Some(i) = slot(self.pending_open.iter().map(|p| p.pid), pid, group) {
+            let p = self.pending_open.remove(i);
+            self.place_pending(&w, &p);
+            w.user_data().insert_if_missing(|| TookSlot(std::cell::RefCell::new(Some(Took::Open(p)))));
             return self.note_opened(&w);
         }
         if let Some(i) = slot(self.restoring.iter().map(|r| r.pid), pid, group) {
@@ -69,6 +82,7 @@ impl App {
             if !active {
                 self.space.unmap_elem(&w);
             }
+            w.user_data().insert_if_missing(|| TookSlot(std::cell::RefCell::new(Some(Took::Restore(r)))));
             self.chrome_dirty();
             return self.note_opened(&w);
         }
@@ -83,10 +97,48 @@ impl App {
         self.session_dirty();
     }
 
+    /// W53: `w` goes. When it was the last window of its program (pid or process group) and that program, started
+    /// by bitscomp, still runs, the start is not answered yet: its "starting" mark comes back (before `launch::LIMIT`)
+    /// and the slot `w` took goes back for the next window.
+    pub fn start_window_gone(&mut self, w: &Window) {
+        let pid = self.pid_of(w).max(0) as u32;
+        if pid == 0 {
+            return;
+        }
+        let group = Self::group_of(pid);
+        let same = |p: u32| p == pid || (p != 0 && Self::group_of(p) == group);
+        if self.all_windows().iter().any(|x| x != w && same(self.pid_of(x).max(0) as u32)) {
+            return;
+        }
+        let alive = |p: u32| self.children.iter().any(|(c, _)| c.id() == p);
+        let (pid_alive, group_alive) = (alive(pid), alive(group));
+        // Both are told: the pid and its group may each hold a start mark.
+        let by_pid = pid_alive && self.launches.window_gone(pid);
+        let by_group = group_alive && self.launches.window_gone(group);
+        if by_pid || by_group {
+            self.needs_frame = true;
+        }
+        let took = w.user_data().get::<TookSlot>().and_then(|t| t.0.borrow_mut().take());
+        // The slot goes back for the room `w` sits in now: the one it was started in, unless that room was closed
+        // since (its windows moved on) or Georg moved the window.
+        let room = self.room_holding(w);
+        match took {
+            Some(Took::Open(mut o)) if alive(o.pid) => {
+                o.room = room.unwrap_or(o.room);
+                self.pending_open.push(o)
+            }
+            Some(Took::Restore(mut r)) if alive(r.pid) => {
+                r.ws = room.unwrap_or(r.ws);
+                self.restoring.push(r)
+            }
+            _ => {}
+        }
+    }
+
     /// Opens and restores whose program has ended without a window are dropped.
     pub fn prune_pending(&mut self) {
         let alive: Vec<u32> = self.children.iter().map(|(c, _)| c.id()).collect();
-        self.pending_open.retain(|p| alive.contains(&p.0));
+        self.pending_open.retain(|p| alive.contains(&p.pid));
         self.restoring.retain(|r| alive.contains(&r.pid));
     }
 }
@@ -121,3 +173,7 @@ mod tests {
         assert_eq!(slot([leader.id(), child].iter().copied(), child, leader.id()), Some(1));
     }
 }
+
+#[cfg(test)]
+#[path = "start_slot_tests.rs"]
+mod start_slot_tests;

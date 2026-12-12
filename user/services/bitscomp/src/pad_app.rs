@@ -243,7 +243,7 @@ impl App {
             }),
             Press::Btn(Btn::A) => self.library_start_focused(),
             Press::Btn(Btn::B) => self.library_close("pad B"),
-            Press::Btn(Btn::X) => self.library_menu_on_focus(),
+            Press::Btn(Btn::X) => self.library_menu_on_focus("pad X"),
             Press::Btn(Btn::Y) => {
                 self.lib.search_focus = true;
                 eprintln!("bitscomp: library: search focused (pad Y; the on-screen keyboard comes with GM-6)");
@@ -255,29 +255,18 @@ impl App {
 
     /// The circle menu by pad: a direction lights the item there (up, right, down, left), A runs it, B closes.
     fn pad_menu(&mut self, p: Press) {
-        let Some(m) = self.menu.as_mut() else { return };
+        if self.menu.is_none() {
+            return;
+        }
         match p {
-            Press::Move(d) => {
-                let i = match d {
-                    Dir::Up => 0,
-                    Dir::Right => 2,
-                    Dir::Down => 4,
-                    Dir::Left => 6,
-                };
-                if m.items[i].is_some() && m.hover != Some(i) {
-                    m.hover = Some(i);
-                    self.needs_frame = true;
-                }
-            }
-            Press::Btn(Btn::A) => {
-                if let Some(i) = m.hover {
-                    self.run_menu_item(i);
-                }
-            }
-            Press::Btn(Btn::B) | Press::Btn(Btn::X) => {
-                self.menu = None;
-                self.needs_frame = true;
-            }
+            Press::Move(d) => self.menu_light(match d {
+                Dir::Up => 0,
+                Dir::Right => 2,
+                Dir::Down => 4,
+                Dir::Left => 6,
+            }),
+            Press::Btn(Btn::A) => self.menu_run_hover(),
+            Press::Btn(Btn::B) | Press::Btn(Btn::X) => self.menu_close(),
             _ => {}
         }
     }

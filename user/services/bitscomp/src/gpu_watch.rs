@@ -1,19 +1,22 @@
-//! WY-21: the GPU desktop notices a lost device and never stays a frozen picture.
+//! WY-21: the GPU desktop notices a lost device and never stays a frozen picture because of one.
 //!
-//! Four signs, any of them is enough:
+//! Three signs, any of them is enough:
 //! - a new open of the render node answers ENODEV (or the node is gone): what V2's amdgpu does once GX-9a's ladder found
 //!   no rung that works (`hw/mod.rs` `open`), and the fake with `drm_fake_hang=lose`. A look every `LOOK_EVERY`, on a
 //!   thread of its own: an open that never answers holds that thread, nothing else.
 //! - the GL context reports a reset (`render_gl`: a robust context, so Mesa reports instead of aborting the process);
-//! - the GPU has not finished a frame for `LATE` (`late`);
 //! - a present (or the wait for the last flip before a frame) has not returned for `STALL`: stuck in the driver. Nothing in
 //!   this process can draw any more, so the stall thread ends it with `LOST_EXIT`, and the console takes the screen back.
 //!   Only the waits on the display count: a slow first frame (shaders on a cold boot), a new renderer or a burst of
 //!   imports is work, not a hang; a loop turn as a whole gets `TURN_STALL`, the bound for a hang anywhere else.
 //!
-//! A reset the device lived through gets a new GLES renderer in this process (`main.rs` `leave_gpu`), so every client
-//! keeps its window; a lost device ends the desktop with one line. The looks cost one open and close of the node a
-//! second and one atomic store per loop turn.
+//! A reset the device lived through gets a new GLES renderer in this process (`gpu_side.rs` `leave_gpu`), so every client
+//! keeps its window; a lost device ends the desktop with one line. The looks cost one open and close of the node a second
+//! and one atomic store per loop turn.
+//!
+//! W67: GPU work unfinished for `LATE` is no sign any more. The desktop keeps its picture, waits for the work and says
+//! so (`GpuSide::note_late`): a job path that waits on a lock in a jam is not a lost device, and a real hang is the
+//! driver's to judge (its reset reaches GL, a lost device the node).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,8 +32,8 @@ pub const STALL: Duration = Duration::from_secs(6);
 /// A loop turn longer than this, outside the presents, is a hang elsewhere (a driver call that never returns). Far above
 /// a cold first frame or a new renderer.
 pub const TURN_STALL: Duration = Duration::from_secs(30);
-/// The GPU's work on a frame unfinished this long: the device does not come back by itself. Far above slow GL work (a
-/// first blur on a cold cache); the ladder's own timeouts are GX-9a's.
+/// The GPU's work on a frame unfinished this long is said in the journal while the desktop waits for it. Far above slow
+/// GL work (a first blur on a cold cache); the ladder's own timeouts are GX-9a's.
 pub const LATE: Duration = Duration::from_secs(10);
 
 /// What one look at the node says.
@@ -72,9 +75,9 @@ pub fn stalled(waiting: Option<Duration>, last_turn: Option<Duration>, now: Dura
     last_turn.is_some_and(|t| now.saturating_sub(t) > TURN_STALL).then_some("the main loop has not come round")
 }
 
-/// Whether the GPU's work is late past `LATE`: `since` is when the frames began to be late (None: they are not).
-pub fn late(since: Option<Duration>, now: Duration) -> bool {
-    since.is_some_and(|t| now.saturating_sub(t) > LATE)
+/// Whether the GPU's work is late past `LATE`: `since` is when the frames began to be late.
+pub fn late(since: Duration, now: Duration) -> bool {
+    now.saturating_sub(since) > LATE
 }
 
 struct Shared {
@@ -142,23 +145,11 @@ impl Watch {
     }
 }
 
-/// The stuck process ends. Its line is written with write(2) from a buffer on this stack: the stuck thread may hold
-/// stderr's lock or the allocator's, and nothing it holds may be waited for here.
+/// The stuck process ends, its reason in the journal too. Its line is written with write(2) from a buffer on this
+/// stack (`report::stuck_exit`): the stuck thread may hold stderr's lock or the allocator's, and nothing it holds may
+/// be waited for here.
 fn end_stuck(what: &str, held: Duration) -> ! {
-    use std::io::Write as _;
-    let mut buf = [0u8; 256];
-    let mut out = std::io::Cursor::new(&mut buf[..]);
-    let _ = writeln!(
-        out,
-        "bitscomp: gpu: {what} for {} ms (stuck in the driver): ending with {LOST_EXIT}, the console takes the screen back",
-        held.as_millis()
-    );
-    let n = out.position() as usize;
-    // SAFETY: write(2) of our own stack buffer to fd 2, then _exit: nothing of this process runs after it.
-    unsafe {
-        libc::write(2, buf.as_ptr().cast(), n);
-        libc::_exit(LOST_EXIT)
-    }
+    crate::report::stuck_exit(LOST_EXIT, format_args!("gpu: {what} for {} ms (stuck in the driver): the console takes the screen back", held.as_millis()))
 }
 
 impl Drop for Watch {
@@ -182,9 +173,8 @@ mod tests {
         assert_eq!(stalled(None, Some(s(100)), s(100) + TURN_STALL), None);
         assert!(stalled(None, Some(s(100)), s(101) + TURN_STALL).unwrap().starts_with("the main loop"));
         assert_eq!(stalled(Some(s(100)), Some(s(100)), s(50)), None, "a clock read before the turn");
-        assert!(!late(None, s(100)));
-        assert!(!late(Some(s(10)), s(10) + LATE));
-        assert!(late(Some(s(10)), s(11) + LATE));
+        assert!(!late(s(10), s(10) + LATE));
+        assert!(late(s(10), s(11) + LATE));
     }
 
     #[test]

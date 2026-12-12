@@ -28,6 +28,13 @@ pub struct Slot {
     pub data: Vec<u8>,
 }
 
+/// A name to add to a directory: its entry's name, inode and file type.
+struct NewName<'a> {
+    name: &'a [u8],
+    ino: u32,
+    ftype: u8,
+}
+
 impl State {
     /// The disk block of directory block `l` (a directory has no holes; one is EUCLEAN).
     pub fn dir_pblk(&self, tx: Option<&Tx>, di: &DiskInode, l: u32) -> Result<u64, i64> {
@@ -171,7 +178,7 @@ impl State {
             // `locate` forgets an index that was not as the blocks are; then the walk below adds the name.
             if let Some(ix) = self.dirx.index(di.ino) {
                 let Some(l) = ix.fit(dir::rec_len(name.len())) else {
-                    return self.add_block(tx, di, name, ino, ftype, keep, n);
+                    return self.add_block(tx, di, NewName { name, ino, ftype }, keep, n);
                 };
                 if let Some((p, mut b)) = self.dir_block(Some(tx), di, l)?
                     && let Some(off) = dir::insert_at(&mut b, area, name, ino, ftype)?
@@ -213,12 +220,12 @@ impl State {
             // change does not pay the pass on top of its own blocks.
             self.dirx_make(tx, di)?;
         }
-        self.add_block(tx, di, name, ino, ftype, keep, n)
+        self.add_block(tx, di, NewName { name, ino, ftype }, keep, n)
     }
 
     /// A new block at the end of directory `di` (of `n` blocks) with `name` as its first entry.
-    #[allow(clippy::too_many_arguments)]
-    fn add_block(&mut self, tx: &mut Tx, di: &mut DiskInode, name: &[u8], ino: u32, ftype: u8, keep: u64, n: u32) -> Result<(), i64> {
+    fn add_block(&mut self, tx: &mut Tx, di: &mut DiskInode, new: NewName<'_>, keep: u64, n: u32) -> Result<(), i64> {
+        let NewName { name, ino, ftype } = new;
         let area = self.area();
         let goal = if n > 0 { self.dir_pblk(Some(tx), di, n - 1)? + 1 } else { self.group_goal(di.ino) };
         let (p, _) = self.alloc_blocks(tx, goal, 1, keep)?;

@@ -6,6 +6,7 @@ description = "BitsOS's data partition on a disk with Windows on it (NV-2p): con
 publish = false
 
 [dependencies]
+svcevents = { path = "../../lib/svcevents" }
 
 [lib]
 path = "src/lib.rs"

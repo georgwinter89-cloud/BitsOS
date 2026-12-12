@@ -1,0 +1,8 @@
+[package]
+name = "svcevents"
+version = "0.1.0"
+edition = "2024"
+description = "B6 events of a user-space service: one line to /dev/kmsg and stderr, captured in tests (owner: CL)"
+publish = false
+
+[dependencies]

@@ -90,7 +90,7 @@ pub(crate) fn gate() -> ktest::TestResult {
     let mut s = Box::new(Session::default());
     let mut m = chain_before(&c, &mut s, Stage::Pmfw)?;
     all_refused(&mut m, &bytes, "the autoload without the features")?;
-    for st in [Stage::GcBoot, Stage::GcHub, Stage::GcCp, Stage::Sdma, Stage::SdmaTest] {
+    for st in [Stage::Dmub, Stage::GcBoot, Stage::GcHub, Stage::GcCp, Stage::Sdma, Stage::SdmaTest] {
         let writes = m.writes.len();
         let (d, back) = stage::run(&mut s, Opts { stage: st }, &c, m, &mut Stick::full());
         m = back;
@@ -149,11 +149,13 @@ pub(crate) fn again() -> ktest::TestResult {
     // Wave 44: MES ran too, and refuses the second fw on its own account, before any access.
     let (d, mut m) = stage::run(&mut s, Opts { stage: Stage::Fw }, &c, m, &mut Stick::full());
     kassert!(!d.pass && d.trail.is_empty() && m.refused.is_empty() && d.line.contains("der Planer der Karte wurde in diesem Start schon gestartet"), "{}", d.line);
-    // A session that forgot MES and the command processor too, on a card whose MES was halted as a Reload halts
+    // A session that forgot MES, the command processor and the DMUB's start too, on a card whose MES was halted as a Reload halts
     // it: the engines' rings still
     // stop the SMU's image on the model.
     s.mes = crate::rdna4::messtage::State::new();
     s.cp = crate::rdna4::cpstage::State::new();
+    // Wave 46: the DMUB's start refuses it too (`dmubstage::before_fw`); forgotten as well.
+    s.dmub = crate::rdna4::dmubstage::State::new();
     let cntl = NbRegs::from(&r.1.discovery, &Regs14::from(&r.1.discovery).ok_or("regs")?).ok_or("nb regs")?.byte(rdna4_core::mes12::CP_MES_CNTL).ok_or("CP_MES_CNTL")?;
     let v = m.reg_read(cntl).ok_or("CP_MES_CNTL does not read")?;
     kassert!(m.reg_write(cntl, rdna4_core::mes12::halted(v)) && !m.mes.running.iter().any(|r| *r), "MES did not take its halt: {:?}", m.refused);

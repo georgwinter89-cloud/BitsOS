@@ -73,6 +73,34 @@ pub(super) fn tree_list(tree: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
+/// `tree_file_ok`'s read size.
+const PIECE: usize = 1 << 20;
+
+/// A regular file of the size of `l`; with `hash` also its SHA-256, read in pieces.
+pub(super) fn tree_file_ok(l: &Line, hash: bool) -> TestResult {
+    let ns = vfs::root_ns();
+    let a = ns.lookup(l.path).map_err(|e| format!("{}: {e:?}", l.path))?.attr();
+    kassert!(a.mode & uapi::S_IFMT == uapi::S_IFREG, "{}: mode {:o}", l.path, a.mode);
+    kassert!(a.size == l.size, "{}: {} bytes, the list says {}", l.path, a.size, l.size);
+    if !hash {
+        return Ok(());
+    }
+    let f = ns.open(l.path).map_err(|e| format!("open {}: {e:?}", l.path))?;
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(PIECE).map_err(|_| String::from("no memory for the read buffer"))?;
+    buf.resize(PIECE, 0);
+    let (mut h, mut at) = (Sha256::new(), 0u64);
+    while at < l.size {
+        let n = f.read_at(at, &mut buf).map_err(|e| format!("read {} at {at}: {e:?}", l.path))?;
+        kassert!(n > 0, "{}: end of file at {at} of {}", l.path, l.size);
+        h.update(&buf[..n]);
+        at += n as u64;
+    }
+    let got = h.finish();
+    kassert!(got == l.sha, "{}: SHA-256 {got}, the list says {}", l.path, l.sha);
+    Ok(())
+}
+
 /// The file at `path` (links followed) is a regular file with permissions `perm`, the size and SHA-256 of
 /// line `l`; returns (dev, ino).
 fn file_ok(path: &str, l: &Line, perm: u32) -> Result<(u64, u64), String> {

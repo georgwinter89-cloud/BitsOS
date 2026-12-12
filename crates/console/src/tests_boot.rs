@@ -5,7 +5,7 @@ extern crate std;
 
 use crate::bootart;
 use crate::bootdraw::{self, Scene, View, px};
-use crate::bootscreen::resolve;
+use crate::bootscreen::why_start;
 use crate::bootsteps::{Init, Key, KEYS, State, Steps};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,7 +28,7 @@ fn mini_pc_start() -> Vec<String> {
         line(330, 'I', "snd", "hda.output", "ctrl=hda0 cad=0 pin=0x14"),
         line(410, 'I', "block", "disk.stick", "disk=sda stick=yes"),
         line(450, 'I', "fat", "stick.mounted", "disk=sda start_lba=2048 sectors=1"),
-        line(520, 'I', "mcp", "server.start", "port=8765 conns=3 tools=40"),
+        line(520, 'I', "mcp", "gate.armed", "mode=service port=8765"),
         line(530, 'I', "kernel", "ready", ""),
         line(600, 'I', "ul", "init.start", "pid=1 path=/bin/init start=1"),
         line(900, 'I', "net", "link.up", "ifname=igc0 speed_mbps=1000 full_duplex=true"),
@@ -57,7 +57,7 @@ fn steps_follow_the_real_start() {
         (Key::Sound, State::Done, "hda ausgang bereit", 330),
         (Key::Gpu, State::Skipped, "nur gop-bild", 530),
         (Key::Services, State::Done, "init läuft (pid 1)", 600),
-        (Key::Mcp, State::Done, "port 8765", 520),
+        (Key::Mcp, State::Done, "über den dienst bitsmcp, port 8765", 520),
         (Key::Desktop, State::Waiting, "", 0),
     ];
     for (k, st, d, t) in want {
@@ -142,9 +142,25 @@ fn proc_text_round_trips() {
 }
 
 #[test]
-fn the_desktop_starts_everywhere_but_the_gaming_pc() {
-    assert_eq!(resolve(false), (true, "start"));
-    assert_eq!(resolve(true), (false, "gaming_pc"));
+fn the_desktop_starts_everywhere_the_gaming_pc_too() {
+    // Wave 47: the Gaming-PC's card comes up at boot, so its desktop starts too (it stayed off before).
+    assert_eq!(why_start(false), "start");
+    assert_eq!(why_start(true), "gaming_pc");
+}
+
+#[test]
+fn the_gaming_pcs_page_leaves_the_screen_to_a_desktop() {
+    use crate::bootscreen::DesktopGpu;
+    use crate::report_page::{Turn, turn_for};
+    // The card's start holds the desktop: the page waits until the hold's end, then shows unless the card is up.
+    assert_eq!(turn_for(DesktopGpu::Held(100), false, 50), Turn::Wait);
+    assert_eq!(turn_for(DesktopGpu::Held(100), false, 101), Turn::Show);
+    assert_eq!(turn_for(DesktopGpu::Up, false, 0), Turn::Desktop);
+    assert_eq!(turn_for(DesktopGpu::Up, true, 0), Turn::Desktop);
+    // No card (QEMU's rehearsal), a stopped or warm start: the page after the boot screen gave the screen back.
+    assert_eq!(turn_for(DesktopGpu::None, true, 0), Turn::Wait);
+    assert_eq!(turn_for(DesktopGpu::None, false, 0), Turn::Show);
+    assert_eq!(turn_for(DesktopGpu::Untold, false, 0), Turn::Show);
 }
 
 #[test]
@@ -170,6 +186,36 @@ fn picture(s: &Steps, w: u32, h: u32) -> RamFrame {
     let mut f = RamFrame::new(w, h);
     let scene = Scene::new(w, h).expect("fits");
     scene.draw_all(&mut f, &View::of(s));
+    f
+}
+
+/// AS-4: the picture over the ground `/proc/bitsos/boot`'s `set` line names: the set's still picture from the tree
+/// (`cargo xtask animset-stills` made the image's), with its list or alone, and for absicht also today's computed scene;
+/// the plain ground with the line; none: today's.
+fn picture_as_shown(s: &Steps, text: &str, w: u32, h: u32) -> RamFrame {
+    let set = text.lines().find_map(|l| l.strip_prefix("set "));
+    let Some(set) = set else { return picture(s, w, h) };
+    let mut words = set.splitn(3, ' ');
+    let (id, state, line) = (words.next().unwrap(), words.next().unwrap(), words.next());
+    let mut f = RamFrame::new(w, h);
+    let v = View::of(s);
+    match state {
+        "shown" => {
+            let png = std::fs::read(alloc::format!("{}/../../user/services/bitscomp/animsets/{id}/boot.png", env!("CARGO_MANIFEST_DIR"))).expect("the set's still picture in the tree");
+            let (rgb, list) = crate::bootstill::decode(&png, id).expect("the set's still picture");
+            Scene::with(w, h, bootdraw::Ground::Picture(&rgb), list).expect("fits").draw_all(&mut f, &v);
+            // absicht's still picture is today's start screen of design v2 (A-3): drawn from the image's boot.png
+            // with the list, the picture is the computed scene's to the pixel, so the screendump proves both.
+            if id == "absicht" {
+                assert!(f.pixels() == picture(s, w, h).pixels(), "absicht's boot.png with the list over it is not today's start screen");
+            }
+        }
+        "missing" => {
+            let line = line.expect("the missing set's line");
+            Scene::with(w, h, bootdraw::Ground::Plain(line), true).expect("fits").draw_all(&mut f, &v);
+        }
+        other => panic!("the boot screen had not drawn its set yet ({id} {other})"),
+    }
     f
 }
 
@@ -278,7 +324,7 @@ fn bootscreen_matches_model() {
     i += 1;
     let (w, h): (u32, u32) = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
     let rgb = &ppm[i..];
-    let want = picture(&steps, w, h);
+    let want = picture_as_shown(&steps, &text, w, h);
     save(&want, "boot-model");
     let mut bad = 0u64;
     let mut first = None;
@@ -331,19 +377,34 @@ fn the_mcp_row_gives_a_reason_only_when_there_is_one() {
         s.get(Key::Mcp).detail.clone()
     };
     assert_eq!(row("kernel", "mcp.not_started", "reason=no_net"), "nicht gestartet (no_net)");
-    assert_eq!(row("mcp", "server.start_failed", "reason=listen port=8765 error=Busy"), "nicht gestartet (listen)");
     // The kernel's own line says `error=`, not `reason=`.
     assert_eq!(row("kernel", "mcp.not_started", "error=NoToken"), "nicht gestartet (NoToken)");
     assert_eq!(row("kernel", "mcp.not_started", "error=\"NoToken\""), "nicht gestartet (NoToken)");
     // No reason, an empty one, one with nothing printable: no empty parentheses.
     for fields in ["", "reason=", "reason=\u{1b}\u{7f}", "reason=\"\"", "other=x"] {
         assert_eq!(row("kernel", "mcp.not_started", fields), "nicht gestartet", "{fields:?}");
-        assert_eq!(row("mcp", "server.start_failed", fields), "nicht gestartet", "{fields:?}");
     }
     // klog quotes a value with spaces: it is read whole. A first field with nothing to show does not hide the second.
     assert_eq!(row("kernel", "mcp.not_started", "error=\"Listen { port: 8765 }\""), "nicht gestartet (Listen { port: 8765 })");
     assert_eq!(row("kernel", "mcp.not_started", "reason=\"\" error=NoStack"), "nicht gestartet (NoStack)");
     assert_eq!(row("kernel", "mcp.not_started", "reason=\u{1b} error=\"no stack\""), "nicht gestartet (no stack)");
+}
+
+/// W65-8: without `mcp=service` the row says remote access is off (Georg's choice, not a failure); another value
+/// is a failure that names it; the armed gate is the row's success.
+#[test]
+fn the_mcp_row_follows_the_service_line() {
+    let row = |level, name, fields: &str| {
+        let mut s = Steps::new();
+        s.feed(&line(300, level, "mcp", name, fields));
+        (s.get(Key::Mcp).state, s.get(Key::Mcp).detail.clone())
+    };
+    let (st, d) = row('W', "remote.off", "reason=no_line");
+    assert!(st == State::Skipped && d == "aus: kein mcp=service auf dem stick", "{st:?} {d:?}");
+    let (st, d) = row('W', "remote.off", "reason=other_value value=kernel");
+    assert!(st == State::Failed && d == "aus: mcp=kernel gilt nicht mehr, nur mcp=service", "{st:?} {d:?}");
+    let (st, d) = row('I', "gate.armed", "mode=service port=9000");
+    assert!(st == State::Done && d == "über den dienst bitsmcp, port 9000", "{st:?} {d:?}");
 }
 
 #[test]

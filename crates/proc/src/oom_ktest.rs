@@ -22,13 +22,41 @@ use uapi::ab::signal::SIGKILL;
 
 const MIB: u64 = 1 << 20;
 
-/// `bytes` of anonymous memory in `p`, every page written from the kernel.
-fn fill(p: &Process, bytes: u64) -> Result<(), String> {
+/// `bytes` of anonymous memory in `p`, every page written from the kernel (frames the program holds): its address.
+pub(crate) fn fill(p: &Process, bytes: u64) -> Result<u64, String> {
     let at = p.mm.sys_mmap(0, bytes, 3, MAP_ANONYMOUS | MAP_PRIVATE, 0).map_err(|e| format!("mmap in {}: {e:?}", p.pid))?;
     for off in (0..bytes).step_by(4096) {
         p.mm.write_u64(at + off, off).map_err(|e| format!("write in {}: {e:?}", p.pid))?;
     }
+    Ok(at)
+}
+
+pub(crate) fn metric(name: &str) -> u64 {
+    klog::metrics::snapshot().find(|m| m.0 == name).map_or(0, |m| m.1)
+}
+
+/// The OOM boots' tests are for 83-oom.sh's small machine.
+pub(crate) fn small_machine() -> Result<(), String> {
+    let total = mm_core::frames().ok_or("no frame allocator")?.stats().total_bytes;
+    kassert!(total <= 2 << 30, "{} MiB: the test is for a small machine (83-oom.sh boots 1 GiB)", total >> 20);
     Ok(())
+}
+
+/// A sleeping program `name` (with `adj` as its oom_score_adj, if given) that holds all free memory but `margin`,
+/// rounded down to MiB: the process and the bytes it holds. The margin keeps the kernel's writes clear of the
+/// wall: a fault that met it would hold the program's own mm.as in the loop, which the reaper needs.
+pub(crate) fn hog(name: &str, margin: u64, adj: Option<i32>) -> Result<(Arc<Process>, u64), String> {
+    let sleeper = image(need(test_programs::sleep_exit())?, false);
+    // argc >= 100: sleeps for good.
+    let forever: Vec<&str> = (0..100).map(|_| "s").collect();
+    let (h, _) = start(name, &sleeper, &forever, None, false)?;
+    if let Some(adj) = adj {
+        h.set_oom_score_adj(adj, true).map_err(|e| format!("oom_score_adj: {e:?}"))?;
+    }
+    let free = mm_core::frames().ok_or("no frame allocator")?.stats().usable_free_bytes();
+    let hold = free.saturating_sub(margin) & !(MIB - 1);
+    fill(&h, hold)?;
+    Ok((h, hold))
 }
 
 fn oom_kill() -> TestResult {
@@ -74,27 +102,10 @@ fn oom_kill() -> TestResult {
 }
 ktest!("mm.oom.kill", QemuOnly, oom_kill);
 
-fn metric(name: &str) -> u64 {
-    klog::metrics::snapshot().find(|m| m.0 == name).map_or(0, |m| m.1)
-}
-
 fn oom_pressure() -> TestResult {
-    let f = mm_core::frames().ok_or("no frame allocator")?;
-    let total = f.stats().total_bytes;
-    kassert!(total <= 2 << 30, "{} MiB: the test is for a small machine (83-oom.sh boots 1 GiB)", total >> 20);
-    let sleeper = image(need(test_programs::sleep_exit())?, false);
-    let forever: Vec<&str> = (0..100).map(|_| "s").collect();
-    let (hog, _) = start("/ab-ktest/oom-hog", &sleeper, &forever, None, false)?;
-    // All but 48 MiB of what is free now: the writes stay clear of the wall (a fault that met it would hold the
-    // program's mm.as in the loop, which a reaper needs), the blocks below do not.
-    let free = f.stats().usable_free_bytes();
-    let hold = free.saturating_sub(48 * MIB) & !(MIB - 1);
-    // The strict commit keeps a quarter of a small machine for the kernel (V2-PLAN R2): lifted for the hog, which
-    // stands for what R2 cannot see (kernel memory, a machine whose cache cannot go).
-    mm::commit::set_test_limit(Some(total / 4096 * 2));
-    let filled = fill(&hog, hold);
-    mm::commit::set_test_limit(None);
-    filled?;
+    small_machine()?;
+    // All but 48 MiB of what is free now; the blocks below do not stay clear of the wall.
+    let (hog, hold) = hog("/ab-ktest/oom-hog", 48 * MIB, None)?;
     let (kills0, nofail0) = (metric("mm.oom.kills"), metric("mm.alloc.nofail_allocs"));
     let fails0 = mm_core::HEAP.reports().heap_alloc_fails.load(core::sync::atomic::Ordering::Relaxed);
     // 96 MiB of 28 KiB blocks: twice what was left.

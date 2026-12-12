@@ -393,3 +393,82 @@ fn a_busy_ring_is_said_in_the_record_and_the_crash_test_takes_it() {
     assert!(!ktests::log_tail_told("log:\n[    1.000000] I other line\n"), "a log without the forcing line");
     assert!(!ktests::log_tail_told("(log ring busy)\n"), "no log part");
 }
+
+// R-6 to R-8: R-5's halt
+
+/// R-7: the halt of a wrong image ends by the panic settings like every stop, and says which end comes: for each
+/// setting (no line, `panic=halt`, `panic=reboot` with a delay) on hardware with the watchdog chip running (R-6:
+/// it ran through the jump and counts on the stop's grace), with a chip this kernel does not serve yet (the
+/// Reload's note was not handed on), without a chip (the Gaming-PC), and under QEMU. The chip's seconds come from
+/// the stop's own mapping (`Action::chip_grace_s`), as `halt::Record::watchdog` gives them to the chip.
+#[test]
+fn the_halt_says_what_ends_it_for_each_panic_setting() {
+    use super::halt::then;
+    let chip = |a: Action| Watchdog::Grace { secs: a.chip_grace_s() };
+    let act = |panic: Option<&str>, delay: Option<&str>, hv: bool| {
+        let (m, s, p) = parse_config(panic, delay);
+        assert_eq!(p, None);
+        decide(m, s, hv)
+    };
+    // No panic= line on hardware: its own reset after 30 s, the chip 30 s later.
+    let a = act(None, None, false);
+    let (en, de) = then(a, chip(a));
+    assert_eq!(en, "the machine restarts in 30 s (the watchdog chip after 60 s if this code does not)");
+    assert_eq!(de, "der Rechner startet in 30 s neu (der Watchdog-Chip nach 60 s, falls dieser Code es nicht tut)");
+    // panic_delay=90: no own 30 s any more.
+    let a = act(Some("reboot"), Some("90"), false);
+    assert_eq!(a, Action::Reboot { secs: 90 });
+    assert!(then(a, chip(a)).0.starts_with("the machine restarts in 90 s (the watchdog chip after 120 s"));
+    assert_eq!(then(a, Watchdog::Absent).1, "der Rechner startet in 90 s neu", "no chip: its own reset only");
+    assert_eq!(then(a, Watchdog::Unknown).0, "the machine restarts in 90 s, or earlier if a watchdog chip the Reload left running runs out first");
+    // panic=halt on hardware: the halt stays, only the chip ends it (the margin), or nothing without one.
+    let a = act(Some("halt"), Some("90"), false);
+    assert_eq!(a, Action::Halt { qemu_exit: false });
+    assert_eq!(then(a, chip(a)).0, "the machine stops here; the watchdog chip restarts it in 30 s");
+    assert_eq!(then(a, chip(a)).1, "der Rechner hält hier an; der Watchdog-Chip startet ihn in 30 s neu");
+    assert_eq!(then(a, Watchdog::Absent).0, "the machine stops here");
+    assert_eq!(then(a, Watchdog::NotArmed).1, "der Rechner hält hier an");
+    // A chip the Reload left running and no served one: never "stops here" alone.
+    let (en, de) = then(a, Watchdog::Unknown);
+    assert_eq!(en, "the machine stops here, unless a watchdog chip the Reload left running restarts it");
+    assert_eq!(de, "der Rechner hält hier an, außer ein Watchdog-Chip, den der Reload laufen ließ, startet ihn neu");
+    // Under QEMU the default and panic=halt halt with the panic exit code; panic=reboot resets there too.
+    assert_eq!(act(None, None, true), Action::Halt { qemu_exit: true });
+    assert_eq!(act(Some("reboot"), Some("5"), true), Action::Reboot { secs: 5 });
+}
+
+/// R-7: the chip's grace for each end of a stop (`Action::chip_grace_s`, what the halt, the panic and a hang's panic
+/// give the chip): a halt gives the chip the margin alone (30 s), a reset after `panic_delay=90` the delay plus the
+/// margin (120 s); and the record's watchdog line says which end the chip is (`clean::watchdog_line`), also for a
+/// chip this kernel does not serve.
+#[test]
+fn the_stop_gives_the_chip_its_grace_and_the_record_names_it() {
+    use super::clean::watchdog_line;
+    let halt = Action::Halt { qemu_exit: false };
+    let reboot = Action::Reboot { secs: 90 };
+    assert_eq!(halt.own_reset_s(), None);
+    assert_eq!(reboot.own_reset_s(), Some(90));
+    assert_eq!(halt.chip_grace_s(), 30);
+    assert_eq!(reboot.chip_grace_s(), 120);
+    assert_eq!(Action::Halt { qemu_exit: true }.chip_grace_s(), 30);
+    assert_eq!(watchdog_line(Watchdog::Grace { secs: 30 }, halt.own_reset_s()).as_str(), "watchdog: counts from 30 s, it restarts the halted machine");
+    assert_eq!(watchdog_line(Watchdog::Grace { secs: 120 }, reboot.own_reset_s()).as_str(), "watchdog: counts from 120 s, the panic resets after 90 s");
+    assert_eq!(watchdog_line(Watchdog::NotArmed, None).as_str(), "watchdog: not armed");
+    assert_eq!(watchdog_line(Watchdog::Absent, Some(30)).as_str(), "watchdog: none");
+    assert_eq!(watchdog_line(Watchdog::Unknown, None).as_str(), "watchdog: none served here; a chip left running may still count");
+}
+
+/// R-8: the record's first line names the Reload and the halt (the line the next start logs as `crash previous`),
+/// then one line per copied part with the check's numbers; a part without a verdict has no line.
+#[test]
+fn the_halt_record_names_the_reload_and_the_copy() {
+    use crate::copycheck::Verdict;
+    let differs = Some(Verdict::Differs { want_bytes: 4096, want_fnv: 7, got_bytes: 4096, got_fnv: 8 });
+    let same = Some(Verdict::Same { bytes: 1 << 20, fnv: 9 });
+    let l = super::halt::lines(3, &[("image", differs), ("initrd", same)]);
+    assert_eq!(l.len(), 3);
+    assert!(l[0].starts_with("reload 3 halted: this kernel's own code is not what the kernel before staged"), "{}", l[0]);
+    assert_eq!(l[1], "image: differs, staged 4096 bytes fnv 0x0000000000000007, got 4096 bytes fnv 0x0000000000000008");
+    assert_eq!(l[2], "initrd: copied exactly (1048576 bytes, fnv 0x0000000000000009)");
+    assert_eq!(super::halt::lines(4, &[("image", differs), ("initrd", None)]).len(), 2);
+}

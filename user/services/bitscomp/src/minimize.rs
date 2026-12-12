@@ -56,6 +56,8 @@ impl App {
             return false;
         }
         eprintln!("bitscomp: window {id} minimised ({why}){}", if active { "" } else { " on a parked workspace" });
+        // AS-1: the set's window-close towards its chip (from where it was in the last frame).
+        self.anim_closed(w, true);
         self.space.unmap_elem(w);
         self.dismiss_popups(w);
         self.tell_hidden(w);
@@ -91,7 +93,9 @@ impl App {
         while i < tree.len() {
             let Some(s) = tree[i].toplevel().map(|t| t.wl_surface().clone()) else { i += 1; continue };
             for c in &all {
-                if !tree.contains(c) && c.toplevel().and_then(|t| t.parent()).as_ref() == Some(&s) {
+                // Wave 62: a file dialog's window by its own relation (files_dialog_desk).
+                let of = c.toplevel().and_then(|t| t.parent()).as_ref() == Some(&s) || self.dialog_parent(c).as_ref() == Some(&tree[i]);
+                if !tree.contains(c) && of {
                     tree.push(c.clone());
                 }
             }
@@ -106,14 +110,15 @@ impl App {
         let all = self.all_windows();
         let mut root = w.clone();
         let mut seen = vec![root.clone()];
-        while let Some(p) = root.toplevel().and_then(|t| t.parent()) {
-            match all.iter().find(|c| c.toplevel().is_some_and(|t| *t.wl_surface() == p)) {
-                Some(c) if !seen.contains(c) && self.ws.is_minimized(c) => {
-                    root = c.clone();
-                    seen.push(root.clone());
-                }
-                _ => break,
+        while let Some(p) = self.dialog_parent(&root).or_else(|| {
+            let p = root.toplevel().and_then(|t| t.parent())?;
+            all.iter().find(|c| c.toplevel().is_some_and(|t| *t.wl_surface() == p)).cloned()
+        }) {
+            if seen.contains(&p) || !self.ws.is_minimized(&p) {
+                break;
             }
+            root = p;
+            seen.push(root.clone());
         }
         root
     }
@@ -128,6 +133,7 @@ impl App {
             eprintln!("bitscomp: window {} minimised: {} popup(s) closed", win_id(w), popups.len());
         }
         for p in popups {
+            // The one error is a dead surface: its client left, and with it the popups.
             let _ = PopupManager::dismiss_popup(s, &p);
         }
     }
@@ -167,6 +173,8 @@ impl App {
             return false;
         }
         eprintln!("bitscomp: window {} restored ({why})", win_id(w));
+        // AS-1: it maps again: the set's window-open at its next frame.
+        self.anim_placed(w);
         let (full, header) = (self.area_full(), self.theme.header_height);
         self.ws.fit_floats(full, header);
         let sent = self.placements().into_iter().find(|p| p.win == *w).is_some_and(|p| self.configure(&p));

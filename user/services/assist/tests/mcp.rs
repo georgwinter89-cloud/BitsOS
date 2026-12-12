@@ -215,7 +215,7 @@ fn what_the_chat_would_ask_runs_only_when_georg_allowed_it() {
     w.provider("p", "anthropic", "https://api.example.invalid", "cloud", Some(KEY));
     let d = door("ask");
     let (seen, _) = serve(&w, Some(&d), open(), |c| {
-        let how = "settings --confirm set ai.mcp.ask_tools true als root an der Konsole";
+        let how = "wenn du es auf der Seite „KI“ der Einstellungen erlaubst (ai.mcp.ask_tools)";
         // On by default (DECISIONS 18.11.); Georg turned it off: listed, and every such call says in one sentence
         // how to allow it.
         assert_eq!(w.value("ai.mcp.ask_tools").as_bool(), Some(true));
@@ -236,17 +236,18 @@ fn what_the_chat_would_ask_runs_only_when_georg_allowed_it() {
         assert_eq!(c.call("settings_undo", "{}").map(|r| r.1), Ok(false));
         assert_eq!(w.value("theme.scale").as_i64(), Some(130));
 
-        // The assistant's own leash: never, whatever the level. Also not by taking a change of it back.
+        // The assistant's own leash: never, whatever the level, tightening too (RV-4). Also not by taking a
+        // change of it back.
         w.set("ai.level", "auto");
         for (key, value) in [("ai.local_only", "true"), ("ai.mcp.ask_tools", "false"), ("ai.level", r#""answer""#), ("ai.role.chat", r#""p""#), ("ai.provider.p.key", r#""x""#), ("ai.provider.p.address", r#""https://elsewhere.invalid""#)] {
             let before = w.request_text(&format!(r#"{{"op":"get","key":"{key}"}}"#));
             let (said, is_error) = c.call("settings_set", &format!(r#"{{"key":"{key}","value":{value},"confirmed":true}}"#)).unwrap();
-            assert!(is_error && said.contains("„ai.“") && said.contains("nie ändern"), "{key}: {said}");
+            assert!(is_error && said.contains("Das kannst nur du auf der Seite KI ändern"), "{key}: {said}");
             assert_eq!(w.request_text(&format!(r#"{{"op":"get","key":"{key}"}}"#)), before, "{key}");
         }
         w.set("ai.local_only", true);
         let (said, is_error) = c.call("settings_undo", "{}").unwrap();
-        assert!(is_error && said.contains("nicht zurücknehmen") && w.value("ai.local_only").as_bool() == Some(true), "{said}");
+        assert!(is_error && said.contains("Das kannst nur du auf der Seite KI ändern") && w.value("ai.local_only").as_bool() == Some(true), "{said}");
 
         // What the chat refuses outright stays refused.
         for key in ["nvme_write", "kernel.nvme_write", "wlan_psk", "token"] {
@@ -546,7 +547,7 @@ fn under_an_assistant_a_changing_tool_asks_georg_instead_of_refusing() {
         *above.answer.lock().unwrap() = Reply::Yes;
         for (key, value) in [("ai.local_only", "true"), ("ai.level", r#""auto""#), ("ai.mcp.ask_tools", "true")] {
             let (said, is_error) = c.call("settings_set", &format!(r#"{{"key":"{key}","value":{value},"confirmed":true}}"#)).unwrap();
-            assert!(is_error && said.contains("nie ändern"), "{key}: {said}");
+            assert!(is_error && said.contains("Das kannst nur du auf der Seite KI ändern"), "{key}: {said}");
         }
         assert!(c.call("settings_set", r#"{"key":"nvme_write","value":"on"}"#).is_ok_and(|r| r.1 && r.0.starts_with("refused_r8")));
         assert!(asked().is_empty(), "none of these was a question for Georg");
@@ -570,7 +571,7 @@ fn under_an_assistant_a_changing_tool_asks_georg_instead_of_refusing() {
 #[test]
 fn starting_a_program_on_the_desktop_asks_first_and_alone_is_refused() {
     let w = World::new("mcp-desktop");
-    let path = w.root.join("wayland-5.ctl");
+    let path = w.sockets.join("wayland-5.ctl");
     let l = UnixListener::bind(&path).unwrap();
     let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
     let heard = seen.clone();

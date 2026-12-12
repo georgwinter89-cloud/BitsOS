@@ -114,7 +114,7 @@ impl Key {
     pub fn key_id(&self) -> [u8; 8] {
         let f = &self.fpr;
         let s = if self.version == 4 { &f[f.len() - 8..] } else { &f[..8] };
-        s.try_into().unwrap_or([0; 8])
+        s.try_into().expect("8 bytes of a 20- or 32-byte fingerprint")
     }
 
     pub fn fpr_hex(&self) -> String {

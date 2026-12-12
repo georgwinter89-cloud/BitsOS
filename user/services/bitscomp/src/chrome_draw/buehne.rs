@@ -1,6 +1,6 @@
 //! DS-3: drawing the Bühne's header, headline and right column (Main.dc.html redrawn in Rust; geometry from
 //! `chrome_render::buehne`). Each is one cached image, redrawn only when its look changes; nothing here moves by
-//! itself (the breathing dots, the radar and the beam are the shaders', `fx::plan`).
+//! itself (the breathing dots, the radar's sweep and the beam are the animation set's, `animset::parts`).
 
 use crate::canvas::{Box2, Canvas};
 use crate::chrome::Part as C;
@@ -25,6 +25,8 @@ pub struct HeaderLook {
     pub theme: u64,
     /// Name and context colour (0..3) of every workspace.
     pub chips: Vec<(String, usize)>,
+    /// Wave 53: each workspace's kind, one per chip (a Windows room's chip has the mark in its dot's place).
+    pub kinds: Vec<crate::room::RoomKind>,
     pub active: usize,
     /// The shown workspace's context address part (`kontext/<slug>`).
     pub slug: String,
@@ -39,6 +41,8 @@ pub struct HeaderLook {
     pub library: bool,
     /// A (12.11.): which workspaces may close (their chip shows the x on hover).
     pub closable: Vec<bool>,
+    /// Wave 70 (TB): the TV item as fritzd's state shows it, and whether its list is open.
+    pub tv: Option<(crate::tv::Shown, bool)>,
 }
 
 /// Board px to this image's pixels.
@@ -58,7 +62,7 @@ pub fn header(l: &HeaderLook, t: &Theme) -> Canvas {
     let m = p.r(g.mark);
     let (mx, my) = (m.x as f32 + 13.0 * kk, m.y as f32 + m.h as f32 / 2.0);
     c.ring(mx, my, 10.0 * kk, 2.2 * kk, t.text);
-    // WY-19b: the core breathes (`fx::plan::mark`).
+    // AS-1: the core is the animation set's (`animset::parts::mark`).
     let brand = t.bfont(Family::Display, 17.0, Weight::SemiBold).spaced(-0.01);
     let bx = m.x + (36.0 * kk) as i32;
     c.text_fit(&brand, Rect { x: bx, w: m.x + m.w - bx, ..m }, "BitsOS", t.text);
@@ -67,7 +71,8 @@ pub fn header(l: &HeaderLook, t: &Theme) -> Canvas {
         let on_x = l.hover == Some(Hover::Chrome(C::WsClose(i)));
         let hover = on_x || l.hover == Some(Hover::Chrome(C::Ws(i)));
         let x = (hover && l.closable.get(i) == Some(&true)).then_some(on_x);
-        chip(&mut c, p.b(g.chips[i]), name, t.kontext[*colour % 3], i == l.active, hover, x, t);
+        let windows = l.kinds[i] == crate::room::RoomKind::Windows;
+        chip(&mut c, p.b(g.chips[i]), &Chip { name, colour: t.kontext[*colour % 3], active: i == l.active, hover, x, windows }, t);
     }
     if let Some(r) = g.more {
         let b = p.b(r);
@@ -94,6 +99,9 @@ pub fn header(l: &HeaderLook, t: &Theme) -> Canvas {
     c.rrect_line(pb, pb.w / 4.0, kk, if l.library { t.accent } else if lit { t.line_strong } else { t.line });
     crate::canvas::glyph_into(&mut c, crate::canvas::Glyph::Programs, pb.inset(pb.w / 5.0), if l.library { t.accent } else { t.text });
     address(&mut c, &p, l, t);
+    if let (Some(r), Some((s, open))) = (g.tv, &l.tv) {
+        crate::tv_draw::item(&mut c, &p, t, r, s, l.hover == Some(Hover::Chrome(C::Tv)), *open);
+    }
     blocks(&mut c, p.r(g.blocks), &l.blocks, t);
     // Claude's ring (its own sprite lies over this image), the sun and the bell.
     let rb = p.b(g.ring);
@@ -129,10 +137,19 @@ fn divider(c: &mut Canvas, x: i32, h: i32, t: &Theme) {
 }
 
 /// A workspace chip: the shown one filled with its context colour and ringed in the accent, the others glass
-/// with a dot of their colour.
-/// A workspace chip; `x`: its close x in the dot's place (Some(true) while the pointer is on the x itself).
-#[allow(clippy::too_many_arguments)]
-fn chip(c: &mut Canvas, b: Box2, name: &str, colour: Rgba, active: bool, hover: bool, x: Option<bool>, t: &Theme) {
+/// with a dot of their colour; `x`: its close x in the dot's place (Some(true) while the pointer is on the x itself).
+struct Chip<'a> {
+    name: &'a str,
+    colour: Rgba,
+    active: bool,
+    hover: bool,
+    x: Option<bool>,
+    /// A Windows room: the four-pane mark instead of the dot (accent on glass, the chip's ink on its colour).
+    windows: bool,
+}
+
+fn chip(c: &mut Canvas, b: Box2, look: &Chip, t: &Theme) {
+    let &Chip { name, colour, active, hover, x, windows } = look;
     let kk = k(t);
     let r = b.h / 2.0;
     let (dot, ink, weight) = if active {
@@ -146,6 +163,11 @@ fn chip(c: &mut Canvas, b: Box2, name: &str, colour: Rgba, active: bool, hover: 
     };
     let (dx, dy) = (b.x + 18.0 * kk, b.y + b.h / 2.0);
     match x {
+        None if windows => {
+            let side = 12.0 * kk;
+            let mark = if active { dot } else { t.accent };
+            crate::canvas::glyph_into(c, crate::canvas::Glyph::Windows, Box2 { x: dx - side / 2.0, y: dy - side / 2.0, w: side, h: side }, mark);
+        }
         None => c.disc(dx, dy, 4.0 * kk, dot),
         Some(lit) => {
             if lit {
@@ -277,7 +299,7 @@ pub struct HeadlineLook {
     pub text: String,
 }
 
-/// Where the headline's dot sits in its rect (board px): centre x, centre y, radius. `fx::plan::headline_dot` uses it.
+/// Where the headline's dot sits in its rect (board px): centre x, centre y, radius. `animset::parts::headline` uses it.
 pub const HEADLINE_DOT: (f32, f32, f32) = (6.0, 24.0, 6.0);
 /// Where the headline's text begins after the dot (board px).
 const HEADLINE_TEXT_X: f32 = 26.0;
@@ -289,7 +311,7 @@ pub fn headline(l: &HeadlineLook, t: &Theme) -> Canvas {
     let p = Px::new(l.rect, t.scale);
     let (w, h) = p.size();
     let mut c = Canvas::new(w, h);
-    // WY-19b: the dot before the text pulses (`fx::plan::headline_dot`).
+    // AS-1: the dot before the text is the animation set's (`animset::parts::headline`).
     let f = t.style(Style::Absicht);
     let x = (HEADLINE_TEXT_X * kk) as i32;
     c.text_fit(&f, Rect { x, y: 0, w: w - x, h: (48.0 * kk) as i32 }, &l.text, t.text);

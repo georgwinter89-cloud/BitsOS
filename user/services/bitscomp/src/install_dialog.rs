@@ -6,6 +6,10 @@
 //! - focus starts on "Ablehnen", Esc and the end of the dialog time are no;
 //! - "Erlauben" is armed only `ARM` after the dialog appeared (a click meant for what was there before never
 //!   confirms) and only once the whole text was on screen.
+//!
+//! PM-3: permd's question about a program („Brave möchte auf das Mikrofon zugreifen“) is the same dialog with
+//! three buttons, Nie / Einmal / Immer (`AskDialog::for_perm`): Einmal and Immer are armed as Erlauben is, Esc and
+//! the end of the dialog time refuse this time (nothing kept), focus starts on Nie.
 
 use std::time::Duration;
 
@@ -23,6 +27,8 @@ pub enum Outcome {
     Stay(bool),
     /// Answer the question: yes or no, and how it was given.
     Answer { yes: bool, input: Origin },
+    /// PM-3: the answer to a program's question (`once`, `always`, `never`: permd's words), and how it was given.
+    Choice { choice: &'static str, input: Origin },
     /// Input that does not count (injected) and was dropped: logged by the caller.
     Ignored,
 }
@@ -31,6 +37,8 @@ pub enum Outcome {
 pub enum Btn {
     No,
     Yes,
+    /// PM-3: Immer (only in a program's question).
+    Always,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,18 +50,39 @@ pub struct AskDialog {
     /// When it appeared and when it ends by itself (pacer clock).
     pub opened: Duration,
     pub deadline: Duration,
-    pub on_yes: bool,
+    /// The button the keyboard is on (starts on No: Ablehnen, or Nie).
+    pub focus: Btn,
     /// The first text line shown, and the most lines that fit (set by the layout).
     pub scroll: usize,
     pub lines: usize,
     pub visible: usize,
     pub seen_end: bool,
     pub hover: Option<Btn>,
+    /// PM-3: a program's question (three buttons).
+    pub perm: bool,
 }
 
 impl AskDialog {
     pub fn new(id: u64, kind: String, title: String, text: String, now: Duration, timeout: Duration) -> AskDialog {
-        AskDialog { id, kind, title, text, opened: now, deadline: now + timeout, on_yes: false, scroll: 0, lines: 0, visible: 0, seen_end: false, hover: None }
+        AskDialog { id, kind, title, text, opened: now, deadline: now + timeout, focus: Btn::No, scroll: 0, lines: 0, visible: 0, seen_end: false, hover: None, perm: false }
+    }
+
+    /// PM-3: permd's question about a program.
+    pub fn for_perm(id: u64, title: String, text: String, now: Duration, timeout: Duration) -> AskDialog {
+        AskDialog { perm: true, ..AskDialog::new(id, String::from("perm"), title, text, now, timeout) }
+    }
+
+    /// The dialog's buttons in Tab order.
+    fn buttons(&self) -> &'static [Btn] {
+        if self.perm { &[Btn::No, Btn::Yes, Btn::Always] } else { &[Btn::No, Btn::Yes] }
+    }
+
+    /// Moves the focus one button on (`back`: one back), round.
+    fn turn(&mut self, back: bool) {
+        let order = self.buttons();
+        let n = order.len();
+        let at = order.iter().position(|b| *b == self.focus).unwrap_or(0);
+        self.focus = order[(at + if back { n - 1 } else { 1 }) % n];
     }
 
     /// The layout's result: `lines` wrapped lines of which `visible` fit.
@@ -82,7 +111,21 @@ impl AskDialog {
     }
 
     fn press(&mut self, b: Btn, input: Origin, now: Duration) -> Outcome {
+        if self.perm {
+            let choice = match b {
+                Btn::No => "never",
+                Btn::Yes => "once",
+                Btn::Always => "always",
+            };
+            // As Erlauben: an allowing answer from a real device only once armed; injected input goes out marked
+            // so (permd refuses it).
+            if b != Btn::No && input == Origin::Physical && !self.armed(now) {
+                return Outcome::Stay(false);
+            }
+            return Outcome::Choice { choice, input };
+        }
         match (b, input) {
+            (Btn::Always, _) => Outcome::Stay(false),
             (Btn::No, _) => Outcome::Answer { yes: false, input },
             (Btn::Yes, Origin::Injected) => Outcome::Answer { yes: true, input },
             (Btn::Yes, Origin::Physical) if self.armed(now) => Outcome::Answer { yes: true, input },
@@ -91,13 +134,17 @@ impl AskDialog {
     }
 
     pub fn key(&mut self, sym: Keysym, input: Origin, now: Duration) -> Outcome {
-        let focused = if self.on_yes { Btn::Yes } else { Btn::No };
+        let focused = self.focus;
         match (sym, input) {
             (Keysym::Escape, _) => Outcome::Answer { yes: false, input },
             (Keysym::Return | Keysym::KP_Enter | Keysym::space, _) => self.press(focused, input, now),
             (_, Origin::Injected) => Outcome::Ignored,
-            (Keysym::Tab | Keysym::ISO_Left_Tab | Keysym::Left | Keysym::Right | Keysym::KP_Left | Keysym::KP_Right, _) => {
-                self.on_yes = !self.on_yes;
+            (Keysym::Tab | Keysym::Right | Keysym::KP_Right, _) => {
+                self.turn(false);
+                Outcome::Stay(true)
+            }
+            (Keysym::ISO_Left_Tab | Keysym::Left | Keysym::KP_Left, _) => {
+                self.turn(true);
                 Outcome::Stay(true)
             }
             (Keysym::Down | Keysym::KP_Down, _) => Outcome::Stay(self.scroll_by(1)),
@@ -127,13 +174,15 @@ impl AskDialog {
 
 /// The kinds a grant can be for (mcp-wire installer `Kind::grantable`: not nvme, not other): wire name, what
 /// Claude may then do, the short name in the bar.
-pub const KINDS: [(&str, &str, &str); 6] = [
+pub const KINDS: [(&str, &str, &str); 7] = [
     ("install", "Kernel und Generationen installieren", "installieren"),
     ("pin", "die startende Generation festlegen", "festlegen"),
     ("reload", "den Kernel neu laden (Reload)", "Reload"),
     ("reboot", "den Rechner neu starten", "Neustart"),
     ("settings", "geschützte Einstellungen ändern", "Einstellungen"),
     ("program", "Programme installieren und entfernen", "Programme"),
+    // STB: sudo for the assistant (its tree as root; CONFIG.TXT, the password and the AI's settings stay closed).
+    ("sudo", "Befehle als root ausführen (sudo)", "sudo"),
 ];
 
 pub fn kind_short(kind: &str) -> &str {
@@ -359,14 +408,14 @@ mod tests {
     fn only_a_real_armed_yes_confirms() {
         let late = T0 + ARM;
         let mut d = ask();
-        assert!(!d.on_yes, "focus starts on Ablehnen");
+        assert_eq!(d.focus, Btn::No, "focus starts on Ablehnen");
         assert_eq!(d.clone().key(Keysym::Return, Origin::Physical, late), Outcome::Answer { yes: false, input: Origin::Physical });
         assert_eq!(d.clone().key(Keysym::Escape, Origin::Physical, late), Outcome::Answer { yes: false, input: Origin::Physical });
         // Injected keys neither move the focus nor scroll.
         assert_eq!(d.key(Keysym::Tab, Origin::Injected, late), Outcome::Ignored);
-        assert!(!d.on_yes);
+        assert_eq!(d.focus, Btn::No);
         assert_eq!(d.key(Keysym::Tab, Origin::Physical, late), Outcome::Stay(true));
-        assert!(d.on_yes);
+        assert_eq!(d.focus, Btn::Yes);
         // An injected Enter on Erlauben goes out marked: the installer refuses it.
         assert_eq!(d.clone().key(Keysym::Return, Origin::Injected, late), Outcome::Answer { yes: true, input: Origin::Injected });
         // Not armed yet: a real Enter right after the dialog appeared does nothing.
@@ -385,12 +434,47 @@ mod tests {
         assert_eq!(d.secs_left(T0 + Duration::from_secs(61)), 0);
     }
 
+    /// PM-3: permd's question: focus starts on Nie, Tab walks Nie -> Einmal -> Immer, Einmal and Immer only from a
+    /// real device once armed, injected presses go out marked (permd refuses them), Esc refuses this time.
+    #[test]
+    fn a_programs_question_answers_only_by_real_armed_input() {
+        let late = T0 + ARM;
+        let mut d = AskDialog::for_perm(9, "Brave möchte auf das Mikrofon zugreifen".into(), "x".into(), T0, Duration::from_secs(30));
+        d.fit(3, 10);
+        assert_eq!(d.focus, Btn::No, "focus starts on Nie");
+        assert_eq!(d.clone().key(Keysym::Return, Origin::Physical, T0), Outcome::Choice { choice: "never", input: Origin::Physical });
+        assert_eq!(d.clone().key(Keysym::Escape, Origin::Physical, late), Outcome::Answer { yes: false, input: Origin::Physical });
+        assert_eq!(d.key(Keysym::Tab, Origin::Injected, late), Outcome::Ignored);
+        assert_eq!(d.focus, Btn::No, "an injected Tab moved the focus");
+        assert_eq!(d.key(Keysym::Tab, Origin::Physical, late), Outcome::Stay(true));
+        assert_eq!(d.focus, Btn::Yes);
+        assert_eq!(d.clone().key(Keysym::Return, Origin::Physical, T0 + ARM / 2), Outcome::Stay(false), "Einmal before the arm");
+        assert_eq!(d.clone().key(Keysym::Return, Origin::Physical, late), Outcome::Choice { choice: "once", input: Origin::Physical });
+        assert_eq!(d.key(Keysym::Tab, Origin::Physical, late), Outcome::Stay(true));
+        assert_eq!(d.focus, Btn::Always);
+        assert_eq!(d.clone().key(Keysym::Return, Origin::Injected, late), Outcome::Choice { choice: "always", input: Origin::Injected });
+        assert_eq!(d.clone().key(Keysym::space, Origin::Physical, late), Outcome::Choice { choice: "always", input: Origin::Physical });
+        assert_eq!(d.key(Keysym::Tab, Origin::Physical, late), Outcome::Stay(true));
+        assert_eq!(d.focus, Btn::No, "Tab goes round");
+        assert_eq!(d.key(Keysym::Left, Origin::Physical, late), Outcome::Stay(true));
+        assert_eq!(d.focus, Btn::Always, "Left goes back");
+        // The mouse.
+        assert_eq!(d.clone().click(Some(Btn::Always), Origin::Physical, T0), Outcome::Stay(false));
+        assert_eq!(d.clone().click(Some(Btn::Always), Origin::Physical, late), Outcome::Choice { choice: "always", input: Origin::Physical });
+        assert_eq!(d.clone().click(Some(Btn::Yes), Origin::Injected, late), Outcome::Choice { choice: "once", input: Origin::Injected });
+        assert_eq!(d.clone().click(Some(Btn::No), Origin::Physical, T0), Outcome::Choice { choice: "never", input: Origin::Physical });
+        assert_eq!(d.click(None, Origin::Injected, late), Outcome::Ignored);
+        // The installer's question never answers "always".
+        let mut i = ask();
+        assert_eq!(i.click(Some(Btn::Always), Origin::Physical, late), Outcome::Stay(false));
+    }
+
     #[test]
     fn a_long_text_must_be_read_to_its_end_before_yes() {
         let late = T0 + ARM * 3;
         let mut d = AskDialog::new(1, "install".into(), "t".into(), "x".into(), T0, Duration::from_secs(60));
         d.fit(30, 10);
-        d.on_yes = true;
+        d.focus = Btn::Yes;
         assert!(!d.armed(late));
         assert_eq!(d.clone().key(Keysym::Return, Origin::Physical, late), Outcome::Stay(false));
         assert_eq!(d.wheel(10.0, Origin::Injected), Outcome::Ignored, "an injected wheel does not scroll");
@@ -428,6 +512,10 @@ mod tests {
         assert_eq!(g.clone().key(Keysym::Return, Origin::Physical), GrantStep::Grant);
         // Values: Left/Right on a row, a click cycles.
         g.focus = Stop::Kind;
+        assert_eq!(g.key(Keysym::Left, Origin::Physical), GrantStep::Stay(true));
+        // STB: the last kind is sudo (the assistant's root), one more step back are programs.
+        assert_eq!(g.kind_name(), "sudo");
+        assert_eq!(g.sentence("08:00"), "Claude darf bis 08:00 Uhr ohne Rückfrage Befehle als root ausführen (sudo).");
         assert_eq!(g.key(Keysym::Left, Origin::Physical), GrantStep::Stay(true));
         assert_eq!(g.kind_name(), "program");
         assert_eq!(g.click(Some(Stop::Until), Origin::Physical), GrantStep::Stay(true));

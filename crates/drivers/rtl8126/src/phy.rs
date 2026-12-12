@@ -179,8 +179,6 @@ pub mod mode {
     pub const FULL_1000: u16 = 1 << 5;
     pub const FULL_2500: u16 = 1 << 6;
     pub const FULL_5000: u16 = 1 << 7;
-    /// What Linux reports as supported on the Gaming-PC's card (`ethtool`, 14.11.).
-    pub const GAMING_PC: u16 = HALF_10 | FULL_10 | HALF_100 | FULL_100 | FULL_1000 | FULL_2500 | FULL_5000;
 }
 
 /// `rtl822x_get_features` (R:2175-2191) and `genphy_read_abilities` (G:2727-2762). The 10 Gb/s bit is not looked at:

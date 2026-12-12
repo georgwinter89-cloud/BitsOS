@@ -19,9 +19,13 @@ Georg's keyboard is QEMU's USB keyboard (QMP send-key: physical keys); the conso
     stand-in. `bitsupdate back`: PIN 164; reboot: bitsboot starts 164 (PINNED) with nothing bound: the stick's own
     (164's) stand-in and fake tree; `bitsupdate status` says version 164, `bitsupdate check` says 166 is installed
     but Zurück was chosen (not "neueste Version").
- 6. `bitsupdate back` again: PIN 103, the kernel from before UPDATE; reboot: it starts (PINNED), MCP answers,
-    system_list reads 103 164 165 and the pin, it reads 164's fake tree (it knows nothing of parts), and the token in
-    settings/update.tok is out of reach: read_file is refused, a program (MCP's run, uid 1000) cannot read it.
+ 6. `bitsupdate back` again: PIN 103, the kernel from before UPDATE; reboot: it starts (PINNED). It speaks MCP
+    only over its plain listener, which no scenario uses any more (wave 65), so it is read at its console (root's
+    shell, typed on the USB keyboard, its lines mirrored on the serial log): the slots 103 164 165 166 and the pin on
+    103, 164's fake tree at the fixed paths (it knows nothing of parts), and the token in settings/update.tok
+    root's alone (mode 0600, owner 0), so no program of uid 1000 reads it. Not checked any more: the old kernel's own
+    MCP read_file refusing that file (its MCP is the plain listener).
+The new versions are read over bitsmcp with TLS (the test image's key, host/tests/lib/mcp_tls.py).
 
 Usage: update_scenario.py <mcp port> <token> <serial log> <qmp socket> <github token> <release 166> <its place>"""
 import base64
@@ -32,6 +36,11 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mcp"))
+import qmp_type  # noqa: E402  (V2's German keyboard layout for QEMU's keys)
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, LOG, QMP_PATH, GHTOKEN = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 LATER, LATER_AT = sys.argv[6], sys.argv[7]
@@ -62,7 +71,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "upd", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -78,6 +87,8 @@ def call(c, name, args):
 
 def screen(c):
     return call(c, "screen", {"format": "text"})[0]
+
+
 
 
 def wait_screen(c, pattern, what, timeout):
@@ -213,6 +224,9 @@ def confirm_by_georg(q, mark, v):
     the screen, which only MCP gives: a J that came too early is typed again with the question)."""
     wait_log(rf"boot\.confirm_pending[^\n]*generation={v}", mark, 300, f"{v} waits for its confirmation")
     time.sleep(15)  # the console shell comes up after the kernel's early services
+    # STB: the console starts as the user; root's shell through Alt+Up and sudo's password, typed on QEMU's
+    # keyboard and read back from the serial log (no MCP in this boot).
+    sudo_console.to_root_qmp(lambda: log_text(mark), lambda names: qmp_type.press(q.cmd, names), lambda t: qmp_type.type_text(q.cmd, t))
     proof = rf"boot\.confirm_proof[^\n]*generation={v}[^\n]*by=georg"
     for _ in range(4):
         console(q, "bitsupdate frage")
@@ -231,6 +245,7 @@ def confirm_by_georg(q, mark, v):
 def main():
     q = Qmp(QMP_PATH)
     c = connect(300)
+    sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[0])
     wait_screen(c, re.escape(PROMPT), "the console shell is there", 120)
     console(q, "bitsupdate status")
     wait_screen(c, r"Installiert: Version 164", "version 164 runs", 60)
@@ -254,6 +269,7 @@ def main():
     mark = reboot(c)
     wait_log(r"generation\.chosen number=165 reason=NEWEST_OK", mark, 300, "165 starts as the confirmed newest")
     c = connect(300)
+    sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[0])
     wait_screen(c, re.escape(PROMPT), "the console shell is there again", 120)
     console(q, "bitsupdate status")
     wait_screen(c, r"Installiert: Version 165", "version 165 runs", 60)
@@ -275,6 +291,7 @@ def main():
     mark = reboot(c)
     wait_log(r"generation\.chosen number=166 reason=NEWEST_OK", mark, 300, "166 starts as the confirmed newest")
     c = connect(300)
+    sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[0])
     wait_screen(c, re.escape(PROMPT), "the console shell is there again", 120)
     console(q, "bitsupdate status")
     wait_screen(c, r"Installiert: Version 166", "version 166 runs", 60)
@@ -285,6 +302,7 @@ def main():
     wait_log(r"fat stick\.bind[^\n]*part=\"?bin ", mark, 300, "165 binds its own bin part")
     c = connect(300)
     files_are(c, 165, "the fall back to 165 uses 165's own parts")
+    sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[0])
     wait_screen(c, re.escape(PROMPT), "the console shell is there", 120)
     console(q, "bitsupdate back")
     wait_screen(c, r"kommt Generation 164", "Zurück from 165: the next start takes 164", 60)
@@ -293,6 +311,7 @@ def main():
     c = connect(300)
     need(re.search(r"fat stick\.bind", log_text(mark)) is None, "164 binds nothing (its slot names no parts)")
     files_are(c, 164, "the fall back to 164 uses 164's own files")
+    sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[0])
     wait_screen(c, re.escape(PROMPT), "the console shell is there", 120)
     console(q, "bitsupdate status")
     wait_screen(c, r"Installiert: Version 164", "version 164 runs again", 60)
@@ -307,16 +326,33 @@ def main():
     wait_log(r"generation\.chosen number=103 reason=PINNED", mark, 300, "bitsboot starts 103 (pinned)")
     m = wait_log(r"kernel start [^\n]*", mark, 300, "the old kernel starts")
     need("bitsos_version" not in m.group(0), "it is a kernel from before UPDATE", m.group(0))
-    c = connect(300)
-    t, err = call(c, "system_list", {})
-    need(not err and all(re.search(rf"\b{g}\b", t) for g in ("103", "164", "165", "166")), "the old kernel's system_list reads 103, 164, 165 and 166", t)
-    need(re.search(r"(?i)pin[^\n]*103", t) is not None, "and the pin on 103", t)
-    files_are(c, 164, "the kernel from before UPDATE sees the stick's own folders")
-    t, err = call(c, "read_file", {"path": "/boot/BITSOS2/settings/update.tok"})
-    need(err and GHTOKEN not in t, "the old kernel's read_file refuses the token", t)
-    t, err = call(c, "run", {"path": "/bin/sh", "args": ["-c", "id -u; cat /boot/BITSOS2/settings/update.tok; echo rc=$?"]})
-    need(GHTOKEN not in t and re.search(r"rc=[1-9]", t) is not None and re.search(r"\b1000\b", t) is not None, "a program (uid 1000) cannot read the token", t)
+    old_console(q, mark)
     print("update scenario: green", flush=True)
+
+
+def old_console(q, mark):
+    """Step 6 at the old kernel's console: each command's output is read from the serial log after its own end
+    mark (echo of a word the command line itself does not hold whole)."""
+    wait_log(r"init: started the console shell", mark, 300, "the old kernel's console shell")
+    time.sleep(3)
+
+    def run(cmd, n):
+        at = log_size()
+        qmp_type.type_text(q.cmd, f"{cmd}\necho end{n} done\n")
+        m = wait_log(rf"\nend{n} done", at, 60, f"the old console ran {cmd!r}")
+        # BusyBox's ls colours its names on a terminal.
+        return re.sub(r"\x1b\[[0-9;]*m", "", log_text(at)[:m.start()])
+
+    t = run("ls /boot/BITSOS2/SYS", 1)
+    need(all(re.search(rf"\b{g}\b", t) for g in ("103", "164", "165", "166")), "the old kernel lists the slots 103, 164, 165 and 166", t)
+    t = run("cat /boot/BITSOS2/SYS/PIN", 2)
+    need(re.search(r"^\s*103\s*$", t, re.M) is not None, "and the pin on 103", t)
+    for n, (path, want) in enumerate((("/boot/BITSOS2/bin/bitscomp", "stand-in of version 164"), ("/boot/BITSOS2/fake/hello.txt", "fake tree of version 164"),
+                                      ("/boot/BITSOS2/fake/sub/dir/deep*", "deep 164")), 3):
+        t = run(f"cat {path}", n)
+        need(want in t, f"the kernel from before UPDATE sees the stick's own folders: {path} is 164's", t)
+    t = run("ls -ln /boot/BITSOS2/settings/update.tok", 6)
+    need(GHTOKEN not in t and re.search(r"-rw-------\s+\d+\s+0\s+0\s", t) is not None, "the token file is root's alone (0600, owner 0): no program of uid 1000 reads it", t)
 
 
 main()

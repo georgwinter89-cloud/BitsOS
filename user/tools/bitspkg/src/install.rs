@@ -53,7 +53,7 @@ fn give_to(top: &Path, uid: u32) -> (usize, usize) {
         if md.is_dir() && !walked {
             todo.push((p.clone(), true));
             match fs::read_dir(&p) {
-                Ok(rd) => todo.extend(rd.flatten().map(|e| (e.path(), false))),
+                Ok(rd) => todo.extend(fsx::entries(rd, &p, "data.owner_unreadable").map(|e| (e.path(), false))),
                 Err(_) => failed += 1,
             }
             continue;
@@ -141,7 +141,8 @@ impl Placer<'_> {
     fn copy_checked(&mut self, from: &Path, to: &Path, f: &FileEntry, mode: u32) -> Result<(), String> {
         let (sha, size) = fsx::copy_hashed(from, to, mode)?;
         if sha != f.sha256 || size != f.size {
-            let _ = fs::remove_file(to);
+            // The mismatch is the answer; a copy that cannot go is said (the staging folder takes it later).
+            fsx::drop_file(to, "install.copy_left");
             return Err(format!("{}: content does not match the manifest (sha256 {sha}, {size} bytes)", f.path));
         }
         if to.parent() != Some(self.st.content().as_path()) {
@@ -186,6 +187,7 @@ pub(crate) fn install_locked(st: &Store, _lock: &Lock, src: &Path) -> Result<Rep
     if st.pending_removal(&m.name)? {
         return Err(format!("the removal of {} is not finished (settingsd was not reachable); run bitspkg gc once it is", m.name));
     }
+    can_commit(st, &m.name, &m.version)?;
     let pkg = st.pkg(&m.name);
     fsx::mkdir(&pkg, 0o755)?;
     let vdir = st.version_dir(&m.name, &m.version);
@@ -198,10 +200,17 @@ pub(crate) fn install_locked(st: &Store, _lock: &Lock, src: &Path) -> Result<Rep
         }
         rep.outcome = Outcome::AlreadyThere;
     } else if let Err(e) = build_version(st, src, m, &vdir, &mut rep.copied, &mut rep.shared) {
-        // Store files this attempt added have no link left once the staging folder is gone.
-        let _ = st.gc_content();
-        if st.versions(&m.name).map(|v| v.is_empty()).unwrap_or(false) && st.current(&m.name).is_none() {
-            let _ = fsx::remove_tree(&pkg);
+        // Store files this attempt added have no link left once the staging folder is gone. The failed build is
+        // the answer; what its clean-up leaves is said (`bitspkg gc` takes it later).
+        if let Err(g) = st.gc_content() {
+            fsx::io_event("install.gc_failed", &st.content(), &g);
+        }
+        let empty = st.versions(&m.name).map(|v| v.is_empty()).unwrap_or_else(|v| {
+            fsx::io_event("install.versions_unreadable", &pkg, &v);
+            false
+        });
+        if empty && st.current(&m.name).is_none() {
+            fsx::drop_tree(&pkg, "install.pkg_left");
         }
         return Err(e);
     }
@@ -210,17 +219,28 @@ pub(crate) fn install_locked(st: &Store, _lock: &Lock, src: &Path) -> Result<Rep
     Ok(rep)
 }
 
+/// What [`commit`] of version `v` reads before it changes anything, read before an install's first change (the
+/// version folder): the ProgramId or its counter, the list of the package's versions and their manifests. One
+/// that cannot be read stops the install with nothing changed.
+pub(crate) fn can_commit(st: &Store, name: &str, v: &str) -> Result<(), String> {
+    st.id_readable(name)?;
+    other_manifests(st, name, v).map(drop)
+}
+
 /// After the version folder is in place: ProgramId, data folder, `current` (the commit point), then the clean-up
 /// (old versions, unused store files and `.pkgs` entries) and the hooks. Returns (id, old current, hooks failed).
 /// Also PK-6d's (repo/apply.rs), under the same lock.
 pub(crate) fn commit(st: &Store, m: &Manifest) -> Result<(u64, Option<String>, usize), String> {
+    // The other versions' manifests before anything changes: gc removes some below, and their keys may have to be
+    // taken back.
+    let others = other_manifests(st, &m.name, &m.version)?;
     let id = st.ensure_id(&m.name)?;
     fsx::mkdir(&st.data, 0o755)?;
     let data = st.data_dir(&m.name);
     fsx::mkdir(&data, 0o700)?;
     // PACKAGES.md 8 (PK-3): the data folder belongs to the program's uid. bitsrun never runs as root and cannot
     // give it away, so a root install does it (also for a folder an older install or a cut left to root).
-    let root_owned = fs::symlink_metadata(&data).map(|md| md.is_dir() && md.uid() == 0).unwrap_or(false);
+    let root_owned = fsx::look(&data, "install.data_unreadable").is_some_and(|md| md.is_dir() && md.uid() == 0);
     if root_owned && usys::geteuid() == Ok(0) {
         let (given, failed) = give_to(&data, crate::clean::PROGRAM_UID);
         eprintln!("bitspkg: event=data.owner path={} uid={} given={given} failed={failed}", data.display(), crate::clean::PROGRAM_UID);
@@ -228,8 +248,6 @@ pub(crate) fn commit(st: &Store, m: &Manifest) -> Result<(u64, Option<String>, u
     step("before switch");
     let previous = make_current(st, &m.name, &m.version)?;
     step("after switch");
-    // The other versions' manifests before gc removes some: their keys may have to be taken back.
-    let others = other_manifests(st, &m.name, &m.version);
     // Past the commit point (`current` switched): clean-up failures are events, the install stands.
     let gone = gc_versions(st, &m.name).unwrap_or_else(|e| {
         eprintln!("bitspkg: event=gc.failed reason=\"{e}\" (installed; run bitspkg gc)");
@@ -268,7 +286,8 @@ fn build_version(st: &Store, src: &Path, m: &Manifest, vdir: &Path, copied: &mut
         fsx::seal_dirs(&staging)
     })();
     if let Err(e) = r {
-        let _ = fsx::remove_tree(&staging);
+        // The next install removes a staging folder that stays before it starts (`remove_tree` above).
+        fsx::drop_tree(&staging, "install.staging_left");
         return Err(e);
     }
     *copied = pl.copied;
@@ -308,9 +327,10 @@ fn make_current(st: &Store, name: &str, v: &str) -> Result<Option<String>, Strin
     Ok(old)
 }
 
-/// Removes versions that are neither current nor previous ("keep the previous version").
+/// Removes versions that are neither current nor previous ("keep the previous version"). A `current` or
+/// `previous` that cannot be read removes nothing (wave 51): the version it names could be one of these.
 pub fn gc_versions(st: &Store, name: &str) -> Result<Vec<String>, String> {
-    let keep = [st.current(name), st.previous(name)];
+    let keep = [st.current_read(name)?, st.previous_read(name)?];
     let mut gone = Vec::new();
     for v in st.versions(name)? {
         if keep.iter().any(|k| k.as_deref() == Some(v.as_str())) {
@@ -343,25 +363,37 @@ pub fn register(st: &Store, name: Option<&str>) -> Result<usize, String> {
             }
             continue;
         };
-        failed += st.hooks.sync(&st.manifest(&n, &v)?, &others_of(st, &n, &v));
+        failed += st.hooks.sync(&st.manifest(&n, &v)?, &others_of(st, &n, &v)?);
     }
     Ok(failed)
 }
 
-/// The manifests of `name`'s versions other than `v` (an unreadable one is left out: verify reports it).
-fn other_manifests(st: &Store, name: &str, v: &str) -> Vec<(String, Manifest)> {
-    let vs = st.versions(name).unwrap_or_default();
-    vs.into_iter().filter(|o| o != v).filter_map(|o| st.manifest(name, &o).ok().map(|m| (o, m))).collect()
+/// The package's installed versions; a list that cannot be read stops the step (the hooks would miss the keys,
+/// rules and actions of the versions it does not see).
+fn version_list(st: &Store, name: &str) -> Result<Vec<String>, String> {
+    st.versions(name).map_err(|e| format!("{name}: the list of installed versions cannot be read ({e}); stopped"))
 }
 
-fn others_of(st: &Store, name: &str, v: &str) -> Vec<Manifest> {
-    other_manifests(st, name, v).into_iter().map(|(_, m)| m).collect()
+/// The manifests of `name`'s versions other than `v`; a version folder without one (a cut) is left out. A
+/// manifest that cannot be read or is garbage stops the step: its keys, rules and actions would be missed.
+fn other_manifests(st: &Store, name: &str, v: &str) -> Result<Vec<(String, Manifest)>, String> {
+    let mut out = Vec::new();
+    for o in version_list(st, name)?.into_iter().filter(|o| o != v) {
+        let m = st.manifest_if_there(name, &o).map_err(|e| format!("{name} {o}: the manifest cannot be read ({e}); stopped"))?;
+        out.extend(m.map(|m| (o, m)));
+    }
+    Ok(out)
 }
 
-/// After a switch or rollback: the new current version's keys (and, once they exist, rules and actions).
-fn sync(st: &Store, name: &str, v: &str) -> usize {
+fn others_of(st: &Store, name: &str, v: &str) -> Result<Vec<Manifest>, String> {
+    Ok(other_manifests(st, name, v)?.into_iter().map(|(_, m)| m).collect())
+}
+
+/// After a switch or rollback: the new current version's keys (and, once they exist, rules and actions);
+/// `others` was read before the switch.
+fn sync(st: &Store, name: &str, v: &str, others: &[Manifest]) -> usize {
     match st.manifest(name, v) {
-        Ok(m) => st.hooks.sync(&m, &others_of(st, name, v)),
+        Ok(m) => st.hooks.sync(&m, others),
         Err(e) => {
             eprintln!("bitspkg: event=hook.failed package={name} reason=\"{e}\" (run bitspkg register {name})");
             1
@@ -381,8 +413,9 @@ pub fn switch(st: &Store, name: &str, v: &str) -> Result<(Option<String>, usize)
 /// [`switch`] for a caller that already holds the store lock; name and version are checked by the caller.
 pub(crate) fn switch_locked(st: &Store, _lock: &Lock, name: &str, v: &str) -> Result<(Option<String>, usize), String> {
     st.manifest(name, v).map_err(|e| format!("{name} {v} is not installed ({e})"))?;
+    let others = others_of(st, name, v)?;
     let old = make_current(st, name, v)?;
-    Ok((old, sync(st, name, v)))
+    Ok((old, sync(st, name, v, &others)))
 }
 
 /// Swaps current and previous in one step (RENAME_EXCHANGE); where the file system cannot, in two steps of
@@ -396,13 +429,14 @@ pub fn rollback(st: &Store, name: &str) -> Result<(String, String, usize), Strin
     if !st.version_dir(name, &prev).is_dir() {
         return Err(format!("{name}: previous version {prev} is missing"));
     }
+    let others = others_of(st, name, &prev)?;
     let pkg = st.pkg(name);
     if let Err(e) = fsx::exchange(&pkg.join("current"), &pkg.join("previous")) {
         eprintln!("bitspkg: event=fallback.two_step_rollback reason=\"{e}\"");
         fsx::set_link(&pkg.join("current"), &prev)?;
         fsx::set_link(&pkg.join("previous"), &cur)?;
     }
-    let failed = sync(st, name, &prev);
+    let failed = sync(st, name, &prev, &others);
     Ok((cur, prev, failed))
 }
 
@@ -425,6 +459,59 @@ mod give_to_tests {
         assert_eq!(give_to(&d, 1000), if root { (5, 0) } else { (0, 0) });
         assert_eq!(fs::symlink_metadata(d.join("profile/cache/a")).unwrap().uid(), if root { 1000 } else { usys::geteuid().unwrap() as u32 });
         assert_eq!(fs::metadata("/").unwrap().uid(), 0);
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod version_list_tests {
+    use super::*;
+
+    /// 35: commit reads the other versions first; a list that cannot be read (the package folder is a file, so
+    /// root gets it too) stops it before the id, the data folder or `current` change. No folder is no versions.
+    #[test]
+    fn commit_stops_on_a_version_list_it_cannot_read() {
+        let d = std::env::temp_dir().join(format!("bitspkg-commit-list-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let st = Store::new(&d);
+        fs::create_dir_all(&st.apps).unwrap();
+        assert_eq!(other_manifests(&st, "demo", "1.0").map(|v| v.len()), Ok(0));
+        fs::write(st.pkg("demo"), b"not a folder").unwrap();
+        let m = Manifest::from_text("format = 1\nname = \"demo\"\nversion = \"1.0\"\n").unwrap();
+        let e = commit(&st, &m).unwrap_err();
+        assert!(e.contains("demo: the list of installed versions cannot be read") && e.contains("stopped"), "{e}");
+        assert!(can_commit(&st, "demo", "1.0").is_err());
+        let names: Vec<_> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["apps"], "no data folder made");
+        let names: Vec<_> = fs::read_dir(&st.apps).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["demo"], "no counter written");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 35: another version's manifest that cannot be read (a folder, garbage) stops commit before the id, the data
+    /// folder or `current`; its keys would be missed. A version folder without a manifest (a cut) is left out.
+    #[test]
+    fn commit_stops_on_another_manifest_it_cannot_read() {
+        let d = std::env::temp_dir().join(format!("bitspkg-commit-manifest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let st = Store::new(&d);
+        let other = st.version_dir("demo", "0.9");
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(other_manifests(&st, "demo", "1.0").map(|v| v.len()), Ok(0), "no manifest: left out");
+        let m = Manifest::from_text("format = 1\nname = \"demo\"\nversion = \"1.0\"\n").unwrap();
+        for bad in ["folder", "garbage"] {
+            let p = other.join(FILE_NAME);
+            if bad == "folder" { fs::create_dir(&p).unwrap() } else { fs::write(&p, b"format = [").unwrap() }
+            let e = commit(&st, &m).unwrap_err();
+            assert!(e.contains("demo 0.9: the manifest cannot be read") && e.contains("stopped"), "{bad}: {e}");
+            assert!(can_commit(&st, "demo", "1.0").is_err(), "{bad}");
+            let names: Vec<_> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names, ["apps"], "{bad}: no data folder made");
+            let names: Vec<_> = fs::read_dir(st.pkg("demo")).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(names, ["0.9"], "{bad}: no id and no current");
+            assert!(!st.apps.join(".next-id").exists(), "{bad}: no counter written");
+            if bad == "folder" { fs::remove_dir(&p).unwrap() } else { fs::remove_file(&p).unwrap() }
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 }

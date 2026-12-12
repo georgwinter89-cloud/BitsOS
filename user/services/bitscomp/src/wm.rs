@@ -4,6 +4,7 @@ use smithay::desktop::WindowSurfaceType;
 use crate::win::Window;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::utils::{Logical, Point, SERIAL_COUNTER};
 
 use crate::grab::Grab;
@@ -36,9 +37,13 @@ pub enum Action {
     /// End the window's program (SIGTERM, SIGKILL after 2 s: `ending`), whether it answers or not.
     Kill,
     Terminal,
+    /// STB: a terminal whose shell is root's after sudo's password (`sudo -i`).
+    RootTerminal,
     Quit,
     /// WY-5: workspaces, the address bar, Claude's sidebar.
     NewWorkspace,
+    /// Wave 53: "Neuer Windows-Raum" (plan/spec/windows-raeume.md).
+    NewWindowsRoom,
     RemoveWorkspace,
     Workspace(usize),
     Address,
@@ -87,6 +92,12 @@ impl App {
         }
     }
 
+    /// The frame around a client part (`content_rect`'s inverse): the header above it, the border around.
+    pub fn frame_around(&self, c: Rect) -> Rect {
+        let t = &self.theme;
+        Rect { x: c.x - t.border, y: c.y - t.header_height, w: c.w + 2 * t.border, h: c.h + t.header_height + t.border }
+    }
+
     /// Where the window's buffer origin goes (its geometry may start inside the buffer, e.g. shadows).
     pub fn window_origin(&self, w: &Window, frame: Rect) -> Point<i32, Logical> {
         let c = self.content_rect(frame);
@@ -112,10 +123,8 @@ impl App {
     /// (`content_rect`, which every drawing and hit test uses) is exactly the screen; the frame itself lies
     /// outside the screen and is not drawn (`paint::order`).
     pub fn fit(&self, mut v: Vec<Placement<Window>>) -> Vec<Placement<Window>> {
-        let t = &self.theme;
         for p in v.iter_mut().filter(|p| p.fullscreen) {
-            let f = p.frame;
-            p.frame = Rect { x: f.x - t.border, y: f.y - t.header_height, w: f.w + 2 * t.border, h: f.h + t.header_height + t.border };
+            p.frame = self.frame_around(p.frame);
         }
         v
     }
@@ -136,6 +145,16 @@ impl App {
         // A maximised window is `maximized` and tiled on all sides for the client: no shadows, square corners.
         let tiled = p.maximised || p.fullscreen || matches!(p.place, Place::Tiled { .. });
         App::tiled_states(toplevel, tiled, p.maximised, p.focused, p.fullscreen);
+        // Wave 63: while its edge is dragged a window is `resizing`, so a client that keeps its own size against a
+        // configure without states (Wine) takes the dragged one (`float_follow`).
+        let resizing = matches!(&self.grab, Some(Grab::Resize { window, .. }) if *window == p.win);
+        toplevel.with_pending_state(|s| {
+            if resizing {
+                s.states.set(xdg_toplevel::State::Resizing);
+            } else {
+                s.states.unset(xdg_toplevel::State::Resizing);
+            }
+        });
         // B4: a hung client gets no configures (they would only pile up in its socket); the pending state
         // goes out when it answers again (`answer` marks the layout dirty).
         toplevel.is_initial_configure_sent() && !self.is_hung(&p.win) && toplevel.send_pending_configure().is_some()
@@ -160,9 +179,27 @@ impl App {
                 self.space.unmap_elem(&p.win);
             }
         }
-        // A hung client gets no keys: they would only wait in its socket and arrive all at once later.
-        let focus = self.ws.focused().filter(|w| !self.is_hung(w)).and_then(|w| w.surface());
+        self.sync_keyboard_focus();
+    }
+
+    /// The keys go to the window the layout focuses once it showed its first frame (`has_drawn`), as GNOME and
+    /// Sway focus a window at its map: Wine 11 makes a window the foreground one only when wl_keyboard.enter finds
+    /// it set up, which it is only after its initial commit. Until then the keys stay where they were, unless that
+    /// window is hidden or gone now (no key goes to a window that is not shown).
+    pub fn sync_keyboard_focus(&mut self) {
+        // Wave 62: a window with a file dialog open gives the focus to the dialog.
+        self.modal_focus();
         let kb = self.seat.get_keyboard().unwrap();
+        // A hung client gets no keys: they would only wait in its socket and arrive all at once later.
+        let focus = match self.ws.focused().filter(|w| !self.is_hung(w)) {
+            Some(w) if crate::handlers::has_drawn(w) => w.surface(),
+            Some(_) => {
+                let shown = self.placements();
+                let usable = |p: &Placement<Window>| p.visible && !self.is_hung(&p.win);
+                kb.current_focus().filter(|s| shown.iter().any(|p| usable(p) && p.win.surface().as_ref() == Some(s)))
+            }
+            None => None,
+        };
         if kb.current_focus() != focus {
             // CL-3b: a window that takes the focus takes the keys from the assistant's input line too.
             if focus.is_some() {
@@ -173,14 +210,17 @@ impl App {
     }
 
     pub fn forget_window(&mut self, w: &Window) {
+        self.anim_closed(w, false);
+        self.dialog_parent_gone(w);
+        self.start_window_gone(w);
         self.habit_closed(w);
         self.lock.changed();
         self.ws.remove(w);
         self.forget_parked(w);
         self.anchors.retain(|_, a| a != w);
         self.pending_open.iter_mut().for_each(|p| {
-            if p.1.as_ref() == Some(w) {
-                p.1 = None;
+            if p.target.as_ref() == Some(w) {
+                p.target = None;
             }
         });
         self.space.unmap_elem(w);
@@ -208,9 +248,14 @@ impl App {
         self.sofa_window_gone();
     }
 
+    /// What lies under `pos`; a window with a file dialog open over it is the dialog's to raise (wave 62).
+    pub fn hit(&self, pos: Point<f64, Logical>) -> Hit {
+        self.modal_hit(self.hit_any(pos))
+    }
+
     /// The suggestions first, then floating windows (WY-5c: above every bar), then the chrome and the start page,
     /// the gaps, the tiles.
-    pub fn hit(&self, pos: Point<f64, Logical>) -> Hit {
+    fn hit_any(&self, pos: Point<f64, Logical>) -> Hit {
         // A (12.11.): the question about closing a workspace is modal: it takes every click.
         if let Some(s) = self.ws_ask_spot(pos.x, pos.y) {
             return Hit::Spot(s);
@@ -219,12 +264,20 @@ impl App {
         if let Some(s) = self.min_list_spot(pos.x, pos.y) {
             return Hit::Spot(s);
         }
+        // Wave 70 (TB): the TV item's open list lies over the windows too.
+        if let Some(s) = self.tv_list_spot(pos.x, pos.y) {
+            return Hit::Spot(s);
+        }
         if let Some(i) = self.suggest_at(pos.x, pos.y) {
             return Hit::Spot(crate::desk::Spot::Suggest(i));
         }
+        // A program's notification lies over the windows, as the notice line is drawn; a click takes it there.
+        if let Some(s) = self.notice_spot(pos.x, pos.y) {
+            return Hit::Spot(s);
+        }
         // WY-3: an X11 menu or tooltip lies over everything, where its program put it.
         for w in self.x_unmanaged().iter().rev() {
-            let at = w.x11().map(|x| x.geo.get().loc).unwrap_or_default();
+            let at = w.x11().expect(crate::xwayland::UNMANAGED_IS_X11).geo.get().loc;
             if let Some((s, loc)) = w.surface_under(pos - at.to_f64(), WindowSurfaceType::ALL) {
                 return Hit::Surface(s, (loc + at).to_f64());
             }
@@ -287,7 +340,10 @@ impl App {
             return Some(Hit::Spot(s));
         }
         let origin = self.window_origin(&p.win, p.frame);
-        if let Some((s, loc)) = p.win.surface_under(pos - origin.to_f64(), WindowSurfaceType::ALL) {
+        // Wave 63: what a client's buffer has past its frame is not drawn (`render_clipped`), so it takes no
+        // pointer either; its popups may hang out of the frame.
+        let kinds = if self.content_rect(p.frame).contains(pos.x, pos.y) { WindowSurfaceType::ALL } else { WindowSurfaceType::POPUP };
+        if let Some((s, loc)) = p.win.surface_under(pos - origin.to_f64(), kinds) {
             return Some(Hit::Surface(s, (loc + origin).to_f64()));
         }
         p.frame
@@ -322,9 +378,10 @@ impl App {
         self.act(action);
     }
 
+    /// One arm per `Action`, the desktop's table of what a shortcut, a button or `ctl` does.
     pub fn act(&mut self, action: Action) {
         // GM-6a: a workspace key in the sofa mode shows the desktop first (then the key does what it does there).
-        if self.sofa.active && matches!(action, Action::NewWorkspace | Action::RemoveWorkspace | Action::Workspace(_)) {
+        if self.sofa.active && matches!(action, Action::NewWorkspace | Action::NewWindowsRoom | Action::RemoveWorkspace | Action::Workspace(_)) {
             self.sofa_switch(crate::sofa::Way::Workspace);
         }
         let focused = self.ws.focused().cloned();
@@ -379,23 +436,29 @@ impl App {
             }
             Action::Kill => {
                 if let Some(w) = focused {
-                    let _ = self.end_window(&w, "Programm beenden");
+                    self.end_window_said(&w, "Programm beenden");
                 }
             }
             Action::Terminal => {
                 self.open_program(crate::terminal::TERMINAL.iter().map(|s| s.to_string()).collect(), crate::address::Where::Tile, None);
             }
+            Action::RootTerminal => {
+                self.open_program(crate::terminal::root_terminal(), crate::address::Where::Tile, None);
+            }
             Action::Quit => self.quit = true,
             Action::NewWorkspace => {
                 self.ws_new();
+            }
+            Action::NewWindowsRoom => {
+                self.ws_new_kind(crate::room::RoomKind::Windows);
             }
             Action::RemoveWorkspace => {
                 self.ws_remove(self.desk.active);
             }
             Action::Workspace(i) => {
                 if self.ws_switch(i) {
-                    // WY-19c: the arrival (Wechsel.dc.html's circle wipe).
-                    self.fx_play(crate::fx::plan::WIPE);
+                    // AS-1: the set's switch (absicht: Wechsel.dc.html's circle wipe).
+                    self.anim_switch();
                 }
             }
             Action::Address => {
@@ -431,6 +494,14 @@ impl App {
         self.layout_dirty = true;
     }
 
+    /// "Beenden" from a button, a key or the task manager: nobody reads `end_window`'s answer there, so what it could
+    /// not do (its one error: a window whose client left already) is said.
+    pub fn end_window_said(&mut self, w: &Window, why: &str) {
+        if let Err(e) = self.end_window(w, why) {
+            crate::report::error("window.end_refused", e);
+        }
+    }
+
     /// A start that keeps bitscomp's stderr for its output (`ctl spawn`).
     pub fn spawn(&mut self, argv: &[&str]) -> Option<u32> {
         self.spawn_as(argv, false)
@@ -445,7 +516,7 @@ impl App {
     fn spawn_as(&mut self, argv: &[&str], desktop: bool) -> Option<u32> {
         let (cmd, args) = argv.split_first()?;
         // The child's PATH (spawn_env wins over ours): the trampoline's execvp searches that one.
-        let path = crate::spawn::child_path(&self.spawn_env, std::env::var("PATH").ok());
+        let path = crate::spawn::child_path(&self.spawn_env, crate::report::env("PATH"));
         if !crate::spawn::found(cmd, &path, crate::spawn::executable) {
             eprintln!("bitscomp: cannot start {cmd}: not found (PATH={path})");
             return None;
@@ -460,20 +531,7 @@ impl App {
             }
             None => {
                 let mut c = std::process::Command::new(cmd);
-                // A crashed or killed bitscomp takes its started programs with it (SIGTERM), as a clean end does.
-                // SAFETY: prctl and getppid are async-signal-safe and touch no memory of the parent; ENOSYS/EINVAL
-                // on a kernel without PR_SET_PDEATHSIG is ignored. A parent already gone before the prctl: the
-                // child ends itself.
-                unsafe {
-                    std::os::unix::process::CommandExt::pre_exec(&mut c, move || {
-                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                        if libc::getppid() != parent {
-                            libc::raise(libc::SIGTERM);
-                        }
-                        crate::spawn::unblock_all();
-                        Ok(())
-                    });
-                }
+                crate::spawn::ends_with_us(&mut c);
                 c
             }
         };
@@ -499,7 +557,9 @@ impl App {
                     c.stdout(std::process::Stdio::from(w)).stderr(std::process::Stdio::from(e));
                     Some(p)
                 }
-                Err(_) => {
+                // No fd left for the second end: the program starts without its lines in the journal.
+                Err(e) => {
+                    crate::report::error("spawn.journal_unpiped", e);
                     self.prog_unused(p);
                     None
                 }
@@ -537,14 +597,25 @@ impl App {
     }
 
     pub fn reap_children(&mut self) {
+        // Every turn: a child that cannot be asked is kept and asked again, said once until every child answers.
+        static WAIT: crate::report::Latch = crate::report::Latch::new();
         let mut ended = Vec::new();
+        let mut unwaitable = None;
         self.children.retain_mut(|(c, _)| match c.try_wait() {
             Ok(Some(st)) => {
                 ended.push((c.id(), st));
                 false
             }
-            _ => true,
+            Ok(None) => true,
+            Err(e) => {
+                unwaitable = Some(format!("pid {}: {e}", c.id()));
+                true
+            }
         });
+        match unwaitable {
+            Some(e) => WAIT.error("child.unwaitable", e),
+            None => WAIT.works("child.unwaitable"),
+        }
         for (pid, st) in ended {
             self.prog_ended(pid, st);
         }
@@ -581,6 +652,7 @@ fn child_env(c: &mut std::process::Command, socket: &str, display: Option<&str>,
 mod tests {
     use std::ffi::OsStr;
 
+    /// A started program's environment has none of bitscomp's EGL variables, also ones set on it before.
     #[test]
     fn a_started_program_loses_every_egl_variable() {
         let mut c = std::process::Command::new("env");
@@ -598,6 +670,7 @@ mod tests {
         assert!(envs.contains(&(OsStr::new("FOO"), Some(OsStr::new("bar")))));
     }
 
+    /// A started program gets bitscomp's X display, not an inherited one, unless the settings' spawn_env names one.
     #[test]
     fn a_started_program_gets_bitscomps_x_display_only() {
         let mut c = std::process::Command::new("env");
@@ -610,6 +683,7 @@ mod tests {
         assert!(c.get_envs().any(|e| e == (OsStr::new("DISPLAY"), Some(OsStr::new(":5")))), "spawn_env wins");
     }
 
+    /// A program really started with that environment does not see an EGL variable bitscomp itself has.
     #[test]
     fn a_started_program_really_runs_without_them() {
         // bitscomp's own environment carries one (as `mesa::set_env` does); the child must not see it.

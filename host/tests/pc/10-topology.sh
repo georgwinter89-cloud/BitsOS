@@ -7,6 +7,10 @@
 # Runs every pc.* ktest plus the PCI contract test on that machine; the topology tests must pass, not skip.
 # With the kernel hook `acpi::init(&bi)` (desk change request CP-2/1) the walk uses ECAM and the
 # ECAM-only checks run too; without it PCI uses 0xCF8 and the script says so.
+# proves: PCI enumeration finds root ports, multi-function ports, a four-bridge chain and a 1 GiB BAR above 4 GiB, and every pc ktest passes on that machine
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

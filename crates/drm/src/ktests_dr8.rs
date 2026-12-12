@@ -201,6 +201,46 @@ fn dying_fd() -> TestResult {
 }
 ktest!("dr.cs.dying_fd", QemuAll, dying_fd);
 
+/// A WAIT_CS on a job held back by an unsignaled syncobj ends with ENODEV when the device is unplugged: the
+/// unplug wakes it (`device::UnplugHook`), so it leaves the device at once and the unplug does not wait out its
+/// second for it. The wait has a 5 s deadline, so a missing wake fails the test instead of hanging it.
+fn unplug_ends_wait_cs() -> TestResult {
+    const SEC: u64 = 1_000_000_000;
+    own_device(|dev, gpu| {
+        let f = open_device(dev.clone(), MinorKind::Render, false).map_err(|e| format!("open: errno {e}"))?;
+        let m = KMem::new(8192);
+        let c = ctx_alloc(&f, &m)?;
+        let p = program(9, 9);
+        setup(&f, &m, &p)?;
+        let sin = syncobj(&f, &m)?;
+        f.drm_file().syncobj(sin).ok_or("no syncobj")?.replace_fence(Some(gpu.ring().emit()));
+        let seq = cs(&f, &m, c, &[ib_chunk(p.len()), (AMDGPU_CHUNK_ID_SYNCOBJ_IN, sin.to_le_bytes().to_vec())]).map_err(|e| format!("CS: errno {e}"))?;
+        let (d2, took) = (dev.clone(), Arc::new(core::sync::atomic::AtomicU64::new(u64::MAX)));
+        let t2 = took.clone();
+        let j = sched::spawn("dr8-ktest-unplug", sched::Class::Normal, move || {
+            sched::sleep_ns(50_000_000);
+            let t0 = fence::now().unwrap_or(0);
+            crate::device::unplug(&d2);
+            t2.store(fence::now().unwrap_or(0).saturating_sub(t0), core::sync::atomic::Ordering::Release);
+        })
+        .map_err(|e| format!("spawn: {e:?}"))?;
+        let t0 = fence::now().ok_or("no clock")?;
+        let mut a = drm_amdgpu_wait_cs::ZERO;
+        a.set_in(&drm_amdgpu_wait_cs_in { handle: seq, timeout: t0 + 5 * SEC, ip_type: 0, ip_instance: 0, ring: 0, ctx_id: c });
+        put(&m, 0, &a);
+        let r = f.ioctl_as(DRM_IOCTL_AMDGPU_WAIT_CS, BASE, &m, KERNEL);
+        let waited = fence::now().unwrap_or(0).saturating_sub(t0);
+        kassert!(j.join_timeout(10 * SEC), "the unplug did not end");
+        gpu.ring().signal_all();
+        kassert!(r == Err(linux::errno::ENODEV), "WAIT_CS across the unplug: {r:?}, after {waited} ns");
+        kassert!(waited < 2 * SEC, "WAIT_CS ended {waited} ns after its start");
+        let u = took.load(core::sync::atomic::Ordering::Acquire);
+        kassert!(u < SEC / 2, "the unplug waited {u} ns for the WAIT_CS to leave the device");
+        Ok(())
+    })
+}
+ktest!("dr.cs.unplug_ends_wait", QemuAll, unplug_ends_wait_cs);
+
 const PROG: &str = "/bin/abi-drm-cs";
 const EXPECTED: &str = include_str!("../../../host/tests/dr/fixtures/abi-drm-cs.txt");
 

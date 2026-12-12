@@ -7,6 +7,10 @@
 #     MTRR-copy path must run at bring-up (`mtrr=copied`), and the APs still pass every check.
 #  3. a multi-level topology via -smp sockets/dies/cores/threads: `smp shape` must match the command line
 #     (QEMU has no hybrid core types; the 0x1A decoding is host-tested).
+# proves: all 16 CPUs come up under KVM and under TCG (MTRRs copied) and a multi-level topology matches the command line, with the SMP ktests green
+# run: gate
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

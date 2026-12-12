@@ -24,13 +24,15 @@
 //! is gone.
 
 use crate::dev::Dev;
+use problems::{DirOps, Lack, Problem, SYSTEM};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 use usys::Errno;
 
 pub const DATA: &str = "/data";
@@ -77,6 +79,8 @@ pub struct Report {
     pub bytes: u64,
     /// Whether something was at the place before (and was swapped out).
     pub replaced: bool,
+    /// Folders restored but not made safe: the restore finished with problems (empty: it went well).
+    pub problems: Vec<Problem>,
 }
 
 /// `p` below /data, normalised: absolute, no `.`/`..`/empty parts, not /data itself. Returns the part after
@@ -106,7 +110,9 @@ struct Fd(usize);
 
 impl Drop for Fd {
     fn drop(&mut self) {
-        let _ = usys::close(self.0);
+        if let Err(e) = usys::close(self.0) {
+            crate::log_warn(&format!("restore: close of a folder failed (errno {})", e.0));
+        }
     }
 }
 
@@ -163,14 +169,17 @@ fn copy_file(src: &Path, dst: &Path, m: &fs::Metadata, r: &mut Report) -> Result
 /// copy stays root-only and writable while it is filled.
 struct Copy<'a> {
     r: &'a mut Report,
+    ops: DirOps,
+    /// Where the copy's names will be once in place (the report names its folders there).
+    at: PathBuf,
     /// Source (dev, inode) of a file with more names -> its first copy and that copy's inode.
     seen: HashMap<(u64, u64), (PathBuf, u64)>,
     dirs: Vec<(PathBuf, fs::Metadata)>,
 }
 
 impl<'a> Copy<'a> {
-    fn new(r: &'a mut Report) -> Copy<'a> {
-        Copy { r, seen: HashMap::new(), dirs: Vec::new() }
+    fn new(r: &'a mut Report, ops: DirOps, at: &Path) -> Copy<'a> {
+        Copy { r, ops, at: at.to_path_buf(), seen: HashMap::new(), dirs: Vec::new() }
     }
 
     fn entry(&mut self, src: &Path, dst: &Path) -> Result<(), String> {
@@ -230,7 +239,9 @@ impl<'a> Copy<'a> {
             fs::set_permissions(&d, fs::Permissions::from_mode(m.mode() & 0o7777)).map_err(|e| err(&d, e))?;
             let f = fs::File::open(&d).map_err(|e| err(&d, e))?;
             f.set_times(times(&m)).map_err(|e| err(&d, e))?;
-            let _ = f.sync_all();
+            if let Err(e) = (self.ops.sync)(f.as_raw_fd() as usize) {
+                self.r.problems.push(Problem::errno(&self.at.join(&d), Lack::NotSynced, e));
+            }
             self.r.dirs += 1;
         }
         Ok(())
@@ -240,7 +251,8 @@ impl<'a> Copy<'a> {
 /// Copies `src` (file, folder or symlink) to the new name `dst` (tests and the rescue side; the restore itself
 /// goes through `in_place`).
 pub fn copy_tree(src: &Path, dst: &Path, r: &mut Report) -> Result<(), String> {
-    let mut c = Copy::new(r);
+    // Copied where it stays: each folder is named by its own path.
+    let mut c = Copy::new(r, SYSTEM, Path::new(""));
     let res = c.entry(src, dst);
     res.and_then(|_| c.finish())
 }
@@ -272,36 +284,56 @@ pub fn in_snapshot(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(cur)
 }
 
+/// What [`live_parent`] needs to make a missing parent: the snapshot (its owner and mode come from there), the
+/// folder steps, and where it notes a parent whose owner and mode it could not set.
+struct Make<'a> {
+    snap_root: &'a Path,
+    ops: DirOps,
+    problems: &'a mut Vec<Problem>,
+}
+
+impl Make<'_> {
+    /// The new parent `f` (live at `shown`, `rel` below the snapshot's root) gets the snapshot's owner and mode,
+    /// owner first (a chown clears setuid/setgid), or root 0755 when the snapshot has none; a parent left root's
+    /// 0700 is said.
+    fn own(&mut self, f: &Fd, rel: &[&str], shown: &Path) {
+        let in_snap = rel.iter().fold(self.snap_root.to_path_buf(), |p, s| p.join(s));
+        let set = match fs::symlink_metadata(&in_snap) {
+            Ok(m) => (self.ops.owner)(f.0, m.uid(), m.gid()).and((self.ops.mode)(f.0, (m.mode() & 0o7777) as usize)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (self.ops.mode)(f.0, 0o755),
+            Err(e) => {
+                let why = format!("the snapshot's folder cannot be looked at: {e}");
+                self.problems.push(Problem { path: shown.display().to_string(), lack: Lack::OwnerMode, why });
+                return;
+            }
+        };
+        if let Err(e) = set {
+            self.problems.push(Problem::errno(shown, Lack::OwnerMode, e));
+        }
+    }
+}
+
 /// The live parent folder of `rel` below `base`, opened step by step without following links; missing parents
-/// are made (with `create`) with the snapshot's owner and mode, else root 0755.
-fn live_parent(base: &str, snap_root: &Path, parents: &[&str], create: bool) -> Result<Fd, String> {
+/// are made (with `make`) with the snapshot's owner and mode, else (none in the snapshot) root 0755.
+fn live_parent(base: &str, parents: &[&str], mut make: Option<Make>) -> Result<Fd, String> {
     let mut fd = open_dir(AT_FDCWD, base).map_err(|e| sys(base, e))?;
-    let (mut shown, mut in_snap) = (PathBuf::from(base), snap_root.to_path_buf());
-    for p in parents {
+    let mut shown = PathBuf::from(base);
+    for (i, p) in parents.iter().enumerate() {
         shown.push(p);
-        in_snap.push(p);
         let refuse = |e: Errno| format!("{}: not a real folder (errno {}); a symlinked parent is never followed", shown.display(), e.0);
-        let next = match open_dir(fd.0 as isize, p) {
-            Ok(f) => f,
-            Err(e) if e == usys::ENOENT && create => {
+        let next = match (open_dir(fd.0 as isize, p), make.as_mut()) {
+            (Ok(f), _) => f,
+            (Err(e), Some(mk)) if e == usys::ENOENT => {
                 match usys::mkdirat(fd.0 as isize, p, 0o700) {
                     Ok(_) => {}
                     Err(e) if e == usys::EEXIST => {}
                     Err(e) => return Err(sys(&shown.display().to_string(), e)),
                 }
                 let f = open_dir(fd.0 as isize, p).map_err(refuse)?;
-                match fs::symlink_metadata(&in_snap) {
-                    Ok(m) => {
-                        let _ = usys::fchown(f.0, m.uid(), m.gid());
-                        let _ = usys::fchmod(f.0, (m.mode() & 0o7777) as usize);
-                    }
-                    Err(_) => {
-                        let _ = usys::fchmod(f.0, 0o755);
-                    }
-                }
+                mk.own(&f, &parents[..=i], &shown);
                 f
             }
-            Err(e) => return Err(refuse(e)),
+            (Err(e), _) => return Err(refuse(e)),
         };
         fd = next;
     }
@@ -395,9 +427,9 @@ fn sweep_locked(base: &str) -> Result<Vec<String>, String> {
         }
         let parents = &parts[..parts.len() - 1];
         // The parent went (or turned into a link): nothing of ours is left there.
-        let Ok(p) = live_parent(base, Path::new("/"), parents, false) else { continue };
+        let Ok(p) = live_parent(base, parents, None) else { continue };
         let removed = usys::fchdir(p.0).map_err(|e| sys("fchdir", e)).and_then(|_| remove_any(Path::new(name)).map_err(|e| format!("{rel}: {e}")));
-        let _ = usys::chdir("/");
+        back_to_root();
         match removed {
             Ok(()) => gone.push(format!("{base}/{rel}")),
             Err(e) => {
@@ -416,16 +448,19 @@ pub fn sweep() -> Result<Vec<String>, String> {
     sweep_locked(DATA)
 }
 
-/// The copy of `src` swapped in at `rel` below `base` (the restore without its snapshot steps).
-fn in_place(base: &str, src: &Path, rel: &str, snap_root: &Path, rep: &mut Report) -> Result<(), String> {
-    if let Ok(g) = sweep_locked(base)
-        && !g.is_empty()
-    {
-        crate::log(&format!("removed left-over restore copies: {}", g.join(", ")));
+/// The copy of `src` swapped in at `rel` below `base` (the restore without its snapshot steps). A folder it
+/// cannot make safe is in `rep.problems`; the restore goes on to its end.
+fn in_place(base: &str, src: &Path, rel: &str, snap_root: &Path, ops: DirOps, rep: &mut Report) -> Result<(), String> {
+    match sweep_locked(base) {
+        Ok(g) if !g.is_empty() => crate::log(&format!("removed left-over restore copies: {}", g.join(", "))),
+        Ok(_) => {}
+        Err(e) => crate::log_warn(&format!("left-over restore copies not looked for: {e}")),
     }
     let parts: Vec<&str> = rel.split('/').collect();
     let (parents, name) = (&parts[..parts.len() - 1], parts[parts.len() - 1]);
-    let pfd = live_parent(base, snap_root, parents, true)?;
+    let pfd = live_parent(base, parents, Some(Make { snap_root, ops, problems: &mut rep.problems }))?;
+    let mut parent = PathBuf::from(base);
+    parent.extend(parents);
     let tmp = tmp_name(name);
     let tmp_rel = parents.iter().copied().chain([tmp.as_str()]).collect::<Vec<_>>().join("/");
     let data = open_dir(AT_FDCWD, base).map_err(|e| sys(base, e))?;
@@ -437,25 +472,32 @@ fn in_place(base: &str, src: &Path, rel: &str, snap_root: &Path, rep: &mut Repor
     list.retain(|(_, p)| *p != tmp_rel);
     list.push((std::process::id(), tmp_rel.clone()));
     pend.store(&list)?;
-    let old_mask = usys::umask(0o077);
-    let r = usys::fchdir(pfd.0).map_err(|e| sys("fchdir", e)).and_then(|_| copy_and_swap(src, name, &tmp, &pfd, rep));
-    if let Ok(m) = old_mask {
-        let _ = usys::umask(m);
-    }
-    let _ = usys::chdir("/");
+    // umask only swaps the mask: it has no error path on Linux or BitsOS.
+    let old_mask = usys::umask(0o077).expect("umask cannot fail");
+    let r = usys::fchdir(pfd.0).map_err(|e| sys("fchdir", e)).and_then(|_| copy_and_swap(src, name, &tmp, &pfd, &parent, ops, rep));
+    usys::umask(old_mask).expect("umask cannot fail");
+    back_to_root();
     let mut list = pend.load();
     list.retain(|(pid, p)| !(*p == tmp_rel && *pid == std::process::id()));
-    let _ = pend.store(&list);
+    // A list that keeps this entry names a copy that is gone already: the next sweep finds nothing there.
+    if let Err(e) = pend.store(&list) {
+        crate::log_warn(&format!("restore: the list of copies in progress not updated: {e}"));
+    }
+    if let (Ok(_), Some(s)) = (&r, problems::summary(&rep.problems)) {
+        crate::log_warn(&format!("restore of {} {s}", parent.join(name).display()));
+    }
     r
 }
 
-/// In the pinned parent (the working directory): the copy under `tmp`, then the swap.
-fn copy_and_swap(src: &Path, name: &str, tmp: &str, pfd: &Fd, rep: &mut Report) -> Result<(), String> {
+/// In the pinned parent (the working directory, live at `parent`): the copy under `tmp`, then the swap.
+fn copy_and_swap(src: &Path, name: &str, tmp: &str, pfd: &Fd, parent: &Path, ops: DirOps, rep: &mut Report) -> Result<(), String> {
     let tp = Path::new(tmp);
     remove_any(tp).map_err(|e| err(tp, e))?;
-    if let Err(e) = copy_top(src, tmp, pfd, rep) {
-        let _ = usys::fchdir(pfd.0);
-        let _ = remove_any(tp);
+    if let Err(e) = copy_top(src, tmp, pfd, &parent.join(name), ops, rep) {
+        if let Err(c) = usys::fchdir(pfd.0) {
+            crate::log_warn(&format!("restore: back into the parent failed (errno {})", c.0));
+        }
+        drop_copy(tp);
         return Err(e);
     }
     let mut done = None;
@@ -470,13 +512,13 @@ fn copy_and_swap(src: &Path, name: &str, tmp: &str, pfd: &Fd, rep: &mut Report) 
             }
             Err(e) if (replaced && e == usys::ENOENT) || (!replaced && e == usys::EEXIST) => continue,
             Err(e) => {
-                let _ = remove_any(tp);
+                drop_copy(tp);
                 return Err(format!("{name}: the swap failed (errno {}); nothing changed", e.0));
             }
         }
     }
     let Some(replaced) = done else {
-        let _ = remove_any(tp);
+        drop_copy(tp);
         return Err(format!("{name}: it kept appearing and going; nothing changed"));
     };
     rep.replaced = replaced;
@@ -484,11 +526,26 @@ fn copy_and_swap(src: &Path, name: &str, tmp: &str, pfd: &Fd, rep: &mut Report) 
     if replaced {
         remove_any(tp).map_err(|e| err(tp, e))?;
     }
-    let _ = usys::fsync(pfd.0);
+    if let Err(e) = (ops.sync)(pfd.0) {
+        rep.problems.push(Problem::errno(parent, Lack::NotSynced, e));
+    }
     Ok(())
 }
 
-fn copy_top(src: &Path, tmp: &str, pfd: &Fd, rep: &mut Report) -> Result<(), String> {
+/// The hidden copy after a failed restore (the failure is the answer); one that cannot go stays for the sweep.
+fn drop_copy(tp: &Path) {
+    if let Err(e) = remove_any(tp) {
+        crate::log_warn(&format!("restore: the hidden copy stays until the next sweep: {}", err(tp, e)));
+    }
+}
+
+/// chdir("/") after the pinned parent: "/" is always there to enter.
+fn back_to_root() {
+    usys::chdir("/").expect("chdir to / cannot fail");
+}
+
+/// The copy of `src` under `tmp`; `target` is where it is swapped in (its folders are named there).
+fn copy_top(src: &Path, tmp: &str, pfd: &Fd, target: &Path, ops: DirOps, rep: &mut Report) -> Result<(), String> {
     let m = fs::symlink_metadata(src).map_err(|e| err(src, e))?;
     if !m.file_type().is_dir() {
         return copy_tree(src, Path::new(tmp), rep);
@@ -502,7 +559,7 @@ fn copy_top(src: &Path, tmp: &str, pfd: &Fd, rep: &mut Report) -> Result<(), Str
         return Err(format!("{tmp}: swapped for something else while being made; nothing changed"));
     }
     usys::fchdir(t.0).map_err(|e| sys("fchdir", e))?;
-    let mut c = Copy::new(rep);
+    let mut c = Copy::new(rep, ops, target);
     let r = c.children(src, Path::new("")).and_then(|_| c.finish());
     usys::fchdir(pfd.0).map_err(|e| sys("fchdir", e))?;
     r?;
@@ -510,7 +567,9 @@ fn copy_top(src: &Path, tmp: &str, pfd: &Fd, rep: &mut Report) -> Result<(), Str
     usys::fchmod(t.0, (m.mode() & 0o7777) as usize).map_err(|e| sys(tmp, e))?;
     let ts = [(m.atime(), m.atime_nsec()), (m.mtime(), m.mtime_nsec())];
     usys::utimensat(t.0 as isize, None, Some(ts), 0).map_err(|e| sys(tmp, e))?;
-    let _ = usys::fsync(t.0);
+    if let Err(e) = (ops.sync)(t.0) {
+        rep.problems.push(Problem::errno(target, Lack::NotSynced, e));
+    }
     rep.dirs += 1;
     Ok(())
 }
@@ -539,16 +598,17 @@ pub fn restore(dev: &mut Dev, id: u64, path: &str) -> Result<Report, String> {
         // Only now that there is something to restore: the state before, for the undo.
         let before = dev.take(BEFORE_LABEL, false, false).map_err(|e| format!("saving the state before: {e}"))?;
         let mut rep = Report { from: id, before: before.id, path: format!("{DATA}/{rel}"), ..Report::default() };
-        in_place(DATA, &src, &rel, snap_root, &mut rep)?;
+        in_place(DATA, &src, &rel, snap_root, SYSTEM, &mut rep)?;
         Ok(rep)
     })
 }
 
-/// Seconds since 1970 now (0 before it).
+/// Seconds since 1970 now.
 pub fn now_s() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    bitspkg::unix_now().as_secs()
 }
 
+pub mod problems;
 pub mod program;
 pub mod volume;
 

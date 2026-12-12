@@ -19,7 +19,7 @@ use crate::xproto::{self as xp, i16_at, u16_at, u32_at};
 
 macro_rules! atoms {
     ($($name:ident),* $(,)?) => {
-        #[allow(non_snake_case)]
+        #[allow(non_snake_case, reason = "the fields are named as the X11 atoms they hold (WM_PROTOCOLS, _NET_WM_NAME)")]
         #[derive(Debug, Default, Clone)]
         pub struct Atoms { $(pub $name: u32,)* }
         impl Atoms {
@@ -231,7 +231,7 @@ impl Xwm {
         let Some(wm) = self.conn.new_id() else { return };
         self.wm_win = wm;
         // An input-only window that is never mapped: the WM's name, selection owner and transfer property.
-        self.send(xp::create_window(wm, root, -100, -100, 1, 1, 2, xp::CW_OVERRIDE_REDIRECT | xp::CW_EVENT_MASK, &[1, xp::PROPERTY_CHANGE]), None);
+        self.send(xp::create_window(wm, root, xp::Geom { x: -100, y: -100, w: 1, h: 1 }, 2, xp::CW_OVERRIDE_REDIRECT | xp::CW_EVENT_MASK, &[1, xp::PROPERTY_CHANGE]), None);
         let a = self.atoms.clone();
         self.send(xp::change_property32(wm, a._NET_SUPPORTING_WM_CHECK, xp::ATOM_WINDOW, &[wm]), None);
         self.send(xp::change_property32(root, a._NET_SUPPORTING_WM_CHECK, xp::ATOM_WINDOW, &[wm]), None);
@@ -405,7 +405,8 @@ impl Xwm {
             return;
         }
         let mask = u16_at(e, 26);
-        self.send(xp::configure_as_asked(w, mask, i16_at(e, 16), i16_at(e, 18), u16_at(e, 20), u16_at(e, 22), u16_at(e, 24), u32_at(e, 12), e[1]), None);
+        let g = xp::Geom { x: i16_at(e, 16), y: i16_at(e, 18), w: u16_at(e, 20), h: u16_at(e, 22) };
+        self.send(xp::configure_as_asked(w, mask, g, u16_at(e, 24), u32_at(e, 12), e[1]), None);
     }
 
     fn property(&mut self, app: &mut App, win: u32, atom: u32, p: xp::Prop) {
@@ -522,6 +523,12 @@ impl Xwm {
         if x.pid.get() > 0 {
             app.x11_mapped(x.pid.get());
         }
+        // A buffer committed before Xwayland named the surface found no window: its first frame is now, else a
+        // window that draws nothing more would never get the keys. That drawn repeats min_close_answer and play_mapped
+        // of above is meant, as a later first commit's drawn does too: they stay above for a window that never draws.
+        if let Some(s) = x.wl_surface() {
+            app.drawn(&win, &s);
+        }
     }
 
     fn hide(&mut self, app: &mut App, w: u32) {
@@ -606,7 +613,7 @@ impl Xwm {
             return;
         }
         let x = self.wins[&now].clone();
-        self.send(xp::configure_as_asked(now, xp::CONFIG_STACK, 0, 0, 0, 0, 0, 0, 0), None);
+        self.send(xp::configure_as_asked(now, xp::CONFIG_STACK, xp::Geom::default(), 0, 0, 0), None);
         // ICCCM 4.1.7: input=False windows are never given the focus; they take it on WM_TAKE_FOCUS if they ask.
         if !x.no_input.get() {
             self.send(xp::set_input_focus(now, time), None);

@@ -81,7 +81,7 @@ impl Prog {
         let mem = g.bo_memory(BoPlace::Vram, 8, 1, false, &PinOwner::new(50)).map_err(e("memory"))?;
         let vm = g.new_vm(7).map_err(e("VM"))?;
         let flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE | AMDGPU_VM_PAGE_EXECUTABLE;
-        if let Some(x) = vm.update(&[PtOp::Map { va: AT, pages: 8, mem: mem.clone(), first: 0, place: Some(BoPlace::Vram), uswc: false, flags }]).error {
+        if let Some(x) = vm.update(&[PtOp::Map { va: AT, pages: 8, mem: mem.clone(), first: 0, place: Some(BoPlace::Vram), uswc: false, flags, bo_flags: 0 }]).error {
             return Err(format!("map: errno {x}"));
         }
         Ok(Prog { vm, mem })

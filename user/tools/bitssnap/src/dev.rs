@@ -44,8 +44,19 @@ pub fn words(line: &str) -> BTreeMap<String, String> {
     line.split_ascii_whitespace().filter_map(|w| w.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
+/// A number of the device's answer: a field an older kernel does not send is 0; one that is no number is said
+/// and counts 0 as well.
 fn num(m: &BTreeMap<String, String>, k: &str) -> u64 {
-    m.get(k).and_then(|v| v.parse().ok()).unwrap_or(0)
+    number(m, k).unwrap_or(0)
+}
+
+fn number<T: std::str::FromStr>(m: &BTreeMap<String, String>, k: &str) -> Option<T> {
+    let v = m.get(k)?;
+    let n = v.parse().ok();
+    if n.is_none() {
+        crate::log_warn(&format!("{DEV}: {k}={v:?} is no number"));
+    }
+    n
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,7 +149,7 @@ pub fn parse_stats(raw: &str) -> Stats {
     let m = words(raw);
     Stats {
         free_permille: num(&m, "free_permille"),
-        utc_offset_min: m.get("utc_offset_min").and_then(|v| v.parse().ok()).unwrap_or(0),
+        utc_offset_min: number(&m, "utc_offset_min").unwrap_or(0),
         wall_ns: num(&m, "wall_ns"),
         snapshots: num(&m, "snapshots"),
         last_pause_us: num(&m, "last_pause_us"),

@@ -62,17 +62,39 @@ impl Events {
     }
 }
 
-/// How long a sleeping poll/select/epoll_wait looks at the program's kill state at the latest (B4: no wait
-/// without a bound; a kill also interrupts the sleep directly where the scheduler kicks the thread).
-pub const KILL_SLICE_NS: u64 = 50_000_000;
-/// How often a sleeping poll looks again at objects that have no `PollQueue` yet (the AB-3 slice).
+/// How often a sleeping poll looks again at objects that have no `PollQueue` yet (the AB-3 slice). Nothing else
+/// cuts a poll/select/epoll_wait sleep: a kill or a signal wakes it (`sched::kick_thread`, Linux
+/// `signal_wake_up`), and the sleeper's look includes them.
 pub const LEGACY_SLICE_NS: u64 = 10_000_000;
+
+/// Sleeps on `q` until `cond()`, until the monotonic time `end` (None: no end) or, when `look_again` (something
+/// watched has no `PollQueue`), for at most `LEGACY_SLICE_NS`.
+pub(crate) fn sleep_on(q: &WaitQueue, cond: impl FnMut() -> bool, end: Option<u64>, look_again: bool) {
+    let left = end.map(|e| e.saturating_sub(now()).max(1));
+    let t = if look_again { Some(left.map_or(LEGACY_SLICE_NS, |l| l.min(LEGACY_SLICE_NS))) } else { left };
+    q.wait_until_for(cond, t);
+}
 
 pub trait Pollable: Send + Sync {
     fn events(&self) -> Events;
     /// Woken whenever `events()` may have changed. G0 stub objects return a queue nobody wakes and report
     /// "always ready".
     fn wait_queue(&self) -> &WaitQueue;
+}
+
+/// Linux `wait_event_interruptible`: sleeps on `q` until `cond()` (Ok), or EINTR when the caller is killed or a
+/// signal waits for its handler (`dentry::interrupted`) before that. No slices: the signal's sender kicks the
+/// sleeper (`sched::kick_thread`, Linux `signal_wake_up`) and the sleeper's own look includes the signal.
+pub fn wait_event_interruptible(q: &WaitQueue, cond: impl Fn() -> bool) -> Result<(), Errno> {
+    loop {
+        if cond() {
+            return Ok(());
+        }
+        if crate::dentry::interrupted() {
+            return Err(EINTR);
+        }
+        q.wait_until(|| cond() || crate::dentry::interrupted());
+    }
 }
 
 /// Blocks until `p` reports any of `want` (or the timeout passes). Returns the events seen.
@@ -426,17 +448,14 @@ impl PollTable {
     }
 
     /// Sleeps until a subscribed queue was woken, `interrupted()` (the program is being ended or, from AB-6 on, a
-    /// signal waits for its handler), `end` passed or a slice ended.
+    /// signal waits for its handler), `end` passed or (objects without a queue) a legacy slice ended.
     /// Returns whether `end` has passed (Linux `timed_out`).
     pub fn sleep(&self, end: Option<u64>, interrupted: &dyn Fn() -> bool) -> bool {
-        let t0 = now();
-        if end.is_some_and(|e| t0 >= e) {
+        if end.is_some_and(|e| now() >= e) {
             return true;
         }
-        let slice = if self.legacy { LEGACY_SLICE_NS } else { KILL_SLICE_NS };
-        let t = end.map_or(slice, |e| (e - t0).min(slice));
         let w = &self.w;
-        w.wq.wait_until_timeout(|| w.woken.load(Ordering::SeqCst) || interrupted(), t);
+        sleep_on(&w.wq, || w.woken.load(Ordering::SeqCst) || interrupted(), end, self.legacy);
         end.is_some_and(|e| now() >= e)
     }
 }

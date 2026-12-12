@@ -3,6 +3,10 @@
 # trips, a cut before every step of every changing command leaves the old version working, hostile manifests and
 # package folders, content sharing, verify, the lock. Then the static musl binary (the one V2 gets in /bin) runs
 # its own round trip (`bitspkg selftest`) in the run folder. Nothing here needs QEMU, the stick or root.
+# proves: bitspkg's round trips, cuts before every step, hostile manifests, content sharing, verify and lock hold on Linux, and the static binary passes its selftest
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -euo pipefail
 ROOT="${BITSOS_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 RUN="${BITSOS_RUN_DIR:-$ROOT/target/xtask/runs/pk-10-bitspkg-linux}"

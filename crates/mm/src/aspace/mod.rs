@@ -3,8 +3,8 @@
 //! first touch (`Fill::OnFault`, through `handle_user_fault`) or at map time (`Fill::Eager`, for callers that do
 //! not route user page faults here), and user copies that fill the pages they touch instead of failing.
 //!
-//! MM-5b: copy-on-write for fork (`fork.rs`, share counts in `share`), strict commit (`commit`: private writable
-//! memory is charged when promised, so a fault never meets an empty pool), shared anonymous memory as a nameless
+//! MM-5b: copy-on-write for fork (`fork.rs`, share counts in `share`), committed memory and the
+//! overcommit policy (`commit`, `overcommit`: private writable memory is counted when promised), shared anonymous memory as a nameless
 //! tmpfs file (`shm.rs`), device mappings with a fault hook and WC/UC pages (`device`, `devmap.rs`), `madvise`
 //! and `mincore` (`advise.rs`), `mremap` (`remap.rs`), per-process numbers (`stats.rs`).
 //!
@@ -36,9 +36,11 @@ mod advise;
 pub(crate) mod counters;
 mod devmap;
 pub(crate) mod fault;
+mod usercopy;
 mod fork;
 mod guard;
 mod huge;
+mod map;
 pub(crate) mod migrate;
 mod mlock;
 mod oom;
@@ -55,7 +57,7 @@ pub use stats::{MemStats, PageUsage, PSS_SHIFT};
 use counters::{Class, Counters};
 
 use crate::commit;
-use crate::linux::{BrkPlan, Errno, MmapPlan, Space, MAP_ANONYMOUS, MAP_PRIVATE};
+use crate::linux::{Errno, Space};
 use crate::vma::{FileRef, Prot, Vma, VmaKind};
 use crate::{share, MmError, MMAP_TOP, PAGE};
 use alloc::sync::{Arc, Weak};
@@ -63,7 +65,7 @@ use alloc::vec::Vec;
 use core::ops::Deref;
 use hal::paging::{self, tlb, PageFlags, PageSize, Released};
 use ksync::Mutex;
-use vfs::mmap::{MapBacking, Mapped};
+use vfs::mmap::MapBacking;
 
 /// When pages get their frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,8 +148,6 @@ pub(crate) struct Inner {
     deferred: Vec<Deferred>,
     /// Frames lost because `deferred` had no room (counted, never reused).
     lost: u64,
-    /// This space's own commit limit in pages (YK-1's per-process `PR_MEM_LIMIT` hook); None: only the system's.
-    limit: Option<u64>,
     /// ktest hook: a fork of this space fails after mapping this many pages in the child (the late-failure path).
     fork_fail_after: Option<u64>,
     /// ktest hook: a fault-around round finds no frame after this many pages (MM-12, memory running out).
@@ -168,7 +168,6 @@ impl Inner {
             fill,
             deferred: Vec::new(),
             lost: 0,
-            limit: None,
             fork_fail_after: None,
             around_fail_after: None,
             deposit: Vec::new(),
@@ -177,18 +176,10 @@ impl Inner {
         }
     }
 
-    /// Charges `pages` more (`pending` already charged in this call) against this space's limit and the system's.
-    pub(crate) fn charge(&self, pages: u64, pending: u64) -> Result<(), Errno> {
-        if pages == 0 {
-            return Ok(());
-        }
-        if let Some(l) = self.limit
-            && self.space.committed.saturating_add(pending).saturating_add(pages) > l
-        {
-            commit::refused_by_space(pages);
-            return Err(Errno::NoMem);
-        }
-        if commit::charge(pages) { Ok(()) } else { Err(Errno::NoMem) }
+    /// Charges `pages` more to the system's commit (`security_vm_enough_memory_mm(mm, pages)`: this space's size
+    /// is mode 2's user reserve).
+    pub(crate) fn charge(&self, pages: u64) -> Result<(), Errno> {
+        if commit::charge(pages, Some(self.space.tree.pages())) { Ok(()) } else { Err(Errno::NoMem) }
     }
 
     /// After a tree change that was charged `charged` pages beforehand: the system gets back what the space no
@@ -305,7 +296,7 @@ impl AddressSpace {
 
     /// `brk(new)` (also here so it wins over trait methods of the same name on `AddressSpace`).
     pub fn brk(&self, new: u64) -> u64 {
-        self.core.sys_brk(new)
+        self.core.brk(new)
     }
 
     fn from_inner(root: u64, inner: Inner, ctr: Counters) -> Self {
@@ -344,7 +335,7 @@ impl AsCore {
         self.ctr.shots()
     }
 
-    pub fn loaded_on(&self) -> Vec<usize> {
+    pub(crate) fn loaded_on(&self) -> Vec<usize> {
         let mut v = Vec::new();
         paging::tlb::cpus_with(self.root, &mut |c| {
             if v.try_reserve(1).is_ok() {
@@ -391,6 +382,7 @@ impl AsCore {
     }
 
     /// Pages that have a frame now (present leaves of the user half, device pages included; kept, no walk).
+    /// Ktest seam: used by proc's ktests.
     pub fn resident_pages(&self) -> u64 {
         self.ctr.present()
     }
@@ -414,28 +406,17 @@ impl AsCore {
         self.inner.lock().space.committed
     }
 
-    /// This space's own commit limit in pages (None: only the system's). A space already above it keeps what it
-    /// has; only new charges are refused. Unwired hook (C1, CONTRACTS §7a): only ktests set it until an AB item
-    /// maps RLIMIT_DATA onto it.
-    pub fn set_commit_limit(&self, pages: Option<u64>) {
-        self.inner.lock().limit = pages;
-    }
-
-    pub fn commit_limit(&self) -> Option<u64> {
-        self.inner.lock().limit
-    }
-
     /// ktests only: the next forks of this space fail (ENOMEM) after mapping `pages` pages in the child, so the
     /// clean-up of a fork that fails half-way can be checked. None switches it off.
     #[doc(hidden)]
-    pub fn test_fail_fork_after(&self, pages: Option<u64>) {
+    pub(crate) fn test_fail_fork_after(&self, pages: Option<u64>) {
         self.inner.lock().fork_fail_after = pages;
     }
 
     /// ktests only: every fault-around round of this space gets no frame after `pages` pages, as when free
     /// memory ends during the round. None switches it off.
     #[doc(hidden)]
-    pub fn test_fail_around_after(&self, pages: Option<u64>) {
+    pub(crate) fn test_fail_around_after(&self, pages: Option<u64>) {
         self.inner.lock().around_fail_after = pages;
     }
 
@@ -617,149 +598,24 @@ impl AsCore {
     /// VMA shares them (Linux `free_pgtables`).
     /// The range's guards go with it (Linux's unmap drops the guard markers with the page tables).
     pub(crate) fn remove_range(&self, g: &mut Inner, start: u64, end: u64, cause: tlb::Cause) -> Result<(), Errno> {
+        let before = g.space.committed;
+        let r = self.unmap_range(g, start, end, cause);
+        g.settle(before, 0);
+        r
+    }
+
+    /// `remove_range` without giving the commit back: the caller settles (MAP_FIXED passes the removed VMAs'
+    /// accounted pages to the new mapping, as Linux's `__mmap_setup`). An error changes nothing.
+    pub(crate) fn unmap_range(&self, g: &mut Inner, start: u64, end: u64, cause: tlb::Cause) -> Result<(), Errno> {
         let segs = Self::segments(g, start, end)?;
         g.guards.reserve_cut().map_err(|_| Errno::NoMem)?;
-        let before = g.space.committed;
         if g.space.commit_munmap(start, end)? {
             let free = g.space.tree.gap_around(start, end);
             self.unmap_pages(g, start, end, &segs, cause, free);
             self.rmap_forget(g, &segs);
         }
         g.guards.remove(start, end);
-        g.settle(before, 0);
         Ok(())
-    }
-
-    pub(crate) fn mmap_locked(&self, g: &mut Inner, plan: &MmapPlan, kind: VmaKind, file: Option<FileRef>) -> Result<u64, Errno> {
-        let end = plan.addr + plan.len;
-        g.space.tree.reserve(3).map_err(|_| Errno::NoMem)?;
-        // Linux's order (mm/mmap.c:2693-2702): what MAP_FIXED replaces goes first, then the charge; a refused
-        // charge leaves the old mapping gone.
-        if plan.replaces {
-            self.remove_range(g, plan.addr, end, tlb::Cause::MapFixed)?;
-        }
-        // MM-rmap: the file's reverse-map entry first (a refusal changes nothing more than MAP_FIXED did).
-        let key = file.as_ref().and_then(rmap::key_of);
-        if let Some(k) = key
-            && !rmap::add(k, &self.me)
-        {
-            return Err(Errno::NoMem);
-        }
-        let need = if plan.account { plan.len / PAGE } else { 0 };
-        if let Err(e) = g.charge(need, 0) {
-            if let Some(k) = key {
-                self.rmap_forget_key(g, k);
-            }
-            return Err(e);
-        }
-        let before = g.space.committed;
-        let p = MmapPlan { replaces: false, ..*plan };
-        if let Err(e) = g.space.commit_mmap_with(&p, kind, file) {
-            commit::uncharge(need);
-            if let Some(k) = key {
-                self.rmap_forget_key(g, k);
-            }
-            return Err(e);
-        }
-        g.settle(before, need);
-        // A failed MAP_POPULATE alone is ignored, as on Linux; an eager space must not keep empty pages.
-        if (g.fill == Fill::Eager || plan.populate)
-            && let Err(e) = self.populate(g, plan.addr, end, true)
-            && g.fill == Fill::Eager
-        {
-            let _ = self.remove_range(g, plan.addr, end, tlb::Cause::Munmap);
-            klog::event!(Warn, "mm", "as.populate_failed", addr = klog::Hex(plan.addr), len = plan.len, reason = e.text(), replaced = plan.replaces;
-                "mmap refused with ENOMEM; with replaced=true the old mapping there is gone too (as on Linux)");
-            return Err(Errno::NoMem);
-        }
-        Ok(plan.addr)
-    }
-
-    /// `mmap` of anonymous memory with Linux's semantics (MAP_SHARED: `shm.rs`; file mappings: `sys_mmap_file`).
-    pub fn sys_mmap(&self, addr: u64, len: u64, prot: u64, flags: u64, off: u64) -> Result<u64, Errno> {
-        if flags & MAP_ANONYMOUS != 0 && flags & crate::linux::MAP_TYPE == crate::linux::MAP_SHARED {
-            return self.mmap_shared_anon(addr, len, prot, flags, off);
-        }
-        let mut g = self.inner.lock();
-        let plan = g.space.plan_mmap(addr, len, prot, flags, off)?;
-        self.mmap_locked(&mut g, &plan, VmaKind::Anonymous, None)
-    }
-
-    /// FS-5: `mmap` of a file. The syscall layer checked the offset alignment, the fd (EBADF) and MAP_HUGETLB
-    /// (EINVAL) first, as Linux's `ksys_mmap_pgoff`; here come the address checks (`do_mmap` up to EEXIST),
-    /// then `check(len)` with the file's own checks (`vfs::mmap::check`), then the mapping. Errors are errnos.
-    /// A private writable file mapping is charged like anonymous memory (its pages become private copies).
-    pub fn sys_mmap_file(&self, addr: u64, len: u64, prot: u64, flags: u64, off: u64, check: &mut dyn FnMut(u64) -> Result<Mapped, i64>) -> Result<u64, i64> {
-        let mut g = self.inner.lock();
-        let mut plan = g.space.plan_mmap_file(addr, len, prot, flags, off).map_err(|e| e.code())?;
-        let m = check(plan.len)?;
-        plan.account = !m.backing.may_share() && plan.prot.write;
-        let file = FileRef::file(m.backing, off >> 12, m.shared, m.may_write).exec(m.may_exec);
-        self.mmap_locked(&mut g, &plan, VmaKind::File, Some(file)).map_err(|e| e.code())
-    }
-
-    pub fn sys_munmap(&self, addr: u64, len: u64) -> Result<(), Errno> {
-        let mut g = self.inner.lock();
-        let (start, end) = g.space.plan_munmap(addr, len)?;
-        self.remove_range(&mut g, start, end, tlb::Cause::Munmap)
-    }
-
-    pub fn sys_mprotect(&self, addr: u64, len: u64, prot: u64) -> Result<(), Errno> {
-        let mut g = self.inner.lock();
-        let Some(mut p) = g.space.plan_mprotect(addr, len, prot)? else { return Ok(()) };
-        if p.applied_end <= p.start {
-            return p.error.map_or(Ok(()), Err);
-        }
-        g.space.tree.reserve(2).map_err(|_| Errno::NoMem)?;
-        // The commit, VMA by VMA in address order (mm/mprotect.c:633): a refusal stops there with ENOMEM after
-        // the VMAs before it changed, as Linux's loop does.
-        let mut charged = 0;
-        for v in g.space.tree.overlapping(p.start, p.applied_end) {
-            if Space::protect_charges(v, p.prot) {
-                let pages = (v.end.min(p.applied_end) - v.start.max(p.start)) / PAGE;
-                if g.charge(pages, charged).is_err() {
-                    p.applied_end = v.start.max(p.start);
-                    p.error = Some(Errno::NoMem);
-                    break;
-                }
-                charged += pages;
-            }
-        }
-        if p.applied_end > p.start {
-            if g.fill == Fill::Eager && p.prot.accessible() && self.populate(&mut g, p.start, p.applied_end, false).is_err() {
-                commit::uncharge(charged);
-                return Err(Errno::NoMem);
-            }
-            let before = g.space.committed;
-            if let Err(e) = g.space.commit_mprotect(&p) {
-                commit::uncharge(charged);
-                return Err(e);
-            }
-            g.settle(before, charged);
-            // MM-13: a 2 MiB leaf the range cuts becomes 4 KiB entries first (Linux change_pmd_range, mprotect.c:393).
-            self.split_edges(&mut g, p.start, p.applied_end, tlb::Cause::Mprotect);
-            let (fl, ro, tree) = (page_flags(p.prot), read_only(p.prot), &g.space.tree);
-            let mut leaf = |u: hal::paging::Unmapped| {
-                let keep = p.prot.write && !u.flags.contains(PageFlags::WRITABLE) && tree.find(u.virt).is_some_and(|v| keep_read_only(v, u.phys, u.size));
-                // The accessed and dirty bits stay (smaps' Referenced and Dirty, as Linux's mprotect keeps them).
-                Some(PageFlags((if keep { ro } else { fl }).0 | (u.flags.0 & (CACHE_BITS | PageFlags::ACCESSED | PageFlags::DIRTY))))
-            };
-            let r = paging::protect_user(self.root, p.start, p.applied_end - p.start, tlb::Cause::Mprotect, &mut leaf);
-            if let Ok((n, o)) = &r {
-                self.ctr.shot((*n > 0) as u64, o.ipis as u64);
-            }
-            match r {
-                Err(e) => klog::event!(Error, "mm", "as.protect_failed", start = klog::Hex(p.start), error = alloc::format!("{e:?}")),
-                Ok((_, o)) if !o.confirmed() => {
-                    UNCONFIRMED.inc();
-                    klog::event!(Warn, "mm", "as.shootdown_unconfirmed", root = klog::Hex(self.root), start = klog::Hex(p.start),
-                        end = klog::Hex(p.applied_end), cpus = o.unanswered, resends = o.resends, not_ready = o.not_ready;
-                        "a CPU did not answer the TLB shootdown of an mprotect: its pending IPI flushes before it runs user code again");
-                }
-                Ok(_) => {}
-            }
-        }
-        p.error.map_or(Ok(()), Err)
     }
 
     /// msync(start, len, flags) as linux-7.3.1/mm/msync.c:33-109: EINVAL for unknown flags, an unaligned start or
@@ -831,82 +687,6 @@ impl AsCore {
         if unmapped_error != 0 { Err(unmapped_error) } else { Ok(()) }
     }
 
-    /// `brk(new)`: the new break, or the old one when it cannot move (Linux semantics; growth is charged to the
-    /// commit like `do_brk_flags`, a refusal keeps the old break).
-    pub fn sys_brk(&self, new: u64) -> u64 {
-        let mut g = self.inner.lock();
-        let old = g.space.brk;
-        let plan = g.space.plan_brk(new);
-        let need = match plan {
-            BrkPlan::Move { map: Some((s, e)), .. } => (e - s) / PAGE,
-            _ => 0,
-        };
-        // A shrink takes its guards (`remove` cannot fail with the room taken first).
-        if g.guards.reserve_cut().is_err() || g.charge(need, 0).is_err() {
-            return old;
-        }
-        let before = g.space.committed;
-        let Ok(b) = g.space.commit_brk(&plan) else {
-            commit::uncharge(need);
-            return old;
-        };
-        g.settle(before, need);
-        if let BrkPlan::Move { unmap, map, .. } = plan {
-            if let Some((s, e)) = unmap {
-                let free = g.space.tree.gap_around(s, e);
-                self.unmap_pages(&mut g, s, e, &Vec::new(), tlb::Cause::Munmap, free);
-                g.guards.remove(s, e);
-            }
-            if let Some((s, e)) = map
-                && (g.fill == Fill::Eager || (g.space.def_lock.0 && !g.space.def_lock.1))
-                && self.populate(&mut g, s, e, true).is_err()
-            {
-                let _ = self.remove_range(&mut g, s, e, tlb::Cause::Munmap);
-                g.space.brk = old;
-                klog::event!(Warn, "mm", "as.brk_populate_failed", from = klog::Hex(s), to = klog::Hex(e));
-                return old;
-            }
-        }
-        b
-    }
-
-    /// Maps anonymous zeroed memory at exactly [start, start+len) (both page-aligned, nothing mapped there);
-    /// writable memory is charged to the commit.
-    pub fn map_fixed(&self, start: u64, len: u64, prot: Prot, kind: VmaKind) -> Result<(), MmError> {
-        if !start.is_multiple_of(PAGE) || len == 0 || !len.is_multiple_of(PAGE) || start < PAGE {
-            return Err(MmError::Invalid);
-        }
-        let end = start.checked_add(len).filter(|&e| e <= hal::USER_TOP).ok_or(MmError::Invalid)?;
-        let mut g = self.inner.lock();
-        if !g.space.tree.is_free(start, end) {
-            return Err(MmError::Exists);
-        }
-        let plan = MmapPlan { addr: start, len, prot, replaces: false, populate: false, shared: false, account: prot.write, nohugepage: false, growsdown: false };
-        self.mmap_locked(&mut g, &plan, kind, None).map(|_| ()).map_err(to_mm)
-    }
-
-    /// `mmap(0, len, prot, MAP_PRIVATE|MAP_ANONYMOUS)`: returns the chosen address.
-    pub fn map_anywhere(&self, len: u64, prot: Prot) -> Result<u64, MmError> {
-        self.sys_mmap(0, len, linux_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS, 0).map_err(to_mm)
-    }
-
-    pub fn unmap(&self, start: u64, len: u64) -> Result<(), MmError> {
-        self.sys_munmap(start, len).map_err(to_mm)
-    }
-
-    pub fn protect(&self, start: u64, len: u64, prot: Prot) -> Result<(), MmError> {
-        self.sys_mprotect(start, len, linux_prot(prot)).map_err(to_mm)
-    }
-
-    /// Sets where the heap starts (after the ELF image).
-    pub fn init_brk(&self, start: u64) {
-        self.inner.lock().space.init_brk(start);
-    }
-
-    /// `brk(new)`: returns the current break (Linux semantics: on failure the old value).
-    pub fn brk(&self, new: u64) -> u64 {
-        self.sys_brk(new)
-    }
 }
 
 /// MM-14: what a leaked address space keeps of its device mappings: one reference that never drops on the

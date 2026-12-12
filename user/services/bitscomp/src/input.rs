@@ -3,7 +3,7 @@
 
 use smithay::backend::input::{Axis, AxisSource, KeyState};
 use smithay::input::pointer::AxisFrame;
-use smithay::input::keyboard::{FilterResult, Keycode, Keysym};
+use smithay::input::keyboard::{FilterResult, Keycode, Keysym, KeysymHandle, ModifiersState};
 use smithay::utils::SERIAL_COUNTER;
 
 use crate::state::App;
@@ -111,6 +111,10 @@ impl App {
         if !release && self.ki_drops(origin) {
             return;
         }
+        // Georg 08.12.: a program's file dialog takes his own presses and keys only.
+        if !release && self.pwin_pick_drops(origin, &ev) {
+            return;
+        }
         self.input_origin = origin;
         if origin == Origin::Physical {
             self.leistung_input();
@@ -186,194 +190,15 @@ impl App {
         // PK-L1b (D7): Win pressed and released alone toggles the library. The Super key itself still reaches the
         // client as before (its press and release both), so its modifier state there never sticks.
         let alone = self.lib.alone.key(code, pressed, time);
-        let action =
-            kb.input::<Action, _>(self, keycode, state, SERIAL_COUNTER.next_serial(), time, |app, mods, sym| {
-                // MC-9b: the installer's overlay takes every key first (nothing reaches a window or a shortcut
-                // while it is shown); Ctrl+Alt+G opens the grant dialog (real keyboard only).
-                if pressed && app.install_takes_keys() {
-                    app.intercepted.insert(keycode);
-                    app.install_key(sym.modified_sym());
-                    return FilterResult::Intercept(Action::None);
-                }
-                // DS-5: a key while the boot scene is up opens the desktop at once and types nothing (as the
-                // kernel's boot screen keeps its key from the shell).
-                if pressed && app.images.boot.shown() {
-                    app.intercepted.insert(keycode);
-                    app.boot_key();
-                    return FilterResult::Intercept(Action::None);
-                }
-                // CL-5: a provider's key was being typed and its field lost the keyboard without Georg ending
-                // it: his keys go nowhere (not to whatever took the keyboard) until his next click.
-                if pressed && app.ki_key_swallowed() {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(Action::None);
-                }
-                if pressed && mods.ctrl && mods.alt && sym.modified_sym() == Keysym::g {
-                    app.intercepted.insert(keycode);
-                    app.install_grant_open();
-                    return FilterResult::Intercept(Action::None);
-                }
-                // A (12.11.): the question about closing a workspace takes every key while it is open.
-                if pressed && app.desk.ws_ask.is_some() {
-                    app.intercepted.insert(keycode);
-                    app.ws_ask_key(sym.modified_sym());
-                    return FilterResult::Intercept(Action::None);
-                }
-                // DB3: the Durchblick key opens its panel; while open the panel has the keyboard.
-                if pressed && app.db_key(sym.modified_sym(), mods) {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(Action::None);
-                }
-                // MC-10: Ctrl+Alt+V opens (or ends) full access for the paired Gaming-PC (real keyboard only).
-                if pressed && mods.ctrl && mods.alt && sym.modified_sym() == Keysym::v {
-                    app.intercepted.insert(keycode);
-                    app.access_open();
-                    return FilterResult::Intercept(Action::None);
-                }
-                // SYS-A: Strg+Umschalt+Esc opens the task manager (the program "System", tab Prozesse), as on other
-                // desktops; before Esc's own uses below, which never come with Ctrl and Shift.
-                if pressed && mods.ctrl && mods.shift && !mods.alt && !mods.logo && sym.modified_sym() == Keysym::Escape {
-                    app.intercepted.insert(keycode);
-                    app.sys_shortcut();
-                    return FilterResult::Intercept(Action::None);
-                }
-                // Esc closes the circle menu or drops a header drag, and stays with bitscomp.
-                if pressed && sym.modified_sym() == Keysym::Escape && app.cancel_pointer_modes() {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(Action::None);
-                }
-                if pressed
-                    && mods.ctrl
-                    && mods.alt
-                    && let Some(a) = workspace_key(keycode).or_else(|| binding(sym.modified_sym()))
-                {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(a);
-                }
-                // WY-5c: Super+Up maximises (and restores), as on classic desktops; WY-12: Super+Down minimises.
-                // Not while the library is open: the window under the dim would change unseen (the arrows move
-                // the library's focus instead).
-                // C (12.11.): Super+Shift+Up brings the newest minimised window of this workspace back (Super+Up is
-                // maximise's).
-                if pressed && !app.lib.open && !app.feld.open && !app.rewind.open && !app.sofa.listens() && mods.logo && !mods.ctrl && !mods.alt && sym.modified_sym() == Keysym::Up {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(if mods.shift { Action::Unminimize } else { Action::Maximise });
-                }
-                if pressed && !app.lib.open && !app.feld.open && !app.rewind.open && !app.sofa.listens() && mods.logo && !mods.ctrl && !mods.alt && sym.modified_sym() == Keysym::Down {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(Action::Minimize);
-                }
-                // PK-L1b: Win+Esc switches the sofa mode (GM-6a), Win+Space opens or closes the Feld (FELD); REWIND:
-                // Win+Tab and Shift+Win+Tab switch to the next and the previous workspace, Win+Z rewinds
-                // (desktop.md §0 point 6).
-                if pressed
-                    && mods.logo
-                    && !mods.ctrl
-                    && !mods.alt
-                    && matches!(sym.modified_sym(), Keysym::Escape | Keysym::space | Keysym::Tab | Keysym::ISO_Left_Tab | Keysym::z | Keysym::Z)
-                {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(match sym.modified_sym() {
-                        Keysym::Escape => Action::Sofa,
-                        Keysym::space => Action::Feld,
-                        s @ (Keysym::Tab | Keysym::ISO_Left_Tab) => switch_dir(s, mods.shift).map_or(Action::None, Action::CycleWorkspace),
-                        _ => Action::Rewind,
-                    });
-                }
-                // WY-12: Alt+Tab and Shift+Alt+Tab switch windows, minimised ones too (Shift turns Tab into
-                // ISO_Left_Tab in most layouts).
-                if pressed && mods.alt && !mods.ctrl && !mods.logo && let Some(dir) = switch_dir(sym.modified_sym(), mods.shift) {
-                    app.intercepted.insert(keycode);
-                    // The switch shows another window: the library goes first, so it is not switched to unseen.
-                    app.library_close("Alt+Tab");
-                    app.feld_close("Alt+Tab");
-                    app.rewind_close("Alt+Tab");
-                    return FilterResult::Intercept(Action::Switch(dir));
-                }
-                // GM-6a: a sofa screen or the quick menu takes every key but the modifiers (behind a program in
-                // front the keys are the program's; Win+Esc above still switches).
-                if pressed && app.sofa.listens() && app.sofa_key(sym.modified_sym(), mods) {
-                    app.intercepted.insert(keycode);
-                    // GM-6d: a key held on the search screen repeats (bitscomp's own: no client sees it).
-                    app.sofa_hold(keycode, sym.modified_sym(), *mods);
-                    return FilterResult::Intercept(Action::None);
-                }
-                // PK-L1b: the open library takes every key but the modifiers (they reach the client as before).
-                if pressed && app.lib.open && app.library_key(sym.modified_sym(), mods) {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(Action::None);
-                }
-                // REWIND: the open rewind view takes every key but the modifiers.
-                if pressed && app.rewind.open && app.rewind_key(sym.modified_sym(), mods) {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(Action::None);
-                }
-                // FELD: the open Feld takes every key but the modifiers, with the address bar's key repeat.
-                if pressed && app.feld.open && app.feld_key(sym.modified_sym(), mods) {
-                    app.intercepted.insert(keycode);
-                    app.address_hold(keycode, sym.modified_sym(), *mods);
-                    return FilterResult::Intercept(Action::None);
-                }
-                // The sidebar's open model list takes every key but the modifiers.
-                if pressed && app.assist_menu_open() && app.assist_menu_key(sym.modified_sym(), mods, app.input_origin) {
-                    app.intercepted.insert(keycode);
-                    return FilterResult::Intercept(Action::None);
-                }
-                // A settings page's field being edited takes every other key (WY-5b).
-                if pressed && let Some(pid) = app.page_edit_pid() {
-                    app.intercepted.insert(keycode);
-                    app.page_key(pid, sym.modified_sym(), mods);
-                    app.address_hold(keycode, sym.modified_sym(), *mods);
-                    return FilterResult::Intercept(Action::None);
-                }
-                // The address bar being edited takes every other key (WY-5).
-                if pressed && app.desk.edit.is_some() {
-                    app.intercepted.insert(keycode);
-                    app.address_key(sym.modified_sym(), mods);
-                    app.address_hold(keycode, sym.modified_sym(), *mods);
-                    return FilterResult::Intercept(Action::None);
-                }
-                // CL-3b: the assistant's input line takes every other key while it has the focus.
-                if pressed && app.assist_takes_keys() {
-                    app.intercepted.insert(keycode);
-                    app.assist_key(sym.modified_sym(), mods, app.input_origin);
-                    app.address_hold(keycode, sym.modified_sym(), *mods);
-                    return FilterResult::Intercept(Action::None);
-                }
-                // WY-10: a page's confirmation dialog takes the keys (Esc, Enter, Tab, arrows) while it is focused.
-                if pressed && let Some(pid) = app.page_dialog_pid() {
-                    app.intercepted.insert(keycode);
-                    app.page_dialog_key(pid, sym.modified_sym());
-                    return FilterResult::Intercept(Action::None);
-                }
-                // PE-1: Esc closes the shown program-error card when nothing above took it (one Esc, then the keys are
-                // the program's again), so a card goes without the mouse.
-                if pressed && sym.modified_sym() == Keysym::Escape && !mods.ctrl && !mods.alt && !mods.logo && !mods.shift && app.prog_note_shown().is_some() {
-                    app.intercepted.insert(keycode);
-                    app.prog_note_close();
-                    return FilterResult::Intercept(Action::None);
-                }
-                // B (12.11.): the start page over the workspace's windows: their keys stay with bitscomp (the
-                // windows are not shown); Esc brings them back as a second "Startseite" does.
-                if pressed && app.desk.start_forced {
-                    app.intercepted.insert(keycode);
-                    if sym.modified_sym() == Keysym::Escape {
-                        app.home_press();
-                    }
-                    return FilterResult::Intercept(Action::None);
-                }
-                if !pressed {
-                    app.address_release(keycode);
-                    app.sofa_release(keycode);
-                }
-                if !pressed && app.intercepted.remove(&keycode) {
-                    return FilterResult::Intercept(Action::None);
-                }
-                if pressed {
-                    app.stats.keys_forwarded += 1;
-                }
-                FilterResult::Forward
-            });
+        let action = kb.input::<Action, _>(self, keycode, state, SERIAL_COUNTER.next_serial(), time, |app, mods, sym| {
+            filter_key(app, &KeyIn { keycode, pressed, mods, sym: &sym })
+        });
+        self.after_key(alone, action);
+    }
+
+    /// After the keyboard's filter: Georg's own shortcut ends a key's field, the shortcut's action runs, and Win
+    /// alone toggles the library.
+    fn after_key(&mut self, alone: bool, action: Option<Action>) {
         // CL-5: a shortcut of Georg's own ends a key's field as he would (his next keys are his).
         let own = self.input_origin == Origin::Physical && (alone || action.as_ref().is_some_and(|a| !matches!(a, Action::None)));
         if own {
@@ -388,5 +213,292 @@ impl App {
             self.library_toggle("Win alone");
         }
     }
+}
 
+/// A key as the keyboard's filter sees it: its code, press or release, the modifiers and its keysym.
+struct KeyIn<'a, 'b> {
+    keycode: Keycode,
+    pressed: bool,
+    mods: &'a ModifiersState,
+    sym: &'a KeysymHandle<'b>,
+}
+
+/// The keyboard's filter (called under the keyboard's xkb state): who takes the key, in this order: what holds every
+/// key, bitscomp's shortcuts, the window shortcuts, an open view, bitscomp's last uses of a key; else the client.
+fn filter_key(app: &mut App, k: &KeyIn) -> FilterResult<Action> {
+    // Wave 53: a Windows room's Alt+Tab strip ends when Alt is let go (that release still reaches the program, which
+    // had Alt's press) or a key comes without Alt.
+    if app.switcher.open && (!k.pressed && is_alt(k.sym) || k.pressed && !k.mods.alt) {
+        app.switcher_end(if k.pressed { "a key without Alt" } else { "Alt let go" });
+    }
+    if let Some(r) = held_first(app, k) {
+        return r;
+    }
+    if let Some(r) = desk_shortcut(app, k) {
+        return r;
+    }
+    if let Some(r) = window_shortcut(app, k) {
+        return r;
+    }
+    if let Some(r) = open_view_key(app, k) {
+        return r;
+    }
+    if let Some(r) = last_own_key(app, k) {
+        return r;
+    }
+    if !k.pressed {
+        app.address_release(k.keycode);
+        app.sofa_release(k.keycode);
+    }
+    if !k.pressed && app.intercepted.remove(&k.keycode) {
+        return FilterResult::Intercept(Action::None);
+    }
+    if k.pressed {
+        app.stats.keys_forwarded += 1;
+    }
+    FilterResult::Forward
+}
+
+/// What takes every key before anything else: the installer's overlay, the boot scene, a provider key's field.
+fn held_first(app: &mut App, k: &KeyIn) -> Option<FilterResult<Action>> {
+    let (keycode, pressed) = (k.keycode, k.pressed);
+    // MC-9b: the installer's overlay takes every key first (nothing reaches a window or a shortcut
+    // while it is shown); Ctrl+Alt+G opens the grant dialog (real keyboard only).
+    if pressed && app.install_takes_keys() {
+        app.intercepted.insert(keycode);
+        app.install_key(k.sym.modified_sym());
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // DS-5: a key while the boot scene is up opens the desktop at once and types nothing (as the
+    // kernel's boot screen keeps its key from the shell).
+    if pressed && app.images.boot.shown() {
+        app.intercepted.insert(keycode);
+        app.boot_key();
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // CL-5: a provider's key was being typed and its field lost the keyboard without Georg ending
+    // it: his keys go nowhere (not to whatever took the keyboard) until his next click.
+    if pressed && app.ki_key_swallowed() {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    None
+}
+
+/// bitscomp's own shortcuts and questions: the grant, a workspace's close question, Durchblick, full access, the
+/// task manager, Esc for the pointer's modes, the Ctrl+Alt bindings.
+fn desk_shortcut(app: &mut App, k: &KeyIn) -> Option<FilterResult<Action>> {
+    let (keycode, pressed, mods, sym) = (k.keycode, k.pressed, k.mods, k.sym);
+    if pressed && mods.ctrl && mods.alt && sym.modified_sym() == Keysym::g {
+        app.intercepted.insert(keycode);
+        app.install_grant_open();
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // A (12.11.): the question about closing a workspace takes every key while it is open.
+    if pressed && app.desk.ws_ask.is_some() {
+        app.intercepted.insert(keycode);
+        app.ws_ask_key(sym.modified_sym());
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // DB3: the Durchblick key opens its panel; while open the panel has the keyboard.
+    if pressed && app.db_key(sym.modified_sym(), mods) {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // MC-10: Ctrl+Alt+V opens (or ends) full access for the paired Gaming-PC (real keyboard only).
+    if pressed && mods.ctrl && mods.alt && sym.modified_sym() == Keysym::v {
+        app.intercepted.insert(keycode);
+        app.access_open();
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // SYS-A: Strg+Umschalt+Esc opens the task manager (the program "System", tab Prozesse), as on other
+    // desktops; before Esc's own uses below, which never come with Ctrl and Shift.
+    if pressed && mods.ctrl && mods.shift && !mods.alt && !mods.logo && sym.modified_sym() == Keysym::Escape {
+        app.intercepted.insert(keycode);
+        app.sys_shortcut();
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // Esc closes the circle menu or drops a header drag, and stays with bitscomp.
+    if pressed && sym.modified_sym() == Keysym::Escape && app.cancel_pointer_modes() {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    if pressed
+        && mods.ctrl
+        && mods.alt
+        && let Some(a) = workspace_key(keycode).or_else(|| binding(sym.modified_sym()))
+    {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(a));
+    }
+    None
+}
+
+/// The window and workspace shortcuts with Super and Alt: maximise, minimise, the sofa mode, the Feld, the
+/// workspaces, rewind, Alt+Tab, a Windows room's Alt+F4.
+fn window_shortcut(app: &mut App, k: &KeyIn) -> Option<FilterResult<Action>> {
+    let (keycode, pressed, mods, sym) = (k.keycode, k.pressed, k.mods, k.sym);
+    // WY-5c: Super+Up maximises (and restores), as on classic desktops; WY-12: Super+Down minimises.
+    // Not while the library is open: the window under the dim would change unseen (the arrows move
+    // the library's focus instead).
+    // C (12.11.): Super+Shift+Up brings the newest minimised window of this workspace back (Super+Up is
+    // maximise's).
+    if pressed && !app.lib.open && !app.feld.open && !app.rewind.open && !app.sofa.listens() && mods.logo && !mods.ctrl && !mods.alt && sym.modified_sym() == Keysym::Up {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(if mods.shift { Action::Unminimize } else { Action::Maximise }));
+    }
+    if pressed && !app.lib.open && !app.feld.open && !app.rewind.open && !app.sofa.listens() && mods.logo && !mods.ctrl && !mods.alt && sym.modified_sym() == Keysym::Down {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(Action::Minimize));
+    }
+    // PK-L1b: Win+Esc switches the sofa mode (GM-6a), Win+Space opens or closes the Feld (FELD); REWIND:
+    // Win+Tab and Shift+Win+Tab switch to the next and the previous workspace, Win+Z rewinds
+    // (desktop.md §0 point 6).
+    if pressed
+        && mods.logo
+        && !mods.ctrl
+        && !mods.alt
+        && matches!(sym.modified_sym(), Keysym::Escape | Keysym::space | Keysym::Tab | Keysym::ISO_Left_Tab | Keysym::z | Keysym::Z)
+    {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(match sym.modified_sym() {
+            Keysym::Escape => Action::Sofa,
+            Keysym::space => Action::Feld,
+            s @ (Keysym::Tab | Keysym::ISO_Left_Tab) => switch_dir(s, mods.shift).map_or(Action::None, Action::CycleWorkspace),
+            _ => Action::Rewind,
+        }));
+    }
+    // WY-12: Alt+Tab and Shift+Alt+Tab switch windows, minimised ones too (Shift turns Tab into
+    // ISO_Left_Tab in most layouts).
+    if pressed && mods.alt && !mods.ctrl && !mods.logo && let Some(dir) = switch_dir(sym.modified_sym(), mods.shift) {
+        app.intercepted.insert(keycode);
+        // The switch shows another window: the library goes first, so it is not switched to unseen.
+        app.library_close("Alt+Tab");
+        app.feld_close("Alt+Tab");
+        app.rewind_close("Alt+Tab");
+        app.switcher_alt_tab();
+        return Some(FilterResult::Intercept(Action::Switch(dir)));
+    }
+    // Wave 60 and 61: Win+E opens the file view in the room's look.
+    if pressed
+        && !app.lib.open
+        && !app.feld.open
+        && !app.rewind.open
+        && !app.sofa.listens()
+        && crate::room::opens_files(mods.alt, mods.ctrl, mods.logo, mods.shift, sym.modified_sym())
+    {
+        app.intercepted.insert(keycode);
+        app.files_open(None, crate::address::Where::Tile, None);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // Wave 53: a Windows room's own keys (Alt+F4 closes, asking the program); not while a view or "Startseite"
+    // hides the windows (the focused one is not seen). A BitsOS room leaves them to the program.
+    if pressed
+        && !app.lib.open
+        && !app.feld.open
+        && !app.rewind.open
+        && !app.sofa.listens()
+        && !app.desk.start_forced
+        && let Some(a) = crate::room::key(app.room(), mods.alt, mods.ctrl, mods.logo, sym.modified_sym())
+    {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(a));
+    }
+    None
+}
+
+/// Whether the key is an Alt key, by its raw keysyms.
+fn is_alt(sym: &KeysymHandle) -> bool {
+    sym.raw_syms().iter().any(|s| crate::library_ui::is_alt(*s))
+}
+
+/// An open view or field takes every key but the modifiers: the sofa screens, the library, rewind, the Feld, the
+/// model list, a page's field, the address bar, the assistant's line, a page's dialog.
+fn open_view_key(app: &mut App, k: &KeyIn) -> Option<FilterResult<Action>> {
+    let (keycode, pressed, mods, sym) = (k.keycode, k.pressed, k.mods, k.sym);
+    // GM-6a: a sofa screen or the quick menu takes every key but the modifiers (behind a program in
+    // front the keys are the program's; Win+Esc above still switches).
+    if pressed && app.sofa.listens() && app.sofa_key(sym.modified_sym(), mods) {
+        app.intercepted.insert(keycode);
+        // GM-6d: a key held on the search screen repeats (bitscomp's own: no client sees it).
+        app.sofa_hold(keycode, sym.modified_sym(), *mods);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // PK-L1b: the open library takes every key but the modifiers (they reach the client as before).
+    if pressed && app.lib.open && app.library_key(sym.modified_sym(), mods) {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // REWIND: the open rewind view takes every key but the modifiers.
+    if pressed && app.rewind.open && app.rewind_key(sym.modified_sym(), mods) {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // FELD: the open Feld takes every key but the modifiers, with the address bar's key repeat.
+    if pressed && app.feld.open && app.feld_key(sym.modified_sym(), mods) {
+        app.intercepted.insert(keycode);
+        app.address_hold(keycode, sym.modified_sym(), *mods);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // The sidebar's open model list takes every key but the modifiers.
+    if pressed && app.assist_menu_open() && app.assist_menu_key(sym.modified_sym(), mods, app.input_origin) {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // A settings page's field being edited takes every other key (WY-5b).
+    if pressed && let Some(pid) = app.page_edit_pid() {
+        app.intercepted.insert(keycode);
+        app.page_key(pid, sym.modified_sym(), mods);
+        app.address_hold(keycode, sym.modified_sym(), *mods);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // The address bar being edited takes every other key (WY-5).
+    if pressed && app.desk.edit.is_some() {
+        app.intercepted.insert(keycode);
+        app.address_key(sym.modified_sym(), mods);
+        app.address_hold(keycode, sym.modified_sym(), *mods);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // CL-3b: the assistant's input line takes every other key while it has the focus.
+    if pressed && app.assist_takes_keys() {
+        app.intercepted.insert(keycode);
+        app.assist_key(sym.modified_sym(), mods, app.input_origin);
+        app.address_hold(keycode, sym.modified_sym(), *mods);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // WY-10: a page's confirmation dialog takes the keys (Esc, Enter, Tab, arrows) while it is focused.
+    if pressed && let Some(pid) = app.page_dialog_pid() {
+        app.intercepted.insert(keycode);
+        app.page_dialog_key(pid, sym.modified_sym());
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    None
+}
+
+/// bitscomp's last uses of a key nothing above took: Esc closes a program-error card, the start page over the
+/// windows keeps their keys.
+fn last_own_key(app: &mut App, k: &KeyIn) -> Option<FilterResult<Action>> {
+    let (keycode, pressed, mods, sym) = (k.keycode, k.pressed, k.mods, k.sym);
+    // PE-1: Esc closes the shown program-error card when nothing above took it (one Esc, then the keys are
+    // the program's again), so a card goes without the mouse.
+    if pressed && sym.modified_sym() == Keysym::Escape && !mods.ctrl && !mods.alt && !mods.logo && !mods.shift && app.prog_note_shown().is_some() {
+        app.intercepted.insert(keycode);
+        app.prog_note_close();
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // B (12.11.): the start page over the workspace's windows: their keys stay with bitscomp (the
+    // windows are not shown); Esc brings them back as a second "Startseite" does.
+    if pressed && app.desk.start_forced {
+        app.intercepted.insert(keycode);
+        if sym.modified_sym() == Keysym::Escape {
+            app.home_press();
+        }
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    // FP-1: a focused program window's keys go to its program as events (its window has no keyboard of its own).
+    if pressed && app.pwin_key(sym.modified_sym(), mods) {
+        app.intercepted.insert(keycode);
+        return Some(FilterResult::Intercept(Action::None));
+    }
+    None
 }

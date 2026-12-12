@@ -4,7 +4,7 @@
 //! WY-5.
 
 use std::io::Write;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -30,31 +30,26 @@ const LINE_DEADLINE: Duration = Duration::from_secs(2);
 pub fn listen(handle: &LoopHandle<'static, App>, socket_name: &str) -> std::io::Result<PathBuf> {
     let p = path(socket_name);
     // A running bitscomp with the same socket name keeps its control socket: a second one refuses to start.
-    if UnixStream::connect(&p).is_ok() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!("{} answers: another bitscomp runs with this socket name", p.display()),
-        ));
+    match UnixStream::connect(&p) {
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("{} answers: another bitscomp runs with this socket name", p.display()),
+            ));
+        }
+        // Nobody there: no file, or one an ended bitscomp left.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {}
+        Err(e) => crate::report::failed("ctl.probe_failed", &p.to_string_lossy(), &e),
     }
-    let _ = std::fs::remove_file(&p);
-    let listener = UnixListener::bind(&p)?;
-    listener.set_nonblocking(true)?;
-    let h = handle.clone();
-    handle
-        .insert_source(Generic::new(listener, Interest::READ, Mode::Level), move |_, l, _| {
-            while let Ok((stream, _)) = l.accept() {
-                read_line_later(&h, stream);
-            }
-            Ok(PostAction::Continue)
-        })
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    crate::rundir::listen(handle, &p, "ctl", |_, h, stream| read_line_later(h, stream))?;
     Ok(p)
 }
 
 /// Collects one connection's command line without ever blocking the loop: a source of its own reads what has
 /// arrived, queues the line at its newline, and a timer drops a peer that is too slow or sends too much.
 fn read_line_later(handle: &LoopHandle<'static, App>, stream: UnixStream) {
-    if stream.set_nonblocking(true).is_err() {
+    if let Err(e) = stream.set_nonblocking(true) {
+        crate::report::error("ctl.peer_dropped", e);
         return;
     }
     let mut buf = Vec::new();
@@ -66,15 +61,28 @@ fn read_line_later(handle: &LoopHandle<'static, App>, stream: UnixStream) {
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(PostAction::Continue),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return Ok(PostAction::Remove),
+                Err(e) => {
+                    // A peer that hung up with its line unsent is gone; anything else is said.
+                    if e.kind() != std::io::ErrorKind::ConnectionReset {
+                        crate::report::error("ctl.read_failed", e);
+                    }
+                    return Ok(PostAction::Remove);
+                }
             }
             if let Some(end) = buf.iter().position(|&b| b == b'\n') {
                 let line = String::from_utf8_lossy(&buf[..end]).trim().to_string();
-                if let Ok(answer) = s.try_clone() {
-                    let _ = answer.set_nonblocking(false);
-                    // Answers are short lines; a peer that does not read them costs at most this.
-                    let _ = answer.set_write_timeout(Some(Duration::from_millis(100)));
-                    app.ctl_queue.push((line, answer));
+                match s.try_clone() {
+                    Ok(answer) => {
+                        if let Err(e) = answer.set_nonblocking(false) {
+                            crate::report::error("ctl.answer_unbounded", e);
+                        }
+                        // Answers are short lines; a peer that does not read them costs at most this.
+                        if let Err(e) = answer.set_write_timeout(Some(Duration::from_millis(100))) {
+                            crate::report::error("ctl.answer_unbounded", e);
+                        }
+                        app.ctl_queue.push((line, answer));
+                    }
+                    Err(e) => crate::report::error("ctl.line_dropped", e),
                 }
                 return Ok(PostAction::Remove);
             }
@@ -83,13 +91,23 @@ fn read_line_later(handle: &LoopHandle<'static, App>, stream: UnixStream) {
             }
         }
     });
-    let Ok(token) = token else { return };
+    let token = match token {
+        Ok(t) => t,
+        Err(e) => {
+            crate::report::error("ctl.peer_dropped", e);
+            return;
+        }
+    };
     let h = handle.clone();
     // Removing a source that already ended is a no-op for calloop (the token's generation is checked).
-    let _ = handle.insert_source(Timer::from_duration(LINE_DEADLINE), move |_, _, _| {
+    let deadline = handle.insert_source(Timer::from_duration(LINE_DEADLINE), move |_, _, _| {
         h.remove(token);
         TimeoutAction::Drop
     });
+    // Without it a peer that never sends its line keeps its source until it hangs up.
+    if let Err(e) = deadline {
+        crate::report::error("ctl.no_deadline", e);
+    }
 }
 
 /// Client side: `bitscomp ctl <command...>`.
@@ -123,7 +141,7 @@ pub fn run_queue(app: &mut App, comp: &mut dyn crate::render::Composer) {
         // anything else.
         let Some((cmd, stream)) = crate::ctl_bits::take(app, comp, cmd, stream) else { continue };
         // DB3: `ui` waits for a foreign program's provider on a thread, `ui-act` on such an element too.
-        let Some(mut stream) = app.ui_defer_ctl(&cmd, stream) else { continue };
+        let Some(stream) = app.ui_defer_ctl(&cmd, stream) else { continue };
         // WY-17: frames go straight to the scanout and leave no copy; a screenshot reads the one on the screen.
         if cmd.split_whitespace().any(|w| w == "shot") {
             comp.sync_pixels();
@@ -132,7 +150,7 @@ pub fn run_queue(app: &mut App, comp: &mut dyn crate::render::Composer) {
         let words: Vec<&str> = cmd.split_whitespace().collect();
         let result = if words.first() == Some(&"fx") { crate::fx::ctl::execute(app, &*comp, &words) } else { execute(app, &*comp, &cmd) };
         let answer = result.unwrap_or_else(|e| format!("error: {e}"));
-        let _ = stream.write_all(format!("{answer}\n").as_bytes());
+        crate::ctl_bits::reply(stream, &answer);
     }
 }
 
@@ -142,9 +160,6 @@ const FLOOD_MAX: u32 = 200_000;
 
 fn execute(app: &mut App, comp: &dyn Picture, cmd: &str) -> Result<String, String> {
     let words: Vec<&str> = cmd.split_whitespace().collect();
-    let num = |i: usize| -> Result<f64, String> {
-        words.get(i).ok_or("missing number")?.parse::<f64>().map_err(|e| e.to_string())
-    };
     // MC-9b: the control socket's input is always injected and can never answer the installer.
     // CL-5: while Georg types a provider's key, no command moves the keyboard, the focus or a setting.
     if app.ki_ctl_waits(&words) {
@@ -153,60 +168,79 @@ fn execute(app: &mut App, comp: &dyn Picture, cmd: &str) -> Result<String, Strin
     if words.first() == Some(&"install") {
         return app.install_ctl(&words);
     }
-    if let Some(r) = crate::pad_app::ctl(app, &words) {
+    if let Some(r) = module_command(app, &words, cmd) {
         return r;
     }
-    if let Some(r) = crate::sofa_app::ctl(app, &words) {
-        return r;
+    core_command(app, comp, cmd, &words)
+}
+
+/// The number at word `i`.
+fn num(words: &[&str], i: usize) -> Result<f64, String> {
+    words.get(i).ok_or("missing number")?.parse::<f64>().map_err(|e| e.to_string())
+}
+
+/// The commands of the parts that answer their own (each says None for a line that is not its), in this order.
+fn module_command(app: &mut App, words: &[&str], cmd: &str) -> Option<Result<String, String>> {
+    if let Some(r) = crate::pad_app::ctl(app, words) {
+        return Some(r);
     }
-    if let Some(r) = app.assist_ctl(&words, cmd) {
-        return r;
+    if let Some(r) = crate::sofa_app::ctl(app, words) {
+        return Some(r);
     }
-    if let Some(r) = crate::feld_app::ctl(app, &words, cmd) {
-        return r;
+    if let Some(r) = app.assist_ctl(words, cmd) {
+        return Some(r);
     }
-    if let Some(r) = crate::rewind_app::ctl(app, &words) {
-        return r;
+    if let Some(r) = crate::feld_app::ctl(app, words, cmd) {
+        return Some(r);
     }
-    if let Some(r) = crate::leistung_app::ctl(app, &words) {
-        return r;
+    if let Some(r) = crate::rewind_app::ctl(app, words) {
+        return Some(r);
+    }
+    if let Some(r) = crate::leistung_app::ctl(app, words) {
+        return Some(r);
     }
     // DB3: Durchblick's panel.
-    if let Some(r) = crate::db_ctl::ctl(app, &words, cmd) {
-        return r;
+    if let Some(r) = crate::db_ctl::ctl(app, words, cmd) {
+        return Some(r);
     }
     // DB1: ui, ui-act, ui-history.
-    if let Some(r) = crate::ui_ctl::ctl(app, &words, cmd) {
-        return r;
+    if let Some(r) = crate::ui_ctl::ctl(app, words, cmd) {
+        return Some(r);
     }
-    if let Some(r) = crate::habit_app::ctl(app, &words) {
-        return r;
+    if let Some(r) = crate::habit_app::ctl(app, words) {
+        return Some(r);
     }
-    if let Some(r) = crate::werhatwas_app::ctl(app, &words) {
-        return r;
+    if let Some(r) = crate::werhatwas_app::ctl(app, words) {
+        return Some(r);
     }
-    if let Some(r) = crate::update_app::ctl(app, &words) {
-        return r;
+    // FP-1: what the program windows show.
+    if let Some(r) = crate::pwin::ctl::ctl(app, words) {
+        return Some(r);
     }
-    if let Some(r) = crate::confirm_note::ctl(app, &words) {
-        return r;
+    if let Some(r) = crate::update_app::ctl(app, words) {
+        return Some(r);
     }
-    if let Some(r) = crate::sys_ctl::ctl(app, &words) {
-        return r;
+    if let Some(r) = crate::confirm_note::ctl(app, words) {
+        return Some(r);
     }
-    if let Some(r) = crate::prog_note::ctl(app, &words) {
-        return r;
+    if let Some(r) = crate::sys_ctl::ctl(app, words) {
+        return Some(r);
     }
-    if let Some(r) = crate::ctl_mouse::execute(app, &words) {
-        return r;
+    if let Some(r) = crate::prog_note::ctl(app, words) {
+        return Some(r);
     }
-    if let Some(r) = crate::ctl_desk::execute(app, &words, cmd) {
-        return r;
+    if let Some(r) = crate::ctl_mouse::execute(app, words) {
+        return Some(r);
+    }
+    if let Some(r) = crate::ctl_desk::execute(app, words, cmd) {
+        return Some(r);
     }
     // GS-1: the start's summary line (`boot.desktop_ready`), or the marks so far.
-    if let Some(r) = crate::bootmark::ctl(&words) {
-        return r;
-    }
+    crate::bootmark::ctl(words)
+}
+
+/// The compositor's own commands: one arm per command word.
+fn core_command(app: &mut App, comp: &dyn Picture, cmd: &str, words: &[&str]) -> Result<String, String> {
     match words.first().copied().unwrap_or("") {
         "list" => Ok(list(app)),
         // WY-3: the X11 display: its number, Xwayland's state and pid, X11 windows, the clipboard bridge.
@@ -224,30 +258,16 @@ fn execute(app: &mut App, comp: &dyn Picture, cmd: &str) -> Result<String, Strin
         }
         // WY-17b: what the status bar's clock shows, and why (QEMU's check; the picture alone cannot say it).
         "clock" => Ok(format!("clock {} {}", app.status.clock, crate::status::zone_report())),
-        "key" => {
-            for tok in &words[1..] {
-                let (code, press, release) = match tok.as_bytes()[0] {
-                    b'+' => (&tok[1..], true, false),
-                    b'-' => (&tok[1..], false, true),
-                    _ => (&tok[..], true, true),
-                };
-                let code: u32 = code.parse().map_err(|_| format!("bad key {tok}"))?;
-                if press {
-                    app.handle_input(InputEvent::Key { code, pressed: true });
-                }
-                if release {
-                    app.handle_input(InputEvent::Key { code, pressed: false });
-                }
-            }
-            Ok("ok".into())
-        }
+        "key" => keys(app, words),
         "float" => run(app, Action::Float),
         // WY-5c: maximise the focused window to the whole screen, and back.
         "max" => run(app, Action::Maximise),
         "stack" => run(app, Action::Stack),
         "unstack" => run(app, Action::Unstack),
-        "flip" => run(app, Action::Flip(num(1).unwrap_or(1.0) as i32)),
-        "focus" => run(app, Action::Focus(num(1).unwrap_or(1.0) as i32)),
+        // decision for Georg, cleanup-survey.md: a missing number is 1, but so is a malformed one (`flip abc`).
+        "flip" => run(app, Action::Flip(num(words, 1).unwrap_or(1.0) as i32)),
+        // decision for Georg, cleanup-survey.md: a missing number is 1, but so is a malformed one (`focus abc`).
+        "focus" => run(app, Action::Focus(num(words, 1).unwrap_or(1.0) as i32)),
         "grow" => run(app, Action::Grow(0.25)),
         "shrink" => run(app, Action::Grow(-0.25)),
         // close [ID]: asks a window to close (the focused one without ID).
@@ -270,43 +290,13 @@ fn execute(app: &mut App, comp: &dyn Picture, cmd: &str) -> Result<String, Strin
             let w = window(app, words.get(1).ok_or("usage: unminimize ID")?)?;
             if app.unminimize(&w, "ctl") { Ok("ok".into()) } else { Err(format!("window {} is not minimised here", win_id(&w))) }
         }
-        "switch" => run(app, Action::Switch(num(1).unwrap_or(1.0) as i32)),
-        // kill [ID]: end a window's program (the focused one without ID), as "Programm beenden" does.
-        "kill" => {
-            let w = match words.get(1) {
-                Some(id) => {
-                    let id: u64 = id.parse().map_err(|_| format!("bad window id {id}"))?;
-                    app.all_windows().into_iter().find(|w| win_id(w) == id).ok_or(format!("no window {id}"))?
-                }
-                None => app.ws.focused().cloned().ok_or("no focused window")?,
-            };
-            app.end_window(&w, "ctl kill")
-        }
-        // flood ID N: N configures to window ID at once, ignoring "hung" (test of B4's bounded output queue: a
-        // client that does not read is dropped, never waited for). Stops when the client is gone.
-        "flood" => {
-            let id: u64 = words.get(1).and_then(|v| v.parse().ok()).ok_or("usage: flood ID N")?;
-            let n = words.get(2).and_then(|v| v.parse::<u32>().ok()).ok_or("usage: flood ID N")?.min(FLOOD_MAX);
-            let w = app.all_windows().into_iter().find(|w| win_id(w) == id).ok_or(format!("no window {id}"))?;
-            let (top, client) = (w.toplevel().ok_or("not a toplevel")?.clone(), app.client_of(&w).ok_or("no client")?);
-            // A client the backend has given up on is skipped by with_all_clients (until the next dispatch).
-            let alive = |app: &App| {
-                let mut found = false;
-                app.dh.backend_handle().with_all_clients(|c| found |= c == client.id());
-                found
-            };
-            let mut sent = 0;
-            while sent < n && (sent % 64 != 0 || alive(app)) {
-                top.send_configure();
-                sent += 1;
-            }
-            let _ = app.dh.flush_clients();
-            let alive = alive(app);
-            Ok(format!("sent={sent} client={}", if alive { "connected" } else { "dropped" }))
-        }
+        // decision for Georg, cleanup-survey.md: a missing number is 1, but so is a malformed one (`switch abc`).
+        "switch" => run(app, Action::Switch(num(words, 1).unwrap_or(1.0) as i32)),
+        "kill" => kill(app, words),
+        "flood" => flood(app, words),
         "quit" => run(app, Action::Quit),
         "size" => {
-            app.requested_size = Some((num(1)? as i32, num(2)? as i32));
+            app.requested_size = Some((num(words, 1)? as i32, num(words, 2)? as i32));
             Ok("ok".into())
         }
         // CL-6: a program of the library by its name (mcp_start.rs), for BitsOS's assistant.
@@ -324,6 +314,60 @@ fn execute(app: &mut App, comp: &dyn Picture, cmd: &str) -> Result<String, Strin
         }
         other => Err(format!("unknown command '{other}'")),
     }
+}
+
+/// key [+|-]CODE...: presses and releases (both without a sign), as from a keyboard.
+fn keys(app: &mut App, words: &[&str]) -> Result<String, String> {
+    for tok in &words[1..] {
+        let (code, press, release) = match tok.as_bytes()[0] {
+            b'+' => (&tok[1..], true, false),
+            b'-' => (&tok[1..], false, true),
+            _ => (&tok[..], true, true),
+        };
+        let code: u32 = code.parse().map_err(|_| format!("bad key {tok}"))?;
+        if press {
+            app.handle_input(InputEvent::Key { code, pressed: true });
+        }
+        if release {
+            app.handle_input(InputEvent::Key { code, pressed: false });
+        }
+    }
+    Ok("ok".into())
+}
+
+/// kill [ID]: end a window's program (the focused one without ID), as "Programm beenden" does.
+fn kill(app: &mut App, words: &[&str]) -> Result<String, String> {
+    let w = match words.get(1) {
+        Some(id) => {
+            let id: u64 = id.parse().map_err(|_| format!("bad window id {id}"))?;
+            app.all_windows().into_iter().find(|w| win_id(w) == id).ok_or(format!("no window {id}"))?
+        }
+        None => app.ws.focused().cloned().ok_or("no focused window")?,
+    };
+    app.end_window(&w, "ctl kill")
+}
+
+/// flood ID N: N configures to window ID at once, ignoring "hung" (test of B4's bounded output queue: a
+/// client that does not read is dropped, never waited for). Stops when the client is gone.
+fn flood(app: &mut App, words: &[&str]) -> Result<String, String> {
+    let id: u64 = words.get(1).and_then(|v| v.parse().ok()).ok_or("usage: flood ID N")?;
+    let n = words.get(2).and_then(|v| v.parse::<u32>().ok()).ok_or("usage: flood ID N")?.min(FLOOD_MAX);
+    let w = app.all_windows().into_iter().find(|w| win_id(w) == id).ok_or(format!("no window {id}"))?;
+    let (top, client) = (w.toplevel().ok_or("not a toplevel")?.clone(), app.client_of(&w).ok_or("no client")?);
+    // A client the backend has given up on is skipped by with_all_clients (until the next dispatch).
+    let alive = |app: &App| {
+        let mut found = false;
+        app.dh.backend_handle().with_all_clients(|c| found |= c == client.id());
+        found
+    };
+    let mut sent = 0;
+    while sent < n && (sent % 64 != 0 || alive(app)) {
+        top.send_configure();
+        sent += 1;
+    }
+    crate::clients::flush_all(&mut app.dh);
+    let alive = alive(app);
+    Ok(format!("sent={sent} client={}", if alive { "connected" } else { "dropped" }))
 }
 
 fn window(app: &App, id: &str) -> Result<crate::win::Window, String> {

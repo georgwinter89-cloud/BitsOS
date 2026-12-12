@@ -124,6 +124,9 @@ pub struct Manifest {
     pub uses: Vec<Uses>,
     pub launch: Vec<Launch>,
     pub triggers: Vec<TriggerOut>,
+    /// Format 2: the Zusätze installed along (CR-PK-7a-2), each an %OPTDEPENDS% text of the top package; an
+    /// update resolves them again.
+    pub with: Vec<String>,
 }
 
 pub(crate) struct Fields<'a> {
@@ -224,6 +227,18 @@ impl Manifest {
         let de = f.opt_str("de")?.unwrap_or_default();
         let en = f.opt_str("en")?.unwrap_or_default();
         let program = f.opt_str("program")?;
+        let with = f.strs("with")?;
+        if !with.is_empty() && format != FORMAT_REPO {
+            return Err(f.err("with: only in format 2 (a program from the repositories)"));
+        }
+        for w in &with {
+            // The text a plan echoes (Dep::text): a dependency without a description, written as pacman reads it.
+            match crate::repo::resolve::dep::parse(w) {
+                Ok(d) if d.text() == *w && d.desc.is_none() => {}
+                Ok(_) => return Err(f.err(format!("with {w:?}: not written as a dependency (name, then an optional constraint)"))),
+                Err(e) => return Err(f.err(format!("with {w:?}: {e}"))),
+            }
+        }
         f.done()?;
         let mut m = Manifest {
             format,
@@ -243,6 +258,7 @@ impl Manifest {
             uses: Vec::new(),
             launch: Vec::new(),
             triggers: Vec::new(),
+            with,
         };
         for (kind, t) in &doc.arrays {
             m.entry(kind, t)?;
@@ -252,6 +268,7 @@ impl Manifest {
         Ok(m)
     }
 
+    // One match over the manifest's `[[kind]]` tables: a flat table (each arm one kind's fields), kept whole.
     fn entry(&mut self, kind: &str, t: &Table) -> Result<(), String> {
         let mut f = Fields::new(t, format!("[[{kind}]]"));
         let repo = self.format == FORMAT_REPO;
@@ -440,6 +457,9 @@ impl Manifest {
         if let Some(p) = &self.program {
             put(&mut root, "program", s(p));
         }
+        if !self.with.is_empty() {
+            put(&mut root, "with", Value::Arr(self.with.iter().map(|w| s(w)).collect()));
+        }
         let mut arrays = Vec::new();
         let mut add = |kind: &str, entries: Vec<(&str, Value)>| {
             let t = Table { line: 0, entries: entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect() };
@@ -515,6 +535,12 @@ impl Manifest {
 
     pub fn to_text(&self) -> String {
         toml::write(&self.to_doc())
+    }
+
+    /// Format 2: the program's own package, the closure's top (the origin whose pacman name maps to this
+    /// program's name, else the first); None for a package without origins.
+    pub fn top_origin(&self) -> Option<&Origin> {
+        self.origins.iter().find(|o| crate::names::program_of(&o.name).as_deref() == Ok(self.name.as_str())).or(self.origins.first())
     }
 
     /// Bytes of all files (each counted once per package, shared content is counted in every package).

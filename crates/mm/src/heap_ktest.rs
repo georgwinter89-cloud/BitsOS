@@ -282,15 +282,42 @@ ktest!("mm.heap.named_cache", Safe, named_cache);
 
 fn stats_consistent() -> TestResult {
     // SC-3: other CPUs allocate concurrently; the counters are compared with them held (sched::run_exclusive).
-    sched::run_exclusive(10_000_000_000, stats_consistent_quiet).map_err(|e| alloc::format!("{e:?}"))?
+    // The stoppers preempt a thread anywhere it may be preempted, also between a scattered block's frames taken
+    // from the frame allocator and the heap's count of them (`scatter_alloc`, the hook's kept frames reused):
+    // that thread finishes the count as soon as it runs again. So a difference is looked at again in a new
+    // exclusive section, and only one that stays is red.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        match sched::run_exclusive(10_000_000_000, stats_consistent_quiet).map_err(|e| alloc::format!("{e:?}"))?? {
+            None => return Ok(()),
+            Some(d) => {
+                klog::event!(Info, "mm", "ktest.heap_in_flight", heap = d.heap, frames = d.frames, scatter_held = d.scatter_held, scatter_kept = d.scatter_kept);
+                seen.push(d);
+            }
+        }
+    }
+    Err(alloc::format!("the heap's frames and the frame allocator's disagree in 3 exclusive sections (bytes): {seen:?}"))
 }
 
-fn stats_consistent_quiet() -> TestResult {
+/// What the heap holds and the frame allocator says it holds (bytes), with the scattered blocks held and kept.
+#[derive(Debug)]
+struct Diff {
+    heap: u64,
+    frames: u64,
+    scatter_held: u64,
+    scatter_kept: u64,
+}
+
+/// The heap's checks with every other CPU held; Some when only the heap's frames and the frame allocator's
+/// disagree.
+fn stats_consistent_quiet() -> Result<Option<Diff>, String> {
     HEAP.shrink();
     quiet_check()?;
     let s = HEAP.stats();
     let heap_frames = frames(Kind::Heap)?;
-    kassert!(s.held_by_kind[Kind::Heap as usize] == heap_frames, "heap holds {} bytes, frame allocator says {heap_frames}", s.held_by_kind[Kind::Heap as usize]);
+    if s.held_by_kind[Kind::Heap as usize] != heap_frames {
+        return Ok(Some(Diff { heap: s.held_by_kind[Kind::Heap as usize], frames: heap_frames, scatter_held: s.scatter.held_bytes, scatter_kept: s.scatter.kept_bytes }));
+    }
     kassert!(s.requested_bytes <= s.live_bytes + s.large_bytes, "requested {} > live {} + large {}", s.requested_bytes, s.live_bytes, s.large_bytes);
     kassert!(s.magazine_cpus >= 1, "no per-CPU magazines");
     kassert!(s.seed.total == 8 << 20 && s.seed.carved <= s.seed.total && s.seed.free <= s.seed.carved);
@@ -298,7 +325,7 @@ fn stats_consistent_quiet() -> TestResult {
     klog::event!(Info, "mm", "ktest.heap", slab_kb = s.slab_bytes >> 10, live_kb = s.live_bytes >> 10, large_kb = s.large_bytes >> 10,
         requested_kb = s.requested_bytes >> 10, frames_kb = heap_frames >> 10, seed_carved_kb = s.seed.carved >> 10,
         seed_free_kb = s.seed.free >> 10, magazine_cpus = s.magazine_cpus, cpus = hal::percpu::cpu_count());
-    Ok(())
+    Ok(None)
 }
 ktest!("mm.heap.stats_consistent", Safe, stats_consistent);
 

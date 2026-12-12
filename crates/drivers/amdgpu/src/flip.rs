@@ -15,11 +15,13 @@
 //! V1: `P/gpu/dcnflip.asm:8-123` (high first, landed check), X1 (never leave the lock set), X4 (no back buffer
 //! under an immediate flip type), X26 (0x1B8A is the LOCK on 3.1.4).
 
-use crate::attach::{Pipe, Regs};
+use crate::attach::{Pipe, Regs, Settle};
+use alloc::vec::Vec;
 use crate::dcn::{DcnError, DcnRegs, Owner};
 use crate::layout as l;
 
-/// A register owner that also writes: every write is read back; only the bits in `check` must match.
+/// A register owner that also writes: every write is read back; only the bits in `check` must match. (The RX 9070
+/// XT's guard, `rdna4::dcnflipbus::Listed`, reads none back, as Linux's flip; its sequence passes `check` 0.)
 pub trait Rw: Regs {
     fn write(&self, byte: u32, value: u32, check: u32) -> Result<(), DcnError>;
     /// GX-7m2: `write` on behalf of `owner` (the display's write log tells the compositor's flips and cursor
@@ -62,6 +64,8 @@ pub enum FlipError {
     Write(u32),
     /// OTG `k`'s master update lock still reads set after the unlock.
     LockStuck(u8),
+    /// A register outside the sequence's own list (the RX 9070 XT's flip, `rdna4::dcnflipbus`): nothing went out.
+    Refused(u32),
 }
 
 impl From<DcnError> for FlipError {
@@ -171,6 +175,47 @@ fn locked_section(r: &impl Rw, pipes: &[Pipe], addr: u64, types: Types, otgs: u3
         program(r, p, addr, types)?;
     }
     Ok(Ordered { lock_seen: seen })
+}
+
+/// What `scanout::Scanout` asks of a display engine's flip sequences: the 780M's DCN 3.1.4 (`Dcn314`, this file)
+/// and the RX 9070 XT's DCN 4.0.1 (`rdna4::dcnflip::Dcn401`), whose registers and order differ.
+pub trait Seq<R: Rw>: Send + Sync {
+    /// The flip to `addr` on every pipe; the lock is released on every path.
+    fn order(&self, r: &R, pipes: &[Pipe], addr: u64, types: Types) -> Result<Ordered, FlipError>;
+    /// Every pipe shows `addr`.
+    fn landed(&self, r: &R, pipes: &[Pipe], addr: u64) -> Result<bool, FlipError>;
+    /// OTG `k`'s frame counter (24 bits).
+    fn frame_count(&self, r: &R, k: u32) -> Result<u32, FlipError>;
+    /// The line OTG `k` is on.
+    fn line(&self, r: &R, k: u32) -> Result<u32, FlipError>;
+}
+
+/// What the take-over found: the pipes that scan, the two buffers' GPU addresses and whether a pipe needs settling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Takeover {
+    pub pipes: Vec<Pipe>,
+    pub a0: u64,
+    pub a1: u64,
+    pub settle: Settle,
+}
+
+/// The 780M's sequences: the functions of this file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Dcn314;
+
+impl<R: Rw> Seq<R> for Dcn314 {
+    fn order(&self, r: &R, pipes: &[Pipe], addr: u64, types: Types) -> Result<Ordered, FlipError> {
+        order(r, pipes, addr, types)
+    }
+    fn landed(&self, r: &R, pipes: &[Pipe], addr: u64) -> Result<bool, FlipError> {
+        landed(r, pipes, addr)
+    }
+    fn frame_count(&self, r: &R, k: u32) -> Result<u32, FlipError> {
+        frame_count(r, k)
+    }
+    fn line(&self, r: &R, k: u32) -> Result<u32, FlipError> {
+        line(r, k)
+    }
 }
 
 /// `hubp2_is_flip_pending` for one pipe and the address it was asked to show.

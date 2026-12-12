@@ -163,7 +163,6 @@ fn meets(a: Rect, b: Rect) -> bool {
 
 /// Copies rectangle `r` of the screen's picture with the arrow at (x, y) drawn in to the screen, unless the
 /// console took the screen back since generation `epoch`.
-#[allow(clippy::too_many_arguments)]
 /// `arrow`: hot spot and scale of the arrow drawn into the patch; None sends the program's picture alone.
 fn send(dev: &dyn DisplayDevice, s: &mut Scratch, r: Rect, arrow: Option<(u32, u32, u32)>, sw: u32, sh: u32, epoch: u64) -> Step {
     let n = (r.w * r.h) as usize;
@@ -200,7 +199,6 @@ fn send(dev: &dyn DisplayDevice, s: &mut Scratch, r: Rect, arrow: Option<(u32, u
 /// `epoch` is `generation()` read before the caller saw KD_GRAPHICS. Called by the input thread with no console
 /// lock held. A failed move keeps what is on the screen remembered (the arrow's old spot, a stale spot), so the
 /// next move still puts the program's picture back there.
-#[allow(clippy::too_many_arguments)]
 pub fn move_to(x: u32, y: u32, scale: u32, sw: u32, sh: u32, stale: Option<Rect>, epoch: u64) {
     let keep_stale = |st: Option<Rect>| {
         if let Some(st) = st {

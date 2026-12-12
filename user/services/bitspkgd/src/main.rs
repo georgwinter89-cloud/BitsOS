@@ -1,5 +1,5 @@
 //! `bitspkgd serve` (init starts it after settingsd) and `bitspkgd call JSON` (one request, for root's console
-//! and the tests).
+//! and the tests), `bitspkgd settings-line SOCKET` (bitspkg's registrations under the service's program, `relay`).
 #![forbid(unsafe_code)]
 
 use bitspkgd::Ctx;
@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const USAGE: &str = "usage: bitspkgd serve [--root DIR] [--socket PATH] [--settings SOCKET|none] [--sources FILE] [--no-mcp] [--no-timer] [--stderr]
-       bitspkgd call JSON [--socket PATH] [--wait-s N]";
+       bitspkgd call JSON [--socket PATH] [--wait-s N]
+       bitspkgd read-file PATH   (the service reads a package file with the asker's rights through it: its size, then its bytes)
+       bitspkgd settings-line SOCKET   (bitspkg's registration line on stdin to settingsd, its answer on stdout)";
 
 fn take(a: &mut Vec<String>, k: &str) -> Option<String> {
     let i = a.iter().position(|x| x == k)?;
@@ -33,9 +35,9 @@ fn to_kmsg() {
     use std::os::fd::AsRawFd;
     match std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
         Ok(f) => {
-            if usys::dup2(f.as_raw_fd() as usize, 2).is_ok() {
-                // fd 2 holds its own reference now.
-                drop(f);
+            // fd 2 holds its own reference afterwards; `f` closes either way.
+            if let Err(e) = usys::dup2(f.as_raw_fd() as usize, 2) {
+                eprintln!("bitspkgd: dup2 onto stderr: {e}; events stay on stderr");
             }
         }
         Err(e) => eprintln!("bitspkgd: /dev/kmsg: {e}; events stay on stderr"),
@@ -75,14 +77,14 @@ fn serve(mut a: Vec<String>) -> ! {
     // fixed 15 s left the keys unknown for that long, and a `settings set pkg.*` in that window failed
     // (INT-PK-B, 96-bitspkgd.sh). At most 10 min in all.
     let c = cx.clone();
-    let _ = std::thread::Builder::new().name("pkg-keys".into()).spawn(move || {
+    let keys = std::thread::Builder::new().name("pkg-keys".into()).spawn(move || {
         let start = std::time::Instant::now();
         let mut wait = Duration::from_millis(100);
         while start.elapsed() < Duration::from_secs(600) {
             let st = c.store();
-            match st.hooks.settings_socket().map(|s| bitspkg::repo::sources::from_settings(&bitspkg::settings::Settings { socket: s.to_path_buf() })) {
+            match st.hooks.settings().map(bitspkg::repo::sources::from_settings) {
                 None | Some(Ok(_)) => {
-                    bitspkgd::event("pkg.daemon.keys", &[("registered", if st.hooks.settings_socket().is_some() { "yes" } else { "no settingsd" })]);
+                    bitspkgd::event("pkg.daemon.keys", &[("registered", if st.hooks.settings().is_some() { "yes" } else { "no settingsd" })]);
                     return;
                 }
                 Some(Err(_)) => {
@@ -93,6 +95,9 @@ fn serve(mut a: Vec<String>) -> ! {
         }
         bitspkgd::event("pkg.daemon.keys", &[("registered", "no"), ("reason", "settingsd answered no registration in 10 min")]);
     });
+    if let Err(e) = keys {
+        bitspkgd::event("pkg.daemon.keys", &[("registered", "no"), ("reason", &format!("no thread: {e}"))]);
+    }
     if !no_mcp {
         bitspkgd::mcp::spawn(cx.clone());
     }
@@ -130,6 +135,22 @@ fn main() {
     match a.remove(0).as_str() {
         "serve" => serve(a),
         "call" => call(a),
+        "read-file" if a.len() == 1 => match bitspkgd::fileplan::read_file(std::path::Path::new(&a[0])) {
+            Ok(()) => exit(0),
+            Err((code, e)) => {
+                eprintln!("{e}");
+                exit(code)
+            }
+        },
+        bitspkg::settings::RELAY if a.len() == 1 => {
+            match bitspkgd::relay::run(std::path::Path::new(&a[0]), std::io::stdin().lock(), std::io::stdout().lock()) {
+                Ok(()) => exit(0),
+                Err(e) => {
+                    eprintln!("bitspkgd {}: {e}", bitspkg::settings::RELAY);
+                    exit(1)
+                }
+            }
+        }
         _ => {
             eprintln!("{USAGE}");
             exit(2)

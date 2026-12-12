@@ -41,22 +41,17 @@ impl Mem {
     }
 }
 
-fn shared(v: &Vma) -> bool {
-    v.file.as_ref().is_some_and(|f| f.shared)
-}
-
 pub(super) fn mem_of(p: &Process) -> Mem {
-    let mut m = Mem { rss_pages: p.mm.rss_pages(), ..Default::default() };
+    // `data_vm` is kept by the VMA tree (what RLIMIT_DATA counts); the walk sums the rest.
+    let mut m = Mem { rss_pages: p.mm.rss_pages(), data: p.mm.data_pages() * PAGE, ..Default::default() };
     let mut heap = None;
     // MEMCRASH: summed under the space's lock, no copy of the list (status is read for every process by ps/top).
     p.mm.for_each_vma(&mut |v| {
         let len = v.end - v.start;
         m.total += len;
-        let stack = v.kind == VmaKind::Stack;
+        let stack = v.is_stack();
         if stack {
             m.stack += len;
-        } else if v.prot.write && !shared(v) {
-            m.data += len;
         }
         if v.prot.exec && !v.prot.write && !stack {
             m.exec += len;
@@ -246,6 +241,7 @@ fn vm_flags(s: &mut String, v: &Vma, guarded: bool) {
         (device, "de"),
         (v.flags.lock_onfault, "lf"),
         (v.flags.account, "ac"),
+        (v.flags.noreserve, "nr"),
         (v.flags.wipeonfork, "wf"),
         (device, "dd"),
         (v.flags.hugepage, "hg"),

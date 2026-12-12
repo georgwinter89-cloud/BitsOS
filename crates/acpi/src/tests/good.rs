@@ -1,5 +1,4 @@
-#[allow(unused_imports)]
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use crate::testkit::*;
 use crate::madt::{Polarity, Trigger};
 use crate::parse::parse;

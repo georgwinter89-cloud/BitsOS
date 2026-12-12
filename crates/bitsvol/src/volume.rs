@@ -248,7 +248,7 @@ impl Pool {
 
     fn new_record(&mut self, rec: Record) -> Result<u64> {
         let id = rec.id;
-        self.vols.insert(id, Vol { rec, rec_page: 0, dirty: true });
+        self.vols.insert(id, Vol { rec, rec_page: 0, dirty: true, unchanged_since_snap: false });
         if let Err(e) = self.mark_dirty(id) {
             self.vols.remove(&id);
             return Err(e);
@@ -334,8 +334,20 @@ impl Pool {
             self.page_inc(s.root)?;
         }
         self.time = time;
-        self.vols.get_mut(&src).ok_or(VolError::NotFound)?.rec.snap_time = time;
+        let v = self.vols.get_mut(&src).ok_or(VolError::NotFound)?;
+        v.rec.snap_time = time;
+        v.unchanged_since_snap = true;
         Ok(id)
+    }
+
+    /// Logs the first change of volume `id` after its snapshot: where (`at`, a byte offset into the volume) and
+    /// what. vs/30-snapshots' scheduler took a second snapshot right after a first under host load (W61 gate):
+    /// something wrote a clean /data in between; this names its block the next time (W62 KR).
+    fn note_change(&mut self, id: u64, at: u64, len: u64, what: &'static str) {
+        if let Some(v) = self.vols.get_mut(&id).filter(|v| v.unchanged_since_snap) {
+            v.unchanged_since_snap = false;
+            klog::event!(Info, "bitsvol", "volume.first_change", id = id, at = at, len = len, what = what; "the first change after its snapshot");
+        }
     }
 
     /// Deletes a volume or snapshot; its chunks are free after the commit this makes.
@@ -627,6 +639,7 @@ impl Pool {
             self.unalloc_chunk(q)?;
             return Err(e);
         }
+        self.note_change(id, vc * self.cs + at, data.len() as u64, "write");
         if p != 0 {
             self.chunk_dec(p)?;
         }
@@ -670,6 +683,7 @@ impl Pool {
                         pool.mark_dirty(id)?;
                         pool.set_map(id, vc, (0, 0))
                     })?;
+                    self.note_change(id, vc * self.cs, self.cs, "discard");
                     if old.0 != p {
                         return Err(VolError::Corrupt("mapping changed during discard"));
                     }

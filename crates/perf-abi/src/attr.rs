@@ -180,7 +180,8 @@ impl Attr {
     }
 
     /// The bytes of the fields the sample-id trailer (`sample_id_all`) appends to non-sample records.
-    pub fn id_trailer_size(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn id_trailer_size(&self) -> usize {
         let t = self.sample_type;
         [crate::SAMPLE_TID, crate::SAMPLE_TIME, crate::SAMPLE_ID, crate::SAMPLE_STREAM_ID, crate::SAMPLE_CPU, crate::SAMPLE_IDENTIFIER]
             .iter()

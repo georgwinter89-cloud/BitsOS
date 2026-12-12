@@ -149,6 +149,15 @@ fn block_event(i: usize, n: usize, version: u16, avoid_bei: bool) -> bool {
     !(avoid_bei && i > 0 && i % AVOID_BEI_EVERY == 0)
 }
 
+/// What one `IsoRequest` turns into before its TDs go on the ring: the packets' pieces and bus frames.
+struct IsoTds<'a> {
+    req: &'a IsoRequest,
+    urb: &'a Arc<IsoUrb>,
+    pcs: &'a [Vec<(u64, u32)>],
+    frames: &'a [Option<u16>],
+    stuck: Arc<core::sync::atomic::AtomicBool>,
+}
+
 impl<E: Env> Controller<E> {
     /// The bus frame of every packet of a request that names one, or `None` per packet for ASAP.
     fn iso_frames(&self, speed: Speed, ep: &Endpoint, frame: Option<u16>, n: usize) -> Vec<Option<u16>> {
@@ -214,7 +223,8 @@ impl<E: Env> Controller<E> {
                     return Err(err);
                 }
                 if r.ring.fits(need, r.oldest()) {
-                    self.push_iso(r, &e.speed, &desc, &req, &urb, &pcs, &frames, xb.stuck.clone())?;
+                    let tds = IsoTds { req: &req, urb: &urb, pcs: &pcs, frames: &frames, stuck: xb.stuck.clone() };
+                    self.push_iso(r, &e.speed, &desc, &tds)?;
                     if let (Some(iso), Some(p)) = (r.iso.as_mut(), partial.take()) {
                         iso.partial.push(p);
                     }
@@ -233,9 +243,8 @@ impl<E: Env> Controller<E> {
 
     /// Pushes one TD per packet (the caller checked the room). If the ring refuses one anyway, the request's TDs
     /// already pushed become No-Op zombies and the request is refused.
-    #[allow(clippy::too_many_arguments)]
-    fn push_iso(&self, r: &mut EpRing<E::Mem>, speed: &Speed, desc: &Endpoint, req: &IsoRequest, urb: &Arc<IsoUrb>,
-        pcs: &[Vec<(u64, u32)>], frames: &[Option<u16>], stuck: Arc<core::sync::atomic::AtomicBool>) -> Result<(), UsbError> {
+    fn push_iso(&self, r: &mut EpRing<E::Mem>, speed: &Speed, desc: &Endpoint, tds: &IsoTds<'_>) -> Result<(), UsbError> {
+        let (req, urb, pcs, frames, stuck) = (tds.req, tds.urb, tds.pcs, tds.frames, &tds.stuck);
         let (mps, dir_in, kib) = (desc.max_packet() as usize, desc.is_in(), self.kib_td_size());
         let (version, avoid) = (self.caps.version, self.quirks.avoid_bei);
         let n = pcs.len();
@@ -380,16 +389,19 @@ impl<E: Env> Controller<E> {
                 packets = missed);
         }
     }
+}
 
-    /// The isochronous counters of endpoint `ep` of a live device (tests).
-    pub fn iso_stats(&self, h: HcSlot, ep: u8) -> Option<IsoStats> {
+#[cfg(test)]
+impl<E: Env> Controller<E> {
+    /// The isochronous counters of endpoint `ep` of a live device.
+    pub(crate) fn iso_stats(&self, h: HcSlot, ep: u8) -> Option<IsoStats> {
         let e = self.entry(h).ok()?;
         let mut x = e.xfer.lock();
         x.ep_ring(dci_of(ep))?.iso.as_ref().map(|i| i.stats)
     }
 
-    /// TDs queued on endpoint `ep` (tests: nothing may stay after a stop).
-    pub fn queued_tds(&self, h: HcSlot, ep: u8) -> Option<usize> {
+    /// TDs queued on endpoint `ep` (nothing may stay after a stop).
+    pub(crate) fn queued_tds(&self, h: HcSlot, ep: u8) -> Option<usize> {
         let e = self.entry(h).ok()?;
         let mut x = e.xfer.lock();
         x.ep_ring(dci_of(ep)).map(|r| r.tds.iter().filter(|t| t.state != TdState::Zombie).count())

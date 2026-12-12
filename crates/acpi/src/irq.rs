@@ -394,7 +394,7 @@ pub(crate) fn poll_events() {
 /// previous one. Installing unmasks the pin (and rearms a line the storm guard had masked); `None` masks it
 /// again before the handler goes. For a level line (the SCI) the handler must clear the source, or the storm
 /// guard masks it.
-pub fn set_handler(p: Purpose, h: Option<LineHandler>) -> Result<Option<LineHandler>, IrqError> {
+pub(crate) fn set_handler(p: Purpose, h: Option<LineHandler>) -> Result<Option<LineHandler>, IrqError> {
     let r = route_or_err(p)?;
     let st = state().ok_or(IrqError::NotSetUp)?;
     let a = &st.ioapics[r.ioapic].apic;

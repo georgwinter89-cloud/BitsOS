@@ -136,10 +136,25 @@ fn program_isig() -> TestResult {
     if vfs::root_ns().lookup("/bin/abi-rawtty").is_err() {
         return ktest::fail("no /bin/abi-rawtty (user/abi-tests not in this image)");
     }
+    // A line left in the console's input by earlier keys would answer the read ("read returned 4 (data)"): said
+    // in the log and dropped, so the read waits for keys of this test only.
+    let (left, editing) = (console::tty().inq(), console::tty().editing());
+    if left > 0 || !editing.is_empty() {
+        klog::event!(Info, "console", "ktest.isig_leftover", bytes = left, editing = editing.as_str());
+    }
+    console::tty().flush();
+    let readers = console::tty().wait_queue().waiter_count();
     let p = OnConsole::start("/bin/abi-rawtty", &["abi-rawtty", "wait"])?;
     p.wait_for("waiting")?;
-    sched::sleep_ns(50_000_000);
+    // Ctrl+C while the program sleeps in its read (what is tested), not before it got there.
+    let end = time::now_ns() + 10 * SEC;
+    while console::tty().wait_queue().waiter_count() <= readers {
+        kassert!(!p.p.has_exited(), "{} ended before its read: {}", p.p.name, p.text());
+        kassert!(time::now_ns() < end, "{} did not sleep in its read within 10 s: {}", p.p.name, p.text());
+        sched::sleep_ns(1_000_000);
+    }
     console::ktests_in4::stroke(&[code::LEFTCTRL], 46);
+    console::ktests_in4::settle()?;
     let code = p.finish()?;
     kassert!(p.p.status() == Some(ExitStatus::Signaled(2)), "status {:?} (code {code}): {}", p.p.status(), p.text());
     kassert!(!p.text().contains("read returned"), "{}", p.text());

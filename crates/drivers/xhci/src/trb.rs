@@ -9,6 +9,8 @@ pub struct Trb {
 
 pub const TRB_BYTES: usize = 16;
 
+/// TRB types (xHCI 1.2 Table 6-91): the spec's names, kept as the table lists them, also those this driver only
+/// meets in an event or never builds.
 pub mod ty {
     pub const NORMAL: u8 = 1;
     pub const SETUP: u8 = 2;
@@ -39,7 +41,8 @@ pub mod ty {
     pub const MFINDEX_WRAP: u8 = 39;
 }
 
-/// Completion codes (§6.4.5).
+/// Completion codes (§6.4.5, Table 6-90): the spec's names, kept as the table lists them, also the codes this driver
+/// reports only by number.
 pub mod cc {
     pub const INVALID: u8 = 0;
     pub const SUCCESS: u8 = 1;

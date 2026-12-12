@@ -75,6 +75,7 @@ pub mod sysfs;
 pub mod sysfs_pm;
 pub mod udmabuf;
 pub mod userptr;
+mod user_alloc;
 pub mod vm;
 pub mod vm_ioctl;
 #[rustfmt::skip]
@@ -133,9 +134,13 @@ mod ktests_dr7;
 mod ktests_dr8;
 #[cfg(not(test))]
 mod ktests_dr9;
+#[cfg(not(test))]
+mod ktests_d1;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod d1_tests;
 #[cfg(test)]
 mod dr2_tests;
 #[cfg(test)]

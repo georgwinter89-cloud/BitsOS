@@ -40,8 +40,8 @@ impl Themes {
         self.cache
             .entry((icon, px))
             .or_insert_with(|| {
-                Rc::new(load(name, icon, px).unwrap_or_else(|| {
-                    eprintln!("bitscomp: cursor: {} not in theme {name} (built-in arrow instead)", icon.name());
+                Rc::new(load(name, icon, px).unwrap_or_else(|why| {
+                    eprintln!("bitscomp: cursor: {} {why} (built-in arrow instead)", icon.name());
                     arrow_image(((px + 12) / 24).max(1))
                 }))
             })
@@ -49,22 +49,24 @@ impl Themes {
     }
 }
 
-/// The theme's file for `icon` (its CSS name, then the legacy names) parsed at nominal size for `px`.
-pub fn load(theme: &str, icon: CursorIcon, px: u32) -> Option<CursorImage> {
+/// The theme's file for `icon` (its CSS name, then the legacy names) parsed at nominal size for `px`; else why not
+/// (`not in theme <name>`, or what is wrong with its file).
+pub fn load(theme: &str, icon: CursorIcon, px: u32) -> Result<CursorImage, String> {
     let t = xcursor::CursorTheme::load(theme);
     let names = std::iter::once(icon.name()).chain(icon.alt_names().iter().copied());
-    let path = names.into_iter().find_map(|n| t.load_icon(n))?;
-    let data = std::fs::read(&path).ok()?;
-    let images = xcursor::parser::parse_xcursor(&data)?;
-    let size = nominal(images.iter().map(|i| i.size), px)?;
-    let i = images.iter().find(|i| i.size == size)?;
+    let path = names.into_iter().find_map(|n| t.load_icon(n)).ok_or_else(|| format!("not in theme {theme}"))?;
+    let data = std::fs::read(&path).map_err(|e| format!("in theme {theme} unreadable: {}: {e}", path.display()))?;
+    let malformed = || format!("in theme {theme} not a usable Xcursor file: {}", path.display());
+    let images = xcursor::parser::parse_xcursor(&data).ok_or_else(malformed)?;
+    let size = nominal(images.iter().map(|i| i.size), px).ok_or_else(malformed)?;
+    let i = images.iter().find(|i| i.size == size).ok_or_else(malformed)?;
     // The file's pixels are little-endian ARGB words, pre-multiplied (the Xcursor format); bad sizes are refused.
-    let n = (i.width as usize).checked_mul(i.height as usize)?;
+    let n = (i.width as usize).checked_mul(i.height as usize).ok_or_else(malformed)?;
     if n == 0 || i.pixels_rgba.len() != n * 4 || i.xhot >= i.width || i.yhot >= i.height {
-        return None;
+        return Err(malformed());
     }
     let px = i.pixels_rgba.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    Some(CursorImage { w: i.width, h: i.height, hot: (i.xhot, i.yhot), px, what: icon.name().to_string() })
+    Ok(CursorImage { w: i.width, h: i.height, hot: (i.xhot, i.yhot), px, what: icon.name().to_string() })
 }
 
 /// The nominal size to use for `px`: the smallest that is at least `px`, else the largest.
@@ -126,18 +128,22 @@ mod tests {
         let mut t = Themes::new("no-such-theme-wy11");
         let a = t.get(CursorIcon::Text, 48);
         assert_eq!((a.what.as_str(), a.w), ("arrow", 24));
+        // The line for the arrow names why (here: as before, the theme lacks it).
+        assert_eq!(load("no-such-theme-wy11", CursorIcon::Text, 48), Err("not in theme no-such-theme-wy11".to_string()));
     }
 
-    /// CachyOS's Adwaita, when the host has it (the image ships the same files).
+    /// CachyOS's Adwaita (the image ships the same files). A host without it fails here: a test that cannot run
+    /// is a failure, never a silent pass.
     #[test]
     fn adwaita_text_at_48() {
-        if !std::path::Path::new("/usr/share/icons/Adwaita/cursors/text").exists() {
-            return;
-        }
+        assert!(
+            std::path::Path::new("/usr/share/icons/Adwaita/cursors/text").exists(),
+            "this test needs the Adwaita cursors on the test host (/usr/share/icons/Adwaita/cursors, package adwaita-cursors)"
+        );
         let i = load("Adwaita", CursorIcon::Text, 40).expect("Adwaita text");
         assert_eq!((i.w, i.h, i.what.as_str()), (48, 48, "text"));
         assert!(i.hot.0 < 48 && i.hot.1 < 48);
         // A legacy-only name resolves through the aliases (CursorIcon::Default also has left_ptr).
-        assert!(load("Adwaita", CursorIcon::Default, 24).is_some());
+        assert!(load("Adwaita", CursorIcon::Default, 24).is_ok());
     }
 }

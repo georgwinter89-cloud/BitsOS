@@ -22,5 +22,9 @@ vfs = { path = "../../vfs" }
 fs-fat = { path = "../../fs-fat" }
 ktest = { path = "../../ktest" }
 
+[dev-dependencies]
+# The host tests read the lock statistics, so they build ksync as the test kernel does (RV-15).
+ksync = { path = "../../ksync", features = ["lockstat"] }
+
 [lints]
 workspace = true

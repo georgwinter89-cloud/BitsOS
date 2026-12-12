@@ -2,10 +2,8 @@
 //! integrator's full runs. Every build and the warnings check still run, and the summary line says what was left out.
 use crate::ktest::KtestOpts;
 use crate::stable::{self, Stable};
-use crate::util::*;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 
 pub struct Interim {
     pub list: Stable,
@@ -22,8 +20,8 @@ pub struct Interim {
 impl Interim {
     pub fn load(root: &Path) -> Result<Interim, String> {
         let list = stable::load(root)?;
-        let src = stable::source_names(root);
-        let exclude = stable::boot_exclude(root, &list);
+        let src = stable::source_names(root)?;
+        let exclude = stable::boot_exclude(root, &list)?;
         let exclude_live = exclude.iter().filter(|n| src.contains(*n)).count();
         println!(
             "interim: {} lists {} host, {} ktest ({} left out by the boots), {} scenario, {} step",
@@ -37,25 +35,14 @@ impl Interim {
         Ok(Interim { list, exclude, exclude_live, host: 0, boots: vec![], scenario: vec![], step: vec![] })
     }
 
-    /// The arguments that leave the stable tests out of a cargo test step: `list` is that step's command, which runs here
-    /// with `--tests -- --list` first (the same test binaries, no doc tests, nothing run). A failed listing leaves nothing out.
-    pub fn host_args(&mut self, root: &Path, name: &str, mut list: Command) -> Vec<String> {
-        let file = xdir(root).join(format!("interim-list-{}.txt", name.replace(|c: char| !c.is_ascii_alphanumeric(), "-")));
-        let _ = std::fs::create_dir_all(xdir(root));
-        // One file for both streams: cargo's `Running` lines (stderr) must stay in front of their binary's list (stdout).
-        let listed = std::fs::File::create(&file).and_then(|f| {
-            let g = f.try_clone()?;
-            list.args(["--tests", "--", "--list"]).stdout(f).stderr(g).status()
-        });
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
-        if !listed.is_ok_and(|s| s.success()) {
-            println!("interim: {name}: listing its tests failed ({}), every test runs", file.display());
-            return Vec::new();
-        }
-        let (args, n) = stable::host_skips(&text, &self.list);
+    /// The libtest arguments that leave the stable tests out of a cargo test step: `listing` is its binaries'
+    /// `--list` output, each after its `Running` line (as cargo's `--tests -- --list` prints it; nothing run). The
+    /// arguments reach every binary and the doc tests, as cargo's `-- args` did.
+    pub fn host_skips(&mut self, name: &str, listing: &str) -> Vec<String> {
+        let (args, n) = stable::host_skips(listing, &self.list);
         self.host += n;
         println!("interim: {name}: {n} stable test(s) left to the integrator's full run");
-        if args.is_empty() { args } else { std::iter::once("--".to_string()).chain(args).collect() }
+        args
     }
 
     /// A ktest boot as the interim gate starts it: without the stable names, and not at all when its filter has nothing else.
@@ -122,7 +109,7 @@ mod tests {
     }
 
     fn opts(filters: &[&str]) -> KtestOpts {
-        KtestOpts { filters: filters.iter().map(|f| f.to_string()).collect(), timeout: 1, build: BuildOpts::default(), net: "none".into(), extra: vec![], config: vec![], exclude: vec![] }
+        KtestOpts { name: "ktest".into(), filters: filters.iter().map(|f| f.to_string()).collect(), timeout: 1, build: BuildOpts::default(), net: "none".into(), extra: vec![], config: vec![], exclude: vec![], results: None }
     }
 
     #[test]
@@ -133,6 +120,9 @@ mod tests {
         assert!(i.boot("ktest nmi-nested", opts(&["rb.crash.nmi_nested"])).is_none());
         let o = i.boot("ktest paging smp8", opts(&["mm.paging.a", "mm.paging.b"])).unwrap();
         assert_eq!(o.filters, ["mm.paging.b"]);
+        // W59's rest boot: a filter of `-` terms only (every test but the areas') is never empty, so it stays.
+        let o = i.boot("ktest-rest", opts(&["-gx.,-fs.,-mm."])).unwrap();
+        assert_eq!((o.filters.as_slice(), o.exclude.len()), (&["-gx.,-fs.,-mm.".to_string()][..], 2));
         assert!(i.line().starts_with("2 stable tests left to the integrator's full run (0 host, 2 ktest, 0 scenario, 0 step; boots not started: ktest nmi-nested)"), "{}", i.line());
     }
 

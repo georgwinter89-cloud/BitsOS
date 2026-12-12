@@ -1,10 +1,10 @@
-//! In-kernel tests of MC-3: `screen` over the kernel loopback (PNG equals the RAM frame pixel for pixel, scale and
+//! In-kernel tests of MC-3: `screen` through the call machinery (PNG equals the RAM frame pixel for pixel, scale and
 //! region sizes, size and time recorded; text mode finds a line just written), and the input tools (every event
 //! injected, so none counts as a physical key; R8c).
 
 use super::input::{self, INJECT_KEYBOARD, INJECT_POINTER};
-use super::ktests::{Client, with_server};
-use crate::{Json, TOOLS, b64, png};
+use super::ktests::{Client, with_tools};
+use crate::{Json, TOOLS, b64};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,7 +12,6 @@ use console::Console;
 use console::evdev::{EvdevSink, InputEvent};
 use ktest::{TestResult, kassert, ktest};
 
-const SCREEN_PORT: u16 = 25005;
 /// Generous bound for one shot under QEMU (timing is judged on the Mini-PC: 1440p < 100 ms).
 const SHOT_MS_MAX: u64 = 5000;
 
@@ -25,7 +24,7 @@ fn image(r: &crate::tools::ktests::Reply, what: &str) -> Result<(u32, u32, Vec<u
         return Err(format!("{what}: error {:?} isError {} images {} {}", r.rpc_error, r.error, r.images.len(), r.text));
     }
     let data = b64::decode(&r.images[0]).ok_or_else(|| format!("{what}: image is no base64"))?;
-    png::decode_rgb(&data).map_err(|e| format!("{what}: {e}"))
+    bitspng::decode_rgb(&data).map_err(|e| format!("{what}: {e}"))
 }
 
 /// The number after `key` in the answer's first line ("encode 12 ms").
@@ -61,7 +60,7 @@ fn screen_png() -> TestResult {
     }
     console::console().write_str("mcp.screen.png: this line is in the picture\n", console::FG);
     let (fw, fh) = display::with_frame(|f| (f.width, f.height)).ok_or("no frame")?;
-    with_server(SCREEN_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let full = shot_matches(c, "{}", |px, _| px.to_vec())?;
         let bytes = field(&full, "): ").unwrap_or(0);
         let encode_ms = field(&full, "encode ").ok_or_else(|| format!("no time in {full}"))?;
@@ -102,7 +101,7 @@ fn screen_text() -> TestResult {
     let marker = format!("mcp.screen.text {{marker}} {}", time::now_ns() % 1_000_000_007);
     console::console().write_str(&marker, console::FG);
     console::console().write_str("\n", console::FG);
-    with_server(SCREEN_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let t = c.ok("screen", r#"{"format":"text"}"#)?;
         kassert!(t.starts_with("console ") && t.contains(&marker), "the line just written is not in the text grid:\n{t}");
         let r = c.call("screen", r#"{"format":"text","scale":2}"#)?;
@@ -134,7 +133,7 @@ fn screen_too_big() -> TestResult {
         display::present();
     };
     paint(&|x, y| (x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA6B)).wrapping_mul(0xC2B2_AE35) >> 8);
-    let r = with_server(SCREEN_PORT, TOOLS.entries(), |c| {
+    let r = with_tools(TOOLS.entries(), |c| {
         let t = time::now_ns();
         let r = c.call("screen", "{}")?;
         let ms = (time::now_ns() - t) / 1_000_000;
@@ -189,7 +188,7 @@ fn send_over_mcp() -> TestResult {
     let mouse = r#"{"dx":3,"dy":-4,"button":"left"}"#;
     let (want_k, _) = input::send_keys_events(&Json::parse(keys).map_err(|_| "json")?, 0).map_err(|e| format!("{e:?}"))?;
     let want_m = input::send_mouse_events(&Json::parse(mouse).map_err(|_| "json")?, 0, None).map_err(|e| format!("{e:?}"))?;
-    with_server(SCREEN_PORT, TOOLS.entries(), |c| {
+    with_tools(TOOLS.entries(), |c| {
         let t = c.ok("send_keys", keys)?;
         kassert!(t.starts_with("sent key strokes: 2,") && t.contains("injected"), "{t}");
         let t = c.ok("send_mouse", mouse)?;

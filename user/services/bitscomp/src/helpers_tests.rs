@@ -98,7 +98,13 @@ fn the_folder_lists_only_its_owners_plain_descriptions() {
     std::os::unix::fs::symlink(d.join("a-eins.helper"), d.join("link.helper")).expect("link");
     let names: Vec<String> = scan(&d, uid()).into_iter().map(|h| format!("{}={}", h.id, h.name)).collect();
     assert_eq!(names, ["a-eins=Eins", "b-zwei=Zwei"]);
+    let c = crate::report::tests::capture();
     assert!(scan(&d.join("fehlt"), uid()).is_empty(), "no folder: nothing, no error");
+    assert!(crate::report::tests::lines(&c).is_empty(), "a missing folder is quiet");
+    // A folder that cannot be looked at (here: under a file) lists nothing either, and is said.
+    assert!(scan(&d.join("a-eins.helper/sub"), uid()).is_empty());
+    let said = crate::report::tests::lines(&c);
+    assert!(said.len() == 1 && said[0].starts_with("bitscomp file.read_failed path=") && said[0].contains("a-eins.helper/sub"), "{said:?}");
     assert!(scan(&d, uid().wrapping_add(4242)).is_empty() || uid() == 0, "another user's folder is not read");
     std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).expect("mode");
     assert!(scan(&d, uid()).is_empty(), "a folder anybody can write is not read");

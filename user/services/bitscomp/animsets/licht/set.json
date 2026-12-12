@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "licht",
+  "name_de": "Licht und Glas",
+  "name_en": "Light and glass",
+  "accent": "theme",
+  "events": {
+    "window-open": { "shader": "licht.frag", "ms": 450, "curve": "linear", "reach": 512 },
+    "window-close": { "shader": "licht.frag", "ms": 350, "curve": "linear", "reach": 512 },
+    "workspace-switch": { "shader": "workspace-switch.frag", "ms": 550, "curve": "linear" },
+    "focus": { "shader": "licht.frag", "ms": 250, "curve": "linear", "reach": 320 },
+    "notice": { "shader": "licht.frag", "ms": 280, "ms_out": 240, "curve": "linear", "reach": 256 },
+    "assistant": { "shader": "licht.frag", "reach": 32, "parts": ["ring-top", "ring-side", "feld"] },
+    "ambient": { "shader": "licht.frag", "parts": ["ground"] },
+    "boot": { "shader": "licht.frag", "ms": 900, "curve": "linear" }
+  }
+}

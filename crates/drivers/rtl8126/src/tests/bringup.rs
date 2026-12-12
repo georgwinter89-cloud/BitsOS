@@ -6,6 +6,27 @@ use crate::regs::*;
 use crate::seq::{Cond, SeqError, StartCtx};
 use core::cell::Cell;
 
+/// Probe, then open. The first rounds on the card can stop after any line (`plan/spec/gaming-pc.md` section 6): up to `SetMac` no
+/// DMA exists, up to `PhyUp` no ring exists.
+const BRING_UP: [Stage; 13] = [
+    Stage::MapBar,
+    Stage::Identify,
+    Stage::ProbeSeq,
+    Stage::ReadMac,
+    Stage::SetMac,
+    Stage::AllocRings,
+    Stage::LoadFirmware,
+    Stage::BusMaster,
+    Stage::PhyUp,
+    Stage::Cleanup,
+    Stage::ArmRx,
+    Stage::HwStart,
+    Stage::Link,
+];
+
+/// Linux takes the bus master away before it stops the chip.
+const TEAR_DOWN: [Stage; 2] = [Stage::BusMasterOff, Stage::Stop];
+
 fn index(stage: Stage) -> usize {
     BRING_UP.iter().position(|s| *s == stage).unwrap()
 }

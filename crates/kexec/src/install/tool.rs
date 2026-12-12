@@ -4,7 +4,6 @@
 
 use super::{InstallError, LOCK, Opts, Report, check, confirm, install_on};
 use crate::tool::{Busy, bundle_from, opt_bool, opt_str};
-use crate::stage;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -22,7 +21,7 @@ fn fetch(what: &str, url: &str, limit: u64, deadline_ns: u64) -> Result<Vec<u8>,
     let r = http::get_to_with(
         sock,
         url,
-        &stage::options(limit, deadline_ns),
+        &crate::fetch::options(limit, deadline_ns),
         &mut |h| {
             let mut b = buf.borrow_mut();
             let want = h.content_length.unwrap_or(0) as usize;
@@ -47,7 +46,7 @@ fn fetch(what: &str, url: &str, limit: u64, deadline_ns: u64) -> Result<Vec<u8>,
         Ok(_) => Ok(out),
         Err(_) if short => Err(ToolError::Refused(format!("{what}: {url} does not fit in memory now ({} KiB read)", out.len() >> 10))),
         Err(HttpError::Status(c)) => Err(ToolError::Failed(format!("{what}: {url} answered HTTP {c}"))),
-        Err(e) => Err(ToolError::Failed(stage::http_text(what, url, &e))),
+        Err(e) => Err(ToolError::Failed(crate::fetch::http_text(what, url, &e))),
     }
 }
 
@@ -196,13 +195,13 @@ pub(super) fn install_with(ctx: &ToolContext, args: &Json, system: bool) -> Tool
         allow_no_fallback = o.allow_no_fallback, dry_run = o.dry_run);
     // Kernel + initramfs + the page cache's copy while they are written (the read-back goes piece by piece), with
     // room to spare: a quarter of what the running kernel can spare, for both files.
-    let limit = stage::budget() / 4;
+    let limit = crate::frames::budget() / 4;
     let get = |what: &str, at: &str, max: u64| match &src {
         Source::Url { .. } => fetch(what, at, max, ctx.deadline_ns),
         // MC's read rules (B3 path check, regular files only, whole or not at all).
         Source::Paths { .. } => mcp::tools::files::read_whole(ctx, tool, at, max),
     };
-    let kernel = get("kernel", from, limit.min(check::KERNEL_FILE_MAX)).map_err(fetch_failed)?;
+    let kernel = get("kernel", from, limit.min(crate::fetch::KERNEL_FILE_MAX)).map_err(fetch_failed)?;
     let initrd =
         get("initramfs", initrd_from, limit.saturating_sub(kernel.len() as u64).min(check::INITRD_FILE_MAX)).map_err(fetch_failed)?;
     klog::event!(Info, "kexec", "install.fetched", kernel_bytes = kernel.len(), initrd_bytes = initrd.len());

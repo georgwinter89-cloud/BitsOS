@@ -114,7 +114,7 @@ fn browser(dir: &std::path::Path) -> Vec<N> {
     v[3].ui = true;
     v[6].text = Some(v[6].name.clone());
     STATUS.store(6, std::sync::atomic::Ordering::Relaxed);
-    let _ = std::fs::write(dir.join("focus"), "3");
+    put(&dir.join("focus"), "3");
     v
 }
 
@@ -122,7 +122,7 @@ fn browser(dir: &std::path::Path) -> Vec<N> {
 /// the tree keeps the new-tab page (and its window's old name) a moment longer, then holds the Google page instead.
 fn navigate(m: &M) {
     if let Some(d) = DIR.get() {
-        let _ = std::fs::write(d.join("title"), "Google - Brave");
+        put(&d.join("title"), "Google - Brave");
     }
     let m = m.clone();
     std::thread::spawn(move || {
@@ -144,7 +144,7 @@ fn navigate(m: &M) {
             KB.store(3, Relaxed);
             g[3].states.push(state::FOCUSED);
             if let Some(d) = DIR.get() {
-                let _ = std::fs::write(d.join("focus"), "3");
+                put(&d.join("focus"), "3");
             }
         }
         status(&mut g, "Seite Google".into());
@@ -262,7 +262,7 @@ struct Acc(M, usize);
 #[interface(name = "org.a11y.atspi.Accessible")]
 impl Acc {
     fn get_children(&self, #[zbus(connection)] c: &Connection) -> Vec<Ref> {
-        let me = c.unique_name().map(|n| n.to_string()).unwrap_or_default();
+        let me = c.unique_name().expect("a bus connection has a unique name").to_string();
         lock(&self.0)[self.1].kids.iter().map(|k| Ref(me.clone(), obj(*k))).collect()
     }
     fn get_role(&self) -> u32 {
@@ -327,7 +327,7 @@ impl Comp {
         let mut m = lock(&self.0);
         if let Some(d) = DIR.get() {
             let kb = browser_focus(&mut m, self.1);
-            let _ = std::fs::write(d.join("focus"), kb.to_string());
+            put(&d.join("focus"), &kb.to_string());
         } else {
             for n in m.iter_mut() {
                 n.states.retain(|s| *s != state::FOCUSED);
@@ -390,7 +390,7 @@ struct Txt(M, usize);
 impl Txt {
     fn get_text(&self, start: i32, end: i32) -> String {
         let n = lock(&self.0)[self.1].clone();
-        let t = n.file.and_then(|f| std::fs::read_to_string(f).ok()).or(n.text).unwrap_or_default();
+        let t = n.file.and_then(|f| read_if_there(&f)).or(n.text).unwrap_or_default();
         let end = if end < 0 { t.chars().count() } else { end as usize };
         t.chars().skip(start.max(0) as usize).take(end.saturating_sub(start.max(0) as usize)).collect()
     }
@@ -403,7 +403,7 @@ impl Txt {
         i32::from(self.sel_file().is_some_and(|f| f.exists()))
     }
     fn get_selection(&self, _n: i32) -> (i32, i32) {
-        let t = self.sel_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let t = self.sel_file().and_then(|f| read_if_there(&f)).unwrap_or_default();
         let mut w = t.split_whitespace().filter_map(|x| x.parse().ok());
         (w.next().unwrap_or(0), w.next().unwrap_or(0))
     }
@@ -503,7 +503,7 @@ async fn run(addr: String, child: Option<u32>) -> zbus::Result<()> {
         }
     }
     let c = b.build().await?;
-    let me = c.unique_name().map(|n| n.to_string()).unwrap_or_default();
+    let me = c.unique_name().expect("a bus connection has a unique name").to_string();
     let reply = c.call_method(Some(atspi::REGISTRY_NAME), atspi::ROOT_PATH, Some(atspi::SOCKET), "Embed", &(Ref(me, obj(0)),)).await?;
     let (desktop,): (Ref,) = reply.body().deserialize()?;
     let events = c.call_method(Some(atspi::REGISTRY_NAME), atspi::REGISTRY_PATH, Some(atspi::REGISTRY), "GetRegisteredEvents", &()).await?;
@@ -512,6 +512,28 @@ async fn run(addr: String, child: Option<u32>) -> zbus::Result<()> {
     println!("atspid-fake: embedded under {} {} ({} event listeners), pid {}{child}", desktop.0, desktop.1.as_str(), ev.len(), std::process::id());
     std::future::pending::<()>().await;
     Ok(())
+}
+
+/// A file the tests read (the focus, the window title): a write that fails would let a test pass or fail for
+/// the wrong reason, so the fake ends with the reason instead.
+fn put(p: &std::path::Path, text: &str) {
+    if let Err(e) = std::fs::write(p, text) {
+        eprintln!("atspid-fake: cannot write {}: {e}", p.display());
+        std::process::exit(1);
+    }
+}
+
+/// A file the tests write (a field's text, a selection): not there yet is None; one that cannot be read ends the
+/// fake with the reason, as `put`.
+fn read_if_there(p: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(p) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!("atspid-fake: cannot read {}: {e}", p.display());
+            std::process::exit(1);
+        }
+    }
 }
 
 fn main() {
@@ -524,7 +546,7 @@ fn main() {
         std::process::Command::new(me).arg("--idle").spawn().expect("the child").id()
     });
     if let Some(i) = a.iter().position(|x| x == "--browser").filter(|i| i + 1 < a.len()) {
-        let _ = DIR.set(a.remove(i + 1).into());
+        DIR.set(a.remove(i + 1).into()).expect("DIR is set once, at the start");
     }
     let addr = match a.iter().position(|x| x == "--bus") {
         Some(i) if i + 1 < a.len() => format!("unix:path={}", a.remove(i + 1)),

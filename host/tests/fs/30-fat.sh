@@ -7,6 +7,10 @@
 #     is clean on the boot image, mtype reads the file, SYS\1\ and \EFI\ are unchanged.
 #  2. ktest=fs.fat.doubt with a clone of the boot image on a second port: two disks match bitsboot's block 0,
 #     so /boot is read-only and neither image changes.
+# proves: the boot stick's FAT32 is mounted read-write only when its identity is confirmed, a look-alike disk stays untouched, a written file is fsck-clean, and two matching disks make /boot read-only
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/fs-30-fat}"

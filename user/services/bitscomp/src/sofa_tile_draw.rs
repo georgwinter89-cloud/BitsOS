@@ -10,20 +10,19 @@ use crate::sofa_draw::{Ink, font};
 use crate::sofa_header_draw::local;
 use crate::sofa_model::Tile;
 use crate::text::{Font, Typeface, Weight};
-use crate::theme::{DARK, Rgba, alpha, hex};
+use crate::theme::{DARK, Rgba, alpha, palette};
 
 /// The tiles' colours: kontext 1-3 and the accent (§1), indexed by `sofa_model::colour`.
 pub fn kontext() -> [Rgba; 4] {
-    let h = |s: &str| hex(s).unwrap_or([0.5, 0.5, 0.5, 1.0]);
-    [h(DARK.kontext[0]), h(DARK.kontext[1]), h(DARK.kontext[2]), h(DARK.accent)]
+    [palette(DARK.kontext[0]), palette(DARK.kontext[1]), palette(DARK.kontext[2]), palette(DARK.accent)]
 }
 
 pub fn on_kontext() -> Rgba {
-    hex(DARK.on_kontext).unwrap_or([0.07, 0.1, 0.09, 1.0])
+    palette(DARK.on_kontext)
 }
 
 pub fn warnung() -> Rgba {
-    hex(DARK.warnung).unwrap_or([1.0, 0.48, 0.42, 1.0])
+    palette(DARK.warnung)
 }
 
 pub fn band(b: Box2) -> Rect {

@@ -4,6 +4,10 @@
 # (Georg 24.10.): the MIME database, the empty loaders.cache, glycin's loader with its config pointing into the tree
 # and matching this host's glycin, the bwrap stand-in, icons without SVG and an index.theme listing every shipped
 # folder; BR-8: the GPU's libraries and files. Host only, a few seconds, no QEMU. Without a stage it is red: it could check nothing (no SKIP, CR-BR9-6).
+# proves: the staged Brave tree holds what GTK's dialogs and the GPU need: MIME database, loaders, glycin with its config, the bwrap stand-in, icons and libraries
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -uo pipefail
 S=${BRAVE_STAGE:-/var/tmp/claude-v2/stage/brave-w41}
 V2=/boot/BITSOS2/brave

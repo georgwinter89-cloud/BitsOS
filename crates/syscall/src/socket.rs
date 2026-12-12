@@ -35,7 +35,7 @@ impl UserMem for ProcMem<'_> {
 /// pending. The EINTR becomes -ERESTARTSYS at the syscall exit (`proc::deliver::restart_class`), so SA_RESTART
 /// restarts it; NW's own -EINTR for calls with SO_RCVTIMEO/SO_SNDTIMEO (Linux `sock_intr_errno`) is still open.
 fn killed() -> bool {
-    proc::current().is_some_and(|p| p.has_exited()) || proc::current_signal_pending()
+    proc::current_interrupted()
 }
 
 /// SIGPIPE to the calling thread (Linux `send_sig(SIGPIPE, current, 0)`; INT-A2a, as FS-3's pipes do).

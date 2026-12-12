@@ -111,10 +111,11 @@ export function kept(name, dir) {
   return existsSync(f) ? readFileSync(f, 'utf8').split(/\r?\n/).filter(Boolean) : null;
 }
 
-// install.mjs's arguments for an install step (the token goes in the environment, never on the command line).
-export function installArgv(step, host, bundle) {
+// install.mjs's arguments for an install step (the token goes in the environment, never on the command line;
+// `store`: the key store collect.mjs speaks TLS with, wave 65).
+export function installArgv(step, host, bundle, store) {
   const tool = resolve(HERE, '..', 'mcp', 'install.mjs');
-  const a = [tool, host, '--bundle', bundle, '--upload'];
+  const a = [tool, host, '--bundle', bundle, '--upload', '--tls', store];
   if (step.dry_run) a.push('--dry-run');
   if (step.reboot) a.push('--reboot', '--back-s', String(step.back_s ?? 240), '--confirm-s', String(step.confirm_s ?? 300));
   return a;

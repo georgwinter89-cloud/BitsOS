@@ -148,7 +148,7 @@ fn the_whole_run_from_a_cold_card_writes_a_complete_protocol_and_every_stage_is_
     assert_eq!(with(&text, "BLICK").iter().filter(|l| l.starts_with("BLICK state nach=") && l.contains(" writes=0 ")).count(), RUN.len() + 2);
     assert!(with(&text, "BLICK").iter().all(|l| !l.contains(" writes=") || l.contains(" writes=0 ")), "a look wrote");
     assert!(with(&text, "GPU").iter().any(|l| l.starts_with("GPU vorher")) && with(&text, "GPU").iter().any(|l| l.starts_with("GPU nachher")));
-    assert!(text.lines().last().unwrap().starts_with("ENDE nach=ringtest"), "{}", text.lines().last().unwrap());
+    assert!(text.lines().last().unwrap().starts_with("ENDE nach=late"), "{}", text.lines().last().unwrap());
     // The IH counted the copy engines' traps and the rings' end-of-pipe entries.
     assert!(with(&text, "IH").iter().any(|l| l.starts_with("IH sdmatest") && l.contains("taken=sdma")), "{:?}", with(&text, "IH"));
     assert!(with(&text, "IH").iter().any(|l| l.starts_with("IH ringtest") && l.contains("gfx12 end of pipe")), "{:?}", with(&text, "IH"));
@@ -206,7 +206,7 @@ fn a_difference_in_the_middle_stops_the_run_there_and_no_later_stage_touches_the
     assert!(after.iter().all(|(s, _)| matches!(s, Stage::Alive | Stage::State)), "{after:?}");
     assert!(text.lines().last().unwrap().starts_with("ENDE nach=gchub"));
     assert_eq!(room.offs, 1, "the power-off comes after a stop too");
-    assert!(room.screen.iter().any(|l| l.starts_with("Angehalten beim Schritt 14 von 21: ")), "{:?}", room.screen);
+    assert!(room.screen.iter().any(|l| l.starts_with("Angehalten beim Schritt 15 von 23: ")), "{:?}", room.screen);
 }
 
 #[test]

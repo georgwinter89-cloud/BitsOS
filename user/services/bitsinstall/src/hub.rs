@@ -2,9 +2,13 @@
 //! a time holds the place until it disconnects. `ask` sends the dialog and waits (bounded) for its answer; the
 //! confirmer's grants, revocations and lists are handled as they come. Who may connect is `peer_ok`'s question
 //! (the real check reads SO_PEERCRED and /proc/<pid>/exe; tests pass their own).
+//!
+//! PM-3: permd keeps a hub of its own (`Hub::for_perm`, on `confirm::PERM_SOCKET`) for its questions; that one
+//! takes only the answers to them and refuses grants, revocations, lists and full access (they are the
+//! installer's).
 
 use crate::access::Client;
-use crate::confirm::{self, FromConfirmer, Input};
+use crate::confirm::{self, FromConfirmer, Input, PermChoice};
 use crate::decide::{Confirmer, Outcome, State};
 use crate::log;
 use mcp_wire::installer::Kind;
@@ -37,6 +41,8 @@ enum Reply {
     Answer(bool, Input),
     /// MC-10: the access dialog's choice.
     Access(i64, bool, Input),
+    /// PM-3: the answer to a program's question.
+    Perm(PermChoice, Input),
 }
 
 #[derive(Default)]
@@ -56,6 +62,10 @@ pub struct Hub {
     seqs: AtomicU64,
     /// Unix seconds now (the grants' clock).
     clock: fn() -> i64,
+    /// STB: the sudo password's store.
+    auth: crate::store::FileKeep,
+    /// PM-3: permd's hub: answers to its questions only.
+    perm_only: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -63,12 +73,70 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 pub fn unix_now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("Linux keeps the clock at or after 1970").as_secs() as i64
+}
+
+/// A peer that hung up first (BrokenPipe, ConnectionReset, NotConnected) needs nothing more from us.
+fn peer_gone(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+    matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected)
+}
+
+/// A refusal to a peer that is turned away; one that left already needs none.
+fn refuse(s: &mut UnixStream, why: &str) {
+    if let Err(e) = s.write_all(confirm::refused("connect", why).as_bytes())
+        && !peer_gone(&e)
+    {
+        log::warn(&format!("confirmer refusal not sent: {e}"));
+    }
 }
 
 impl Hub {
-    pub fn new(state: Arc<State>, peer_ok: PeerCheck, clock: fn() -> i64) -> Arc<Hub> {
-        Arc::new(Hub { state, peer_ok, slot: Mutex::new(None), asks: Mutex::new(Asks::default()), cv: Condvar::new(), seqs: AtomicU64::new(1), clock })
+    pub fn new(state: Arc<State>, peer_ok: PeerCheck, clock: fn() -> i64, auth: crate::store::FileKeep) -> Arc<Hub> {
+        Self::make(state, peer_ok, clock, auth, false)
+    }
+
+    /// PM-3: permd's hub (no grants, no full access, no password: only the answers to its questions count). It
+    /// reads the same password store as the installer's hub, so its hello tells the truth.
+    pub fn for_perm(peer_ok: PeerCheck, clock: fn() -> i64, auth: crate::store::FileKeep) -> Arc<Hub> {
+        let state = Arc::new(State::new(Default::default(), None, Duration::ZERO));
+        Self::make(state, peer_ok, clock, auth, true)
+    }
+
+    fn make(state: Arc<State>, peer_ok: PeerCheck, clock: fn() -> i64, auth: crate::store::FileKeep, perm_only: bool) -> Arc<Hub> {
+        Arc::new(Hub { state, peer_ok, slot: Mutex::new(None), asks: Mutex::new(Asks::default()), cv: Condvar::new(), seqs: AtomicU64::new(1), clock, auth, perm_only })
+    }
+
+    /// Whether a sudo password is set. A store that cannot be read counts as set, so the page does not offer what
+    /// the service would refuse; the reason goes to the journal.
+    fn password_known(&self) -> bool {
+        crate::auth::stored(&self.auth).map(|h| h.is_some()).unwrap_or_else(|why| {
+            log::warn(&format!("sudo password store: {why}"));
+            true
+        })
+    }
+
+    /// STB: the first password from the page, only with real input and only while none is set.
+    fn first_password(&self, secret: &crate::auth::Secret, input: confirm::Input) -> String {
+        if input != confirm::Input::Physical {
+            log::warn(&format!("first sudo password refused: input {}", input.name()));
+            return confirm::refused("password", "only real input at the keyboard sets the password");
+        }
+        match crate::auth::set_first(&self.auth, secret, (self.clock)()) {
+            Ok(()) => {
+                log::info("the first sudo password was set at the keyboard (desktop)");
+                confirm::password_set()
+            }
+            // One is set (the console's question answered first): what the page waits for; the first one stays.
+            Err(crate::auth::NotSet::Exists) => {
+                log::info("first sudo password from the page not taken: one is set already");
+                confirm::password_set()
+            }
+            Err(e) => {
+                log::warn(&format!("first sudo password not set: {}", e.text()));
+                confirm::refused("password", &e.text())
+            }
+        }
     }
 
     /// Takes confirmers from `l` in a thread of its own.
@@ -90,14 +158,15 @@ impl Hub {
 
     fn admit(self: &Arc<Hub>, mut s: UnixStream) {
         // The socket's send timeout covers the clone used for writing as well (one socket, two descriptors).
-        if s.set_write_timeout(Some(WRITE_WAIT)).is_err() {
+        if let Err(e) = s.set_write_timeout(Some(WRITE_WAIT)) {
+            log::warn(&format!("confirmer connection dropped: no send timeout ({e})"));
             return;
         }
         let who = match (self.peer_ok)(&s) {
             Ok(w) => w,
             Err(why) => {
                 log::warn(&format!("confirmer refused: {why}"));
-                let _ = s.write_all(confirm::refused("connect", &why).as_bytes());
+                refuse(&mut s, &why);
                 return;
             }
         };
@@ -108,12 +177,21 @@ impl Hub {
         if let Some(other) = holder {
             let why = format!("another confirmer ({other}) holds the place");
             log::warn(&format!("confirmer {who} refused: {why}"));
-            let _ = s.write_all(confirm::refused("connect", &why).as_bytes());
+            refuse(&mut s, &why);
             return;
         }
-        let (Ok(w), Ok(ctl)) = (s.try_clone(), s.try_clone()) else { return };
+        let (w, ctl) = match (s.try_clone(), s.try_clone()) {
+            (Ok(w), Ok(ctl)) => (w, ctl),
+            (Err(e), _) | (_, Err(e)) => {
+                log::warn(&format!("confirmer {who} dropped: no second descriptor ({e})"));
+                return;
+            }
+        };
         let (shown, clients) = self.state.access().map_or_else(Default::default, |a| (a.shown(), a.clients()));
-        if s.write_all(confirm::hello(&self.state.grants(), &shown, &clients).as_bytes()).is_err() {
+        if let Err(e) = s.write_all(confirm::hello(&self.state.grants(), &shown, &clients, self.password_known()).as_bytes()) {
+            if !peer_gone(&e) {
+                log::warn(&format!("confirmer {who} dropped: the hello was not taken ({e})"));
+            }
             return;
         }
         *lock(&self.slot) = Some(Conn { w: Arc::new(Mutex::new(w)), ctl, seq, who: who.clone() });
@@ -123,7 +201,8 @@ impl Hub {
             hub.read(s, seq);
             hub.gone(seq);
         });
-        if spawned.is_err() {
+        if let Err(e) = spawned {
+            log::warn(&format!("confirmer dropped: no thread for it ({e})"));
             self.gone(seq);
         }
     }
@@ -149,7 +228,11 @@ impl Hub {
             let c = slot.take();
             drop(slot);
             if let Some(c) = c {
-                let _ = c.ctl.shutdown(std::net::Shutdown::Both);
+                if let Err(e) = c.ctl.shutdown(std::net::Shutdown::Both)
+                    && !peer_gone(&e)
+                {
+                    log::warn(&format!("confirmer connection not shut down: {e}"));
+                }
                 log::info(&format!("confirmer gone: {}", c.who));
             }
             self.cv.notify_all();
@@ -163,15 +246,40 @@ impl Hub {
             buf.clear();
             // A line longer than LINE_MAX ends the connection (bounded memory).
             match (&mut r).take(confirm::LINE_MAX as u64 + 1).read_until(b'\n', &mut buf) {
-                Ok(0) | Err(_) => return,
+                Ok(0) => return,
+                Err(e) => {
+                    if !peer_gone(&e) {
+                        log::warn(&format!("confirmer connection ended: {e}"));
+                    }
+                    return;
+                }
                 Ok(n) if n > confirm::LINE_MAX => {
                     log::warn("confirmer sent a line longer than 64 KiB; closing it");
                     return;
                 }
                 Ok(_) => {}
             }
-            let text = String::from_utf8_lossy(&buf);
-            let reply = match confirm::parse(text.trim_end()) {
+            let parsed = confirm::parse(String::from_utf8_lossy(&buf).trim_end());
+            // A password line is not kept in the buffer longer than needed.
+            zeroize::Zeroize::zeroize(&mut buf);
+            let reply = match parsed {
+                Some(
+                    FromConfirmer::Grant { .. }
+                    | FromConfirmer::Revoke(_)
+                    | FromConfirmer::List
+                    | FromConfirmer::Access { .. }
+                    | FromConfirmer::Password { .. },
+                ) if self.perm_only => Some(confirm::refused("line", "this place takes only the answers to program questions")),
+                Some(FromConfirmer::Perm { id, choice, input }) => {
+                    let mut a = lock(&self.asks);
+                    if a.open.contains(&id) {
+                        a.answers.insert(id, Reply::Perm(choice, input));
+                        self.cv.notify_all();
+                        None
+                    } else {
+                        Some(confirm::refused("perm", "no question with this id is open"))
+                    }
+                }
                 Some(FromConfirmer::Answer { id, yes, input }) => {
                     let mut a = lock(&self.asks);
                     if a.open.contains(&id) {
@@ -226,6 +334,7 @@ impl Hub {
                     },
                     None => Some(confirm::refused("access", "full access is not kept by this installer")),
                 },
+                Some(FromConfirmer::Password { secret, input }) => Some(self.first_password(&secret, input)),
                 None => Some(confirm::refused("line", "not understood")),
             };
             if let Some(line) = reply
@@ -286,7 +395,17 @@ impl Confirmer for Hub {
     fn ask(&self, id: u64, kind: Kind, title: &str, text: &str, timeout: Duration) -> Outcome {
         match self.wait_reply(id, &confirm::ask(id, kind, title, text, timeout.as_millis() as u64), timeout) {
             Ok(Reply::Answer(yes, input)) => Outcome::Answer { yes, input },
-            // An access choice answers no other question.
+            // An access choice or a program's answer answers no other question.
+            Ok(Reply::Access(..) | Reply::Perm(..)) => Outcome::Answer { yes: false, input: Input::None },
+            Err(o) => o,
+        }
+    }
+
+    fn ask_perm(&self, id: u64, title: &str, text: &str, timeout: Duration) -> Outcome {
+        match self.wait_reply(id, &confirm::ask_perm(id, title, text, timeout.as_millis() as u64), timeout) {
+            Ok(Reply::Perm(choice, input)) => Outcome::Perm { choice, input },
+            // Esc and the dialog's end: refused this time.
+            Ok(Reply::Answer(_, input)) => Outcome::Answer { yes: false, input },
             Ok(Reply::Access(..)) => Outcome::Answer { yes: false, input: Input::None },
             Err(o) => o,
         }
@@ -297,6 +416,7 @@ impl Confirmer for Hub {
         match self.wait_reply(id, &confirm::ask_access(id, title, text, timeout.as_millis() as u64, client, hours), timeout) {
             Ok(Reply::Answer(yes, input)) => Outcome::Answer { yes, input },
             Ok(Reply::Access(hours, nvme, input)) => Outcome::Access { hours, nvme, input },
+            Ok(Reply::Perm(..)) => Outcome::Answer { yes: false, input: Input::None },
             Err(o) => o,
         }
     }

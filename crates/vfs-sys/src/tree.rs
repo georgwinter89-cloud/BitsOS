@@ -5,7 +5,9 @@ use alloc::string::String;
 
 fn tell(pid: u32) -> Option<(String, Option<String>)> {
     let p = proc::current().filter(|p| p.pid == pid).or_else(|| proc::find(pid))?;
-    Some((p.name.clone(), p.group().chat().map(|c| String::from(&*c))))
+    let g = p.group();
+    let named = g.origin().map_or_else(|| p.name.clone(), |o| String::from(&*o));
+    Some((named, g.chat().map(|c| String::from(&*c))))
 }
 
 fn caller() -> Option<vfs::trash::Caller> {

@@ -2,6 +2,10 @@
 # GX-7n: the IH ring's vector path with a real MSI: QEMU's edu device (one message, no mask bits, an MMIO write raises it)
 # wakes the real amdgpu-ih thread through the same line the chip uses; the ring is plain memory, filled by the test. Also
 # a storm of raises past the PCI core's limit: the line turns to looks, nothing gets lost. Two rounds: the vector comes back.
+# proves: an MSI from QEMU's edu device wakes the amdgpu IH thread through the chip's line, a storm past the PCI core's limit loses nothing, and the vector comes back
+# run: gate
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

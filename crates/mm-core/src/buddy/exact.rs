@@ -108,6 +108,17 @@ impl Buddy {
             })
     }
 
+    /// Wave 46 (GD): whether the frame `phys` lies inside an allocated block of `kind`, of any order and as any
+    /// piece of an exact run: the block whose head lies at `phys` rounded down to the order, for each order.
+    pub fn frame_allocated(&self, phys: u64, kind: Kind) -> bool {
+        phys.is_multiple_of(PAGE)
+            && (0..=crate::MAX_ORDER).any(|o| {
+                let head = phys & !((PAGE << o) - 1);
+                let block = Meta::new(State::Alloc, o, kind as usize);
+                self.head(head, o).is_some_and(|m| m == block || m == block.with_tag(TAG_TAIL))
+            })
+    }
+
     /// A block of `order` for `kind` carrying owner tag `tag` from the start (the heap's slabs: `TAG_SLAB`).
     pub(crate) fn alloc_tagged(&self, order: u32, zone: Zone, kind: Kind, tag: u8) -> Option<u64> {
         let phys = self.alloc(order, zone, kind)?;

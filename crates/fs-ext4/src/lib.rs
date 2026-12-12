@@ -51,7 +51,11 @@ mod ktests;
 mod ktests_data;
 mod ktests_journal;
 mod ktests_heap;
+// RV-15: it reads the lock statistics, which only the test kernel keeps.
+#[cfg(feature = "lockstat")]
 mod ktests_download;
+// RV-15: it reads the lock statistics, which only the test kernel keeps.
+#[cfg(feature = "lockstat")]
 mod ktests_stall;
 mod ktests_bigdir;
 mod ktests_forget;

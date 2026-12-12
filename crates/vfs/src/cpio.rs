@@ -92,27 +92,69 @@ impl Errors {
     }
 }
 
-/// Unpacks every archive in `data` into `ns`. On a malformed archive the entries before it stay.
-pub fn unpack(data: &[u8], ns: &MountNs) -> Result<Unpacked, CpioError> {
+/// The entries of every archive in `data` in order, the trailers too; the first error ends the walk.
+struct Walk<'a> {
+    data: &'a [u8],
+    off: usize,
+    failed: bool,
+}
+
+impl<'a> Iterator for Walk<'a> {
+    type Item = Result<Entry<'a>, CpioError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (data, off) = (self.data, &mut self.off);
+        // Zero padding between concatenated archives (4-byte steps, as Linux).
+        while *off + 4 <= data.len() && data[*off..*off + 4] == [0; 4] {
+            *off += 4;
+        }
+        if self.failed || *off >= data.len() || data[*off..].iter().all(|&b| b == 0) {
+            return None;
+        }
+        match entry(data, *off) {
+            Ok((e, next)) => {
+                *off = next;
+                Some(Ok(e))
+            }
+            Err(e) => {
+                self.failed = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+fn walk(data: &[u8]) -> Result<Walk<'_>, CpioError> {
     if data.starts_with(&[0x1f, 0x8b]) || data.starts_with(&[0xfd, b'7', b'z', b'X', b'Z']) || data.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
         return Err(CpioError::Compressed);
     }
+    Ok(Walk { data, off: 0, failed: false })
+}
+
+/// AS-4: the data of the last regular file named `path` (no leading slash) in `data`'s archives, without unpacking
+/// anything: the boot screen reads its picture before `vfs::init`. None: no such file.
+pub fn find<'a>(data: &'a [u8], path: &str) -> Result<Option<&'a [u8]>, CpioError> {
+    let mut found = None;
+    for e in walk(data)? {
+        let e = e?;
+        let name = e.name.strip_prefix(b"./").unwrap_or(e.name);
+        if name == path.as_bytes() && e.mode & uapi::S_IFMT == uapi::S_IFREG {
+            found = Some(e.body);
+        }
+    }
+    Ok(found)
+}
+
+/// Unpacks every archive in `data` into `ns`. On a malformed archive the entries before it stay.
+pub fn unpack(data: &[u8], ns: &MountNs) -> Result<Unpacked, CpioError> {
+    let entries = walk(data)?;
     let c = Ctx::kernel(ns);
     let mut st = Unpacked::default();
     let mut errs = Errors(0);
     // Hard links of the current archive: (ino, dev major, dev minor, mode) -> first name.
     let mut links: BTreeMap<(u32, u32, u32, u32), Vec<u8>> = BTreeMap::new();
-    let mut off = 0usize;
-    loop {
-        // Zero padding between concatenated archives (4-byte steps, as Linux).
-        while off + 4 <= data.len() && data[off..off + 4] == [0; 4] {
-            off += 4;
-        }
-        if off >= data.len() || data[off..].iter().all(|&b| b == 0) {
-            break;
-        }
-        let (e, next) = entry(data, off)?;
-        off = next;
+    for e in entries {
+        let e = e?;
         if e.name == b"TRAILER!!!" {
             links.clear();
             continue;
@@ -278,6 +320,12 @@ mod tests {
         assert_eq!(h1.inode.meta.nlink(), 2);
         assert_eq!(ns.read_file("/h1", 100).unwrap(), b"shared");
         assert_eq!(ns.read_file("/etc/motd", 100).unwrap(), b"hi");
+        // AS-4: one file read without unpacking: the last regular file of that name, "./" as no prefix.
+        assert_eq!(find(&a, "bin/hello"), Ok(Some(&b"ELF2"[..])));
+        assert_eq!(find(&a, "etc/motd"), Ok(Some(&b"hi"[..])));
+        assert_eq!((find(&a, "sbin"), find(&a, "bin"), find(&a, "nothing")), (Ok(None), Ok(None), Ok(None)));
+        assert_eq!(find(&a[..50], "bin/hello"), Err(CpioError::Truncated));
+        assert_eq!(find(&[0x1f, 0x8b, 8, 0], "x"), Err(CpioError::Compressed));
         assert_eq!(unpack(&a[..50], &ns).err(), Some(CpioError::Truncated));
         assert_eq!(unpack(&[b'x'; 200], &ns).err(), Some(CpioError::BadMagic));
         assert_eq!(unpack(&[0x1f, 0x8b, 8, 0], &ns).err(), Some(CpioError::Compressed));

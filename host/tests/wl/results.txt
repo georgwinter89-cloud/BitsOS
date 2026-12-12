@@ -1,0 +1,3 @@
+# Step 57c: one line per run of wl_check.py on the Mini-PC (date, program id, green or red with the number of failed
+# steps, Wine's tree line of `wine --check`). Written only by real runs; plan/spec/windows-programme.md
+# keeps the list, this file what happened to it.

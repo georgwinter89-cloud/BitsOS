@@ -6,8 +6,14 @@
 # first. A file written before the last Reload, with no sync, is back after it. Every byte outside the window is what
 # it was; the pool is clean for the host's e2fsck.
 # Ports: NV's range (BITSOS_PORT_LO, default 19000).
+# proves: /data on the NVMe window survives ten Reloads with an unsynced file, every byte outside the window stays, and the pool is e2fsck-clean
+# run: gate
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nv-41-window-reload}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -39,14 +45,19 @@ kib=$(( $(stat -c %s "$stick") / 1024 + 700 * 1024 ))
 rm -f "$stick"
 mkfs.fat -F 32 -n BITSOS -C "$stick" "$kib" > /dev/null
 mcopy -s -i "$stick" "target/xtask/esp-$NAME/EFI" "target/xtask/esp-$NAME/BITSOS2" ::/
-cargo xtask qemu --name "$NAME" --smp 4 --timeout 300 --serial-log "$RUN_DIR/pool.log" -- \
+# Every boot ends on progress (W62 KR, lib-wait.bash); reload_scenario.py's waits end the same way.
+. host/tests/lib-wait.bash
+cargo xtask qemu --name "$NAME" --smp 4 --timeout "$CEILING_S" --quiet "$QUIET_S" --serial-log "$RUN_DIR/pool.log" -- \
     -drive "if=none,id=nv0,format=raw,file=$IMG,discard=unmap" -device nvme,id=nvq0,serial=$SERIAL,drive=nv0 > "$RUN_DIR/qemu0.out" 2>&1 || true
 grep -aq "KTEST ok nv.window.pool_first " "$RUN_DIR/pool.log" || { grep -a "KTEST\|window" "$RUN_DIR/pool.log" | tail; fail "the pool was not made"; }
+# Wave 65: /data lies on the window from now on, so the test key's full-access grant goes into that pool (MCP is
+# bitsmcp over TLS; the images below carry the pairing only, data_img_mb=0).
+mcp_grant_window "$IMG" "$FIRST" "$N" || fail "the test grant on the window's pool"
 
 # C1 (INT-W27b): squeezed like rb/20-reload.sh.
 export RB_SQUEEZE_MB=${RB_SQUEEZE_MB:-512}
 export RB18_PSK="rb18-fake-psk-not-real"
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;wlan_psk=$RB18_PSK;mcp_port=8765;loglevel=info;rb_squeeze_mb=$RB_SQUEEZE_MB;rb_choke_mb=10;nvme_write=on;nvme_data=$KEY;data_img_mb=0"
+mcp_image --name "$NAME" --config-extra "ktest_run=nv/41-window-reload,rb/20-reload;token=$TOKEN;wlan_psk=$RB18_PSK;mcp_port=8765;loglevel=info;rb_squeeze_mb=$RB_SQUEEZE_MB;rb_choke_mb=10;nvme_write=on;nvme_data=$KEY;data_img_mb=0"
 BUNDLES="$RUN_DIR/bundles"
 rm -rf "$BUNDLES"
 mkdir -p "$BUNDLES/base"
@@ -54,7 +65,7 @@ cp "target/xtask/esp-$NAME/BITSOS2/SYS/1/KERNEL" "target/xtask/esp-$NAME/BITSOS2
 python3 -I -m http.server --bind 127.0.0.1 --directory "$BUNDLES" "$HTTP" > "$RUN_DIR/http.log" 2>&1 &
 HPID=$!
 rm -f "$LOG"
-cargo xtask qemu --name "$NAME" --smp "$SMP" --net igb --hostfwd "$MCP_FWD:8765" --timeout 700 --serial-log "$LOG" -- \
+cargo xtask qemu --name "$NAME" --smp "$SMP" --net igb --hostfwd "$MCP_FWD:8765" --timeout "$CEILING_S" --quiet "$QUIET_S" --serial-log "$LOG" -- \
     -drive "if=none,id=nv0,format=raw,file=$IMG,discard=unmap" -device nvme,id=nvq0,serial=$SERIAL,drive=nv0 > "$RUN_DIR/qemu.out" 2>&1 &
 QPID=$!
 stop_qemu() {
@@ -76,56 +87,66 @@ wait "$QPID" 2>/dev/null || true
 # A file with no sync, a Reload, the file back: write-back and flush before the quiesce (a boot of its own: the
 # scenario above leaves its kernel with its memory choked).
 LOG2="$RUN_DIR/file.log"
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=on;nvme_data=$KEY;data_img_mb=0" > "$RUN_DIR/image.out" 2>&1 || { tail -20 "$RUN_DIR/image.out"; fail "image"; }
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=on;nvme_data=$KEY;data_img_mb=0" > "$RUN_DIR/image.out" 2>&1 || { tail -20 "$RUN_DIR/image.out"; fail "image"; }
 cp "target/xtask/esp-$NAME/BITSOS2/SYS/1/KERNEL" "target/xtask/esp-$NAME/BITSOS2/SYS/1/INITRD" "$BUNDLES/base/"
 rm -f "$LOG2"
-cargo xtask qemu --name "$NAME" --smp 4 --net igb --hostfwd "$MCP_FWD:8765" --timeout 300 --serial-log "$LOG2" -- \
+cargo xtask qemu --name "$NAME" --smp 4 --net igb --hostfwd "$MCP_FWD:8765" --timeout "$CEILING_S" --quiet "$QUIET_S" --serial-log "$LOG2" -- \
     -drive "if=none,id=nv0,format=raw,file=$IMG,discard=unmap" -device nvme,id=nvq0,serial=$SERIAL,drive=nv0 > "$RUN_DIR/qemu.out" 2>&1 &
 QPID=$!
-python3 -I - "$MCP_FWD" "$TOKEN" "$HTTP" <<'PY' || fail "the file over the Reload"
+python3 -I - "$MCP_FWD" "$TOKEN" "$HTTP" "$LOG2" "$(pwd)/host/tests/cp" "$QUIET_S" "$CEILING_S" <<'PY' || fail "the file over the Reload"
 import http.client, json, sys, time
-port, tok, web = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-def conn(wait):
-    end = time.time() + wait
+sys.path.insert(0, "host/tests/lib")  # the scenario runs from the repository
+import mcp_tls
+port, tok, web, log, cp, quiet, ceiling = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
+sys.path.insert(0, cp)
+from qmp_events import Waiting
+def waiting():
+    # While the guest's serial log grows (its quiet bound), not for a fixed time.
+    return Waiting(ceiling, quiet, log)
+def conn():
+    w = waiting()
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", port, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "nv", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError, KeyError):
-            if time.time() > end:
+            if not w:
+                print(f"MCP did not answer before {w.why}")
                 raise
             time.sleep(1)
+def until(what, ask):
+    w = waiting()
+    while True:
+        t = ask()
+        if what in t or not w:
+            return t
+        time.sleep(0.5)
 def rpc(c, m, p):
     c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": m, "params": p}), {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
     return json.loads(c.getresponse().read())["result"]
 def tool(c, n, a):
     r = rpc(c, "tools/call", {"name": n, "arguments": a})
     return "\n".join(i.get("text", "") for i in r["content"]), r.get("isError", False)
-c = conn(60)
-for _ in range(120):
-    t, _e = tool(c, "read_file", {"path": "/run/bitsos/data-state", "encoding": "text"})
-    if "mounted pool rw" in t:
-        break
-    time.sleep(0.5)
+c = conn()
+t = until("mounted pool rw", lambda: tool(c, "read_file", {"path": "/run/bitsos/data-state", "encoding": "text"})[0])
 assert "mounted pool rw" in t, t
 t, e = tool(c, "run", {"path": "/bin/sh", "args": ["-c", "echo 'kept over the Reload' > /data/home/1000/nv-reload-file; echo status=$?"], "timeout_ms": 20000})
 assert "status=0" in t, t
 t, e = tool(c, "reload", {"url": f"http://10.0.2.2:{web}/base/", "timeout_ms": 60000})
 assert not e, t
-time.sleep(5)
-c = conn(60)
-for _ in range(120):
-    t, _e = tool(c, "read_file", {"path": "/proc/bitsos/data-window", "encoding": "text"})
-    if "window=armed" in t:
-        break
+# The new kernel's start, not a fixed time (W62 KR: under host load the old kernel still answered MCP 5 s after the
+# call, the checks below passed against it and QEMU was stopped before its storage stop).
+import re
+w = waiting()
+while not re.search(r"kernel start version=\S+ generation=\d+ reload=1\b", open(log, "rb").read().decode("utf-8", "replace")):
+    if not w:
+        raise SystemExit(f"no kernel start of the Reload before {w.why}")
     time.sleep(0.5)
+c = conn()
+t = until("window=armed", lambda: tool(c, "read_file", {"path": "/proc/bitsos/data-window", "encoding": "text"})[0])
 assert "window=armed" in t, t
-for _ in range(120):
-    t, e = tool(c, "run", {"path": "/bin/sh", "args": ["-c", "cat /data/home/1000/nv-reload-file"], "timeout_ms": 20000})
-    if "kept over the Reload" in t:
-        break
-    time.sleep(0.5)
+t = until("kept over the Reload", lambda: tool(c, "run", {"path": "/bin/sh", "args": ["-c", "cat /data/home/1000/nv-reload-file"], "timeout_ms": 20000})[0])
 assert "kept over the Reload" in t, t
 print("ok: the file came back after the Reload")
 PY

@@ -25,18 +25,10 @@ def eop_unit(root):
     return out
 
 
-def remap_unit(root):
-    """The HDP flush before comp_1.0.0's map again and the ring test after it (gc-ring's first)."""
-    hdp = next(a for a in fixture(root, "mes") if a["k"] == "HDP")
-    ring = fixture(root, "gc-ring")
-    at = next(i for i, a in enumerate(ring) if a["k"] == "W" and a["name"] == "SCRATCH_REG0")
-    return [dict(hdp)] + [dict(a) for a in ring[at:at + 2]]
-
-
 def ring_unit(root, eop):
     """rdna4::ringseq::expected: what a whole call of ringtest makes, in order."""
     flush = mes_unit(root)
-    return (eop_unit(root) if eop else []) + flush + remap_unit(root) + [dict(a) for a in flush]
+    return (eop_unit(root) if eop else []) + flush + [dict(a) for a in flush]
 
 
 def rungs(p):
@@ -114,7 +106,7 @@ CHECKS = {
     "ring-enables": r_enables,
     "ring-ib-tests": rung_check(["ib-gfx", "ib-comp0", "ib-comp1", "ib-comp2", "ib-comp3"], "Linux's IB test on each kernel ring"),
     "ring-eop": r_eop,
-    "ring-remap": rung_check(["remap"], "comp_1.0.0 unmapped and mapped again through MES"),
+    "ring-remap": nm("no remap in ringtest since round 3 (25.11.): on the real card it left the queue wrong; it comes back with suspend"),
     "ring-me1-late": nm("late's CPC_INT_CNTL writes under each compute pipe's selection (init.txt 9811-9816) belong to the late wave; the rungs' enables read gc-ring's 0x01800000"),
     "ring-hang-look": nm("no ring test failed: GRBM_STATUS and CP_STAT after a stop were not read"),
     "ring-unmapped-doorbell": nm("not tried on purpose: a doorbell of a queue MES did not map"),
@@ -124,5 +116,25 @@ CHECKS = {
     "mqd-defaults": r_kq_mqd,
     "gfx-mqd-layout": r_kq_mqd,
     "mes-kq-mqd": r_kq_mqd,
-    "mes-unmap": rung_check(["remap"], "REMOVE_QUEUE of comp_1.0.0 (RESET_QUEUES) answered and the queue mapped again"),
+    "mes-unmap": nm("no remap in ringtest since round 3 (25.11.): REMOVE_QUEUE is not sent at boot"),
+    # Wave 45, item FR: the job rungs are in no stage and not in this program; the round after wave 47 runs the job half.
+    "job-frame-bytes": nm("the job rungs are not in the measurement program; the round after wave 47 runs the job half"),
+    "job-vm-regs": nm("no job frame runs in this program: the VM block's register writes come with the job half"),
+    "job-eop-two": nm("no job frame runs in this program; the load trace's counts hold the rule"),
+    "job-sdma-srbm": nm("no job frame runs on SDMA in this program"),
+    "job-hdp-flush": nm("no job frame runs in this program; the IB tests' HDP flushes are ringtest's and sdmatest's"),
+    "job-compute-pfp": nm("no job frame runs on a compute ring in this program"),
+    "job-sdma-halt": nm("no job frame runs on SDMA in this program"),
+    "job-user-fence": nm("no job frame with a user fence runs in this program"),
+    "job-cleaner": nm("no isolation in the first desktop: nothing sets the cleaner shader's flag"),
+    # Wave 46, item JB: the job half runs at boot only from wave 47 on; this program has no job of a program.
+    "job-ring-pick": nm("no program's job runs in this program: the job half comes with the boot of wave 47"),
+    "job-priv-ring": nm("no program's IB runs in this program"),
+    "job-client-ib": nm("no program's IB runs in this program"),
+    "job-fault-stall": nm("no program's job runs in this program"),
+    "job-timeout-rule": nm("no program's job runs in this program"),
+    "job-fence-fallback": nm("no program's job runs in this program"),
+    "job-sdma-priv-hang": nm("no program's IB runs on SDMA in this program"),
+    "job-user-fence-copy": nm("no program's job with a user fence runs in this program"),
+    "job-sdma-one": nm("no program's DMA job runs in this program"),
 }

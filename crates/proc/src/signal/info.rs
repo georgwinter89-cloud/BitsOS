@@ -14,7 +14,6 @@ use vfs::Errno;
 pub struct SigInfo(pub [u8; 48]);
 
 impl SigInfo {
-    pub const KERNEL_SIZE: usize = 48;
     pub const USER_SIZE: usize = 128;
 
     pub fn new(signo: u32, code: i32) -> SigInfo {

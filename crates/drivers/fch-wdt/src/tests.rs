@@ -468,17 +468,19 @@ fn a_crumb_is_the_timeout_while_the_chip_runs_and_not_kept_when_it_is_stopped() 
     assert_eq!(Previous::read(st.count, base).id, Some(Stage::Reset as u16));
 }
 
-/// The crumbs of a Reload's way out, in kexec's order, on a dog that `quiesce` (the watchdog's Reload
-/// Quiesce) either stops at once (RB-16) or holds until the jump (RB-17). Returns the count the next start reads.
-fn reload_way_out(fake: &Arc<Fake>, hold: bool) -> u32 {
+/// The crumbs of a Reload's way out, in kexec's order, on a dog that `quiesce` (the watchdog's Reload Quiesce)
+/// either stops at once (RB-16) or holds (RB-17; R-6: and leaves running through the jump). Each crumb writes what
+/// the keep store writes for `cfg` (`crumb::count`: the code, or the longest count without the range). Returns
+/// the dog.
+fn reload_way_out(fake: &Arc<Fake>, hold: bool, clock: fn() -> u64, cfg: &config::Config) -> Dog {
     use crate::crumb;
     use klog::crumb::Stage;
     let t = Arc::new(Table::default());
     *t.cpus.lock().unwrap() = vec![s(1, true, true)];
-    let d = Dog::new(Box::new(fake.clone()), Box::new(FakeCpus(t.clone())), dog_clock, pol(), 30);
+    let d = Dog::new(Box::new(fake.clone()), Box::new(FakeCpus(t.clone())), clock, pol(), cfg.timeout_s);
     d.arm().unwrap();
-    let base = crumb::base(30, 240);
-    let leave = |stage: Stage, what: &str| d.crumb(crumb::code(crumb::id(stage, what), base).unwrap());
+    let base = crumb::base(cfg.timeout_s, cfg.grace_s);
+    let leave = |stage: Stage, what: &str| d.crumb(crumb::count(crumb::id(stage, what), base, cfg.longest_s()).unwrap());
     leave(Stage::ReloadStopped, "reload");
     leave(Stage::Quiesce, "reload");
     for dev in ["nvme0", "xhci0", "mirror", "igc0", "fch-wdt"] {
@@ -494,32 +496,130 @@ fn reload_way_out(fake: &Arc<Fake>, hold: bool) -> u32 {
     leave(Stage::Quiesced, "");
     leave(Stage::ReloadSweep, "reload");
     leave(Stage::ReloadJump, "reload");
-    if hold {
-        d.stop();
-    }
-    regs::read_and_clear_fired(&**fake).count
+    d
 }
 
+/// The defaults' configuration (no watchdog keys in CONFIG).
+fn defaults() -> config::Config {
+    config::parse(None, None, None).0
+}
+
+/// The next start's first look (`system::first_look`, the defaults' configuration).
+fn next_start(fake: &Fake) -> crate::crumb::Previous {
+    crate::system::first_look(fake, &defaults()).1
+}
+
+/// RB-16's order left the watchdog's own crumb (Mini-PC 28.10.); R-6: held, the chip runs on through the jump and
+/// the next kernel's first look reads the jump's crumb as "about" (the counter ran on), never incomplete.
 #[test]
-fn a_clean_reload_reads_as_reached_its_end_at_the_next_start() {
-    use crate::crumb::{self, Previous};
+fn a_clean_reload_reads_as_the_jump_at_the_next_start() {
+    use crate::crumb;
     use klog::crumb::Stage;
-    let base = crumb::base(30, 240);
-    // RB-16's order on the chip's count register: the next start read the watchdog's own crumb (Mini-PC 28.10.).
     let fake = Arc::new(Fake::new(false, false, Some(dog_clock)));
-    let p = Previous::read(reload_way_out(&fake, false), base);
+    reload_way_out(&fake, false, dog_clock, &defaults());
+    let p = next_start(&fake);
     assert_eq!(p.id, Some(crumb::id(Stage::Device, "fch-wdt")));
     assert!(p.incomplete() && p.text().contains("stopped there"), "{}", p.text());
-    // RB-17: held through the last crumbs, stopped after the jump's: a clean Reload is never incomplete.
     let fake = Arc::new(Fake::new(false, false, Some(dog_clock)));
-    let count = reload_way_out(&fake, true);
-    assert!(!fake.running(), "stopped before the jump");
-    for drift in 0..3 {
-        // The next start reads the stopped counter (a second or two of drift at most before the stop).
-        let p = Previous::read_with(count - drift, base, false);
-        assert_eq!(p.id, Some(Stage::ReloadJump as u16), "drift {drift}");
-        assert!(!p.incomplete() && p.text().contains("reload_jump") && p.text().contains("reached its end"), "{}", p.text());
+    reload_way_out(&fake, true, dog_clock, &defaults());
+    assert!(fake.running(), "R-6: running through the jump");
+    let p = next_start(&fake);
+    assert!(p.running && p.id == Some(Stage::ReloadJump as u16), "{}", p.text());
+    assert!(!p.incomplete() && p.text().contains("about step reload_jump"), "{}", p.text());
+}
+
+/// Its own clock (the tests run in parallel).
+static JUMP_CLOCK: AtomicU64 = AtomicU64::new(1);
+fn jump_clock() -> u64 {
+    JUMP_CLOCK.load(Ordering::SeqCst)
+}
+
+/// R-6: after the jump the chip counts from the jump crumb's code (359 s at the fixed base): the bound from the
+/// jump to the next kernel's first serve. A kernel that serves it within that count is never reset: the first look
+/// reads the crumb while the counter runs down (the count it reads drifts below the code, the slot still names the
+/// jump), the arm loads the timeout and the kicks hold it; one that never serves it (a halt, a hang before the
+/// first serve) is reset just after the count.
+#[test]
+fn a_reload_leaves_the_chip_counting_from_the_jump_crumb_until_the_next_kernel_serves_it() {
+    use crate::crumb;
+    use klog::crumb::Stage;
+    let jump = crumb::code(Stage::ReloadJump as u16, crumb::base(30, 240)).unwrap();
+    assert_eq!(jump, 359, "the jump crumb's code: the stored format");
+    let fake = Arc::new(Fake::new(false, false, Some(jump_clock)));
+    let t0 = jump_clock();
+    reload_way_out(&fake, true, jump_clock, &defaults());
+    assert!(!fake.would_fire(t0 + (jump as u64 - 1) * SEC), "the jump crumb's count is the bound to the first serve");
+    assert!(fake.would_fire(t0 + (jump as u64 + 1) * SEC), "a new kernel that never serves it is reset after {jump} s");
+    // A new kernel that serves it after 2 s: its first look, then the arm with the timeout, then the kicks.
+    JUMP_CLOCK.store(t0 + 2 * SEC, Ordering::SeqCst);
+    let t = Arc::new(Table::default());
+    *t.cpus.lock().unwrap() = vec![s(1, true, true)];
+    let next = Dog::new(Box::new(fake.clone()), Box::new(FakeCpus(t.clone())), jump_clock, pol(), 30);
+    let p = next_start(&fake);
+    assert!(p.running && p.id == Some(Stage::ReloadJump as u16) && !p.incomplete(), "{}", p.text());
+    next.arm().unwrap();
+    assert_eq!(fake.count(), 30, "from the first serve on: the timeout");
+    for i in 1..=60u64 {
+        JUMP_CLOCK.store(t0 + (2 + i) * SEC, Ordering::SeqCst);
+        t.cpus.lock().unwrap()[0].heartbeat += 1;
+        assert!(next.check().kicked);
+        assert!(!fake.would_fire(jump_clock()), "a healthy new kernel is never reset ({i} s after the first serve)");
     }
+    // The halt (R-5) or a hang after the first serve: no more kicks, reset after the timeout.
+    let last = jump_clock();
+    assert!(!fake.would_fire(last + 29 * SEC) && fake.would_fire(last + 31 * SEC));
+}
+
+/// Its own clock (the tests run in parallel).
+static RANGELESS_CLOCK: AtomicU64 = AtomicU64::new(1);
+fn rangeless_clock() -> u64 {
+    RANGELESS_CLOCK.load(Ordering::SeqCst)
+}
+
+/// R-6 fixer: without the crumb range (`watchdog_grace=300` with the default 30 s timeout: no crumb codes) each
+/// crumb of the Reload's way out still writes a count, the longest of the configuration, so the chip that runs on
+/// through the jump counts from 300 s there, not from the 30 s of the last kick: a new kernel that serves it within
+/// that count (an older one only at its Service start, up to 120 s after its PCI wait began) is never reset; one
+/// that never serves it is reset just after it. The next start reads no crumb.
+#[test]
+fn without_the_crumb_range_a_reload_still_bounds_the_jump_by_the_longest_count() {
+    use crate::crumb;
+    let (cfg, problem) = config::parse(None, None, Some("300"));
+    assert_eq!(problem, None);
+    assert_eq!(crumb::base(cfg.timeout_s, cfg.grace_s), 0, "grace 300: no crumb range");
+    assert_eq!(cfg.longest_s(), 300);
+    let fake = Arc::new(Fake::new(false, false, Some(rangeless_clock)));
+    let t0 = rangeless_clock();
+    reload_way_out(&fake, true, rangeless_clock, &cfg);
+    assert!(fake.running() && fake.count() == 300, "count {}", fake.count());
+    assert!(!fake.would_fire(t0 + 240 * SEC), "an older kernel's Service start is still inside");
+    assert!(!fake.would_fire(t0 + 299 * SEC) && fake.would_fire(t0 + 301 * SEC));
+    let p = crate::system::first_look(&*fake, &cfg).1;
+    assert!(p.running && p.id.is_none(), "{}", p.text());
+    // A timeout above the range bounds it the same way, by itself.
+    let (cfg, _) = config::parse(Some("400"), None, None);
+    assert_eq!((crumb::base(cfg.timeout_s, cfg.grace_s), crumb::count(1, 0, cfg.longest_s())), (0, Some(400)));
+    // With the range a crumb writes its code.
+    let d = defaults();
+    let base = crumb::base(d.timeout_s, d.grace_s);
+    assert_eq!(crumb::count(klog::crumb::Stage::ReloadJump as u16, base, d.longest_s()), Some(359));
+}
+
+/// R-6: the note a Reload hands on names the FCH its start found; the next kernel serves it early only when the
+/// note passes the start's own PCI check and names the window it maps.
+#[test]
+fn the_chip_note_names_the_fch_the_kernel_before_found() {
+    use crate::system::{ChipNote, FCH_SMBUS, FCH_VENDOR};
+    let n = ChipNote::new(FCH_VENDOR, FCH_SMBUS, 0x71);
+    assert_eq!(ChipNote::parse(&n.encode()), Some(n));
+    assert!(n.usable());
+    assert_eq!(n.text(), "00:14.0 1022:790b rev 0x71");
+    assert_eq!(ChipNote::parse(&n.encode()[..12]), None, "a short note");
+    assert_eq!(ChipNote::parse(&[0u8; 14]), None);
+    assert!(!ChipNote::new(FCH_VENDOR, FCH_SMBUS, 0x50).usable(), "too old a revision");
+    assert!(!ChipNote::new(0x8086, FCH_SMBUS, 0x71).usable(), "not an FCH");
+    assert!(!ChipNote { mmio: 0xFEB0_0000, ..n }.usable(), "another window than this kernel maps");
+    assert_eq!(crate::system::NOTE_TAG, u32::from_le_bytes(*b"WDOG"));
 }
 
 /// Its own clock: `dog_kicks_only_when_all_alive` moves `DOG_CLOCK` while the tests run in parallel.
@@ -529,9 +629,10 @@ fn hold_clock() -> u64 {
 }
 
 /// RB-17 fixer: the paths around the held Reload besides the clean one. A hang between the Quiesce and the jump
-/// (held, never stopped) is reset after the last crumb's count and gets no kick; a jump that failed after the
-/// stop is armed again without kicks (`after_failed_jump`'s call) and resets after the timeout; under a reboot's
-/// grace the crumbs land counted from now and the next start reads them as "about", never incomplete.
+/// (held) is reset after the last crumb's count and gets no kick; a jump that failed (R-6: the chip held and
+/// running, no stop before it any more) is armed again without kicks (`after_failed_jump`'s call) and resets after
+/// the timeout; under a reboot's grace the crumbs land counted from now and the next start reads them as "about",
+/// never incomplete.
 #[test]
 fn a_held_reload_resets_a_hang_rearms_after_a_failed_jump_and_grace_stays_about() {
     use crate::crumb::{self, Previous};
@@ -555,10 +656,9 @@ fn a_held_reload_resets_a_hang_rearms_after_a_failed_jump_and_grace_stays_about(
     assert!(!fake.would_fire(t0 + (sweep as u64 - 1) * SEC), "not before the crumb's count");
     assert!(fake.would_fire(t0 + (sweep as u64 + 1) * SEC), "the hang is reset after {sweep} s");
     assert!((5 * 60..=12 * 60).contains(&sweep), "minutes, not seconds: {sweep}");
-    // The jump failed after the hook's stop: armed again without kicks, reset after the normal timeout.
+    // R-6: the jump failed after its crumb (held, never stopped): armed again without kicks, reset after the
+    // normal timeout.
     d.crumb(jump);
-    d.stop();
-    assert!(!fake.running());
     let t1 = hold_clock();
     d.arm_unkicked().unwrap();
     assert!(fake.running() && fake.count() == 30 && !d.armed(), "re-armed, not kicked by the dog");
@@ -567,7 +667,7 @@ fn a_held_reload_resets_a_hang_rearms_after_a_failed_jump_and_grace_stays_about(
     d.check();
     assert_eq!(fake.kicks(), k, "no kicks after the failed jump");
     assert!(!fake.would_fire(t1 + 29 * SEC) && fake.would_fire(t1 + 31 * SEC));
-    // A failed jump without the stop (no hook ran): the same re-arm on a held chip.
+    // The same re-arm right after the hold, before any crumb.
     let fake = Arc::new(Fake::new(false, false, Some(hold_clock)));
     let d = Dog::new(Box::new(fake.clone()), Box::new(FakeCpus(t.clone())), hold_clock, pol(), 30);
     d.arm().unwrap();

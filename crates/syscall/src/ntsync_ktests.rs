@@ -328,6 +328,9 @@ fn timeouts() -> TestResult {
     let w = t.thread("sc-nt-tkill", t.dev, NTSYNC_IOC_WAIT_ANY, t.wait_args(512, &[e], 0, 1, u64::MAX, 0))?;
     t.queued(1)?;
     t.p.kill(9);
+    // The kill kicks the process's own threads; this stand-in kernel thread gets the same kick (as
+    // `sc.futex.kill_interrupts` does): a wait sleeps without slices since PF.
+    sched::kick_thread(w.h.id());
     done(&w, "wait of a killed process", -EINTR)?;
     Ok(())
 }

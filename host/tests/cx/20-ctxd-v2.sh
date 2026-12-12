@@ -6,9 +6,15 @@
 # are copied by uid 1000 the way the desk will do it on the Mini-PC. ctxd_v2_check.py drives it through MCP.
 # Ports: lane range + 60 (MCP forward). Needs the model file: user/services/ctxd/third_party/models/ (as
 # 10-ctxd.sh finds it) or CTXD_MODEL=<file>.
+# proves: ctxd runs on V2 as the session's uid-1000 service, indexes only a folder named in the settings and finds the German test set through MCP with the real model
+# run: fullrun
+# vcpus: 4
+# mem: 6G
 set -eu
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 ROOT="$(pwd)"
 for t in python3 mcopy mkfs.fat; do command -v $t >/dev/null || { echo "RED: $t missing"; exit 1; }; done
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/cx-20-ctxd-v2}"
@@ -56,7 +62,7 @@ done
 cp host/cx-eval/topics.json "$T/topics.json"
 cp "$MODEL" "$T/e5.gguf"
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=1024"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=1024"
 [ -f "$IMG" ] || { echo "RED: no image $IMG"; exit 1; }
 # Room for data.img (1 GiB: the model, its copy, the index), the 512 MiB V2 keeps free and the test tree:
 # the FAT image is made anew from xtask's ESP tree, larger (as fs/50-data.sh does).

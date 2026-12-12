@@ -145,7 +145,7 @@ pub fn prepare_ap(cpu: usize, gdt: &'static crate::gdt::CpuGdt) -> u64 {
 }
 
 /// Points this CPU's GS base at `local` (an AP's first act in the kernel, from `smp`).
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[cfg(target_os = "none")]
 pub(crate) fn install_this_cpu(local: u64) {
     crate::msr::write(crate::msr::IA32_GS_BASE, local);
     crate::msr::write(crate::msr::IA32_KERNEL_GS_BASE, 0);
@@ -240,7 +240,8 @@ pub fn gs_self() -> u64 {
     gs_read(CL_SELF)
 }
 
-/// Raw pointer to this CPU's block (for hal-internal users like `entry`).
+/// Raw pointer to this CPU's block.
+/// Ktest seam: used by platform's ktests.
 pub fn local_ptr() -> *mut CpuLocal {
     if !GS_READY.load(Ordering::Acquire) {
         return BSP_LOCAL.0.get();
@@ -281,7 +282,6 @@ pub fn cpu_count() -> usize {
 }
 
 /// CPUs 0..n are up (hal::smp only: APs are numbered densely).
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 pub(crate) fn set_online(n: usize) {
     POSSIBLE.fetch_max(n, Ordering::AcqRel);
     CPU_COUNT.fetch_max(n, Ordering::AcqRel);

@@ -252,7 +252,8 @@ impl NetView {
     }
 
     /// lo is UP: its addresses (127/8 and ::1 after the UP) can be reached. Host tests only today (C1).
-    pub fn lo_up(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn lo_up(&self) -> bool {
         self.dev.lock().up
     }
 

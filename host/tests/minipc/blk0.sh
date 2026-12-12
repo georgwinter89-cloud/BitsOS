@@ -2,10 +2,12 @@
 # BL-0: the read-path measurement of plan/guides/blk0.md, by the desk against the real
 # Mini-PC over MCP (TLS). Usage:
 #   bash host/tests/minipc/blk0.sh <host[:port]> --tls auto --token-file <F> [--label idle|x4] [--state BL-0] [blk0.py options]
-#   bash host/tests/minipc/blk0.sh --proof     the same script against a QEMU guest of this lane (plain HTTP, a stick
-#                                              data.img as /data, small files): proves the script itself, no numbers
+#   bash host/tests/minipc/blk0.sh --proof     the same script against a QEMU guest of this lane (TLS with the test
+#                                              key, a stick data.img as /data, small files): proves the script itself
 # The kernel must have ktests (the cold step's drop_caches 3 is ktest fs.drop_caches.all) and /bin/blkbench. It refuses
 # to measure unless /data is the Lexar partition (blk0.py). What it prints: blk0.py; output in target/minipc/blk0/.
+# proves: the read-path measurement against the real Mini-PC runs only on the Lexar partition, and its --proof run proves the script itself in QEMU
+# run: minipc-hand
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 if [ "${1:-}" != "--proof" ]; then
@@ -18,6 +20,8 @@ fi
 RUN="${BITSOS_RUN_DIR:-target/xtask/runs/minipc-blk0-proof}"
 mkdir -p "$RUN"
 RUN="$(realpath "$RUN")"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 # shellcheck source=host/tests/mcp/lib.bash
 . "$(pwd)/host/tests/mcp/lib.bash"
 LO="${BITSOS_PORT_LO:-14000}"
@@ -27,7 +31,7 @@ IMG="target/xtask/$NAME.img"
 export BITSOS_TOKEN="blk0-proof-token"
 fail() { echo "RED: $*"; exit 1; }
 python3 -I host/tests/minipc/blk0.py --selftest
-cargo xtask image --name "$NAME" --config-extra "token=$BITSOS_TOKEN;mcp_port=8765;loglevel=info;data_img_mb=96"
+mcp_image --name "$NAME" --config-extra "token=$BITSOS_TOKEN;mcp_port=8765;loglevel=info;data_img_mb=96"
 kib=$(( $(stat -c %s "$IMG") / 1024 + 700 * 1024 ))
 rm -f "$IMG"
 mkfs.fat -F 32 -n BITSOS -C "$IMG" "$kib" > /dev/null

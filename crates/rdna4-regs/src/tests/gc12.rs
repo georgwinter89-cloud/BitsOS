@@ -17,7 +17,7 @@ fn the_wave_43_gc_registers_and_fields_of_rdna4_core_equal_the_generated_ones() 
     ];
     let boot = [
         gc12::CP_STAT, gc12::RLC_RLCS_BOOTLOAD_STATUS, gc12::DB_MEM_CONFIG, gc12::GB_ADDR_CONFIG, gc12::CP_DEBUG, gc12::CP_PFP_PRGRM_CNTR_START, gc12::CP_PFP_PRGRM_CNTR_START_HI, gc12::CP_ME_PRGRM_CNTR_START,
-        gc12::CP_ME_PRGRM_CNTR_START_HI, gc12::CP_ME_CNTL, gc12::GRBM_GFX_CNTL, gc12::CP_MEC_RS64_PRGRM_CNTR_START, gc12::CP_MEC_RS64_PRGRM_CNTR_START_HI, gc12::CP_MEC_RS64_CNTL,
+        gc12::CP_ME_PRGRM_CNTR_START_HI, gc12::CP_ME_CNTL, gc12::GRBM_GFX_CNTL, gc12::CP_MEC_RS64_PRGRM_CNTR_START, gc12::CP_MEC_RS64_PRGRM_CNTR_START_HI, gc12::CP_MEC_RS64_CNTL, gc12::GRBM_SCRATCH_REG7,
     ];
     for r in hub.iter().chain(&boot) {
         assert_eq!(by_name("gc_12_0_0", r.name).map(|m| (m.base_idx, m.offset)), Some((r.base_index, r.offset)), "{}", r.name);

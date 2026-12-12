@@ -2,6 +2,7 @@
 
 use super::World;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -53,6 +54,15 @@ impl Stage {
         self.provider("h", &path, "local");
         self.w.set("ai.role.chat", "h");
         path
+    }
+
+    /// The owner's home of this stage with the helpers' descriptions folder in it (only its owner writes it).
+    pub fn home(&self) -> PathBuf {
+        let home = self.w.root.join("home");
+        let dir = home.join(assist::provider::program::pictures::DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        home
     }
 
     pub fn file(&self, name: &str) -> String {
@@ -111,4 +121,11 @@ except OSError as e:
 pub fn calling(s: &Stage) -> String {
     std::fs::write(s.dir.join("client.py"), CLIENT).unwrap();
     "read -r request\nprintf '%s\\n' \"$request\" > request\nn=$(cat calls 2>/dev/null || echo 0); n=$((n+1)); echo $n > calls; cp request request.$n\nsock=$(printf '%s' \"$request\" | sed -n 's/.*\"tool_socket\":\"\\([^\"]*\\)\".*/\\1/p')\ncall() { python3 -I client.py \"$sock\" \"$1\"; }\n".to_string()
+}
+
+/// A helper's description `name.helper` below `home` with these lines and file mode.
+pub fn describe(home: &Path, name: &str, text: &str, mode: u32) {
+    let file = home.join(assist::provider::program::pictures::DIR).join(format!("{name}.helper"));
+    std::fs::write(&file, text).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
 }

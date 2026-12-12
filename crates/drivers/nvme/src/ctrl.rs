@@ -959,11 +959,6 @@ impl<H: Hw> Controller<H> {
         self.with_admin(|a| self.admin_data(a, AdminCmd::get_log_page(lid, 0xFFFF_FFFF, (len / 4) as u32, a.page.dev_addr()), len))
     }
 
-    /// Get Features; returns completion dword 0.
-    pub fn get_feature(&self, fid: u8) -> Result<u32, String> {
-        self.with_admin(|a| self.admin_cmd(a, AdminCmd::get_features(fid)).map(|c| c.dw0).map_err(|e| e.text()))
-    }
-
     pub(crate) fn with_admin<R>(&self, f: impl FnOnce(&mut AdminState<H::Mem>) -> Result<R, String>) -> Result<R, String> {
         if self.state() != State::Ready {
             return Err(format!("controller {}", self.state().name()));

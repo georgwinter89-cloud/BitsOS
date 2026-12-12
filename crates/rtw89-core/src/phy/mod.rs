@@ -219,14 +219,6 @@ impl Phy {
     pub fn events(&self) -> &[PhyEvent] {
         self.events.as_slice()
     }
-    /// Events lost to the log's cap so far (never reset; WL-4 drains after every call)
-    pub fn events_dropped(&self) -> u64 {
-        self.events.dropped()
-    }
-    /// How many undrained events are kept (default [`crate::events::DEFAULT_EVENT_CAP`])
-    pub fn set_event_cap(&mut self, cap: usize) {
-        self.events.set_cap(cap);
-    }
     pub(crate) fn push(&mut self, e: PhyEvent) {
         self.events.push(e);
     }

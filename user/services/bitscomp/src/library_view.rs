@@ -50,7 +50,8 @@ pub fn programs(ix: &Index, addrs: &[String], cap: usize) -> Vec<String> {
     out
 }
 
-/// The rows to show; empty rows are left out.
+/// The rows to show (every room has every entry: wave 61's BitsOS look gave a BitsOS room the file view too, by
+/// its name there, `library::name_in`); empty rows are left out.
 pub fn rows(ix: &Index, favourites: &[String], recent: &[String], query: &str) -> Vec<Row> {
     let all = if query.trim().is_empty() {
         vec![
@@ -77,6 +78,18 @@ pub fn pin(ix: &Index, favourites: &[String], id: &str) -> Vec<String> {
     {
         out.push(e.address.clone());
     }
+    out
+}
+
+/// The favourites with `id` at place `at` (a tile dropped on the favourites bar, Georg 27.11.): a program that is
+/// pinned already moves there, keeping the address it was pinned by; `at` counts the list as it was before.
+pub fn pin_at(ix: &Index, favourites: &[String], id: &str, at: usize) -> Vec<String> {
+    let Some(e) = ix.entries.iter().find(|e| e.id == id) else { return favourites.to_vec() };
+    let names = |a: &String| entry_of(ix, a).is_some_and(|x| x.id == id);
+    let addr = favourites.iter().find(|a| names(a)).cloned().unwrap_or_else(|| e.address.clone());
+    let before = favourites.iter().take(at).filter(|a| names(a)).count();
+    let mut out = unpin(ix, favourites, id);
+    out.insert(at.saturating_sub(before).min(out.len()), addr);
     out
 }
 

@@ -16,6 +16,7 @@ use alloc::sync::Arc;
 use vfs::abi::Time;
 use vfs::{Inode, Path};
 
+pub use mcp_wire::gate::SERVICE_EXE;
 pub use mcp_wire::installer::EXE;
 
 /// The calling process as the process layer sees it.
@@ -70,17 +71,23 @@ impl Measured {
 
 /// The caller's pid when it may hold the installer's role, else why not.
 pub fn judge(m: Option<&Measured>, c: Option<Caller>) -> Result<u32, String> {
+    judge_exe(m, c, mcp_wire::installer::EXE)
+}
+
+/// The same judgement for another role held by one boot executable (PM-3: permd, `exe` its path for the
+/// reasons): root, and that very file unchanged since it was measured.
+pub fn judge_exe(m: Option<&Measured>, c: Option<Caller>, exe: &str) -> Result<u32, String> {
     let c = c.ok_or_else(|| String::from("not called from a program"))?;
     if c.euid != 0 {
         return Err(alloc::format!("pid {} runs as uid {}, not root", c.pid, c.euid));
     }
-    let m = m.ok_or_else(|| alloc::format!("this boot brought no {}", mcp_wire::installer::EXE))?;
-    let exe = c.exe.ok_or_else(|| alloc::format!("pid {} has no executable file", c.pid))?;
-    if !Arc::ptr_eq(&exe.dentry.inode, &m.inode) {
-        return Err(alloc::format!("pid {} does not run the boot's {}", c.pid, mcp_wire::installer::EXE));
+    let m = m.ok_or_else(|| alloc::format!("this boot brought no {exe}"))?;
+    let got = c.exe.ok_or_else(|| alloc::format!("pid {} has no executable file", c.pid))?;
+    if !Arc::ptr_eq(&got.dentry.inode, &m.inode) {
+        return Err(alloc::format!("pid {} does not run the boot's {exe}", c.pid));
     }
     if !m.unchanged() {
-        return Err(alloc::format!("{} changed since the boot", mcp_wire::installer::EXE));
+        return Err(alloc::format!("{exe} changed since the boot"));
     }
     Ok(c.pid)
 }

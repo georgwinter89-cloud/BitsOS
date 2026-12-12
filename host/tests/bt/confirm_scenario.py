@@ -18,6 +18,9 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 MODE, PORT, TOKEN, LOG, QMP_PATH = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 PROMPT = "/ #"
@@ -47,7 +50,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "vb1", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -63,6 +66,8 @@ def call(c, name, args):
 
 def screen(c):
     return call(c, "screen", {"format": "text"})[0].replace("\n", " ")
+
+
 
 
 def wait_screen(c, pattern, what, timeout):
@@ -143,6 +148,7 @@ def start(q):
     wait_log(r"generation\.chosen number=165 reason=NEWEST_TRY", 300, "bitsboot starts 165 as its one try")
     wait_log(r"boot\.confirm_pending[^\n]*generation=165", 300, "165 waits for its confirmation")
     c = connect(300)
+    sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[0])
     wait_screen(c, re.escape(PROMPT), "the console shell is there", 120)
     return c
 

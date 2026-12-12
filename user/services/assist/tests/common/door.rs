@@ -24,6 +24,7 @@ pub enum Say {
 
 pub struct Door {
     pub path: PathBuf,
+    _sockets: super::short::ShortDir,
     /// Every request line that arrived, parsed.
     pub asked: Arc<Mutex<Vec<Json>>>,
     /// Connections the client closed while the door was silent.
@@ -89,10 +90,10 @@ fn serve(mut s: UnixStream, asked: &Mutex<Vec<Json>>, given_up: &AtomicUsize, ha
 
 impl Door {
     fn bind(name: &str) -> (UnixListener, Door) {
-        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("door-{name}-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let sockets = super::short::ShortDir::new();
+        let path = sockets.join(&format!("door-{name}.sock"));
         let listener = UnixListener::bind(&path).unwrap();
-        (listener, Door { path, asked: Arc::default(), given_up: Arc::default() })
+        (listener, Door { path, _sockets: sockets, asked: Arc::default(), given_up: Arc::default() })
     }
 
     /// `handler` gets each request and its number (1 for the first).

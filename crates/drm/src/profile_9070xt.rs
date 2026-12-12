@@ -177,6 +177,10 @@ pub const RADEON_9070XT: ChipProfile = ChipProfile {
         ip(5, 0x0005_0000, 256, 64, 1),
         None,
     ],
+    // Linux's HW_IP_COUNT on this card (amdgpu_kms.c:747-772): GFX and COMPUTE are the GFX block (1), two SDMA
+    // instances, no UVD, VCE or VPE (EINVAL), one VCN 5.0.0 instance (rdna4-core's ipfacts: one UVD entry) for
+    // VCN_DEC and VCN_ENC, JPEG one instance times one ring. Mesa 26 asks every type at device creation.
+    ip_count: Some([Some(1), Some(1), Some(2), None, None, None, Some(1), Some(1), Some(1), None]),
     firmware: FIRMWARE,
     registers: REGISTERS,
     video: Some((DECODE, ENCODE)),

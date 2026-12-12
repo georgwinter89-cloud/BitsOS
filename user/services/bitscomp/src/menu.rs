@@ -8,6 +8,8 @@ use crate::wm::Action;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Item {
     pub label: &'static str,
+    /// Lines under the label in a smaller type, already broken to fit the item's width.
+    pub hint: &'static [&'static str],
     pub action: Action,
     pub enabled: bool,
 }
@@ -37,8 +39,13 @@ pub enum MenuHit {
 }
 
 fn item(label: &'static str, action: Action, enabled: bool) -> Option<Item> {
-    Some(Item { label, action, enabled })
+    Some(Item { label, hint: &[], action, enabled })
 }
+
+/// "Anheften" says where the pin goes (Georg 27.11.): both places read `desktop.favourites`.
+pub const PIN: &str = "Anheften";
+pub const PIN_HINT: &[&str] = &["auf der Startseite und", "in der Favoritenleiste"];
+pub const UNPIN: &str = "Lösen";
 
 /// `maximised`: for a floating window whether it is maximised (WY-5c: its menu has "Maximieren" or
 /// "Wiederherstellen"); None for a tiled one.
@@ -62,18 +69,20 @@ pub fn window_items(floating: bool, maximised: Option<bool>, can_stack: bool, in
 /// are no packages, for them both stay greyed.
 pub fn library_items(pinned: bool, package: bool) -> Items {
     let mut m: Items = [None; 8];
-    m[0] = item(if pinned { "Lösen" } else { "An Startseite anheften" }, Action::LibraryPin, true);
+    m[0] = if pinned { item(UNPIN, Action::LibraryPin, true) } else { Some(Item { label: PIN, hint: PIN_HINT, action: Action::LibraryPin, enabled: true }) };
     m[2] = item("In neuer Kachel öffnen", Action::LibraryTile, true);
     m[4] = item("Programm verwalten", Action::LibraryManage, package);
     m[6] = item("Entfernen", Action::LibraryRemove, package);
     m
 }
 
-/// On empty space: the workspace actions (desktop.md §1); `can_remove`: this workspace is empty and not the only one.
+/// On empty space: the workspace actions (desktop.md §1; wave 53: a Windows room beside a new workspace); `can_remove`: this workspace is empty and not the only one.
 pub fn empty_items(can_remove: bool) -> Items {
     let mut m: Items = [None; 8];
     m[0] = item("Neues Terminal", Action::Terminal, true);
+    m[1] = item("Terminal als root", Action::RootTerminal, true);
     m[2] = item("Neuer Arbeitsraum", Action::NewWorkspace, true);
+    m[3] = item("Neuer Windows-Raum", Action::NewWindowsRoom, true);
     m[4] = item("bitscomp beenden", Action::Quit, true);
     m[6] = item("Arbeitsraum entfernen", Action::RemoveWorkspace, can_remove);
     m
@@ -101,11 +110,34 @@ pub fn item_rect(dir: usize, t: &Theme) -> Rect {
     Rect { x: x.round() as i32, y: (ay - h as f64 / 2.0).round() as i32, w, h }
 }
 
+/// Item `dir`'s box: `item_rect`, grown by its hint lines away from the centre (up for the upper items, down for
+/// the lower ones, both ways at the sides), so the label stays the first line.
+pub fn item_box(dir: usize, it: &Item, t: &Theme) -> Rect {
+    let r = item_rect(dir, t);
+    let extra = it.hint.len() as i32 * t.menu_hint_line;
+    let uy = unit(dir).1;
+    let y = if uy < -0.1 {
+        r.y - extra
+    } else if uy > 0.1 {
+        r.y
+    } else {
+        r.y - extra / 2
+    };
+    Rect { y, h: r.h + extra, ..r }
+}
+
 /// Half width and half height of the whole menu, rounded up to a multiple of 2 so its image maps 1:1 at 125 %.
-pub fn extent(t: &Theme) -> (i32, i32) {
+pub fn extent(items: &Items, t: &Theme) -> (i32, i32) {
     let up = |v: i32| (v + 1) / 2 * 2;
     let rings = t.menu_radius + RING_OUT + 2;
-    (up((t.menu_radius + t.menu_item_size.0).max(rings)), up((t.menu_radius + t.menu_item_size.1 / 2).max(rings)))
+    let (mut ex, mut ey) = ((t.menu_radius + t.menu_item_size.0).max(rings), (t.menu_radius + t.menu_item_size.1 / 2).max(rings));
+    for (d, it) in items.iter().enumerate() {
+        if let Some(it) = it {
+            let b = item_box(d, it, t);
+            (ex, ey) = (ex.max(-b.x).max(b.x + b.w), ey.max(-b.y).max(b.y + b.h));
+        }
+    }
+    (up(ex), up(ey))
 }
 
 /// The holographic rings (Details.dc.html): the dashed outer ring and the thin inner one, from the item ring.
@@ -113,8 +145,8 @@ pub const RING_OUT: i32 = 30;
 pub const RING_IN: i32 = 30;
 
 /// Keeps the whole menu on the output.
-pub fn clamp_centre(x: f64, y: f64, area: Rect, t: &Theme) -> (f64, f64) {
-    let (ex, ey) = extent(t);
+pub fn clamp_centre(x: f64, y: f64, area: Rect, items: &Items, t: &Theme) -> (f64, f64) {
+    let (ex, ey) = extent(items, t);
     let fit = |v: f64, lo: i32, len: i32, e: i32| {
         if len < 2 * e { (lo + len / 2) as f64 } else { v.clamp((lo + e) as f64, (lo + len - e) as f64) }
     };
@@ -124,7 +156,7 @@ pub fn clamp_centre(x: f64, y: f64, area: Rect, t: &Theme) -> (f64, f64) {
 /// Item boxes are hit directly; inside the ring the direction counts, so a quick flick picks an item too.
 pub fn hit(centre: (f64, f64), items: &Items, t: &Theme, x: f64, y: f64) -> MenuHit {
     let (dx, dy) = (x - centre.0, y - centre.1);
-    if let Some(d) = (0..8).find(|&d| items[d].is_some() && item_rect(d, t).contains(dx, dy)) {
+    if let Some(d) = (0..8).find(|&d| items[d].is_some_and(|it| item_box(d, &it, t).contains(dx, dy))) {
         return MenuHit::Item(d);
     }
     let dist = dx.hypot(dy);
@@ -149,9 +181,13 @@ mod tests {
         for (pinned, package) in [(false, false), (true, false), (false, true), (true, true)] {
             let m = library_items(pinned, package);
             let labels: Vec<(&str, bool)> = m.iter().flatten().map(|i| (i.label, i.enabled)).collect();
-            let pin = if pinned { "Lösen" } else { "An Startseite anheften" };
+            let pin = if pinned { "Lösen" } else { "Anheften" };
             assert_eq!(labels, [(pin, true), ("In neuer Kachel öffnen", true), ("Programm verwalten", package), ("Entfernen", package)]);
             assert_eq!(m[0].unwrap().action, Action::LibraryPin);
+            // Georg 27.11.: "Anheften" says where the pin goes; "Lösen" and the others carry no line.
+            let hint: &[&str] = if pinned { &[] } else { &["auf der Startseite und", "in der Favoritenleiste"] };
+            assert_eq!(m[0].unwrap().hint, hint);
+            assert!(m.iter().flatten().skip(1).all(|i| i.hint.is_empty()));
             assert_eq!((m[4].unwrap().action, m[6].unwrap().action), (Action::LibraryManage, Action::LibraryRemove));
         }
     }
@@ -159,8 +195,30 @@ mod tests {
     #[test]
     fn boxes_do_not_overlap() {
         let r: Vec<Rect> = (0..8).map(|d| item_rect(d, crate::theme::test_theme())).collect();
-        for a in 0..8 {
-            for b in a + 1..8 {
+        assert_apart(&r);
+        // The library's menu with "Anheften"'s hint lines: its grown box keeps clear of the others and inside the
+        // menu's image, as a hint in every other direction would.
+        let t = crate::theme::test_theme();
+        let m = library_items(false, true);
+        let boxes: Vec<Rect> = m.iter().enumerate().filter_map(|(d, it)| it.map(|it| item_box(d, &it, t))).collect();
+        assert_apart(&boxes);
+        assert_eq!(boxes[0].h, t.menu_item_size.1 + 2 * t.menu_hint_line, "two lines more");
+        assert_eq!(boxes[0].y + boxes[0].h, item_rect(0, t).y + item_rect(0, t).h, "the top item grows upwards, away from the centre");
+        let hinted = Item { label: PIN, hint: PIN_HINT, action: Action::LibraryPin, enabled: true };
+        for d in 0..8 {
+            let mut items: Items = [None; 8];
+            items[d] = Some(hinted);
+            let (ex, ey) = extent(&items, t);
+            let b = item_box(d, &hinted, t);
+            assert!(b.x >= -ex && b.x + b.w <= ex && b.y >= -ey && b.y + b.h <= ey, "direction {d}: {b:?} in {ex}x{ey}");
+            assert_eq!(hit((0.0, 0.0), &items, t, (b.x + b.w / 2) as f64, (b.y + 3) as f64), MenuHit::Item(d), "the grown part picks it");
+        }
+        assert_eq!(extent(&window_items(false, None, true, true), t), extent(&[None; 8], t), "a menu without hints keeps its size");
+    }
+
+    fn assert_apart(r: &[Rect]) {
+        for a in 0..r.len() {
+            for b in a + 1..r.len() {
                 let (p, q) = (r[a], r[b]);
                 let apart = p.x + p.w <= q.x || q.x + q.w <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y;
                 assert!(apart, "items {a} and {b} overlap: {p:?} {q:?}");
@@ -194,9 +252,11 @@ mod tests {
         assert_eq!(window_items(true, Some(true), false, false)[3].unwrap().label, "Wiederherstellen");
         assert!(window_items(false, Some(true), true, false)[3].is_none(), "a tile has no maximise item");
         let e = empty_items(false);
-        assert_eq!(e.iter().flatten().count(), 4);
+        assert_eq!(e.iter().flatten().count(), 6);
         assert_eq!(e[0].unwrap().action, Action::Terminal);
+        assert_eq!((e[1].unwrap().label, e[1].unwrap().action), ("Terminal als root", Action::RootTerminal), "STB");
         assert_eq!(e[2].unwrap().action, Action::NewWorkspace);
+        assert_eq!((e[3].unwrap().label, e[3].unwrap().action), ("Neuer Windows-Raum", Action::NewWindowsRoom));
         assert!(!e[6].unwrap().enabled && empty_items(true)[6].unwrap().enabled);
     }
 
@@ -205,16 +265,28 @@ mod tests {
         let t = crate::theme::test_theme();
         let font = crate::menu_draw::item_font(t);
         let w = ((t.menu_item_size.0 - 2 * crate::menu_draw::ITEM_PAD) as f64 * t.scale).round() as i32;
-        for it in window_items(false, None, true, true).iter().chain(window_items(true, Some(true), false, false).iter()).chain(empty_items(true).iter()).flatten() {
+        let all = [window_items(false, None, true, true), window_items(true, Some(true), false, false), empty_items(true), library_items(false, true), library_items(true, true)];
+        let hint = crate::menu_draw::hint_font(t);
+        for it in all.iter().flatten().flatten() {
             assert!(font.width(it.label) <= w, "{} is {} px, the box {w}", it.label, font.width(it.label));
+            for l in it.hint {
+                assert!(hint.width(l) <= w, "{l} is {} px, the box {w}", hint.width(l));
+                assert!(l.chars().all(|c| c == ' ' || hint.draws(c)), "{l}");
+            }
         }
     }
 
     #[test]
     fn menu_stays_on_the_output() {
         let area = Rect { x: 0, y: 0, w: 1000, h: 600 };
-        let (ex, ey) = extent(crate::theme::test_theme());
-        assert_eq!(clamp_centre(5.0, 5.0, area, crate::theme::test_theme()), (ex as f64, ey as f64));
-        assert_eq!(clamp_centre(500.0, 300.0, area, crate::theme::test_theme()), (500.0, 300.0));
+        let none: Items = [None; 8];
+        let (ex, ey) = extent(&none, crate::theme::test_theme());
+        assert_eq!(clamp_centre(5.0, 5.0, area, &none, crate::theme::test_theme()), (ex as f64, ey as f64));
+        assert_eq!(clamp_centre(500.0, 300.0, area, &none, crate::theme::test_theme()), (500.0, 300.0));
+        // The library's menu is taller by "Anheften"'s lines: it keeps them on the output too.
+        let lib = library_items(false, true);
+        let (_, ly) = extent(&lib, crate::theme::test_theme());
+        assert!(ly > ey);
+        assert_eq!(clamp_centre(5.0, 5.0, area, &lib, crate::theme::test_theme()).1, ly as f64);
     }
 }

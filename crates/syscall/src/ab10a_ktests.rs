@@ -13,28 +13,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use hal::entry::segs;
 use ktest::{TestResult, kassert, ktest};
+use crate::ktest_kit::{diff, have};
 
 const SEC: u64 = 1_000_000_000;
-
-fn have(path: &str) -> bool {
-    vfs::root_ns().lookup(path).is_ok()
-}
-
-fn diff(got: &str, want: &str) -> Vec<String> {
-    let g: Vec<&str> = got.lines().collect();
-    let mut d = Vec::new();
-    for (i, w) in want.lines().enumerate() {
-        match g.get(i) {
-            Some(l) if *l == w => {}
-            Some(l) => d.push(format!("line {}: got {l:?}, want {w:?}", i + 1)),
-            None => d.push(format!("line {}: missing, want {w:?}", i + 1)),
-        }
-    }
-    if g.len() > want.lines().count() {
-        d.push(format!("{} extra lines", g.len() - want.lines().count()));
-    }
-    d
-}
 
 ktest!("ab.ab10a.programs", Safe, programs);
 fn programs() -> TestResult {

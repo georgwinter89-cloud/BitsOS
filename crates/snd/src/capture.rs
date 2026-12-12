@@ -197,11 +197,6 @@ impl Capture {
         self.src().gone()
     }
 
-    /// Frames read since open.
-    pub fn frames_read(&self) -> u64 {
-        self.frames.load(Ordering::Acquire)
-    }
-
     /// Waits up to `timeout_ns` (one bounded slice, B4) until `frames` are waiting or the source is gone.
     pub fn wait(&self, frames: usize, timeout_ns: u64) -> bool {
         let src = self.src();

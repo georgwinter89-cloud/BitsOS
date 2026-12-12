@@ -12,8 +12,14 @@
 # rollback shows "1 Teil älter"; removing the old version takes the old oniguruma's .pkgs entry (gc); state c's
 # keyring package signed by an unknown key is refused and the keyring stays; state a's older database stays
 # refused on the update path; removal leaves no .pkgs entry. pk_update_check.py. Ports: MCP + 95, HTTP + 96.
+# proves: bitspkg update installs the new keyring first, then the new version with only the changed package, rolls back, collects garbage, and refuses an unknown signer
+# run: fullrun
+# vcpus: 4
+# mem: 4G
 set -eu -o pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 ROOT="$(pwd)"
 for t in python3 repo-add vercmp bsdtar gpg gpgconf zstd; do command -v $t >/dev/null || { echo "RED: $t missing on this host (this scenario needs it)"; exit 1; }; done
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/pk-95-update-fixture}"
@@ -59,7 +65,7 @@ python3 -I -m http.server --bind 127.0.0.1 --directory "$RUN_DIR/mirror" "$HTTP"
 SPID=$!
 echo "$SPID" > "$RUN_DIR/http.pid"
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=0;tz=UTC;screen=1280x800" > "$RUN_DIR/image.out" 2>&1 \
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;tz=UTC;screen=1280x800" > "$RUN_DIR/image.out" 2>&1 \
     || { tail -20 "$RUN_DIR/image.out"; echo "RED: image"; exit 1; }
 log="$RUN_DIR/serial.log"
 qmp="$RUN_DIR/q.qmp"

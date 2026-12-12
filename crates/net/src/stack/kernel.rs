@@ -36,15 +36,25 @@ pub fn hold_cards() -> Option<Hold> {
 }
 
 /// The stack's seed: TCP initial sequence numbers and DHCP transaction ids (smoltcp, mixed per card with its
-/// MAC and bring-up time, `Iface::new`) and the start of the ephemeral ports. The clock restarts at 0 with
-/// every kernel (a Reload too), so it alone would give every boot the same seed; the TSC runs on across a
-/// Reload and its low bits differ from boot to boot (firmware timing). That keeps a reloaded kernel off the old
-/// 4-tuples and sequence numbers, but it is NOT unpredictable: an attacker who can estimate the boot time can
-/// guess initial sequence numbers (off-path injection, RFC 6528). RDRAND belongs here as soon as hal has a safe
-/// wrapper (change request to CP: `hal::cpu::rdrand64`); this function is the only place to change.
+/// MAC and bring-up time, `Iface::new`) and the start of the ephemeral ports. The CPU's random source (RDSEED,
+/// else RDRAND: `hal::entry`, as the kernel's random pool takes it) makes it unpredictable (RFC 6528); the TSC
+/// and the clock beside it keep a CPU without either off the previous kernel's numbers after a Reload (the
+/// clock restarts at 0, the TSC runs on), though guessable then. A seed made without a hardware value is
+/// counted (`net.seed_without_hw`).
 pub fn seed() -> u64 {
-    super::mix64(hal::cpu::rdtsc() ^ time::now_ns().rotate_left(32) ^ 0x6274_736f_7332_6e33)
+    let hw = hal::entry::hw_seed().or_else(hal::entry::hw_random);
+    if hw.is_none() {
+        SEED_WITHOUT_HW.inc();
+        let n = SEED_WITHOUT_HW.get();
+        if n.is_power_of_two() {
+            klog::event!(Warn, "net", "stack.seed_without_hw", count = n, rdrand = hal::cpu::live().has("rdrand");
+                "no hardware random value for the stack's seed: TSC and clock only (guessable)");
+        }
+    }
+    super::seed_from(hal::cpu::rdtsc(), time::now_ns(), hw)
 }
+
+klog::counter!(pub(crate) SEED_WITHOUT_HW, "net.seed_without_hw");
 
 fn timer_fired(_: usize) {
     if let Some(s) = KERNEL.get() {

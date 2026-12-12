@@ -119,7 +119,8 @@ impl MemDev {
     }
 
     /// The `n`-th write from now on fails with `Io` (0: the next one).
-    pub fn fail_write_after(&self, n: Option<u64>) {
+    #[cfg(test)]
+    pub(crate) fn fail_write_after(&self, n: Option<u64>) {
         let mut st = self.st.lock();
         st.fail_write = n.map(|n| st.writes + n);
     }

@@ -1,7 +1,7 @@
 //! The QEMU refusals (V2-PLAN 9.1.1). One function, `check_qemu_args`, looks at the FINAL argument list.
 //! Whatever it cannot classify with confidence is refused: a false refusal costs a minute, a false pass can
 //! cost Georg's disk or a port he uses.
-use crate::util::lane_range;
+use crate::util::{lane_range, report};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -22,8 +22,8 @@ fn refuse<T>(rule: &'static str, detail: impl Into<String>) -> Result<T, Refusal
 }
 
 /// Ports that are never allowed: Georg's real mirror listener and the V1 MCP ports.
-const ALWAYS_REFUSED: [u32; 3] = [6666, 8765, 8770];
-const EPHEMERAL: (u32, u32) = (32768, 60999);
+pub(crate) const ALWAYS_REFUSED: [u32; 3] = [6666, 8765, 8770];
+pub(crate) const EPHEMERAL: (u32, u32) = (32768, 60999);
 
 struct Ctx<'a> {
     lane: &'a str,
@@ -66,9 +66,18 @@ fn tail_port(cx: &Ctx, s: &str, what: &str) -> Result<(), Refusal> {
     port_str(cx, s.rsplit(':').next().unwrap_or(s), what)
 }
 
+/// `p` against the current folder. Without one (it was deleted) a relative path stays relative, so it lies outside
+/// every worktree and is refused; the error is reported.
+fn absolute(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    report(std::env::current_dir(), || "cannot read the current folder".into()).unwrap_or_default().join(p)
+}
+
 /// Lexical normalisation, then symlink resolution of the longest existing ancestor.
 fn resolve(p: &Path) -> PathBuf {
-    let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
+    let abs = absolute(p);
     let mut norm = PathBuf::new();
     for c in abs.components() {
         match c {
@@ -100,7 +109,7 @@ fn resolve(p: &Path) -> PathBuf {
 }
 
 fn lexical(p: &Path) -> PathBuf {
-    let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
+    let abs = absolute(p);
     let mut norm = PathBuf::new();
     for c in abs.components() {
         match c {
@@ -186,6 +195,32 @@ fn split_opts(s: &str) -> Vec<String> {
     out
 }
 
+/// The `file=` of every `-drive` that QEMU may write (not `readonly=on`), in order, as QEMU reads them: the image
+/// files `xtask qemu` syncs before the start (`qemu_sync`). `fat:` folders stay in the list; the caller skips
+/// what is not a regular file.
+pub fn writable_drive_files(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in args.windows(2) {
+        if w[0] != "-drive" {
+            continue;
+        }
+        let segs = split_opts(&w[1]);
+        if is_readonly(&segs) {
+            continue;
+        }
+        out.extend(segs.iter().filter_map(|s| match kv(s) {
+            ("file", Some(v)) => Some(v.to_string()),
+            _ => None,
+        }));
+    }
+    out
+}
+
+/// The spellings QEMU takes for a read-only drive: the path rule's OVMF exception and the sync's skip read one list.
+fn is_readonly(segs: &[String]) -> bool {
+    segs.iter().any(|s| matches!(s.as_str(), "readonly=on" | "readonly=true" | "read-only=on" | "read-only=true"))
+}
+
 fn kv(seg: &str) -> (&str, Option<&str>) {
     match seg.split_once('=') {
         Some((k, v)) => (k, Some(v)),
@@ -226,7 +261,7 @@ fn scan_token(cx: &Ctx, tok: &str) -> Result<(), Refusal> {
 /// Generic `key=value` scan: file-like keys are paths, wherever they occur (but not inside `-append`).
 fn scan_keys(cx: &Ctx, tok: &str) -> Result<(), Refusal> {
     let segs = split_opts(tok);
-    let ro = segs.iter().any(|s| matches!(s.as_str(), "readonly=on" | "readonly=true" | "read-only=on" | "read-only=true"));
+    let ro = is_readonly(&segs);
     for s in &segs {
         let (k, v) = kv(s);
         let Some(v) = v else { continue };

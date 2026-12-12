@@ -73,7 +73,11 @@ fn section(a: &mut Acc, s: &Section, m: &Model, i: &Inputs, x: i32, mut y: i32, 
                 }
                 if reset {
                     let at = if h == ROW_H { cx - RESET_W - 12 } else { cx + controls_width(row, avail) + 12 };
-                    a.parts.push((Part::Reset(r), Rect { x: at, y: cy, w: RESET_W, h: CTL_H }));
+                    let b = match &row.kind {
+                        Kind::Sets(_) => crate::page_anim::reset_at(x, y, w, RESET_W),
+                        _ => Rect { x: at, y: cy, w: RESET_W, h: CTL_H },
+                    };
+                    a.parts.push((Part::Reset(r), b));
                 }
                 a.rows[r] = Rect { x, y, w, h };
                 a.last[r] = r + 1 == range.end;

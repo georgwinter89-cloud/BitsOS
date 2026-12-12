@@ -317,3 +317,23 @@ mod tests {
         assert_eq!(utimes(Some([(0, UTIME_NOW), (0, UTIME_NOW)])).unwrap().valid & ATTR_TOUCH, ATTR_TOUCH);
     }
 }
+
+impl crate::dentry::Dentry {
+    /// Owner and mode of a new node in this directory: a set-group-ID directory gives its group, and its
+    /// S_ISGID to new directories (`inode_init_owner`, linux-7.3.1/fs/inode.c:2718); a new group-executable
+    /// file keeps S_ISGID only when the creator is in that group or root (`mode_strip_sgid`, inode.c:3060).
+    pub fn init_owner(&self, mut mode: u32, mut cred: Cred) -> (u32, Cred) {
+        let dir_mode = self.inode.meta.mode();
+        if dir_mode & crate::abi::S_ISGID == 0 {
+            return (mode, cred);
+        }
+        let gid = self.inode.meta.gid();
+        if mode & uapi::S_IFMT == uapi::S_IFDIR {
+            mode |= crate::abi::S_ISGID;
+        } else if mode & (crate::abi::S_ISGID | crate::abi::S_IXGRP) == crate::abi::S_ISGID | crate::abi::S_IXGRP && cred.uid != 0 && !crate::inode::in_group(cred, gid) {
+            mode &= !crate::abi::S_ISGID;
+        }
+        cred.gid = gid;
+        (mode, cred)
+    }
+}

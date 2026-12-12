@@ -257,6 +257,8 @@ struct Fake {
     pivots: Cell<usize>,
     /// CAP_SYS_ADMIN over every super block's user namespace (`admin_over`); off unless a test sets it.
     sb_admin: Cell<bool>,
+    /// The one IPC namespace the fake's caller is in: its mqueue instance, as `IpcNs` keeps it.
+    ipc: core::cell::RefCell<Option<(Arc<SuperBlock>, Arc<crate::Dentry>)>>,
 }
 
 impl MountPerms for Fake {
@@ -288,6 +290,9 @@ impl MountPerms for Fake {
     fn chroot_fs_refs(&self, _: &Path, _: &Path) {
         self.pivots.set(self.pivots.get() + 1);
     }
+    fn mqueue_instance(&self, make: &mut dyn FnMut() -> (Arc<SuperBlock>, Arc<crate::Dentry>)) -> (Arc<SuperBlock>, Arc<crate::Dentry>) {
+        self.ipc.borrow_mut().get_or_insert_with(make).clone()
+    }
 }
 
 const USER: Cred = Cred { uid: 1000, gid: 1000 };
@@ -299,7 +304,7 @@ fn syscalls_in_linux_order() {
     let fds = FdTable::new();
     let fs = FsState::new();
     let s = Sys { mem: &mem, fds: &fds, fs: &fs, ns: &ns, cred: Cred::ROOT, subject: policy::Subject::KERNEL };
-    let p = Fake { admin: true, pivots: Cell::new(0), sb_admin: Cell::new(false) };
+    let p = Fake { admin: true, pivots: Cell::new(0), sb_admin: Cell::new(false), ipc: Default::default() };
     let st = |x: &[u8]| mem.cstr(x);
     let call = |f: fn(&Sys<'_>, crate::sys::Args, &dyn MountPerms) -> i64, a: [u64; 6]| f(&s, a, &p);
     // Type unknown, no type, bad options, a bad pointer, a missing directory.
@@ -360,7 +365,7 @@ fn syscalls_in_linux_order() {
     assert_eq!(call(sys_mount::pivot_root, [st(b"/b"), st(b"/b/old"), 0, 0, 0, 0]), 0);
     assert_eq!(p.pivots.get(), 1);
     // Without the capability: EPERM after the lookups (mount, and pivot_root's two: linux-7.3.1/fs/namespace.c:4934).
-    let q = Fake { admin: false, pivots: Cell::new(0), sb_admin: Cell::new(false) };
+    let q = Fake { admin: false, pivots: Cell::new(0), sb_admin: Cell::new(false), ipc: Default::default() };
     let s2 = Sys { mem: &mem, fds: &fds, fs: &fs, ns: &ns, cred: USER, subject: policy::Subject::KERNEL };
     assert_eq!(sys_mount::mount(&s2, [0, st(b"/nope"), st(b"tmpfs"), 0, 0, 0], &q), -ENOENT);
     assert_eq!(sys_mount::mount(&s2, [0, st(b"/"), st(b"tmpfs"), 0, 0, 0], &q), -EPERM);
@@ -412,7 +417,7 @@ fn refused_remount_changes_nothing() {
     let fds = FdTable::new();
     let fs = FsState::new();
     let s = Sys { mem: &mem, fds: &fds, fs: &fs, ns: &ns, cred: Cred::ROOT, subject: policy::Subject::KERNEL };
-    let p = Fake { admin: true, pivots: Cell::new(0), sb_admin: Cell::new(false) };
+    let p = Fake { admin: true, pivots: Cell::new(0), sb_admin: Cell::new(false), ipc: Default::default() };
     let st = |x: &[u8]| mem.cstr(x);
     assert_eq!(sys_mount::mount(&s, [st(b"tmpfs"), st(b"/b"), st(b"tmpfs"), 0, st(b"size=1m"), 0], &p), 0);
     // do_remount: a bad option is EINVAL, the missing capability over the super block EPERM, and neither
@@ -427,7 +432,7 @@ fn refused_remount_changes_nothing() {
 
 #[test]
 fn hostile_tmpfs_options() {
-    let p = Fake { admin: true, pivots: Cell::new(0), sb_admin: Cell::new(false) };
+    let p = Fake { admin: true, pivots: Cell::new(0), sb_admin: Cell::new(false), ipc: Default::default() };
     let parse = |s: &[u8]| {
         let o = mount_fs_opts(s);
         let mut r = Err(0);
@@ -592,7 +597,7 @@ fn hard_links_on_tmpfs() {
     let fds = FdTable::new();
     let fs = FsState::new();
     let s = Sys { mem: &mem, fds: &fds, fs: &fs, ns: &ns, cred: Cred::ROOT, subject: policy::Subject::KERNEL };
-    let p = Fake { admin: true, pivots: Cell::new(0), sb_admin: Cell::new(false) };
+    let p = Fake { admin: true, pivots: Cell::new(0), sb_admin: Cell::new(false), ipc: Default::default() };
     let st = |x: &[u8]| mem.cstr(x);
     let c = Ctx::kernel(&ns);
     let nlink = |path: &[u8]| c.lookup(None, path, false).unwrap().dentry.inode.meta.nlink();
@@ -741,3 +746,38 @@ fn a_mount_with_its_binds_and_its_recursive_umount() {
     ns.umount_recursive(&d).unwrap();
     assert!(c.lookup(None, b"/d/sub", true).is_err() && c.lookup(None, b"/d/place", true).is_err(), "both gone");
 }
+
+/// `nr_inodes=` holds a tmpfs mount to its inode slots as Linux's `shmem_reserve_inode` and `shmem_link` do (the
+/// root holds one): a create, mkdir, symlink or extra hard link past them is ENOSPC, and a name removed gives its
+/// slot back. Without it a program could fill the kernel heap with empty files in /tmp.
+#[test]
+fn nr_inodes_is_a_limit() {
+    let (ns, _) = view();
+    let mem = Mem::new();
+    let fds = FdTable::new();
+    let fs = FsState::new();
+    let s = Sys { mem: &mem, fds: &fds, fs: &fs, ns: &ns, cred: Cred::ROOT, subject: policy::Subject::KERNEL };
+    let p = Fake { admin: true, pivots: Cell::new(0), sb_admin: Cell::new(false), ipc: Default::default() };
+    let st = |x: &[u8]| mem.cstr(x);
+    assert_eq!(sys_mount::mount(&s, [st(b"tmpfs"), st(b"/b"), st(b"tmpfs"), 0, st(b"nr_inodes=4"), 0], &p), 0);
+    let c = Ctx::kernel(&ns);
+    c.open(None, b"/b/f", O_CREAT | O_WRONLY, 0o644).unwrap();
+    c.mkdir(None, b"/b/d", 0o755).unwrap();
+    c.symlink(b"f", None, b"/b/s").unwrap();
+    assert_eq!(errno(c.open(None, b"/b/g", O_CREAT | O_WRONLY, 0o644)), ENOSPC, "a fourth inode besides the root");
+    assert_eq!(errno(c.mkdir(None, b"/b/e", 0o755)), ENOSPC);
+    assert_eq!(errno(c.symlink(b"f", None, b"/b/t")), ENOSPC);
+    assert_eq!(errno(c.link(None, b"/b/f", None, b"/b/d/h", false)), ENOSPC, "a hard link takes a slot too");
+    assert_eq!(errno(c.lookup(None, b"/b/d/h", true)), ENOENT, "the refused link left no name");
+    c.unlink(None, b"/b/s").unwrap();
+    c.link(None, b"/b/f", None, b"/b/d/h", false).unwrap();
+    assert_eq!(errno(c.open(None, b"/b/g", O_CREAT | O_WRONLY, 0o644)), ENOSPC, "the link holds the freed slot");
+    c.unlink(None, b"/b/d/h").unwrap();
+    c.open(None, b"/b/g", O_CREAT | O_WRONLY, 0o644).unwrap();
+    let b = c.lookup(None, b"/b", true).unwrap();
+    let sf = crate::statfs::of(&b.mnt.sb, false).unwrap();
+    assert_eq!((sf.files, sf.ffree), (4, 0), "statfs shows the limit it is held to");
+}
+
+#[path = "mnt_mqueue_tests.rs"]
+mod mqueue;

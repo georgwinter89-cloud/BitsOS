@@ -195,9 +195,6 @@ const START_TAIL: &[Step] = &[
 pub const HW_START: Seq =
     &[START_HEAD, ASPM_OFF, START_8125, START_8126A, START_COMMON, EXIT_L1_ON, ASPM_OFF, START_TAIL];
 
-/// `rtl_irq_enable` (M:1661).
-pub const IRQ_ON: &[Step] = &[Wr32(INTR_MASK, crate::irq::IRQ_MASK)];
-
 const RX_CLOSE: &[Step] = &[Mod32 { off: RX_CONFIG, clear: RX_ACCEPT_MASK, set: 0 }]; // M:2708
 const AFTER_GATE: &[Step] = &[Delay(2000)]; // M:4292
 

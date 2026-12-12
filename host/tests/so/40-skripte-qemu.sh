@@ -7,8 +7,14 @@
 # to bits, in its command view: ssl, sqlite3, zlib, ctypes, curses, readline, lzma, bz2, decimal and the de_DE
 # locale of the closure's glibc; the shared /tmp and the home; the module bitsos calling bits inside the view.
 # skripte_check.py. Ports: MCP at the lane's port + 40, HTTP + 41.
+# proves: python installed from the fixture mirror runs on V2 as uid 1000 in its command view with ssl, sqlite3, zlib, ctypes, curses, locale and the bitsos module
+# run: fullrun
+# vcpus: 4
+# mem: 4G
 set -eu -o pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 ROOT="$(pwd)"
 for t in python3 repo-add vercmp bsdtar; do command -v $t >/dev/null || { echo "RED: $t missing on this host (this scenario needs it)"; exit 1; }; done
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/so-40-skripte-qemu}"
@@ -42,7 +48,7 @@ trap cleanup EXIT
 python3 -I -m http.server --bind 127.0.0.1 --directory "$RUN_DIR/mirror" "$HTTP" > "$RUN_DIR/http.log" 2>&1 &
 SPID=$!
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=0;tz=UTC;screen=1280x800" > "$RUN_DIR/image.out" 2>&1 \
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;tz=UTC;screen=1280x800" > "$RUN_DIR/image.out" 2>&1 \
     || { tail -20 "$RUN_DIR/image.out"; echo "RED: image"; exit 1; }
 log="$RUN_DIR/serial.log"
 qmp="$RUN_DIR/q.qmp"

@@ -116,11 +116,12 @@ fn coreutils() -> TestResult {
 }
 
 /// The value of auxv entry `key` in a saved auxv (key, value pairs).
-fn aux(v: &[u64], key: u64) -> Option<u64> {
+pub(crate) fn aux(v: &[u64], key: u64) -> Option<u64> {
     v.chunks(2).find(|c| c[0] == key).and_then(|c| c.get(1).copied())
 }
 
-// The layout before the first instruction (held), against the plan computed here from the file's headers.
+// The layout before the first instruction (held), against the plan computed here from the file's headers:
+// Linux's fixed one (ADDR_NO_RANDOMIZE, `setarch -R`); ab.aslr.* check the random one.
 ktest!("ab.ab8.layout", Safe, layout);
 fn layout() -> TestResult {
     if let Err(skip) = link_libs() {
@@ -130,13 +131,15 @@ fn layout() -> TestResult {
     let img = crate::read_program(&ns, "/bin/dyn-hello").map_err(|e| format!("{e}"))?;
     let e = elf::Elf::parse(&img, hal::USER_TOP)?;
     kassert!(e.interp.as_deref() == Some(&b"/lib64/ld-linux-x86-64.so.2"[..]), "PT_INTERP {:?}", e.interp);
-    let plan = load::plan(&e, mm::MMAP_TOP, crate::STACK_TOP - crate::STACK_SIZE - crate::image::STACK_GAP)?;
+    let mmap_top = crate::aslr::mmap_base(0, crate::STACK_SIZE, false);
+    let plan = load::plan(&e, mmap_top, hal::USER_TOP - crate::STACK_SIZE - crate::image::STACK_GAP, load::ELF_ET_DYN_BASE)?;
     kassert!(plan.start == 0x5555_5555_4000, "a gcc PIE starts at ELF_ET_DYN_BASE: {:#x}", plan.start);
     let out = Capture::new(1 << 16);
     let argv = ["dyn-hello"];
     let mut o = SpawnOptions::new(&argv, &[], PROG);
     o.stdout = Some(out.clone() as Arc<dyn File>);
     o.held = true;
+    o.personality = uapi::ab::personality::ADDR_NO_RANDOMIZE;
     let p = crate::spawn_with("/bin/dyn-hello", &o).map_err(|e| format!("{e}"))?;
     let auxv = p.saved_auxv.lock().clone();
     let vmas = p.mm.vmas();
@@ -152,7 +155,7 @@ fn layout() -> TestResult {
     let vdso = aux(&auxv, AT_SYSINFO_EHDR).unwrap_or(0);
     kassert!(vdso != 0 && vdso < base, "AT_SYSINFO_EHDR {vdso:#x}, loader {base:#x}");
     kassert!(vmas.iter().any(|v| v.end == vdso && v.end - v.start == 4096 && v.prot.read && !v.prot.write && !v.prot.exec), "no read-only vvar page before the vDSO: {vmas:?}");
-    kassert!(base != 0 && base < mm::MMAP_TOP && mm::MMAP_TOP - base < (4 << 20), "AT_BASE {base:#x}: the loader top-down below the mmap base");
+    kassert!(base != 0 && base < mmap_top && mmap_top - base < (4 << 20), "AT_BASE {base:#x}: the loader top-down below the mmap base");
     kassert!(brk == plan.end, "break {brk:#x}, image end {:#x}", plan.end);
     // Program and loader are file mappings (no copied Image memory), the first program page at its address.
     kassert!(!vmas.iter().any(|v| v.kind == VmaKind::Image), "copied image memory: {vmas:?}");
@@ -245,7 +248,9 @@ fn one_level() -> TestResult {
     kassert!(st == ExitStatus::Exited(0) && out.contents().len() == 8, "{} with {} bytes out: not started at the interpreter's entry", st.describe(), out.contents().len());
     kassert!(aux(&auxv, uapi::auxv::AT_ENTRY) == Some(entry), "AT_ENTRY {:?}, the program's is {entry:#x}", aux(&auxv, uapi::auxv::AT_ENTRY));
     let base = aux(&auxv, uapi::auxv::AT_BASE).unwrap_or(0);
-    kassert!(base != 0 && base < mm::MMAP_TOP, "AT_BASE {base:#x}");
+    // Below the highest mmap base an exec can get (the random ones lie below the fixed one).
+    let top = crate::aslr::mmap_base(0, crate::STACK_SIZE, false);
+    kassert!(base != 0 && base < top, "AT_BASE {base:#x}");
     Ok(())
 }
 

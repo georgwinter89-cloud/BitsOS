@@ -78,7 +78,7 @@ pub enum ApertureError {
 /// What keeps a RAM aperture's frames allocated while the map lives (and, for a page list, where they are).
 enum Keep {
     Mmio,
-    Ram(#[allow(dead_code)] Arc<DmaBuffer>),
+    Ram(#[allow(dead_code, reason = "held only so the buffer's frames stay allocated while the map lives")] Arc<DmaBuffer>),
     Pages(Arc<DmaPages>),
     Frames(Arc<Vec<Arc<CachePage>>>),
 }
@@ -247,7 +247,7 @@ impl DeviceMap {
     }
 
     /// Address spaces mapping this device now.
-    pub fn mapped_by(&self) -> usize {
+    pub(crate) fn mapped_by(&self) -> usize {
         self.spaces.lock().iter().filter(|w| w.strong_count() > 0).count()
     }
 

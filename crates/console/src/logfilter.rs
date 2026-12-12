@@ -53,7 +53,7 @@ pub fn name(level: u8) -> &'static str {
 pub const CHOICES: &str = "off, error, warn, info, debug or all";
 
 /// Info events the quiet console still shows: (subsystem, name). A name ending in '.' matches every name with that
-/// prefix. Boot milestones, the network's link and address, MCP reachable, the watchdog, init, Reload, power,
+/// prefix. Boot milestones, the network's link and address, MCP reachable (the gate for bitsmcp armed), the watchdog, init, Reload, power,
 /// input devices coming and going (Georg's replug test). Warn and Error are shown anyway (link down, DHCP lost,
 /// init died, reload failed).
 pub const IMPORTANT: &[(&str, &str)] = &[
@@ -63,11 +63,10 @@ pub const IMPORTANT: &[(&str, &str)] = &[
     ("net", "iface.link_up"),
     ("net", "dhcp.lease"),
     ("net", "addr.static"),
-    ("mcp", "server.start"),
+    ("mcp", "gate.armed"),
     ("mcp", "reboot.requested"),
     ("watchdog", "armed"),
     ("watchdog", "absent"),
-    ("watchdog", "resumed"),
     ("ul", "init."),
     ("kexec", "reload."),
     ("power", "reboot.requested"),

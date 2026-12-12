@@ -9,7 +9,8 @@
 //!   refusals FS's part leaves out (O_NOATIME for a file the caller does not own: EPERM; O_DIRECT on a file
 //!   without direct I/O, i.e. anything but a FIFO or a regular tmpfs/FAT file: EINVAL);
 //! - record locks F_GETLK/F_SETLK/F_SETLKW and the OFD variants: `proc::locks` (real POSIX and OFD locks:
-//!   conflicts between processes, waits, EDEADLK, release at close and exit);
+//!   conflicts between processes, waits, EDEADLK, release at close and exit; F_GETLK's pid as the caller's pid
+//!   namespace numbers it, `locks_translate_pid`);
 //! - F_ADD_SEALS/F_GET_SEALS: the file's own `File::fcntl` (FS-10's memfd; EINVAL for every other file, as
 //!   `memfd_fcntl` answers);
 //! - F_SETOWN/F_GETOWN(_EX), F_GETOWNER_UIDS, F_SETSIG/F_GETSIG: the open file description's owner, kept here
@@ -23,11 +24,8 @@
 //! - F_GET_RW_HINT/F_SET_RW_HINT: the inode's write-life hint (kept here; the block layer has no use yet);
 //! - F_DUPFD_QUERY (Linux 6.10, CachyOS): whether another fd names the same open file.
 //!
-//! `sys_fcntl` and the lock-releasing `sys_close`/`sys_dup2`/`sys_dup3` are registered by FS's vfs-sys's
-//! plain versions until the desk applies AB-5's integration patch, which removes those four `fs_call!` lines
-//! and registers these here; the ktests call them directly meanwhile, and
-//! `ab.ab5.programs` runs the fcntl transcript once they are registered. flock (73) and close_range (436, with
-//! the lock release for each fd it closes) are registered here.
+//! `sys_fcntl`, the lock-releasing `sys_close`/`sys_dup2`/`sys_dup3`, flock (73) and close_range (436, with the
+//! lock release for each fd it closes) are registered here (vfs-sys's plain versions of the first four went).
 
 use proc::cred::Cap;
 use crate::SysCtx;
@@ -199,7 +197,7 @@ pub fn sys_fcntl(c: &mut SysCtx<'_>) -> i64 {
             Err(e) => -e,
         },
         F_GETLK | F_OFD_GETLK => ret(getlk(c, &f, cmd, arg)),
-        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => ret(setlk(c, &f, cmd, arg)),
+        F_SETLK | F_SETLKW | F_OFD_SETLK | F_OFD_SETLKW => ret(setlk(c, fd, &f, cmd, arg)),
         // FS-10's memfd answers in its `File::fcntl`; a file without its own answer goes to FS's fcntl (EINVAL
         // today, `memfd_fcntl` for a non-shmem file), so FS-10 may put the seals in either place.
         F_ADD_SEALS | F_GET_SEALS => match f.file.fcntl(cmd, arg as u32 as u64, c.proc.fs_cred()) {
@@ -349,15 +347,18 @@ fn getlk(c: &SysCtx<'_>, f: &Arc<OpenFile>, cmd: u64, arg: u64) -> Result<i64, E
             l.raw[2..4].copy_from_slice(&0i16.to_le_bytes());
             l.raw[8..16].copy_from_slice(&k.start.to_le_bytes());
             l.raw[16..24].copy_from_slice(&k.len().to_le_bytes());
-            l.raw[24..28].copy_from_slice(&k.pid.to_le_bytes());
+            // `locks_translate_pid(.., task_active_pid_ns(current))`: OFD -1, else the caller's number (0: not
+            // visible from its namespace).
+            let pid = if k.pid > 0 { crate::ns_sys::vnr(c, k.pid as u32) as i32 } else { k.pid };
+            l.raw[24..28].copy_from_slice(&pid.to_le_bytes());
         }
     }
     c.proc.mm.copy_to_user(arg, &l.raw).map_err(|_| EFAULT)?;
     Ok(0)
 }
 
-/// `fcntl_setlk`.
-fn setlk(c: &SysCtx<'_>, f: &Arc<OpenFile>, cmd: u64, arg: u64) -> Result<i64, Errno> {
+/// `fcntl_setlk` on `fd`, which named `f` when the call began.
+fn setlk(c: &SysCtx<'_>, fd: usize, f: &Arc<OpenFile>, cmd: u64, arg: u64) -> Result<i64, Errno> {
     let l = read_flock(c, arg)?;
     let (typ, start, end) = to_range(f, l.l_type, l.whence, l.start, l.len)?;
     // `check_fmode_for_setlk`.
@@ -371,6 +372,13 @@ fn setlk(c: &SysCtx<'_>, f: &Arc<OpenFile>, cmd: u64, arg: u64) -> Result<i64, E
     let wait = matches!(cmd, F_SETLKW | F_OFD_SETLKW);
     let p = c.proc.clone();
     locks::set(f, &owner_for(c, f, ofd), typ, start, end, wait, &|| p.signal_pending())?;
+    // Linux's close/fcntl race recovery: a close of `fd` while the lock was being set (by another thread, or
+    // during an F_SETLKW wait) found no lock to drop yet, so the new POSIX lock goes now and the call answers
+    // EBADF, as `filp_flush` would have dropped it.
+    if typ != LockType::Unlock && !ofd && !c.proc.fds.names(fd, f) {
+        locks::closed(&c.proc.fds, f);
+        return Err(EBADF);
+    }
     Ok(0)
 }
 
@@ -397,7 +405,7 @@ pub(crate) fn sys_flock(c: &mut SysCtx<'_>) -> i64 {
         return -EBADF;
     }
     let p = c.proc.clone();
-    ret(locks::flock(&f, typ, cmd & LOCK_NB == 0, &|| p.signal_pending()).map(|_| 0))
+    ret(locks::flock(&f, typ, c.proc.pid, cmd & LOCK_NB == 0, &|| p.signal_pending()).map(|_| 0))
 }
 crate::syscall_nr!(uapi::ab::nr_more::FLOCK, "flock", sys_flock);
 

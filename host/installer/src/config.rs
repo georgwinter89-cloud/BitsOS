@@ -63,7 +63,7 @@ pub fn check_screen(s: &str) -> Result<(), String> {
 }
 
 fn key_of(line: &str) -> Option<&str> {
-    let l = line.split('#').next().unwrap_or("").trim();
+    let l = line.split_once('#').map_or(line, |(l, _)| l).trim();
     l.split_once('=').map(|(k, _)| k.trim())
 }
 

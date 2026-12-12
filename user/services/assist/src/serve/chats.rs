@@ -17,8 +17,20 @@ pub const PICTURE_SENT: &str = "[Ein Bild des Fensters wurde mitgeschickt; es is
 /// The longest title.
 const TITLE_MAX: usize = 80;
 
+static LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The wall clock in milliseconds as a stamp that never repeats in this process: the list sorts by it, and two
+/// chats touched in the same millisecond must still keep the order they were touched in.
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let mut last = LAST_MS.load(Ordering::Relaxed);
+    loop {
+        let next = wall.max(last.saturating_add(1));
+        match LAST_MS.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(now) => last = now,
+        }
+    }
 }
 
 /// The folder of the chats: `$XDG_DATA_HOME/bitsos/chats`, else `.local/share/bitsos/chats` in the owner's home
@@ -177,15 +189,20 @@ impl Store {
         self.dir.join(format!("{id}.jsonl"))
     }
 
-    fn ensure_dir(&self) -> Result<(), String> {
+    /// The folder, there and owner-only; before every line, so a folder opened later takes no more lines either.
+    pub fn private(&self) -> Result<(), String> {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
-        Ok(())
+        // Chats in a folder others can read are not taken: the reason goes to the journal and into the answer.
+        std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            crate::report::failed("serve.chat.dir_open", &self.dir.display().to_string(), &e);
+            format!("{}: der Ordner lässt sich nicht auf „nur für dich“ stellen: {e}", self.dir.display())
+        })
     }
 
     /// `new`: the chat's head line, which alone makes the file. Any other line goes only into a file that is
     /// there: a question still at work in a chat that was removed must not leave a file without its head.
     fn append(&self, id: &str, line: &Json, new: bool) -> Result<(), String> {
+        self.private()?;
         let p = self.path(id);
         let mut f = std::fs::OpenOptions::new().read(true).append(true).create_new(new).mode(0o600).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         // A line cut short (the machine went off while it was written) is ended first, so it spoils only itself.
@@ -198,7 +215,6 @@ impl Store {
 
     /// A new chat, written at once (it is in the list after a restart even before its first question).
     pub fn create(&self, origin: Origin, app: Option<&str>, title: Option<&str>) -> Result<Meta, String> {
-        self.ensure_dir()?;
         let now = now_ms();
         let named = title.map(title_of).filter(|t| !t.is_empty());
         let meta = Meta { id: new_id(), origin, app: app.map(title_of).filter(|a| !a.is_empty()), title: named.clone().unwrap_or_else(|| "Neuer Chat".into()), named: named.is_some(), created: now, updated: now, turns: 0 };
@@ -217,7 +233,15 @@ impl Store {
     /// Every chat in the folder; what cannot be read is listed apart.
     pub fn load_all(&self) -> (Vec<Loaded>, Vec<Skipped>) {
         let (mut ok, mut bad) = (Vec::new(), Vec::new());
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return (ok, bad) };
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            // No chats yet.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (ok, bad),
+            Err(e) => {
+                crate::report::failed("serve.chat.dir_unreadable", &self.dir.display().to_string(), e);
+                return (ok, bad);
+            }
+        };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(id) = name.strip_suffix(".jsonl") else { continue };
@@ -254,8 +278,12 @@ impl Store {
             turns: 0,
         };
         let mut records = Vec::new();
+        let mut bad = 0u64;
         for line in lines {
-            let Some((r, at)) = json::parse(line).ok().as_ref().and_then(Record::parse) else { continue };
+            let Some((r, at)) = json::parse(line).ok().as_ref().and_then(Record::parse) else {
+                bad += 1;
+                continue;
+            };
             m.updated = m.updated.max(at);
             match &r {
                 Record::Georg { text, .. } => {
@@ -271,6 +299,10 @@ impl Store {
                 _ => {}
             }
             records.push((r, at));
+        }
+        // Left out as before (a line cut by a crash, or of a newer assistant); said with its count.
+        if bad > 0 {
+            crate::report::failed("serve.chat.bad_lines", id, format!("{bad} lines not understood"));
         }
         Ok(Loaded { meta: m, records })
     }
@@ -304,6 +336,17 @@ mod tests {
         let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../../target/assist-chats-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         Store::at(d)
+    }
+
+    /// Chat stamps never repeat, also many within one millisecond, so the list keeps the order of touching.
+    #[test]
+    fn stamps_never_repeat_also_within_one_millisecond() {
+        let mut last = now_ms();
+        for _ in 0..10_000 {
+            let next = now_ms();
+            assert!(next > last, "{next} after {last}");
+            last = next;
+        }
     }
 
     #[test]
@@ -344,6 +387,35 @@ mod tests {
         assert!(!s.file(&m.id).exists(), "a file without its head would be skipped with a notice at every start");
         let (ok, bad) = s.load_all();
         assert_eq!((ok.len(), bad.len()), (0, 0), "{bad:?}");
+        let _ = std::fs::remove_dir_all(&s.dir);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_made_private_takes_no_chat() {
+        // The kernel refuses every chmod in /proc, root's too (fs/proc/base.c proc_setattr).
+        let s = Store::at(PathBuf::from("/proc/self/task"));
+        let e = s.create(Origin::Sidebar, None, None).unwrap_err();
+        assert!(e.starts_with("/proc/self/task: ") && e.contains("„nur für dich“"), "{e}");
+        // A line for a chat already there is refused for the folder first, before its file is looked for.
+        let e = s.add("c1-0", &Record::Assistant("Hallo".into())).unwrap_err();
+        assert!(e.starts_with("/proc/self/task: ") && e.contains("„nur für dich“"), "{e}");
+        // The folder lists this process's threads, which come and go with the other tests; no chat is among them.
+        assert!(std::fs::read_dir(&s.dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".jsonl")));
+    }
+
+    #[test]
+    fn a_missing_or_open_folder_is_made_private_and_takes_chats() {
+        let s = store("fresh");
+        let m = s.create(Origin::Sidebar, None, None).unwrap();
+        assert!(check_mode(&s.dir) && s.load(&m.id).is_ok());
+        std::fs::set_permissions(&s.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m2 = s.create(Origin::Popup, None, None).unwrap();
+        assert!(check_mode(&s.dir) && s.load(&m2.id).is_ok());
+        assert_eq!(std::fs::metadata(&s.dir).unwrap().permissions().mode() & 0o777, 0o700);
+        // Opened again while chats are in it: the next line closes it before it is written.
+        std::fs::set_permissions(&s.dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        s.add(&m.id, &Record::Assistant("Hallo".into())).unwrap();
+        assert_eq!(std::fs::metadata(&s.dir).unwrap().permissions().mode() & 0o777, 0o700);
         let _ = std::fs::remove_dir_all(&s.dir);
     }
 }

@@ -26,7 +26,7 @@ pub use tlb_plan::GATHER_MAX;
 
 pub use gather::set_batch_frames;
 pub use kernel::{
-    adopt_leaves, device_mapper, flush_all, free_unused_root, kernel_image, kernel_root, map_device_window, map_kernel,
+    adopt_leaves, device_mapper, flush_all, free_unused_root, init_root, kernel_image, kernel_root, map_device_window, map_kernel,
     new_kernel_root, set_device_mapper, set_table_frames, switch_kernel_root, table_frames_ready, unmap_kernel, unmap_kernel_frames, DeviceMapper,
     DeviceWindow, SwitchError, VmapError, KERNEL_HALF,
 };
@@ -369,6 +369,7 @@ pub fn unmap_4k(root: u64, virt: u64) -> Option<u64> {
 /// did not confirm stay out of use (counted in `tlb::stats().kept_pages`). Returns how many pages were mapped.
 /// One shootdown per block instead of one per page (mm's scattered heap blocks).
 /// Only the vmap range is accepted (as in `unmap_4k`); anything else returns 0 and changes nothing.
+/// Ktest seam: used by mm's ktests.
 pub fn unmap_kernel_pages(root: u64, virt: u64, len: u64, free: &mut dyn FnMut(u64)) -> u64 {
     let Some(end) = virt.checked_add(len) else { return 0 };
     if virt & 0xFFF != 0 || len & 0xFFF != 0 || !kernel::in_vmap(virt, len) {
@@ -814,6 +815,7 @@ pub fn count_user_tables(root: u64) -> u64 {
 }
 
 /// How many present leaves `root` has in [lo, hi) of its user half.
+/// Ktest seam: used by mm's ktests.
 pub fn count_user_leaves(root: u64, lo: u64, hi: u64) -> u64 {
     let mut n = 0;
     walk::for_each_leaf(&Reader, root, lo, hi.min(crate::USER_TOP), &mut |_| n += 1);
@@ -844,12 +846,12 @@ pub fn new_user_root(kernel_root: u64, alloc_block: &mut dyn FnMut() -> Option<u
     if f & 0x1FFF != 0 {
         return None;
     }
-    // SAFETY: a fresh 8 KiB block (the allocator's contract); the kernel root is live; all direct-mapped.
+    if !init_root(kernel_root, f) {
+        return None;
+    }
+    // SAFETY: a fresh 8 KiB block (the allocator's contract), its PML4 set up just now; direct-mapped.
     unsafe {
-        let dst = table(f);
-        core::ptr::write_bytes(dst as *mut u8, 0, 2048);
-        core::ptr::copy_nonoverlapping(table(kernel_root).add(256), dst.add(256), 256);
-        let e = dst.add(tlb::MARK_ENTRY);
+        let e = table(f).add(tlb::MARK_ENTRY);
         e.write_volatile(e.read_volatile() | tlb::USER_ROOT_MARK);
     }
     tlb::init_ctx(f);

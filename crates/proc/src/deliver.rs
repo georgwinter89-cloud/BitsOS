@@ -8,7 +8,7 @@
 //! SIGKILL), takes its pending signals one by one, runs the default action or builds a handler frame
 //! (`hal::signal_frame`), and decides what an interrupted syscall answers (ERESTARTSYS & co.).
 
-use crate::group::{Group, kick};
+use crate::group::Group;
 use crate::signal::{AltStack, Cld, Next, SA_ONSTACK, SA_RESTART, SA_RESTORER, SA_SIGINFO, SS_AUTODISARM, SigAction, SigInfo, To};
 use crate::status;
 use crate::task::Thread;
@@ -28,6 +28,7 @@ klog::counter!(BAD_FRAMES, "signal.bad_frames");
 klog::counter!(STOPS, "signal.group_stops");
 
 /// Bad frames recorded so far (the hostile-sigreturn ktest checks it grew).
+/// Ktest seam: used by syscall's ktests.
 pub fn bad_frame_count() -> u64 {
     BAD_FRAMES.get()
 }
@@ -160,7 +161,7 @@ fn exit_inner(t: &Arc<Thread>, ctx: &mut UserContext, sys: Option<SysExit>, may_
                         continue;
                     }
                     let w = g.signals.raw(|s| s.begin_group_stop(key, sig));
-                    kick(&w);
+                    g.kick(&w);
                 }
                 Next::Fatal(info) => {
                     fatal(t, &info);
@@ -176,7 +177,7 @@ fn exit_inner(t: &Arc<Thread>, ctx: &mut UserContext, sys: Option<SysExit>, may_
             let on = s.recalc(key);
             (w, on && (s.deliverable(key) || s.stop_pending(key)))
         });
-        kick(&w);
+        g.kick(&w);
         if !again || g.group_exited() {
             break 'work;
         }
@@ -294,7 +295,7 @@ fn setup_frame(t: &Arc<Thread>, ctx: &mut UserContext, info: &SigInfo, act: &Sig
     r.rflags &= !(0x400 | 0x1_0000 | 0x100);
     sf::init_user_fpu();
     let w = g.signals.raw(|s| s.delivered(key, sig, act));
-    kick(&w);
+    g.kick(&w);
     if alt.flags & SS_AUTODISARM != 0 {
         t.reset_alt_stack();
     }
@@ -322,7 +323,7 @@ pub fn sigreturn(t: &Arc<Thread>, ctx: &mut UserContext) -> i64 {
     }
     let h = sf::decode(&head);
     let w = g.signals.raw(|s| s.set_blocked(key, h.sigmask));
-    kick(&w);
+    g.kick(&w);
     // `restart_block.fn = do_no_restart_syscall`: a pending restart answers EINTR from now on.
     t.set_restart(None);
     let m = h.mctx;
@@ -397,6 +398,10 @@ fn bad_frame(t: &Arc<Thread>, ctx: &mut UserContext, frame: u64, why: &str) -> i
 /// info as `set_signal_archinfo` (a kernel address is reported as a protection fault).
 pub(crate) fn page_fault(p: &Arc<Process>, t: &Arc<Thread>, ctx: &UserContext, error: u64, cr2: u64, why: mm::FaultReason) {
     use mm::FaultReason as F;
+    // No frame: no signal, as Linux's VM_FAULT_OOM in user mode (`pagefault_out_of_memory`).
+    if why == F::NoMemory && crate::oom::pagefault_out_of_memory(t) {
+        return;
+    }
     let (sig, code) = match why {
         F::Bus => (SIGBUS, BUS_ADRERR),
         F::NotMapped | F::KernelAddress | F::NoMemory | F::Repeated => (SIGSEGV, SEGV_MAPERR),
@@ -404,7 +409,7 @@ pub(crate) fn page_fault(p: &Arc<Process>, t: &Arc<Thread>, ctx: &UserContext, e
     };
     let err = error | mm::fault::PF_USER | if cr2 >= hal::USER_TOP { 1 } else { 0 };
     t.set_trap(14, err, cr2);
-    raise(p, t, ctx, 14, sig, code, cr2, why.text());
+    raise(p, t, ctx, Raised { vector: 14, sig, code, addr: cr2, reason: why.text() });
 }
 
 /// Another CPU exception in user mode (traps.c): the signal, si_code and si_addr Linux gives it. A spurious
@@ -425,11 +430,21 @@ pub(crate) fn trap(p: &Arc<Process>, t: &Arc<Thread>, ctx: &UserContext, vector:
     };
     let [_, _, cr2] = t.trap();
     t.set_trap(vector as u64, error, cr2);
-    raise(p, t, ctx, vector, sig, code, addr, hal::idt::exception_name(vector as u64));
+    raise(p, t, ctx, Raised { vector, sig, code, addr, reason: hal::idt::exception_name(vector as u64) });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn raise(p: &Arc<Process>, t: &Arc<Thread>, ctx: &UserContext, vector: u8, sig: u32, code: i32, addr: u64, reason: &'static str) {
+/// The signal a user-mode exception raises: its vector, the signal with its si_code and si_addr, and the reason
+/// the fault message names.
+struct Raised {
+    vector: u8,
+    sig: u32,
+    code: i32,
+    addr: u64,
+    reason: &'static str,
+}
+
+fn raise(p: &Arc<Process>, t: &Arc<Thread>, ctx: &UserContext, r: Raised) {
+    let Raised { vector, sig, code, addr, reason } = r;
     let tid = t.tid();
     let at = if vector == 14 { addr } else { 0 };
     let msg = status::fault_message(&p.name, p.pid, tid as u64, vector, at, ctx.regs.rip, reason);
@@ -486,6 +501,17 @@ pub fn kill_pgrp(pgrp: u32, sig: u32) -> usize {
 /// counts). False in kernel threads.
 pub fn current_signal_pending() -> bool {
     crate::task::current_thread().is_some_and(|t| t.signal_pending())
+}
+
+/// Whether the calling thread is to end (its group ended or was killed, or a sibling's execve ends it): Linux
+/// `fatal_signal_pending(current)` as BitsOS keeps it. False in kernel threads. Lock-free.
+pub fn current_killed() -> bool {
+    crate::task::current_thread().is_some_and(|t| t.group().ends(&t))
+}
+
+/// `current_killed() || current_signal_pending()` with one look at the thread (every interruptible wait asks it).
+pub fn current_interrupted() -> bool {
+    crate::task::current_thread().is_some_and(|t| t.group().ends(&t) || t.signal_pending())
 }
 
 /// The calling thread sends itself a signal (`send_sig(sig, current, 0)`, FS-3's SIGPIPE). False in kernel

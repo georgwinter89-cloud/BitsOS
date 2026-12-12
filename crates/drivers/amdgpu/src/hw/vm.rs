@@ -119,12 +119,13 @@ impl TableStore for Tables {
     }
 }
 
-/// What a range reaches: memory kept alive (None for PRT): the object that owns the frames in the entries.
+/// What a range reaches: memory kept alive (None for PRT): the object that owns the frames in the entries. The
+/// RX 9070 XT's client VM keeps its memory the same way (`rdna4::cardvm`).
 #[derive(Clone)]
-struct Piece {
-    pages: u64,
-    mem: Option<Arc<dyn Exporter>>,
-    first: u64,
+pub(crate) struct Piece {
+    pub(crate) pages: u64,
+    pub(crate) mem: Option<Arc<dyn Exporter>>,
+    pub(crate) first: u64,
 }
 
 /// One `update_after` that could not run at once.
@@ -455,13 +456,13 @@ pub struct VmCounts {
 }
 
 /// How many held pieces `[s, e)` (pages) touches.
-fn touched(held: &BTreeMap<u64, Piece>, s: u64, e: u64) -> usize {
+pub(crate) fn touched(held: &BTreeMap<u64, Piece>, s: u64, e: u64) -> usize {
     let first = held.range(..s).next_back().is_some_and(|(k, p)| *k + p.pages > s);
     usize::from(first) + held.range(s..e).count()
 }
 
 /// Removes `[s, e)` (pages) from the held map, keeping what sticks out; the cut pieces go to the garbage at `seq`.
-fn cut(held: &mut BTreeMap<u64, Piece>, s: u64, e: u64, garbage: &mut VecDeque<(u64, Piece)>, seq: u64) {
+pub(crate) fn cut(held: &mut BTreeMap<u64, Piece>, s: u64, e: u64, garbage: &mut VecDeque<(u64, Piece)>, seq: u64) {
     loop {
         let first = held.range(..s).next_back().filter(|(k, p)| **k + p.pages > s).map(|(k, _)| *k);
         let Some(k) = first.or_else(|| held.range(s..e).next().map(|(k, _)| *k)) else { break };

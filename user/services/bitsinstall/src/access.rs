@@ -14,6 +14,9 @@ use crate::confirm::{Input, Shown};
 use crate::decide::Keep;
 use crate::log;
 use mcp_wire::access::{self as acc, Ended, Grant, Seen};
+/// The grants file's form (`to_text_hw` as written, `from_text` read back) is mcp-wire's: xtask writes the same file
+/// into QEMU test images (`--test-pairing`).
+pub use mcp_wire::access::{from_text, high_water, to_text, to_text_hw};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,11 +26,11 @@ pub const DIR: &str = "/data/bitsos-access";
 pub const MOUNT: &str = "/data";
 /// bitsmcp's paired client certificates (MC-8b).
 pub const PAIRED: &str = "/boot/BITSOS2/mcp/paired";
-/// A certificate file bigger than this is no client's (bitsmcp's `cert::CERT_MAX`).
-const CERT_MAX: u64 = 16 * 1024;
+/// A certificate file bigger than this is no client's (bitsmcp's too).
+const CERT_MAX: u64 = mcp_wire::der::CERT_MAX as u64;
 /// The keys Georg paired with a yes at the keyboard (`pair_client` under mcp=service), one per line, next to
 /// bitsmcp's pairings on the stick (root-only below \BITSOS2\). Only these clients can get full access: a client
-/// paired by the token alone (mcp=both, MC-8b's rule) never can.
+/// paired by the token alone (under the retired mcp=both, MC-8b's old rule) never can.
 pub const CONFIRMED_DIR: &str = "/boot/BITSOS2/mcp";
 pub const CONFIRMED_NAME: &str = "confirmed";
 /// Where a revoke is noted when the data volume did not take it (on the stick): grants set before it are not
@@ -54,15 +57,46 @@ pub fn sha256_hex(der: &[u8]) -> String {
 }
 
 /// The paired clients in `dir` (`*.der`; a cut `first.bad` and anything not a certificate are left out).
-pub fn clients_in(dir: &Path) -> Vec<Client> {
+/// What cannot be read is added to `problems` (for the caller to say once, `log::Repeats`) and left out.
+pub fn clients_in(dir: &Path, problems: &mut Vec<String>) -> Vec<Client> {
     let mut v: Vec<Client> = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else { return v };
-    for e in rd.flatten() {
+    // No folder: nobody paired. Anything that cannot be read is said and left out, as a cut file is.
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                problems.push(format!("{}: {e}; no paired clients", dir.display()));
+            }
+            return v;
+        }
+    };
+    for e in rd {
+        let e = match e {
+            Ok(e) => e,
+            Err(e) => {
+                problems.push(format!("{}: {e}", dir.display()));
+                continue;
+            }
+        };
         let p = e.path();
-        if p.extension().and_then(|x| x.to_str()) != Some("der") || e.metadata().map_or(true, |m| !m.is_file() || m.len() > CERT_MAX) {
+        if p.extension().and_then(|x| x.to_str()) != Some("der") {
             continue;
         }
-        let Ok(der) = std::fs::read(&p) else { continue };
+        match e.metadata() {
+            Ok(m) if m.is_file() && m.len() <= CERT_MAX => {}
+            Ok(_) => continue,
+            Err(err) => {
+                problems.push(format!("{}: {err}", p.display()));
+                continue;
+            }
+        }
+        let der = match std::fs::read(&p) {
+            Ok(d) => d,
+            Err(err) => {
+                problems.push(format!("{}: {err}", p.display()));
+                continue;
+            }
+        };
         let Some(name) = acc::common_name(&der) else { continue };
         let fp = sha256_hex(&der);
         if !v.iter().any(|c| c.fp == fp) {
@@ -218,11 +252,14 @@ impl Access {
                 if self.unsaved.swap(false, Ordering::AcqRel) {
                     log::info("full-access grants kept on the data volume again");
                 }
+                // A note that cannot be cleared stays set and is cleared at the next save.
                 if self.tomb_set.load(Ordering::Acquire)
                     && let Some(t) = &self.tomb
-                    && t.save("").is_ok()
                 {
-                    self.tomb_set.store(false, Ordering::Release);
+                    match t.save("") {
+                        Ok(()) => self.tomb_set.store(false, Ordering::Release),
+                        Err(e) => log::warn(&format!("the revoke note on the stick is not cleared yet ({e})")),
+                    }
                 }
             }
             Err(e) => {
@@ -324,24 +361,11 @@ impl Access {
     }
 }
 
-/// The file's form: one line `client until set_at nvme` (nvme 0 or 1) per grant.
-pub fn to_text(list: &[Grant]) -> String {
-    list.iter().map(|g| format!("{} {} {} {}\n", g.client, g.until, g.set_at, u8::from(g.nvme))).collect()
-}
-
-/// The file as written: first `hw <unix s>`, the wall clock's high-water mark, then the grants.
-pub fn to_text_hw(list: &[Grant], hw: i64) -> String {
-    format!("hw {hw}\n{}", to_text(list))
-}
-
-/// The high-water mark in the file's text (None: none, or not one number).
-pub fn high_water(text: &str) -> Option<i64> {
-    text.lines().find_map(|l| l.strip_prefix("hw ")).and_then(|v| v.trim().parse::<i64>().ok())
-}
-
-/// The tombstone's time (`revoked <unix s>`; None: none).
-pub fn revoked_at(text: &str) -> Option<i64> {
-    text.lines().find_map(|l| l.strip_prefix("revoked ")).and_then(|v| v.trim().parse::<i64>().ok())
+/// The tombstone's time (`revoked <unix s>`; None: no such line). A `revoked` line without one number is the
+/// error: it may be a revoke.
+pub fn revoked_at(text: &str) -> Result<Option<i64>, String> {
+    let Some(v) = text.lines().find_map(|l| l.strip_prefix("revoked ")) else { return Ok(None) };
+    v.trim().parse::<i64>().map(Some).map_err(|_| format!("the line \"revoked {}\" holds no time", v.trim().chars().take(24).collect::<String>()))
 }
 
 /// The keys in the stick's `confirmed` (one per line; anything else is skipped).
@@ -359,6 +383,38 @@ pub fn with_confirmed(text: &str, fp: &str) -> String {
         v.push(String::from(fp));
     }
     v.iter().map(|c| format!("{c}\n")).collect()
+}
+
+/// What a start takes from the kept grants (`kept`: the volume's grants file as read; cleanup-survey.md 38):
+/// `note` reads the stick's revoke note, told whether grants wait on it (then it waits for the stick as the
+/// grants waited for the volume). A note that cannot be read, or whose `revoked` line holds no time, restores no
+/// grant: Georg gives full access again at the keyboard. Returns the grants and whether a note may be there (the
+/// next good save clears it).
+pub fn start_grants(kept: Result<Option<String>, String>, note: impl FnOnce(bool) -> Result<Option<String>, String>, wall: i64) -> (Vec<Grant>, bool) {
+    let (list, hw) = match kept {
+        Ok(Some(t)) => {
+            let (v, bad) = from_text(&t);
+            if bad > 0 {
+                log::warn(&format!("{DIR}/grants: {bad} line(s) not taken"));
+            }
+            (v, high_water(&t))
+        }
+        Ok(None) => (Vec::new(), None),
+        Err(e) => {
+            log::warn(&format!("no full-access grants read ({e}); starting with none"));
+            (Vec::new(), None)
+        }
+    };
+    let wanted = !list.is_empty();
+    match note(wanted).and_then(|t| t.as_deref().map_or(Ok(None), revoked_at)) {
+        Ok(revoked) => (restore(list, hw, revoked, wall), revoked.is_some()),
+        Err(e) => {
+            if wanted {
+                log::warn(&format!("full access not restored: the revoke note on the stick cannot be read ({e}); it is given again at the keyboard"));
+            }
+            (Vec::new(), wanted)
+        }
+    }
 }
 
 /// What a start takes from the kept grants: none when the wall clock stands more than `HIGH_WATER_SLACK_S`
@@ -382,28 +438,6 @@ pub fn restore(list: Vec<Grant>, hw: Option<i64>, revoked: Option<i64>, wall: i6
             _ => true,
         })
         .collect()
-}
-
-/// Reads the file's form; lines that do not parse (or a client named twice) are skipped and counted. The clock
-/// rule is applied when the grants are taken (`Access::new` sweeps).
-pub fn from_text(text: &str) -> (Vec<Grant>, usize) {
-    let mut v: Vec<Grant> = Vec::new();
-    let mut bad = 0;
-    for line in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("hw ")) {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        let g = match w[..] {
-            [c, u, s, n] if acc::is_client(c) && (n == "0" || n == "1") => match (u.parse::<i64>(), s.parse::<i64>()) {
-                (Ok(until), Ok(set_at)) if until > set_at && until.checked_sub(set_at).is_some_and(|d| d <= acc::MAX_S) => Some(Grant { client: c.into(), until, set_at, nvme: n == "1" }),
-                _ => None,
-            },
-            _ => None,
-        };
-        match g {
-            Some(g) if !v.iter().any(|o| o.client == g.client) => v.push(g),
-            _ => bad += 1,
-        }
-    }
-    (v, bad)
 }
 
 #[cfg(test)]

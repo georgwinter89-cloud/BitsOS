@@ -2,7 +2,7 @@ extern crate std;
 
 use crate::file::{messung_name_of, messung_next, messung_number, name_of, number, plan, KEEP};
 use crate::page::{layout, must_keep, wrap, MAX_PAGES};
-use crate::rows::{self, Clock, Cpus, FileState, McpDown, Remote, Watchdog};
+use crate::rows::{self, Clock, Cpus, FileState, McpDown, Pairing, Remote, ServerKey, Watchdog};
 use crate::{Group, Report};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,6 +11,13 @@ use alloc::{format, vec};
 /// The console's grid on 2560x1440 (VGA font at scale 2: 16 x 32 pixels per cell).
 const COLS: u32 = 160;
 const ROWS: u32 = 45;
+
+fn made() -> ServerKey {
+    ServerKey::Made(String::from(KEY))
+}
+
+/// A server key fingerprint as bitsmcp prints it (SHA-256 of its certificate, lower-case hex).
+const KEY: &str = "3f2a9c1b00e47d5566778899aabbccddeeff00112233445566778899aabbccdd";
 
 /// A report shaped like the Gaming-PC's first round (row texts from the wave notes).
 fn gaming_pc() -> Report {
@@ -38,6 +45,7 @@ fn gaming_pc() -> Report {
         r.push(Group::Network, format!("Netzwerk {n}/8: Schritt {n} gut"));
     }
     r.push(Group::Network, rows::remote(&Remote::Reachable { addr: String::from("192.168.100.20"), port: 8765 }));
+    r.push(Group::Network, rows::pairing(&Pairing::NotYet { writable: true }, &made()));
     r.push(Group::Gpu, "Grafikkarte 1 (zeigt das Bild): Lesen angehalten bei Schritt 3 von 5 (Speichergröße lesen): Speichergröße unlesbar, Karte antwortet nicht. Nichts verändert.");
     r.push(Group::Watchdog, rows::watchdog(Watchdog::Halted));
     r.push(Group::Sound, rows::sound(&[String::from("JBL Quantum 800")]));
@@ -271,25 +279,36 @@ fn no_row_carries_a_code_word() {
         rows::remote(&Remote::NotStarted(McpDown::NoToken)),
         rows::remote(&Remote::NotStarted(McpDown::BadToken)),
         rows::remote(&Remote::NotStarted(McpDown::BadPort)),
-        rows::remote(&Remote::NotStarted(McpDown::NetworkNotReady)),
+        rows::remote(&Remote::NotStarted(McpDown::NoServiceLine)),
+        rows::remote(&Remote::NotStarted(McpDown::OtherValue)),
         rows::remote(&Remote::NotStarted(McpDown::Unknown)),
         rows::file(&FileState::Waiting),
         rows::net_silent(true, true),
         rows::sound(&[]),
         rows::picture_speed(Some(false)),
         rows::file(&rows::FileState::Off),
+        rows::pairing(&Pairing::Paired(1), &made()),
+        rows::pairing(&Pairing::Paired(2), &ServerKey::NotMade),
+        rows::pairing(&Pairing::Paired(2), &ServerKey::Incomplete),
+        rows::pairing(&Pairing::Paired(2), &ServerKey::Unread(String::from("Lesefehler 5"))),
+        rows::pairing(&Pairing::NotYet { writable: true }, &made()),
+        rows::pairing(&Pairing::NotYet { writable: false }, &ServerKey::NotMade),
+        rows::pairing(&Pairing::NoVolume, &ServerKey::NotMade),
+        rows::pairing(&Pairing::Reading, &ServerKey::Reading),
+        rows::pairing(&Pairing::Unread(String::from("Lesefehler")), &ServerKey::NotMade),
+        rows::remote(&Remote::Reachable { addr: String::from("192.168.100.20"), port: 8765 }),
     ]
     .into();
     for t in texts {
-        // The two CONFIG lines Georg knows by their exact spelling are the only `=` a row may hold.
-        let t = t.replace("gp_net=on", "").replace("gp_stick=on", "");
+        // The three CONFIG lines Georg knows by their exact spelling are the only `=` a row may hold.
+        let t = t.replace("gp_net=on", "").replace("gp_stick=on", "").replace("mcp=service", "");
         for w in ["verdict", "tco", "msr", "hpet", "dmar", "bus master", "=", "_"] {
             assert!(!t.to_lowercase().contains(w), "{t} has {w}");
         }
     }
 }
 
-/// Checker finding 2: MCP's failure is German on the page (never `NoToken` or `Listen(AddrInUse)`), and every row
+/// Checker finding 2: why remote access is off is German on the page (never `NoToken`), and every row
 /// that means Claude cannot reach the PC is red and never cut.
 #[test]
 fn mcp_failures_are_plain_german_and_must_be_kept() {
@@ -297,14 +316,15 @@ fn mcp_failures_are_plain_german_and_must_be_kept() {
         (McpDown::NoToken, "kein Zugangsschlüssel"),
         (McpDown::BadToken, "Zugangsschlüssel auf dem Stick ist ungültig"),
         (McpDown::BadPort, "Anschlussnummer"),
-        (McpDown::NetworkNotReady, "Netzwerk im System ist nicht bereit"),
+        (McpDown::NoServiceLine, "fehlt die Zeile mcp=service"),
+        (McpDown::OtherValue, "sagt nicht service"),
         (McpDown::Unknown, "unbekannt"),
     ];
     for (d, words) in cases {
         let t = rows::remote(&Remote::NotStarted(d));
         assert!(t.contains(words), "{t}");
         assert!(must_keep(&t), "{t} must be red and kept");
-        for code in ["NoToken", "BadToken", "BadPort", "NoStack", "Listen", "Spawn", "AddrInUse"] {
+        for code in ["NoToken", "BadToken", "BadPort", "NoServiceLine", "OtherValue", "NoStack", "Listen", "Spawn", "AddrInUse"] {
             assert!(!t.contains(code), "{t} has {code}");
         }
     }
@@ -395,4 +415,59 @@ fn a_lost_ja_and_an_early_key_are_said_on_the_page() {
     let pages = layout(&r, COLS, ROWS);
     assert!(pages.iter().all(|p| p.len() <= ROWS as usize && p.iter().any(|t| t.contains("zu früh"))));
     kept_whole(&r, &pages, COLS);
+}
+
+/// Wave 65: below MCP's address the pairing's row says plainly whether a desk is paired and that only paired desks
+/// reach it, encrypted, with the key to compare at the first pairing; only a pairing that cannot happen is red.
+#[test]
+fn the_pairing_row_says_whether_a_desk_is_paired_and_shows_the_key() {
+    let reach = rows::remote(&Remote::Reachable { addr: String::from("192.168.100.20"), port: 8765 });
+    assert_eq!(reach, "MCP erreichbar unter 192.168.100.20:8765", "the row the guides and checks.json match");
+    let paired = rows::pairing(&Pairing::Paired(1), &made());
+    assert!(paired.starts_with(rows::PAIRING_ROW) && paired.contains("ja, mit einem Rechner") && paired.contains("verschlüsselt"), "{paired}");
+    assert!(paired.contains("Schlüssel dieses PCs: 3f2a 9c1b 00e4 7d55"), "the key in groups of four: {paired}");
+    let whole: String = paired.rsplit(": ").next().unwrap().split(' ').collect();
+    assert_eq!(whole, KEY, "the groups join to the whole fingerprint pair.mjs --expect takes");
+    assert!(rows::pairing(&Pairing::Paired(3), &ServerKey::NotMade).contains("ja, mit 3 Rechnern"));
+    let not_yet = rows::pairing(&Pairing::NotYet { writable: true }, &ServerKey::NotMade);
+    assert!(not_yet.contains("noch kein Rechner") && not_yet.contains("Code"), "{not_yet}");
+    assert!(not_yet.contains("noch nicht angelegt"), "no key yet is said: {not_yet}");
+    let ro = rows::pairing(&Pairing::NotYet { writable: false }, &made());
+    assert!(ro.contains("nur gelesen"), "{ro}");
+    for (t, red) in [(paired.as_str(), false), (not_yet.as_str(), false), (ro.as_str(), true), (reach.as_str(), false)] {
+        assert_eq!(must_keep(t), red, "{t}");
+    }
+    assert!(!must_keep(&rows::pairing(&Pairing::NoVolume, &ServerKey::NotMade)), "the boot volume still coming is no error");
+    let busy = rows::pairing(&Pairing::Reading, &ServerKey::Reading);
+    assert!(busy.contains("noch unbekannt") && !must_keep(&busy), "a busy boot volume is no error: {busy}");
+}
+
+/// A key that was not read whole is never shown as one: the page says why and that it is not for comparing, so a
+/// desk never takes it for the key to expect (host/remote-desk/README.md section 1b).
+#[test]
+fn only_a_made_key_is_shown_for_comparing() {
+    let cut = rows::pairing(&Pairing::NotYet { writable: true }, &ServerKey::Incomplete);
+    assert!(cut.contains("Schlüssel dieses PCs: unvollständig, nicht zum Vergleichen"), "{cut}");
+    let unread = rows::pairing(&Pairing::NotYet { writable: true }, &ServerKey::Unread(String::from("Lesefehler 5")));
+    assert!(unread.contains("Schlüssel dieses PCs: nicht lesbar (Lesefehler 5), nicht zum Vergleichen"), "{unread}");
+    let none = rows::pairing(&Pairing::NotYet { writable: true }, &ServerKey::NotMade);
+    assert!(none.contains("Schlüssel dieses PCs: noch nicht angelegt"), "{none}");
+    let busy = rows::pairing(&Pairing::Reading, &ServerKey::Reading);
+    assert!(busy.contains("Schlüssel dieses PCs: noch nicht gelesen") && !must_keep(&busy), "{busy}");
+    assert!(!must_keep(&cut), "the next start makes it anew: no error to photograph");
+    assert!(must_keep(&unread), "a boot volume that fails a read is red");
+}
+
+/// The pairing's row is renewed in place (MCP's text at each read), never added a second time.
+#[test]
+fn a_row_is_renewed_in_place_by_its_start() {
+    let mut r = gaming_pc();
+    let before = r.rows.len();
+    assert!(r.renew(rows::PAIRING_ROW, &rows::pairing(&Pairing::Paired(1), &made())));
+    assert_eq!(r.rows.len(), before, "renewed, not added");
+    assert_eq!(r.group(Group::Network).filter(|t| t.starts_with(rows::PAIRING_ROW)).count(), 1);
+    assert!(r.lines().iter().any(|l| l.contains("Gekoppelt: ja, mit einem Rechner")));
+    let mut none = Report::new(String::from("BitsOS-Bericht"));
+    assert!(!none.renew(rows::PAIRING_ROW, "Gekoppelt: ja"), "no row to renew: nothing added");
+    assert!(none.rows.is_empty());
 }

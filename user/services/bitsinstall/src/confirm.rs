@@ -17,6 +17,8 @@
 //!   `{"type":"ask","id":N,"kind":"access","title","text","timeout_ms","client","name","hours"}` asks for full
 //!   access (bitscomp draws the access dialog: 1 h, 8 h, 24 h preselected, 7 Tage, Ablehnen, the NVMe box);
 //!   `{"type":"access","access":[...],"clients":[...]}` after every change.
+//! - STB: `hello` also carries `"password":true|false` (whether a sudo password is set, `auth`);
+//!   `{"type":"password","set":true}` once the first one is set (also when one was set before: the console's).
 //!
 //! confirmer -> installer:
 //! - `{"type":"answer","id":N,"yes":true|false,"input":"physical"|"injected"|"none"}`: a yes counts only with
@@ -27,6 +29,13 @@
 //! - MC-10: `{"type":"access","id":N?,"client":"<64 hex>","hours":H,"nvme":bool,"input":"physical"}`: full access
 //!   for that client for H hours (1, 8, 24 or 168), the NVMe write gate too when `nvme`; with `id` the answer to
 //!   that question, without it Georg's own grant from Strg+Alt+V. Only `input` = `physical` sets one.
+//! - STB: `{"type":"password","password":"...","input":"physical"}`: the first sudo password from the first-start
+//!   page; taken only with real input and only while none is set (`auth::set_first`). Never logged.
+//!
+//! PM-3 (permd speaks this protocol too, on its own socket `PERM_SOCKET`): `{"type":"ask","id":N,"kind":"perm",
+//! "title","text","timeout_ms"}` asks whether a program may use something (einmal / immer / nie); the confirmer
+//! answers `{"type":"perm","id":N,"choice":"once"|"always"|"never","input":...}`, or `answer` with `yes` false
+//! for Esc and the dialog's end (refused this time, nothing kept). Only `input` = `physical` counts.
 
 use crate::access::Client;
 use crate::grant::Grant;
@@ -34,6 +43,8 @@ use mcp_wire::Json;
 use mcp_wire::installer::Kind;
 
 pub const SOCKET: &str = "/run/bitsos/install.sock";
+/// PM-3: where permd asks its confirmer (the same protocol, the `perm` questions only).
+pub const PERM_SOCKET: &str = "/run/bitsos/permd-confirm.sock";
 pub const VERSION: u64 = 1;
 /// The longest line either side sends or takes.
 pub const LINE_MAX: usize = 64 * 1024;
@@ -65,6 +76,30 @@ impl Input {
     }
 }
 
+/// PM-3: Georg's answer to a program's question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermChoice {
+    /// This access, this time.
+    Once,
+    /// Kept as a rule: allowed.
+    Always,
+    /// Kept as a rule: refused.
+    Never,
+}
+
+impl PermChoice {
+    pub fn name(self) -> &'static str {
+        match self {
+            PermChoice::Once => "once",
+            PermChoice::Always => "always",
+            PermChoice::Never => "never",
+        }
+    }
+    pub fn parse(s: &str) -> Option<PermChoice> {
+        [PermChoice::Once, PermChoice::Always, PermChoice::Never].into_iter().find(|c| c.name() == s)
+    }
+}
+
 /// A message from the confirmer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FromConfirmer {
@@ -75,6 +110,10 @@ pub enum FromConfirmer {
     List,
     /// MC-10: full access (`id`: the answer to that question).
     Access { id: Option<u64>, client: String, hours: i64, nvme: bool, input: Input },
+    /// STB: the first sudo password from the desktop's first-start page.
+    Password { secret: crate::auth::Secret, input: Input },
+    /// PM-3: the answer to a program's question.
+    Perm { id: u64, choice: PermChoice, input: Input },
 }
 
 pub fn parse(line: &str) -> Option<FromConfirmer> {
@@ -94,6 +133,7 @@ pub fn parse(line: &str) -> Option<FromConfirmer> {
             k => Kind::parse(k).map(|k| FromConfirmer::Revoke(Some(k))),
         },
         "list" => Some(FromConfirmer::List),
+        "password" => Some(FromConfirmer::Password { secret: crate::auth::Secret::new(j.get("password")?.as_str()?.as_bytes().to_vec()), input: input() }),
         "access" => Some(FromConfirmer::Access {
             id: match j.get("id") {
                 None | Some(Json::Null) => None,
@@ -104,6 +144,7 @@ pub fn parse(line: &str) -> Option<FromConfirmer> {
             nvme: j.get("nvme").and_then(Json::as_bool).unwrap_or(false),
             input: input(),
         }),
+        "perm" => Some(FromConfirmer::Perm { id: j.get("id")?.as_u64()?, choice: PermChoice::parse(j.get("choice")?.as_str()?)?, input: input() }),
         _ => None,
     }
 }
@@ -125,8 +166,21 @@ fn line(j: Json) -> String {
     t
 }
 
-pub fn hello(g: &[Grant], access: &[Shown], clients: &[Client]) -> String {
-    line(Json::obj(vec![("type", s("hello")), ("version", n(VERSION as i64)), ("grants", grants_json(g)), ("access", access_json(access)), ("clients", clients_json(clients))]))
+/// `password` (STB): whether a sudo password is set.
+pub fn hello(g: &[Grant], access: &[Shown], clients: &[Client], password: bool) -> String {
+    line(Json::obj(vec![
+        ("type", s("hello")),
+        ("version", n(VERSION as i64)),
+        ("grants", grants_json(g)),
+        ("access", access_json(access)),
+        ("clients", clients_json(clients)),
+        ("password", Json::Bool(password)),
+    ]))
+}
+
+/// STB: the first password was set.
+pub fn password_set() -> String {
+    line(Json::obj(vec![("type", s("password")), ("set", Json::Bool(true))]))
 }
 
 /// MC-10: a live full-access grant as the confirmer shows it.
@@ -164,6 +218,12 @@ pub fn ask_access(id: u64, title: &str, text: &str, timeout_ms: u64, c: &Client,
 pub fn ask(id: u64, kind: Kind, title: &str, text: &str, timeout_ms: u64) -> String {
     line(Json::obj(vec![("type", s("ask")), ("id", n(id as i64)), ("kind", s(kind.name())), ("title", s(title)), ("text", s(text)), ("timeout_ms", n(timeout_ms as i64))]))
 }
+/// PM-3: a program's question (einmal / immer / nie).
+pub fn ask_perm(id: u64, title: &str, text: &str, timeout_ms: u64) -> String {
+    line(Json::obj(vec![("type", s("ask")), ("id", n(id as i64)), ("kind", s(PERM_KIND)), ("title", s(title)), ("text", s(text)), ("timeout_ms", n(timeout_ms as i64))]))
+}
+/// PM-3: the `kind` of a program's question.
+pub const PERM_KIND: &str = "perm";
 pub fn cancel(id: u64, reason: &str) -> String {
     line(Json::obj(vec![("type", s("cancel")), ("id", n(id as i64)), ("reason", s(reason))]))
 }
@@ -189,6 +249,11 @@ pub fn revoke(kind: &str) -> String {
 pub fn access_answer(id: Option<u64>, client: &str, hours: i64, nvme: bool, input: Input) -> String {
     let id = id.map_or(Json::Null, |i| n(i as i64));
     line(Json::obj(vec![("type", s("access")), ("id", id), ("client", s(client)), ("hours", n(hours)), ("nvme", Json::Bool(nvme)), ("input", s(input.name()))]))
+}
+
+/// PM-3: the confirmer's answer to a program's question.
+pub fn perm_answer(id: u64, choice: PermChoice, input: Input) -> String {
+    line(Json::obj(vec![("type", s("perm")), ("id", n(id as i64)), ("choice", s(choice.name())), ("input", s(input.name()))]))
 }
 
 /// An `ask` as the confirmer reads it: (id, kind, title, text, timeout_ms).
@@ -224,6 +289,19 @@ mod tests {
         assert_eq!(parse(r#"{"type":"access","client":"x"}"#), None, "hours missing");
         assert_eq!(parse(r#"{"type":"access","id":-2,"hours":1}"#), None);
         assert_eq!(parse(&revoke("access")), Some(FromConfirmer::Revoke(Some(Kind::Access))));
+        // The confirmer's line (bitscomp install_link::password writes it).
+        let p = parse(r#"{"type":"password","password":"geheim \"x\"","input":"physical"}"#);
+        assert!(matches!(&p, Some(FromConfirmer::Password { secret, input: Input::Physical }) if secret.bytes() == b"geheim \"x\""));
+        assert!(!format!("{p:?}").contains("geheim"), "a password is never printed");
+        assert_eq!(parse(r#"{"type":"password","input":"physical"}"#), None, "no password field");
+        // PM-3: a program's question and its three answers.
+        for c in [PermChoice::Once, PermChoice::Always, PermChoice::Never] {
+            assert_eq!(parse(&perm_answer(7, c, Input::Physical)), Some(FromConfirmer::Perm { id: 7, choice: c, input: Input::Physical }));
+        }
+        assert_eq!(parse(&perm_answer(7, PermChoice::Always, Input::Injected)), Some(FromConfirmer::Perm { id: 7, choice: PermChoice::Always, input: Input::Injected }));
+        assert_eq!(parse(r#"{"type":"perm","id":7,"choice":"sometimes","input":"physical"}"#), None);
+        let q = ask_perm(4, "Brave möchte auf das Mikrofon zugreifen", "T", 30_000);
+        assert_eq!(parse_ask(&q), Some((4, "perm".into(), "Brave möchte auf das Mikrofon zugreifen".into(), "T".into(), 30_000)));
         let cl = Client { fp: c.clone(), name: "bitsos-desk".into() };
         let q = ask_access(3, "Vollzugriff", "Text", 240_000, &cl, 24);
         assert_eq!(parse_ask(&q), Some((3, "access".into(), "Vollzugriff".into(), "Text".into(), 240_000)));

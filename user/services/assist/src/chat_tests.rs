@@ -135,7 +135,7 @@ fn an_arrow_key_in_two_pieces_is_not_esc_and_leaving_over_a_draft_takes_two() {
         Typed::Keys(b"never read"),
     ];
     let mut term = Script::new(b"", typed);
-    talk(&mut term, &NoSettings, &NoTools, 1 << 20, None);
+    talk(&mut term, &NoSettings, &NoTools, 1 << 20, None, None);
     let shown = term.shown();
     assert!(shown.contains(LEAVE_HINT), "the first Esc over a draft only warns");
     assert!(shown.contains("> Eine lange Frage!"), "and typing goes on");
@@ -143,7 +143,7 @@ fn an_arrow_key_in_two_pieces_is_not_esc_and_leaving_over_a_draft_takes_two() {
 
     // Nothing typed: one Esc leaves.
     let mut term = Script::new(b"", vec![Typed::Keys(b"\x1b"), Typed::Quiet, Typed::Keys(b"never read")]);
-    talk(&mut term, &NoSettings, &NoTools, 1 << 20, None);
+    talk(&mut term, &NoSettings, &NoTools, 1 << 20, None, None);
     assert_eq!(term.later.len(), 1);
 }
 
@@ -164,11 +164,11 @@ impl ToolSource for OnlySettings {
 #[test]
 fn the_chat_says_at_its_start_when_the_machines_tools_are_missing() {
     let mut term = Script::new(b"", vec![Typed::Keys(b"\x1b"), Typed::Quiet]);
-    talk(&mut term, &NoSettings, &OnlySettings, 1 << 20, None);
+    talk(&mut term, &NoSettings, &OnlySettings, 1 << 20, None, None);
     let shown = term.shown();
     assert!(shown.contains("Die Werkzeuge für diesen Rechner sind gerade nicht erreichbar") && shown.contains("tools: no socket"), "{shown}");
 
     let mut term = Script::new(b"", vec![Typed::Keys(b"\x1b"), Typed::Quiet]);
-    talk(&mut term, &NoSettings, &NoTools, 1 << 20, None);
+    talk(&mut term, &NoSettings, &NoTools, 1 << 20, None, None);
     assert!(!term.shown().contains("Werkzeuge für diesen Rechner"));
 }

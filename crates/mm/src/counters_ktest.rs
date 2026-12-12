@@ -103,7 +103,7 @@ fn anon() -> TestResult {
         for i in 0..8 {
             c.write_u64(n + i * P, i).map_err(e)?;
         }
-        let to = c.sys_mremap(n, 8 * P, 16 * P, MREMAP_MAYMOVE, 0).map_err(e)?;
+        let to = c.sys_mremap_by(&crate::limits::Caller::KERNEL, n, 8 * P, 16 * P, MREMAP_MAYMOVE, 0).map_err(e)?;
         kassert!(to != n, "the VMA grew in place instead of moving");
         let s = check(&c, "moved")?;
         kassert!(s.anon == 8 && s.size == 17 && s.peak == 17, "after the move {s:?}");
@@ -243,13 +243,13 @@ fn more_paths() -> TestResult {
     // brk: a heap of 8 pages, all stored, then shrunk to 2.
     const HEAP: u64 = 0x4000_0000;
     a.init_brk(HEAP);
-    kassert!(a.sys_brk(HEAP + 8 * P) == HEAP + 8 * P, "brk did not grow");
+    kassert!(a.brk(HEAP + 8 * P) == HEAP + 8 * P, "brk did not grow");
     for i in 0..8 {
         a.write_u64(HEAP + i * P, i).map_err(e)?;
     }
     let s = check(&a, "brk grown")?;
     kassert!(s.anon == 8 && s.size == 8, "brk grown {s:?}");
-    kassert!(a.sys_brk(HEAP + 2 * P) == HEAP + 2 * P, "brk did not shrink");
+    kassert!(a.brk(HEAP + 2 * P) == HEAP + 2 * P, "brk did not shrink");
     let s = check(&a, "brk shrunk")?;
     kassert!(s.anon == 2 && s.size == 2 && s.peak == 8 && s.hiwater_rss == 8, "brk shrunk {s:?}");
     // MAP_FIXED over 3 resident pages: they go, the VMAs cover the same pages.

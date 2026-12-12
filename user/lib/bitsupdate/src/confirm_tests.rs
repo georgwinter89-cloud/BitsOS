@@ -56,3 +56,23 @@ fn while_the_kernel_writes_georgs_ja_the_screens_keep_looking() {
     assert!(matches!(decide(&i), Ask::Never(_)));
     assert!(!node(168, 168, "pending", true, "null", "167").answered, "the node's field is read");
 }
+
+#[test]
+fn a_medium_still_being_checked_means_later_and_a_read_only_one_never() {
+    let mut i = node(210, 210, "pending", false, "null", "208");
+    i.writable = false;
+    i.medium_deciding = true;
+    assert!(matches!(decide(&i), Ask::Later(w) if w.contains("noch geprüft")), "the medium may open in a moment");
+    i.medium_deciding = false;
+    assert!(matches!(decide(&i), Ask::Never(w) if w.contains("nicht beschrieben")), "a decided read-only medium never takes OK");
+    i.writable = true;
+    i.asks = true;
+    assert_eq!(decide(&i), Ask::Now(Question { version: 210, generation: 210, back: Some(208) }));
+}
+
+#[test]
+fn the_node_says_whether_the_medium_is_still_being_checked() {
+    let t = r#"{"ok":true,"running":{"version":210,"generation":210},"medium":{"ok":true,"writable":false},"confirm":{"pending":true,"state":"pending","asks":false,"medium_deciding":true}}"#;
+    assert!(parse_status(&Json::parse(t).unwrap()).medium_deciding);
+    assert!(!node(168, 168, "pending", true, "null", "167").medium_deciding, "a kernel without the field: decided");
+}

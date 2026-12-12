@@ -255,12 +255,11 @@ pub fn next_start_now(g: Option<Generation>) -> String {
     }
 }
 
-/// MCP's own counters: `answered` counts only requests that passed the token and Origin checks (RB-6's boot
-/// confirmation proof), `requests` every request, refusals included; a peer without the token moves only the
-/// second one (checked by `echt.mjs` and `70-install.sh`).
+/// MCP's own counter: `answered` counts only requests that passed the token and whose answer bitsmcp sent
+/// (the gate's `answered`; RB-6's boot confirmation proof; `echt.mjs` and `70-install.sh` read it).
 fn counters() -> String {
     let get = |name: &str| klog::metrics::snapshot().find(|(n, _)| *n == name).map_or(0, |(_, v)| v);
-    format!("mcp requests={} answered={}", get("mcp.requests"), get("mcp.answered"))
+    format!("mcp answered={}", get("mcp.answered"))
 }
 
 /// The `kernel` section of `hw_info`.

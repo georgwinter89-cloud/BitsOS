@@ -4,6 +4,10 @@ use crate::ocp::{Mdio, OcpError, STD_PHY_BASE};
 use crate::phy::*;
 use std::vec;
 
+/// What Linux reports as supported on the Gaming-PC's card (`ethtool`, 14.11.).
+pub(super) const GAMING_PC: u16 =
+    mode::HALF_10 | mode::FULL_10 | mode::HALF_100 | mode::FULL_100 | mode::FULL_1000 | mode::FULL_2500 | mode::FULL_5000;
+
 const BMCR: u32 = 0xa400;
 
 #[test]
@@ -160,7 +164,7 @@ fn abilities_come_from_three_registers() {
     set(&hw, 0xa616, 0x6000);
     set(&hw, 0xa402, 0x7909);
     set(&hw, 0xa41e, 0x2000);
-    assert_eq!(abilities(&hw, &mdio), Ok(mode::GAMING_PC));
+    assert_eq!(abilities(&hw, &mdio), Ok(GAMING_PC));
     // Without the "extended status" bit register 15 is not believed.
     set(&hw, 0xa402, 0x7809);
     assert_eq!(abilities(&hw, &mdio).unwrap() & mode::FULL_1000, 0);
@@ -172,12 +176,12 @@ fn abilities_come_from_three_registers() {
 #[test]
 fn advertisement_values_are_linuxs() {
     // What `ethtool` shows on the Gaming-PC: 10 and 100 half and full, 1000 full, 2500 full, 5000 full, both pauses.
-    let a = advert(mode::GAMING_PC);
+    let a = advert(GAMING_PC);
     assert_eq!(a, Advert { adv: 0x0de0, ctrl1000: 0x0200, mgbt: 0x0180 });
-    assert_eq!(advert(capped(mode::GAMING_PC, 1000)), Advert { adv: 0x0de0, ctrl1000: 0x0200, mgbt: 0 });
-    assert_eq!(advert(capped(mode::GAMING_PC, 2500)).mgbt, 0x0080);
-    assert_eq!(advert(capped(mode::GAMING_PC, 100)), Advert { adv: 0x0de0, ctrl1000: 0, mgbt: 0 });
-    assert_eq!(advert(capped(mode::GAMING_PC, 10)).adv, 0x0c60);
+    assert_eq!(advert(capped(GAMING_PC, 1000)), Advert { adv: 0x0de0, ctrl1000: 0x0200, mgbt: 0 });
+    assert_eq!(advert(capped(GAMING_PC, 2500)).mgbt, 0x0080);
+    assert_eq!(advert(capped(GAMING_PC, 100)), Advert { adv: 0x0de0, ctrl1000: 0, mgbt: 0 });
+    assert_eq!(advert(capped(GAMING_PC, 10)).adv, 0x0c60);
     assert_eq!(advert(mode::HALF_1000).ctrl1000, 0x0100);
 }
 
@@ -191,7 +195,7 @@ fn config_aneg_writes_what_changes_and_restarts() {
     }
     set(&hw, 0xa402, 0x7909);
     set(&hw, 0xa400, 0x1000);
-    config_aneg(&hw, &mut mdio, advert(mode::GAMING_PC)).unwrap();
+    config_aneg(&hw, &mut mdio, advert(GAMING_PC)).unwrap();
     assert_eq!(
         phy_writes(&hw),
         [(0xa5d4, 0x0180), (0xa5d0, 0x0000), (0xa6d4, 0x0000), (0xa408, 0x0de1), (0xa412, 0x0200), (0xa400, 0x1200)],
@@ -200,11 +204,11 @@ fn config_aneg_writes_what_changes_and_restarts() {
     // Nothing differs any more and autonegotiation is on: nothing is written, not even a restart.
     let before = hw.ops().len();
     set(&hw, 0xa400, 0x1000);
-    config_aneg(&hw, &mut mdio, advert(mode::GAMING_PC)).unwrap();
+    config_aneg(&hw, &mut mdio, advert(GAMING_PC)).unwrap();
     assert!(phy_writes(&hw).len() == 6 && hw.ops().len() > before);
     // Autonegotiation off or the PHY isolated: restarted though nothing changed.
     set(&hw, 0xa400, 0x0400);
-    config_aneg(&hw, &mut mdio, advert(mode::GAMING_PC)).unwrap();
+    config_aneg(&hw, &mut mdio, advert(GAMING_PC)).unwrap();
     assert_eq!(phy_writes(&hw).last(), Some(&(0xa400, 0x1200)));
 }
 
@@ -213,7 +217,7 @@ fn a_phy_without_eee_gets_no_eee_write() {
     let hw = Fake::new();
     let mut mdio = Mdio::default();
     set(&hw, 0xa5d0, 0x0006);
-    config_aneg(&hw, &mut mdio, advert(mode::GAMING_PC)).unwrap();
+    config_aneg(&hw, &mut mdio, advert(GAMING_PC)).unwrap();
     assert!(phy_writes(&hw).iter().all(|(r, _)| *r != 0xa5d0 && *r != 0xa6d4));
 }
 

@@ -1,7 +1,8 @@
 //! `struct termios` as the x86-64 Linux kernel keeps it (include/uapi/asm-generic/termbits.h, termbits-common.h,
 //! ioctls.h of linux-7.3.1): the flag bits, the control-character indices, the three user layouts (`termios` 36
 //! bytes for TCGETS/TCSETS, `termios2` 44 bytes with the speeds for TCGETS2/TCSETS2, the old `termio` 18 bytes
-//! for TCGETA/TCSETA) and the terminal ioctl numbers. Pure data, host-tested.
+//! for TCGETA/TCSETA) and the terminal ioctl numbers. Pure data, host-tested. The tables are kept whole as a
+//! mirror of the ABI: not every bit and index has a user.
 
 /// Flag words (octal as in termbits.h).
 pub mod flag {

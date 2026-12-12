@@ -9,6 +9,8 @@ import json
 import re
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, MODE = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 GENERIC = {"cpus": "read", "hw_info": "read", "ktest": "change", "msr_read": "read", "net_info": "read",
@@ -20,7 +22,7 @@ def connect(wait_s=0):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=30)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "mc2-scenario", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -79,8 +81,10 @@ def check():
     need(not err and "addr=10.0.2.15/24" in t and "router=10.0.2.2" in t and "default-route" in t, "net_info shows the QEMU lease", t)
     need("conn Accepted Tcp" in t, "net_info lists this connection", t)
 
+    # Wave 65: the kernel's accept thread (KernelRt) went with its plain listener; the calls bitsmcp hands through
+    # the gate still run on the kernel's MCP workers.
     err, t = call(c, "cpus")
-    need(not err and "mcp-accept class=KernelRt" in t and "mcp-worker class=Normal" in t, "cpus: server KernelRt, workers Normal", t)
+    need(not err and "mcp-worker class=Normal" in t and "mcp-accept" not in t, "cpus: the MCP workers Normal, no kernel accept thread", t)
 
     err, t = call(c, "msr_read", {"msr": "0xC0000080"})
     need(not err and t.startswith("msr 0xc0000080 = "), "msr_read EFER", t)
@@ -106,7 +110,8 @@ def reboot():
     r = j.get("result", {})
     text = "\n".join(i.get("text", "") for i in r.get("content", []))
     need(st == 200 and not r.get("isError") and text.startswith("rebooting once this answer is out"), "reboot answered first", j)
-    need(conn.lower() == "close", "the connection ends after the reboot answer", conn)
+    # Wave 65: the kernel's own server also said "Connection: close" here; bitsmcp keeps the connection, and the
+    # reset that follows ends it (10-tools.sh: QEMU ends within 30 s of this answer).
     print(text)
 
 

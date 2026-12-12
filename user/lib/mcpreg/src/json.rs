@@ -1,8 +1,6 @@
 //! A small JSON value for the registration protocol (no dependencies: the user workspace has no serde).
 //! Parsing is bounded in depth; numbers are f64 (ids and timeouts fit exactly below 2^53).
 
-use std::fmt::Write;
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Json {
     Null,
@@ -63,9 +61,9 @@ impl Json {
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Json::Num(n) if n.is_finite() => {
                 if n.fract() == 0.0 && n.abs() < 9e15 {
-                    let _ = write!(out, "{}", *n as i64);
+                    out.push_str(&(*n as i64).to_string());
                 } else {
-                    let _ = write!(out, "{n}");
+                    out.push_str(&n.to_string());
                 }
             }
             Json::Num(_) => out.push_str("null"),
@@ -104,23 +102,8 @@ impl std::fmt::Display for Json {
     }
 }
 
-pub fn escape_into(s: &str, out: &mut String) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
+/// `s` as a JSON string literal (quotes included) appended to `out`, as the kernel's MCP writes it.
+pub use mcp_wire::json::escape_into;
 
 struct Parser<'a> {
     b: &'a [u8],
@@ -214,7 +197,7 @@ impl Parser<'_> {
         while self.i < self.b.len() && matches!(self.b[self.i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
             self.i += 1;
         }
-        let t = std::str::from_utf8(&self.b[start..self.i]).unwrap_or("");
+        let t = std::str::from_utf8(&self.b[start..self.i]).expect("the loop above took only ASCII bytes");
         match t.parse::<f64>() {
             Ok(n) if !t.is_empty() && n.is_finite() => Ok(Json::Num(n)),
             _ => self.err("bad number"),

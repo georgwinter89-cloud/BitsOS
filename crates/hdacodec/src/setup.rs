@@ -279,7 +279,8 @@ impl JackSense {
     }
 
     /// HDMI/DP pins: the ELD is valid (F09 bit 30). Only the fixture tests use it today (C1).
-    pub fn eld_valid(answer: u32) -> bool {
+    #[cfg(test)]
+    pub(crate) fn eld_valid(answer: u32) -> bool {
         answer & (1 << 30) != 0
     }
 

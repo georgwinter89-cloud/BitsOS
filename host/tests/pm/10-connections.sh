@@ -6,8 +6,14 @@
 # address it never resolved) and holds the last one open. conn_check.py checks names and byte counts: live in
 # `connections` while held, then the `pm conn.closed` events and `connections` after the end, against what the
 # fake LAN counted. Ports from the PM range (17000-17499).
+# proves: the connection view shows names and byte counts of a program's connections live and in their closed events, exactly as the fake LAN counted them
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/pm-10-connections}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -46,7 +52,7 @@ wait_line() { # $1 = pattern, $2 = file, $3 = seconds
 
 rustc --edition 2021 --target x86_64-unknown-linux-musl -C target-cpu=x86-64-v3 -C opt-level=2 -C strip=symbols \
     -o "$RUN_DIR/conn_client" "$HERE/conn_client.rs"
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 rm -f "$LANLOG"
 python3 -I "$HERE/conn_lan.py" "$LAN_PORT" "$QEMU_PORT" "$LANLOG" &
 LPID=$!

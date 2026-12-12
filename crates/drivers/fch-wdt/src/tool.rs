@@ -17,8 +17,11 @@ pub fn lines(backtrace: bool) -> Vec<String> {
     out.push(format!("watchdog state={} chip={}{}", st.name(), system::found().unwrap_or("(not looked yet)"), if system::on_fake() { " fake=yes" } else { "" }));
     match system::config() {
         Some(c) => out.push(format!(
-            "config timeout_s={} alive_s={} grace_s={} reload=stop",
-            c.timeout_s, c.alive_s, c.grace_s
+            "config timeout_s={} alive_s={} grace_s={} reload=runs_through served_from={}",
+            c.timeout_s,
+            c.alive_s,
+            c.grace_s,
+            if system::served_early() { "subsys (the Reload's note)" } else { "service" }
         )),
         None => out.push(String::from("config not read yet")),
     }
@@ -91,7 +94,7 @@ mcp_tool!(
     name: "watchdog",
     owner: "RB",
     safety: Read,
-    description: "The FCH watchdog: state (armed/absent/...), CONFIG (watchdog_timeout= watchdog_alive=, watchdog_grace=; a Reload stops it), what the boot found (FIRED = the last start ended by the watchdog), kicks and withheld kicks, and per CPU whether it is alive (heartbeat moved, idle with interrupts on, stalled). backtrace=true: NMI-samples every CPU and adds registers and backtraces.",
+    description: "The FCH watchdog: state (armed/absent/...), CONFIG (watchdog_timeout= watchdog_alive=, watchdog_grace=; a Reload leaves it running and the next kernel serves it from its Subsys level), what the boot found (FIRED = the last start ended by the watchdog), kicks and withheld kicks, and per CPU whether it is alive (heartbeat moved, idle with interrupts on, stalled). backtrace=true: NMI-samples every CPU and adds registers and backtraces.",
     schema: r#"{"type":"object","properties":{"backtrace":{"type":"boolean","description":"NMI-sample every CPU and show its backtrace"}}}"#,
     handler: watchdog,
 );

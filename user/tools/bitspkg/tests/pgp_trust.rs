@@ -60,6 +60,11 @@ fn packager_needs_three_main_keys() {
     let v = check(&kr, &data_sig(&p, DATA, t0 + 5 * DAY, &[], 10));
     assert!(v.good && v.trust == Trust::Full, "{v:?}");
     assert_eq!((v.key_fpr.as_str(), v.owner_uid.as_str()), (p.key.fpr_hex().as_str(), "P <p@test>"));
+    // CR-PK-7a-5: the signer of an installed package from the fingerprint the install recorded.
+    assert_eq!(kr.owner_of(&v.key_fpr), Some("P <p@test>"));
+    assert_eq!(kr.owner_of(&m[2].key.fpr_hex()), Some("Haupt 2 <m2@test>"), "a v6 key (64 hex digits)");
+    assert_eq!(kr.owner_of(&"0".repeat(40)), None, "a key not in the keyring");
+    assert_eq!(kr.owner_of("882DCFE4"), None, "no fingerprint");
     let vq = check(&kr, &data_sig(&q, DATA, t0 + 5 * DAY, &[], 10));
     assert_eq!(vq.trust, Trust::Marginal, "{vq:?}");
     bad_with(vq, "2 von 3");

@@ -48,7 +48,8 @@ impl KernelQueue {
         Some(KernelQueue { kq, slots, mqd_mc: p.mc + lay::kq_mqd(i), mqd_sys: p.sys + lay::kq_mqd(i), ring_mc: p.mc + lay::kq_ring(i), ring_sys: p.sys + lay::kq_ring(i), eop_mc: eop })
     }
 
-    pub fn prop(&self, p: &Place, i: usize) -> Prop {
+    pub fn prop(&self, up: &Up, i: usize) -> Prop {
+        let p = &up.place;
         Prop {
             mqd: self.mqd_mc,
             ring: self.ring_mc,
@@ -59,6 +60,9 @@ impl KernelQueue {
             doorbell: self.kq.doorbell,
             // amdgpu_gfx_is_high_priority_compute_queue: the first compute ring of several.
             high_priority: !self.kq.gfx && i == 0,
+            shadow: if self.kq.gfx { p.mc + lay::KQ_SHADOW } else { 0 },
+            csa: if self.kq.gfx { up.work_area } else { 0 },
+            fence: if self.kq.gfx { p.mc + lay::KQ_FENCE } else { 0 },
         }
     }
 
@@ -112,8 +116,16 @@ fn init_queue(io: &mut Io, up: &Up, i: usize) -> Result<KernelQueue, Stop> {
     let q = KernelQueue::of(up, i).ok_or_else(|| stop("Reihenfolge stimmt nicht", "no such kernel queue"))?;
     put(io, q.mqd_sys, &alloc::vec![0u32; mqd12::MQD_DW])?;
     select(io, mes12::select(q.kq.me, q.kq.pipe, q.kq.queue))?;
-    let prop = q.prop(&up.place, i);
-    put(io, q.mqd_sys, &if q.kq.gfx { mqd12::gfx(&prop) } else { mqd12::compute(&prop) })?;
+    let prop = q.prop(up, i);
+    let words = if q.kq.gfx {
+        let mut w = mqd12::gfx(&prop);
+        super::probe7::patch(&mut w, &up.probes);
+        klog::event!(Warn, "gx", "rdna4.probe7.fields", at = super::probe7::named(&up.probes).join(" ").as_str(); "round 7: the gfx MQD's address fields Linux leaves at 0, each at an unbound page of its own");
+        w
+    } else {
+        mqd12::compute(&prop)
+    };
+    put(io, q.mqd_sys, &words)?;
     select(io, 0)?;
     Ok(q)
 }
@@ -162,6 +174,14 @@ pub fn run(s: &mut Session, io: &mut Io, out: &mut Vec<String>) -> Result<(), St
             up.place.slot_mc(q.slots.wptr)
         ));
     }
+    let mc = up.place.mc;
+    out.push(format!(
+        "mesq: the gfx queue's shadow at mc {:#x} ({} bytes), firmware work area at mc {:#x}, fence at mc {:#x}: places of their own, where Linux leaves all three at 0",
+        mc + lay::KQ_SHADOW,
+        mqd12::GFX_SHADOW_BYTES,
+        up.work_area,
+        mc + lay::KQ_FENCE
+    ));
     s.mes.kq = true;
     Ok(())
 }

@@ -3,7 +3,7 @@
 //! `real_tty`, tty_io.c:2658). See `pty` for the whole picture.
 
 use crate::jobs::{self, Procs};
-use crate::pty::{Pair, PTMX_DEV, SLICE_NS, hung_mask, ended, put, get_i32, sets_termios, SIG_MAX};
+use crate::pty::{Pair, PTMX_DEV, hung_mask, ended, put, get_i32, sets_termios, SIG_MAX};
 use crate::termios::ioc::*;
 use crate::ttyioctl;
 use alloc::sync::Arc;
@@ -21,8 +21,9 @@ impl MasterFile {
         MasterFile { pair }
     }
 
-    /// Opens a slave end as `/dev/pts/N` would (`ptm_open_peer` without the descriptor; ktests and tests).
-    pub fn open_slave(&self, flags: u64) -> Result<Arc<crate::pts::SlaveFile>, Errno> {
+    /// Host tests: opens a slave end as `/dev/pts/N` would (`ptm_open_peer` without the descriptor).
+    #[cfg(test)]
+    pub(crate) fn open_slave(&self, flags: u64) -> Result<Arc<crate::pts::SlaveFile>, Errno> {
         crate::pts::PtsNode::new(&self.pair).open(flags)
     }
 
@@ -66,7 +67,8 @@ impl MasterFile {
             if abort() || self.hung() {
                 return Err(EINTR);
             }
-            out.rq.wait_until_timeout(|| !out.buf.lock().is_empty() || self.pair.st.lock().slave_closed, SLICE_NS);
+            // A kill, a signal or a hang-up wakes the sleeper (`sched::kick_thread`, `Pair::wake_all`): no slice.
+            out.rq.wait_until(|| !out.buf.lock().is_empty() || self.pair.st.lock().slave_closed || abort() || self.hung());
         }
     }
 
@@ -93,7 +95,7 @@ impl MasterFile {
                 if abort() || self.hung() {
                     return Err(EINTR);
                 }
-                pair.in_room.wait_until_timeout(|| pair.pending_room() > 0, SLICE_NS);
+                pair.in_room.wait_until(|| pair.pending_room() > 0 || abort() || self.hung());
                 continue;
             }
             done += n;
@@ -159,7 +161,7 @@ impl MasterFile {
                 Ok(0)
             }
             // TIOCGPTPEER needs a new descriptor: `sys_ioctl` answers it before the file is asked (INT-A2b,
-            // `peer_path`); a caller reaching this file directly gets ENOTTY.
+            // `pty::open_peer`); a caller reaching this file directly gets ENOTTY.
             TIOCGPTPEER => Err(ENOTTY),
             TIOCSTI => {
                 if !privileged {

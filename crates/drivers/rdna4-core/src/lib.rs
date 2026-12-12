@@ -28,8 +28,18 @@
 //!   by the documented header, and the queues' MQDs as Linux fills them.
 //! - `thm14`'s handler half, `thmgate`, `metrics14` (wave 44): what Linux does when the card reports its
 //!   temperature, the gate that opens exactly those accesses, and a temperature read from the PMFW's metrics.
+//! - `vmid12` (wave 45): a client VMID's registers on both hubs, the ring's flush and PASID mapping as values, the
+//!   engines of the rings.
 //! - `gc12ring` (wave 44): the kernel rings' start once MES maps them: CP_MAX_CONTEXT, CP_DEVICE_ID, the ring test,
 //!   the interrupt enables and the CP's interrupt sources.
+//!
+//! - `cg12` (wave 50): Linux's late init after the blocks' start: the fault interrupts of the VM contexts, the
+//!   self-ring aperture, clock gating of HDP, MMHUB, ATHUB and the graphics block, LSDMA's power gating.
+//! - `dmubcmd` (wave 58): the DMUB's commands of DC's idle optimisation (CAB_FOR_SS, the stream mask) as bytes,
+//!   the inbox's verdict, and the CAB's size in ways.
+//!
+//! - `dalsmc`, `dalgate` (wave 58): the display's own mailbox to the PMFW (DC's clock manager): its numbering,
+//!   arguments and watermark table, and the gate that opens it for exactly Linux's messages here.
 //!
 //! `plan/spec/gpu-rdna4.md` section 4 says which piece is built where.
 #![no_std]
@@ -43,8 +53,12 @@ pub mod attach;
 pub mod bootnote;
 pub mod bootseq;
 pub mod card;
+pub mod cg12;
+pub mod dalgate;
+pub mod dalsmc;
 pub mod clearstate12;
 pub mod devinfo;
+pub mod dmubcmd;
 pub mod doorbell12;
 pub mod fault12;
 pub mod fwset;
@@ -73,6 +87,7 @@ pub mod smugate;
 pub mod smuseq;
 pub mod thm14;
 pub mod thmgate;
+pub mod vmid12;
 
 #[cfg(test)]
 mod tests;

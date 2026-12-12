@@ -34,6 +34,10 @@ pub enum Part {
     MinClose(usize),
     /// PK-L1b: the "Programme" button left of the address field (opens and closes the program library).
     Programs,
+    /// Wave 70 (TB): the TV item between the address and Claude's ring (blocks or opens the list of free times).
+    Tv,
+    /// Wave 70 (TB): a line of the TV item's open list of free times.
+    TvPick(usize),
 }
 
 /// A workspace entry with its second line ("2 Kacheln · 3 Tabs"), and the lowest one (name only).
@@ -43,17 +47,26 @@ pub const WS_LOW: i32 = 30;
 pub const MIN_HEAD: i32 = 26;
 pub const MIN_ROW: i32 = 38;
 
+/// A favourite as the bar lays it out: its label and whether a program's icon goes before it (`fav_show`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FavItem {
+    pub label: String,
+    pub icon: bool,
+}
+
 /// What the layout depends on besides the theme.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inputs {
     /// The output in logical pixels.
     pub size: (i32, i32),
-    pub favourites: Vec<String>,
+    pub favourites: Vec<FavItem>,
     pub workspaces: usize,
     /// WY-12: minimised windows of the shown workspace (the list's lower part).
     pub minimized: usize,
     /// A folded bar shown over the tiles for a while (pointer against its edge).
     pub reveal: Option<Edge>,
+    /// Wave 70 (TB): the TV item's label while it is shown (fritzd's state says set up).
+    pub tv: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +78,8 @@ pub struct Chrome {
     /// PK-L1b: the "Programme" button.
     pub programs: Rect,
     pub address: Rect,
+    /// Wave 70 (TB): the TV item, right of the address.
+    pub tv: Option<Rect>,
     pub ring: Rect,
     pub favs: Option<Rect>,
     pub fav_items: Vec<Rect>,
@@ -99,10 +114,16 @@ pub struct Chrome {
     pub work: Rect,
 }
 
-/// The favourites bar's label of an address (the address itself, as in the mock-up).
-pub fn fav_label(addr: &str) -> &str {
-    addr
-}
+/// A program's icon in the favourites bar (logical px, square) and the space between it and the name; the item's
+/// padding is 10 px on each side as for a text alone.
+pub const FAV_ICON: i32 = 16;
+pub const FAV_ICON_GAP: i32 = 6;
+pub const FAV_PAD: i32 = 10;
+
+/// The space between two favourites in the bar.
+pub const FAV_GAP: i32 = 6;
+/// A favourite's height in the bar (logical px), centred in it; the drop marker of a dragged tile is as high.
+pub const FAV_ITEM_H: i32 = 26;
 
 /// The favourites bar's text style.
 pub fn fav_font(t: &Theme) -> Font {
@@ -125,31 +146,11 @@ pub fn close_x(r: Rect) -> Rect {
 
 pub fn layout(t: &Theme, i: &Inputs) -> Chrome {
     let (w, h) = (i.size.0.max(1), i.size.1.max(1));
-    let top = Rect { x: 0, y: 0, w, h: t.top_h };
-    let mid = |hh: i32| top.y + (top.h - hh) / 2;
     let (list_docked, side_docked) = (t.layout.workspaces, t.layout.sidebar);
-    let ws_button = (!list_docked).then(|| Rect { x: 16, y: mid(36), w: 36, h: 36 });
-    let mark = Rect { x: ws_button.map_or(16, |b| b.x + b.w + 12), y: mid(26), w: 184, h: 26 };
-    let back = Rect { x: mark.x + mark.w + 12, y: mid(36), w: 36, h: 36 };
-    let forward = Rect { x: back.x + back.w + 12, ..back };
-    let ring = Rect { x: w - 16 - 40, y: mid(40), w: 40, h: 40 };
-    let programs = Rect { x: forward.x + forward.w + 12, ..back };
-    let ax = programs.x + programs.w + 12;
-    let address = Rect { x: ax, y: mid(40), w: (ring.x - 12 - ax).max(40), h: 40 };
-    let mut y = top.h;
+    let bar = top_bar(t, w, list_docked, i.tv.as_deref());
+    let mut y = bar.top.h;
     let (favs, fav_items) = if t.layout.favourites {
-        let bar = Rect { x: 0, y, w, h: t.fav_h };
-        let f = fav_font(t);
-        let mut x = if list_docked { t.list_w + 16 } else { 16 };
-        let mut items = Vec::new();
-        for a in &i.favourites {
-            let iw = logical_width(&f, fav_label(a), t.scale) + 20;
-            if x + iw > w - 16 {
-                break;
-            }
-            items.push(Rect { x, y: y + (t.fav_h - 26) / 2, w: iw, h: 26 });
-            x += iw + 6;
-        }
+        let (bar, items) = favourites(t, i, w, y, list_docked);
         y += t.fav_h;
         (Some(bar), items)
     } else {
@@ -162,7 +163,113 @@ pub fn layout(t: &Theme, i: &Inputs) -> Chrome {
     let ws_title = Rect { x: list.x + 20, y: list.y + 16, w: ws_fold.x - 8 - list.x - 20, h: 20 };
     let item_w = list.w - 24;
     let home = Rect { x: list.x + 12, y: list.y + list.h - 16 - 40, w: item_w, h: 40 };
-    let mut iy = ws_title.y + ws_title.h + 6;
+    let iy = ws_title.y + ws_title.h + 6;
+    let min = minimised(i, h, list, home, iy);
+    let ws = workspace_entries(i, list, home, iy, min.h);
+    let side_rect = Rect { x: w - t.side_w.min(w / 3), y, w: t.side_w.min(w / 3), h: list.h };
+    let side = (side_docked || i.reveal == Some(Edge::Right)).then_some(side_rect);
+    let left = if list_docked { list.x + list.w } else { 0 };
+    let right = if side_docked { side_rect.x } else { w };
+    let work = Rect { x: left, y, w: (right - left).max(1), h: list.h };
+    Chrome {
+        top: bar.top,
+        mark: bar.mark,
+        back: bar.back,
+        forward: bar.forward,
+        programs: bar.programs,
+        address: bar.address,
+        tv: bar.tv,
+        ring: bar.ring,
+        favs,
+        fav_items,
+        list,
+        list_shown: list_docked || i.reveal == Some(Edge::Left),
+        list_docked,
+        ws_fold,
+        ws_button: bar.ws_button,
+        ws_title,
+        ws_items: ws.items,
+        ws_close: ws.close,
+        ws_new: ws.new,
+        min_title: min.title,
+        min_items: min.items,
+        min_close: min.close,
+        min_more: min.more,
+        min_list: min.list,
+        min_list_close: min.list_close,
+        home,
+        side,
+        side_docked,
+        status,
+        work,
+    }
+}
+
+/// The top bar's parts: the workspace button (while the list is folded), the mark, back and forward, the
+/// programs button, the address and Claude's ring.
+struct TopBar {
+    top: Rect,
+    ws_button: Option<Rect>,
+    mark: Rect,
+    back: Rect,
+    forward: Rect,
+    programs: Rect,
+    address: Rect,
+    tv: Option<Rect>,
+    ring: Rect,
+}
+
+fn top_bar(t: &Theme, w: i32, list_docked: bool, tv: Option<&str>) -> TopBar {
+    let top = Rect { x: 0, y: 0, w, h: t.top_h };
+    let mid = |hh: i32| top.y + (top.h - hh) / 2;
+    let ws_button = (!list_docked).then(|| Rect { x: 16, y: mid(36), w: 36, h: 36 });
+    let mark = Rect { x: ws_button.map_or(16, |b| b.x + b.w + 12), y: mid(26), w: 184, h: 26 };
+    let back = Rect { x: mark.x + mark.w + 12, y: mid(36), w: 36, h: 36 };
+    let forward = Rect { x: back.x + back.w + 12, ..back };
+    let ring = Rect { x: w - 16 - 40, y: mid(40), w: 40, h: 40 };
+    let programs = Rect { x: forward.x + forward.w + 12, ..back };
+    let ax = programs.x + programs.w + 12;
+    let tv = tv.map(|l| {
+        let tw = crate::tv_draw::item_w(t, l);
+        Rect { x: ring.x - 12 - tw, y: mid(36), w: tw, h: 36 }
+    });
+    let end = tv.map_or(ring.x, |r| r.x);
+    let address = Rect { x: ax, y: mid(40), w: (end - 12 - ax).max(40), h: 40 };
+    TopBar { top, ws_button, mark, back, forward, programs, address, tv, ring }
+}
+
+/// The favourites bar at `y` and the favourites that fit in it, from the left.
+fn favourites(t: &Theme, i: &Inputs, w: i32, y: i32, list_docked: bool) -> (Rect, Vec<Rect>) {
+    let bar = Rect { x: 0, y, w, h: t.fav_h };
+    let f = fav_font(t);
+    let mut x = if list_docked { t.list_w + 16 } else { 16 };
+    let mut items = Vec::new();
+    for a in &i.favourites {
+        let iw = logical_width(&f, &a.label, t.scale) + 2 * FAV_PAD + if a.icon { FAV_ICON + FAV_ICON_GAP } else { 0 };
+        if x + iw > w - 16 {
+            break;
+        }
+        items.push(Rect { x, y: y + (t.fav_h - FAV_ITEM_H) / 2, w: iw, h: FAV_ITEM_H });
+        x += iw + FAV_GAP;
+    }
+    (bar, items)
+}
+
+/// The list's minimised windows above "Startseite": their title, rows with their x, "+N" and its list; `h` is
+/// what they take of the list.
+struct Minimised {
+    title: Rect,
+    items: Vec<Rect>,
+    close: Vec<Rect>,
+    more: Option<Rect>,
+    list: Vec<Rect>,
+    list_close: Vec<Rect>,
+    h: i32,
+}
+
+/// `iy`: where the workspace entries begin.
+fn minimised(i: &Inputs, h: i32, list: Rect, home: Rect, iy: i32) -> Minimised {
+    let item_w = list.w - 24;
     // WY-12: the minimised windows above "Startseite", as many as leave room for one low workspace entry and
     // the "+" button; DESK-LEFT: when not all fit, the last place is "+N", which opens the list of all of them.
     let fit = ((home.y - 6 - (iy + WS_LOW + 6 + 52) - MIN_HEAD) / MIN_ROW).max(0) as usize;
@@ -187,6 +294,18 @@ pub fn layout(t: &Theme, i: &Inputs) -> Chrome {
         None => Vec::new(),
     };
     let min_list_close = min_list.iter().map(|r| if r.w > 0 { close_x(*r) } else { *r }).collect();
+    Minimised { title: min_title, items: min_items, close: min_close, more: min_more, list: min_list, list_close: min_list_close, h: min_h }
+}
+
+/// The workspace entries from `iy` down, their x and the "+" under them.
+struct Entries {
+    items: Vec<Rect>,
+    close: Vec<Rect>,
+    new: Rect,
+}
+
+fn workspace_entries(i: &Inputs, list: Rect, home: Rect, mut iy: i32, min_h: i32) -> Entries {
+    let item_w = list.w - 24;
     // Many workspaces: the entries get lower (name only below `WS_FULL`) until they fit; what still does not fit
     // is reached by Ctrl+Alt+digit and `ctl ws` (`ws_shown`).
     let room = home.y - 6 - 52 - iy - min_h;
@@ -199,42 +318,7 @@ pub fn layout(t: &Theme, i: &Inputs) -> Chrome {
     }
     let ws_new = Rect { x: list.x + 12, y: iy + 6, w: item_w, h: 40 };
     let ws_close = if ws_items.len() < 2 { Vec::new() } else { ws_items.iter().map(|r| close_x(Rect { h: r.h.min(40), ..*r })).collect() };
-    let side_rect = Rect { x: w - t.side_w.min(w / 3), y, w: t.side_w.min(w / 3), h: list.h };
-    let side = (side_docked || i.reveal == Some(Edge::Right)).then_some(side_rect);
-    let left = if list_docked { list.x + list.w } else { 0 };
-    let right = if side_docked { side_rect.x } else { w };
-    let work = Rect { x: left, y, w: (right - left).max(1), h: list.h };
-    Chrome {
-        top,
-        mark,
-        back,
-        forward,
-        programs,
-        address,
-        ring,
-        favs,
-        fav_items,
-        list,
-        list_shown: list_docked || i.reveal == Some(Edge::Left),
-        list_docked,
-        ws_fold,
-        ws_button,
-        ws_title,
-        ws_items,
-        ws_close,
-        ws_new,
-        min_title,
-        min_items,
-        min_close,
-        min_more,
-        min_list,
-        min_list_close,
-        home,
-        side,
-        side_docked,
-        status,
-        work,
-    }
+    Entries { items: ws_items, close: ws_close, new: ws_new }
 }
 
 impl Chrome {
@@ -252,6 +336,9 @@ impl Chrome {
         }
         if self.ws_button.is_some_and(|b| b.contains(x, y)) {
             return Some(Part::WsButton);
+        }
+        if self.tv.is_some_and(|b| b.contains(x, y)) {
+            return Some(Part::Tv);
         }
         if let Some(i) = self.fav_items.iter().position(|r| r.contains(x, y)) {
             return Some(Part::Fav(i));

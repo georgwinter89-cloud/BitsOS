@@ -6,6 +6,10 @@
 # (DECISIONS 18.11.: Durchblick reads Steam by default). Without the bus: NO_AT_BRIDGE=1 for Brave and LibreOffice,
 # nothing for Steam.
 # Host only, a few seconds; no program runs, no QEMU, no screen. Red when it cannot do its work.
+# proves: the Brave, LibreOffice and Steam launchers set the accessibility bus variables when the bus exists, and NO_AT_BRIDGE without it
+# run: gate
+# vcpus: 0
+# mem: 0
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 wt=${BITSOS_ROOT:-$(cd "$here/../../.." && pwd)}

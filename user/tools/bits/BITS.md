@@ -145,7 +145,7 @@ Namens nimmt alle, die so beginnen (`cpu.*`).
 `start` startet ein Programm der Bibliothek (`{"answer":"…"}`), `finde` sagt, welcher Eintrag gemeint ist
 (`{"id","name"}`). `satz` zeigt den Satz „skripte“ (Python, git, curl, jq, ripgrep: je ein Programm aus den
 Paketquellen mit allem, was es braucht) und was das Installieren lädt; `--installieren` installiert die fehlenden
-(das darf root an der Konsole). `befehle` zeigt die Befehle des Satzes (`python3`, `python`, `git`, `curl`, `jq`,
+(das darf root an der Konsole, mit sudo). `befehle` zeigt die Befehle des Satzes (`python3`, `python`, `git`, `curl`, `jq`,
 `rg`) und ob ihr Programm installiert ist.
 
 `satz`: `{"set":"skripte","download":n,"programs":[…]}`, `download` in Bytes (gemeinsame Pakete einmal gezählt).
@@ -165,7 +165,10 @@ Programmdienstes (Liste von Zeilen). `befehle`: `{"commands":[{"program":"python
 Was der Assistent löscht, landet im Papierkorb seines Datenträgers (`/data/.papierkorb`, auf dem Stick
 `/boot/BITSOS2/home/.papierkorb`; ein Eintrag je Befehl, `rm -r` ist einer). `mount` ist der Datenträger, `original`
 der Ort des Gelöschten (bei einem Ordner der Ordner). Zurücklegen und Leeren macht der Kern
-(`/dev/bitsos/papierkorb`), der prüft, ob der Aufrufer dort etwas anlegen dürfte. `liste`: `{"entries":[{"id","mount","original",
+(`/dev/bitsos/papierkorb`), der prüft, ob der Aufrufer dort etwas anlegen dürfte. `liste` schreibt je Eintrag eine
+Zeile `<id>  <original>  <größe>  entfernt von <wer>` und zuletzt `<n> Einträge, <größe>`; `<wer>` ist
+`Assistent (<chat>, <befehl>)` für den Assistenten, sonst der Befehl aus dem Eintrag (die Dateiansicht schreibt
+`Dateiansicht`), ohne Befehl `unbekannt`. Mit `--json`: `{"entries":[{"id","mount","original",
 "time","command","chat","pid","kind":"file|folder","bytes"}],"bytes":n}`. `zurueck` legt einen Eintrag an seinen Ort
 zurück (nie über etwas, das jetzt dort liegt; `--nach` nimmt einen anderen Ort): `{"id":"…","restored":"<pfad>"}`.
 `leeren` löscht endgültig, alles oder einen Eintrag; die Oberfläche fragt Georg vorher, und aus dem Assistenten

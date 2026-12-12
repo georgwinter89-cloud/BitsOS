@@ -115,7 +115,9 @@ fn the_questions_are_allowed() {
 
 #[test]
 fn what_nobody_reviewed_is_not_allowed() {
-    assert_eq!(smu_verdict(0x28), Verdict::NotReviewed, "AllowGfxOff");
+    // Wave 50 reviewed AllowGfxOff (`SMU_POWER`); the test keeps a message next to it that nobody reviewed.
+    assert_eq!(smu_verdict(0x26), Verdict::NotReviewed, "SetVideoFps");
+    assert_eq!(smu_verdict(0x2F), Verdict::NotReviewed);
     assert_eq!(smu_verdict(0x04), Verdict::NotReviewed, "SetAllowedFeaturesMaskLow: Linux sends it only without SCPM");
     assert_eq!(smu_verdict(0x16), Verdict::NotReviewed, "ExitBaco");
     assert_eq!(smu_verdict(0x00), Verdict::NotReviewed);
@@ -132,6 +134,13 @@ fn no_message_is_on_both_lists_and_all_are_real() {
     for (n, name) in SMU_NEVER {
         assert!(n < SMU_MESSAGE_COUNT, "{name}");
     }
+    // Wave 50: the power messages are on no other list, and none of them sets a limit, a voltage or a clock.
+    for (p, name) in SMU_POWER {
+        assert!(p < SMU_MESSAGE_COUNT && [&SMU_QUESTIONS[..], &SMU_START[..], &SMU_NEVER[..]].iter().all(|l| l.iter().all(|(m, _)| *m != p)), "{name}");
+        assert_eq!(smu_verdict(p), Verdict::Power(name));
+        assert!(!name.contains("Limit") && !name.contains("Freq") && !name.contains("Volt") && !name.contains("Od"), "{name}");
+    }
+    assert_eq!(SMU_POWER.map(|p| p.0), [0x28, 0x29]);
 }
 
 #[test]

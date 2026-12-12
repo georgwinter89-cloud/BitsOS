@@ -1,17 +1,19 @@
 //! AB-7b ktests: the system-wide /proc and /sys files read by the kernel (as the MCP tool reads them), and
 //! `abi-sysfs` against CachyOS's transcript (`user/abi-tests/expected/ab7-sysfs.txt`).
 //!
-//! All `Safe` and rerunnable: they only read, except the hostname, domain name, pid_max and swappiness checks,
-//! which put the old values back before their verdict.
+//! All `Safe` and rerunnable: they only read, except the hostname, domain name, pid_max, swappiness and address
+//! randomization checks, which put the old values back before their verdict.
 //! Time-dependent values are checked for shape only (no timing in QEMU).
 
-use crate::ab7_ktests::{have, program_case, text};
+use crate::ab7_ktests::{program_case, text};
+use crate::ktest_kit::have;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use ktest::{TestResult, kassert, ktest};
 use uapi::errno::*;
+use vfs::abi::O_WRONLY;
 
 const EXPECTED: &str = include_str!("../../../user/abi-tests/expected/ab7-sysfs.txt");
 
@@ -58,10 +60,24 @@ ktest!("ab7.sys.sysctl", Safe, sysctl);
 fn sysctl() -> TestResult {
     // Every global the checks change is put back whatever they find, before any verdict.
     let (host, pid_max) = (crate::uts::name(crate::uts::HOST), proc::pid_max());
+    let (va, bits, compat) = (proc::aslr::va_space(), proc::aslr::rnd_bits(), proc::aslr::compat_bits());
+    let oc = mm::overcommit::knobs();
     let r = sysctl_checks();
+    // The ratio first: it zeroes kbytes, which is written after it when it was set (`overcommit_ratio_handler`).
+    let mode_back = mm::overcommit::set_mode(oc.mode);
+    mm::overcommit::set_ratio(oc.ratio);
+    if oc.kbytes != 0 {
+        mm::overcommit::set_kbytes(oc.kbytes);
+    }
+    mm::overcommit::set_admin_reserve_kbytes(oc.admin_kbytes);
+    mm::overcommit::set_user_reserve_kbytes(oc.user_kbytes);
     crate::uts::set(crate::uts::HOST, &host);
     let back = proc::set_pid_max(pid_max as u64);
+    proc::aslr::set_va_space(va);
+    let bits_back = proc::aslr::set_rnd_bits(bits.into()) && proc::aslr::set_compat_bits(compat.into());
     r?;
+    kassert!(mode_back && mm::overcommit::knobs() == oc, "overcommit knobs not restored: {:?}, were {oc:?}", mm::overcommit::knobs());
+    kassert!(bits_back, "mmap_rnd_bits {bits} or mmap_rnd_compat_bits {compat} not restored");
     kassert!(back.is_ok() && proc::pid_max() == pid_max, "pid_max not restored");
     kassert!(crate::uts::name(crate::uts::HOST) == host, "hostname not restored");
     Ok(())
@@ -94,7 +110,13 @@ fn sysctl_checks() -> TestResult {
     kassert!(text(&format!("{k}/osrelease"))? == format!("{}\n", crate::info::RELEASE));
     kassert!(text(&format!("{k}/ostype"))? == "Linux\n");
     kassert!(text(&format!("{k}/cap_last_cap"))? == "40\n" && text(&format!("{k}/ngroups_max"))? == "65536\n");
-    kassert!(text(&format!("{k}/randomize_va_space"))? == "0\n", "V2 does not randomise");
+    // W53 AS: Linux's default 2; plain proc_dointvec, so every int is kept and shown, a negative one too.
+    let va = format!("{k}/randomize_va_space");
+    kassert!(text(&va)? == "2\n", "randomize_va_space {:?}", text(&va));
+    for (v, want, shown) in [(&b"0\n"[..], Ok(2), "0\n"), (b"1", Ok(1), "1\n"), (b"-1", Ok(2), "-1\n"), (b"7", Ok(1), "7\n"), (b"2147483648", Err(EINVAL), "7\n"), (b"x", Err(EINVAL), "7\n"), (b"2\n", Ok(2), "2\n")] {
+        let got = wr(&va, v);
+        kassert!(got == want && text(&va)? == shown && format!("{}\n", proc::aslr::va_space()) == shown, "randomize_va_space {:?}: {got:?}, then {:?}", String::from_utf8_lossy(v), text(&va));
+    }
     kassert!(text(&format!("{k}/overflowuid"))? == "65534\n" && text(&format!("{k}/overflowgid"))? == "65534\n");
     kassert!(text(&format!("{k}/tainted"))?.trim().parse::<u64>().is_ok());
     // pid_max: 301..=4194304 as proc_dointvec_minmax; the value read back is the one in force.
@@ -118,18 +140,64 @@ fn sysctl_checks() -> TestResult {
     let boot = text(&format!("{k}/random/boot_id"))?;
     kassert!(boot.len() == 37 && text(&format!("{k}/random/boot_id"))? == boot, "boot_id changes");
     let vm = "/proc/sys/vm";
+    // Overcommit as Linux 7.3.1 (mm/util.c): mode 0 by default, every write of 0..=2 kept. Mode 2 is written only
+    // by the QemuOnly commit ktests: here a program on the machine could be refused meanwhile.
     let oc = format!("{vm}/overcommit_memory");
-    kassert!(text(&oc)? == "2\n");
-    // 0..=2 accepted as Linux does; V2 stays strict, so the file stays 2.
-    for (v, want) in [(&b"0"[..], Ok(1)), (b"1\n", Ok(2)), (b"2", Ok(1)), (b"3", Err(EINVAL)), (b"abc", Err(EINVAL)), (b"-1", Err(EINVAL))] {
-        let got = wr(&oc, v);
-        kassert!(got == want, "overcommit_memory {:?}: {got:?}, Linux {want:?}", String::from_utf8_lossy(v));
+    kassert!(text(&oc)? == "0\n", "overcommit_memory {:?}, Linux's default is 0", text(&oc));
+    let mut seen = Vec::new();
+    for (v, want) in [(&b"1\n"[..], Ok(2)), (b"3", Err(EINVAL)), (b"abc", Err(EINVAL)), (b"-1", Err(EINVAL)), (b"0", Ok(1))] {
+        seen.push((wr(&oc, v), want, text(&oc)?, v));
     }
-    kassert!(text(&oc)? == "2\n", "overcommit_memory changed");
-    let ratio: u64 = text(&format!("{vm}/overcommit_ratio"))?.trim().parse().map_err(|_| "overcommit_ratio")?;
-    kassert!((1..=100).contains(&ratio), "overcommit_ratio {ratio}");
-    kassert!(text(&format!("{vm}/overcommit_kbytes"))? == "0\n" && text(&format!("{vm}/mmap_min_addr"))? == "65536\n");
+    for (got, want, now, v) in seen {
+        kassert!(got == want, "overcommit_memory {:?}: {got:?}, Linux {want:?}", String::from_utf8_lossy(v));
+        let kept = if v == b"0" { "0\n" } else { "1\n" };
+        kassert!(now == kept, "overcommit_memory after {:?}: {now:?}", String::from_utf8_lossy(v));
+    }
+    // overcommit_ratio and overcommit_kbytes: writing one zeroes the other (`overcommit_ratio_handler`).
+    let (rp, kp) = (format!("{vm}/overcommit_ratio"), format!("{vm}/overcommit_kbytes"));
+    let (ratio, kbytes) = (text(&rp)?, text(&kp)?);
+    kassert!(ratio == "50\n" && kbytes == "0\n", "Linux's defaults: ratio {ratio:?}, kbytes {kbytes:?}");
+    let w1 = wr(&kp, b"1048576");
+    let after_k = (text(&rp)?, text(&kp)?);
+    let w2 = wr(&rp, b"-7");
+    let after_r = (text(&rp)?, text(&kp)?);
+    let w3 = wr(&rp, b"50");
+    kassert!(w1 == Ok(7) && w2 == Ok(2) && w3 == Ok(2), "writes {w1:?} {w2:?} {w3:?}");
+    kassert!(after_k == ("0\n".into(), "1048576\n".into()), "after kbytes: {after_k:?}");
+    kassert!(after_r == ("-7\n".into(), "0\n".into()), "after a negative ratio (proc_dointvec takes it): {after_r:?}");
+    kassert!(text(&rp)? == "50\n" && text(&kp)? == "0\n", "ratio and kbytes not put back");
+    for (f, most) in [("admin_reserve_kbytes", 8192u64), ("user_reserve_kbytes", 131_072)] {
+        let v: u64 = text(&format!("{vm}/{f}"))?.trim().parse().map_err(|_| format!("{f} is no number"))?;
+        kassert!(v > 0 && v <= most, "{f} {v}: Linux's boot value is a 32nd of free memory, at most {most}");
+    }
+    kassert!(text(&format!("{vm}/mmap_min_addr"))? == "65536\n");
     kassert!(text(&format!("{vm}/max_map_count"))? == "2147483642\n");
+    // W53 AS: the mmap randomization bits, proc_dointvec_minmax within x86-64's ranges, root only.
+    for (f, def, lo, hi) in [("mmap_rnd_bits", 28, 28, 32), ("mmap_rnd_compat_bits", 8, 8, 16)] {
+        let p = format!("{vm}/{f}");
+        kassert!(text(&p)? == format!("{def}\n"), "{f} {:?}", text(&p));
+        for bad in [lo - 1, hi + 1] {
+            kassert!(wr(&p, format!("{bad}").as_bytes()) == Err(EINVAL), "{f} {bad} taken");
+        }
+        kassert!(wr(&p, b"-1") == Err(EINVAL) && text(&p)? == format!("{def}\n"), "{f}: a refused write changed it");
+        kassert!(wr(&p, format!("{hi}\n").as_bytes()).is_ok() && text(&p)? == format!("{hi}\n"), "{f} {hi}");
+        kassert!(wr(&p, format!("{def}").as_bytes()).is_ok() && text(&p)? == format!("{def}\n"), "{f} back to {def}");
+    }
+    kassert!(proc::aslr::rnd_bits() == 28 && proc::aslr::compat_bits() == 8, "the files are the loader's values");
+    let mut user = Caller::new(1000)?;
+    let mut root = Caller::new(0)?;
+    for f in ["mmap_rnd_bits\0", "mmap_rnd_compat_bits\0"] {
+        let path = format!("{vm}/{f}");
+        kassert!(user.set(uapi::nr::OPEN, path.as_bytes(), 0) == -EACCES, "a user opened {f} (mode 0600)");
+        kassert!(root.set(uapi::nr::OPEN, path.as_bytes(), 0) >= 0, "root cannot read {f}");
+    }
+    // The overcommit files set the whole machine's policy: 0644, a user may read them but never write.
+    for f in ["overcommit_memory\0", "overcommit_ratio\0", "overcommit_kbytes\0", "admin_reserve_kbytes\0", "user_reserve_kbytes\0"] {
+        let path = format!("{vm}/{f}");
+        kassert!(user.set(uapi::nr::OPEN, path.as_bytes(), O_WRONLY) == -EACCES, "a user opened {f} for writing");
+        kassert!(user.set(uapi::nr::OPEN, path.as_bytes(), 0) >= 0, "a user cannot read {f}");
+        kassert!(root.set(uapi::nr::OPEN, path.as_bytes(), O_WRONLY) >= 0, "root cannot open {f} for writing");
+    }
     let sw = format!("{vm}/swappiness");
     let old = text(&sw)?;
     kassert!(wr(&sw, b"201") == Err(EINVAL) && wr(&sw, old.as_bytes()) == Ok(old.len()) && text(&sw)? == old, "swappiness");
@@ -161,6 +229,8 @@ impl Caller {
         let mut o = proc::SpawnOptions::new(&["uts"], &[], policy::ProgramId(1));
         o.held = true;
         o.uid = uid;
+        // The context's rsp below is Linux's fixed stack top.
+        o.personality = uapi::ab::personality::ADDR_NO_RANDOMIZE;
         let p = proc::spawn_image_with("uts", &image, &o).map_err(|e| format!("spawn: {e}"))?;
         let _pin = proc::pin_mm(&p);
         let mem = p.mm.sys_mmap(0, 4096, 3, 0x22, 0).map_err(|e| format!("mmap: {e:?}"))?;
@@ -371,4 +441,11 @@ fn meminfo_available() -> TestResult {
     drop(c);
     kassert!(avail > free && avail <= free + cached, "MemAvailable {avail} kB vs MemFree {free} kB + Cached {cached} kB ({pages} pages read)");
     Ok(())
+}
+
+// W53 AS: `abi-aslr` against CachyOS's transcript: execs of the same program get different layouts, the same
+// after personality(ADDR_NO_RANDOMIZE) (AT_RANDOM still new), and the knobs' modes (the case abi-diff runs).
+ktest!("ab.aslr.program", Safe, aslr_program);
+fn aslr_program() -> TestResult {
+    program_case("/bin/abi-aslr", &["abi-aslr"], include_str!("../../../user/abi-tests/expected/as-aslr.txt"))
 }

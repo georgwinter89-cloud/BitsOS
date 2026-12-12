@@ -12,6 +12,11 @@ stderr. Linux is the oracle: there are no hand-written expectations. The program
 | `dyn/*.c` | AB-8: dynamic glibc programs, `dyn-<stem>`, built with the host's gcc (PIE, PT_INTERP `/lib64/ld-linux-x86-64.so.2`); with CachyOS's own `ls`/`cat` (`dyn-ls`, `dyn-cat`) and the libraries `ldd` lists (`host/xtask/src/abi_dyn.rs`). On V2 the harness writes the libraries to `/lib64` and `/usr/lib` over MCP before the dynamic cases. |
 | `cases.txt` | Arguments and stdin per run (format in the file). |
 
+Every case runs twice (WZ, build rule 11): first in `/` with `HOME=/`, then as `<case>@user` in the normal user's
+own home (V2: `/data/home/1000`; CachyOS: a fresh `target/xtask/abi-diff/home`), both as uid 1000. Before the
+cases `c/whoami.c` (`abi-whoami`) runs on each side and the harness refuses unless both say uid and gid 1000; it is
+the one program that prints ids, and never a case.
+
 Rules for a program (so a difference always means a kernel difference):
 - print results, errno names and yes/no relations, never pids, addresses, absolute times, CPU or memory
   counts, or anything the host's limits or users decide (lower a limit to a known value first);

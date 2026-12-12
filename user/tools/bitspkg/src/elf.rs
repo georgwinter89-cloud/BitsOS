@@ -19,7 +19,11 @@ pub enum Kind {
 /// The first 64 KiB: the ELF and program headers (never the whole of a 200 MB library).
 fn head(f: &Path) -> Option<Vec<u8>> {
     let mut b = Vec::new();
-    std::fs::File::open(f).ok()?.take(64 << 10).read_to_end(&mut b).ok()?;
+    // A file that cannot be read counts as no ELF file (Other), as before; why is said.
+    if let Err(e) = std::fs::File::open(f).and_then(|h| h.take(64 << 10).read_to_end(&mut b)) {
+        crate::fsx::io_event("elf.unreadable", f, &e);
+        return None;
+    }
     Some(b)
 }
 
@@ -29,7 +33,7 @@ pub fn kind(f: &Path) -> Kind {
         return Kind::Other;
     }
     let u16_at = |o: usize| u16::from_le_bytes([e[o], e[o + 1]]);
-    let phoff = u64::from_le_bytes(e[0x20..0x28].try_into().unwrap_or([0; 8])) as usize;
+    let phoff = u64::from_le_bytes(*e[0x20..].first_chunk().expect("64 bytes at least, checked above")) as usize;
     let (ent, num) = (u16_at(0x36) as usize, u16_at(0x38) as usize);
     let has = |t: u32| {
         (0..num).any(|i| {

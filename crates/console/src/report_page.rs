@@ -4,6 +4,10 @@
 //! the kernel's timer (`turn`) and on any key; a key on the last page ends the page and shows the console with the
 //! shell's prompt (the key itself types nothing). Only the profile gaming-pc ever calls `show`: elsewhere this
 //! module stays inactive and costs one flag read per key and per redraw.
+//! W65-4: a question on the text console (bitsinstall's pairing or full access, any console question) hides the
+//! page while it asks (`hide`) and gives it back, with the pages the report thread handed over meanwhile, once
+//! the question is over or its program ended (`back`, `reclaim`). A key, a program taking the screen or a panic
+//! end the page for good, also while it is hidden.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -17,6 +21,11 @@ static AT: AtomicUsize = AtomicUsize::new(0);
 static PAGES: SpinLock<Vec<Vec<String>>> = SpinLock::named("console.report_page", Vec::new());
 /// The page ended once (a key, or a program took the screen): a later `show` does not take the screen back.
 static ENDED: AtomicBool = AtomicBool::new(false);
+/// W65-4: the processes whose console question hides the page now (TIOCL_UNBLANKSCREEN; 0 for a call without a
+/// process). Taken before `PAGES` where both are held, never inside it.
+static HIDERS: SpinLock<Vec<u32>> = SpinLock::named("console.report_hiders", Vec::new());
+/// How often the page came back after a question (the report thread renews its pairing row each time).
+static BACKS: AtomicUsize = AtomicUsize::new(0);
 
 /// VB-1: the question on the page ("Version N läuft. Bestätigen?"): its state, when a key starts to count, and
 /// the kernel's answer (called on the VT's input thread: it must not wait).
@@ -32,6 +41,31 @@ static EARLY: AtomicBool = AtomicBool::new(false);
 /// (bitsinstall's console rule).
 pub const ASK_ARM_NS: u64 = 2_000_000_000;
 
+/// Wave 47 (row `boot-gaming-screen`, Georg decides): whether the page may take the screen now. The Gaming-PC's
+/// desktop starts once its card is up, and then the desktop has the screen (its own notice asks for the version,
+/// the page keeps its file and MCP's text); where no desktop comes (no card, its start stopped, a warm card) the
+/// page shows as before, after the boot screen gave the screen to the text console.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// The GPU's start or the boot screen is not done: look again.
+    Wait,
+    Show,
+    /// The desktop takes the screen: the page does not.
+    Desktop,
+}
+
+/// `gpu`: what the GPU's start told the desktop; `boot_screen`: the boot screen is up (pure).
+pub fn turn_for(gpu: crate::bootscreen::DesktopGpu, boot_screen: bool, now_ns: u64) -> Turn {
+    use crate::bootscreen::DesktopGpu;
+    match gpu {
+        DesktopGpu::Up => Turn::Desktop,
+        DesktopGpu::Held(t) if now_ns <= t => Turn::Wait,
+        _ if boot_screen => Turn::Wait,
+        // No GPU, its hold over (the desktop's start says so itself), or never told: the page.
+        _ => Turn::Show,
+    }
+}
+
 /// The page is on the screen (the text model is not drawn).
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -39,8 +73,13 @@ pub fn active() -> bool {
 
 /// Shows `pages` (or replaces the pages on screen, keeping the page number when it still exists). False when
 /// the page already ended once: the screen is Georg's shell then, and the new text goes only to file and MCP.
+/// While a question hides the page the pages are kept, not drawn, for its return (true).
 pub fn show(pages: Vec<Vec<String>>) -> bool {
-    if ENDED.load(Ordering::Acquire) || pages.is_empty() {
+    if pages.is_empty() {
+        return false;
+    }
+    let hiders = HIDERS.lock();
+    if ENDED.load(Ordering::Acquire) {
         return false;
     }
     let n = pages.len();
@@ -48,9 +87,104 @@ pub fn show(pages: Vec<Vec<String>>) -> bool {
     if AT.load(Ordering::Acquire) >= n {
         AT.store(0, Ordering::Release);
     }
+    if !hiders.is_empty() {
+        return true;
+    }
+    if !ACTIVE.load(Ordering::Acquire) {
+        rearm();
+    }
     ACTIVE.store(true, Ordering::Release);
+    drop(hiders);
     draw();
     true
+}
+
+/// W65-4: a console question of process `pid` must be seen (TIOCL_UNBLANKSCREEN): the page gives way until it is
+/// over. True when the page was on the screen (the caller shows the text console).
+pub fn hide(pid: u32) -> bool {
+    let mut h = HIDERS.lock();
+    if ENDED.load(Ordering::Acquire) {
+        return false;
+    }
+    if !h.contains(&pid) {
+        h.push(pid);
+    }
+    let was = ACTIVE.swap(false, Ordering::AcqRel);
+    drop(h);
+    if was {
+        klog::event!(Info, "console", "report.hidden", pid = pid; "a question on the console: the page comes back after it");
+    }
+    was
+}
+
+/// W65-4: the question of process `pid` is over (TIOCL_BLANKSCREEN). True when the page came back (the last
+/// question over, the page not ended, no program has the screen).
+pub fn back(pid: u32) -> bool {
+    let mut h = HIDERS.lock();
+    let Some(i) = h.iter().position(|&p| p == pid) else { return false };
+    h.swap_remove(i);
+    resume(h, "question_over")
+}
+
+/// W65-4: the processes whose question hides the page and that ended without saying it is over (killed, crashed):
+/// the page comes back once the last is gone. The VT's housekeeping calls it with the process table's word.
+pub fn reclaim(alive: &dyn Fn(u32) -> bool) {
+    let pids: Vec<u32> = HIDERS.lock().clone();
+    // Outside the lock: the process table has locks of its own.
+    let gone: Vec<u32> = pids.into_iter().filter(|&p| p != 0 && !alive(p)).collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut h = HIDERS.lock();
+    h.retain(|p| !gone.contains(p));
+    klog::event!(Info, "console", "report.asker_ended", pids = alloc::format!("{gone:?}"); "a program that hid the page ended without giving it back");
+    resume(h, "asker_ended");
+}
+
+/// The page back on the screen when nothing hides it any more and it was not ended (also with `h` dropped).
+fn resume(h: ksync::SpinLockGuard<'_, Vec<u32>>, why: &'static str) -> bool {
+    if !h.is_empty() || ENDED.load(Ordering::Acquire) || PAGES.lock().is_empty() || crate::vt::graphics() {
+        return false;
+    }
+    rearm();
+    ACTIVE.store(true, Ordering::Release);
+    BACKS.fetch_add(1, Ordering::AcqRel);
+    drop(h);
+    klog::event!(Info, "console", "report.back", reason = why);
+    draw();
+    true
+}
+
+/// The page's VB-1 question appears anew with the page: a J or Z counts only after the arming again, so the
+/// keys Georg typed for the console question (or the shell's next command) never answer it.
+fn rearm() {
+    if let Some(a) = ASK.lock().as_mut()
+        && matches!(a.state, gp_report::ask::State::Asking { .. })
+    {
+        a.armed_at = time::now_ns() + ASK_ARM_NS;
+    }
+}
+
+/// W65-4: a question hides the page, which has pages to come back with and was not ended.
+pub fn hidden() -> bool {
+    hidden_by(&HIDERS.lock())
+}
+
+/// W65-4: the page is there: on the screen, or hidden by a question it comes back after. Taken under HIDERS,
+/// which `show`, `hide`, `resume` and `end` hold while they move ACTIVE, so both halves are one moment's word;
+/// only `end_for_panic` moves it without the lock (a panic takes no lock).
+pub fn kept() -> bool {
+    let h = HIDERS.lock();
+    ACTIVE.load(Ordering::Acquire) || hidden_by(&h)
+}
+
+fn hidden_by(hiders: &[u32]) -> bool {
+    !hiders.is_empty() && !ENDED.load(Ordering::Acquire) && !PAGES.lock().is_empty()
+}
+
+/// W65-4: how often the page came back after a question so far.
+pub fn backs() -> usize {
+    BACKS.load(Ordering::Acquire)
 }
 
 /// The next page (after the last: the first again). (page, pages) of the one shown, None when the page is not up.
@@ -166,25 +300,33 @@ pub fn end_for_panic() -> bool {
     ACTIVE.swap(false, Ordering::AcqRel)
 }
 
-/// For a ktest only: an earlier test's program took the screen and so ended the page for this boot (`end`
-/// "handover"); with the console back in text mode the test may show its own page again. Never called otherwise.
-pub(crate) fn reopen_for_ktest() -> bool {
+/// For the tests only (the ktests and the host tests in `tests_gp.rs`): an earlier test's program took the screen
+/// and so ended the page (`end` "handover"), or an earlier test left its page or a hiding question; with the
+/// console back in text mode the test starts from no page and no question. Never called otherwise.
+pub(crate) fn reopen_for_tests() -> bool {
     if crate::vt::graphics() {
         return false;
     }
+    ACTIVE.store(false, Ordering::Release);
+    HIDERS.lock().clear();
+    PAGES.lock().clear();
     ENDED.store(false, Ordering::Release);
     AT.store(0, Ordering::Release);
     true
 }
 
-/// Ends the page (`reason` for the log); the caller shows the text console.
+/// Ends the page for good (`reason` for the log), also one a question hides; true when it was on the screen (the
+/// caller shows the text console).
 pub fn end(reason: &'static str) -> bool {
+    let mut h = HIDERS.lock();
     ENDED.store(true, Ordering::Release);
-    if !ACTIVE.swap(false, Ordering::AcqRel) {
-        return false;
+    let hidden = !core::mem::take(&mut *h).is_empty() && !PAGES.lock().is_empty();
+    let was = ACTIVE.swap(false, Ordering::AcqRel);
+    drop(h);
+    if was || hidden {
+        klog::event!(Info, "console", "report.ended", reason = reason, hidden = hidden);
     }
-    klog::event!(Info, "console", "report.ended", reason = reason);
-    true
+    was
 }
 
 fn draw() {

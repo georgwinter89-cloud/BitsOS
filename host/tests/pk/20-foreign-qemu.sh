@@ -4,8 +4,14 @@
 # uid 1000: `bitspkg selftest` (PK-2's removal without leftovers with a private settingsd and a program that
 # tries to write elsewhere), then CachyOS's dynamic jq imported on the host (`bitspkg import`, layouts libpath
 # and view) installs, runs from its package and removes without leftovers (pk_qemu_check.py). Ports: lane range + 20.
+# proves: on V2 as uid 1000 bitspkg's selftest removes without leftovers, and an imported host jq installs, runs from its package and is removed without leftovers
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 ROOT="$(pwd)"
 for t in python3 ldd; do command -v $t >/dev/null || { echo "SKIP: $t missing"; exit 0; }; done
 [ -x /usr/bin/jq ] || { echo "SKIP: no /usr/bin/jq on this host"; exit 0; }
@@ -31,7 +37,7 @@ for n in libpath view; do
 done
 tar -cf "$RUN_DIR/pkgs.tar" -C "$RUN_DIR/out" pkg-libpath pkg-view
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off"
 rm -f "$LOG"
 cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 500 --serial-log "$LOG" \
     > "$RUN_DIR/qemu.out" 2>&1 &

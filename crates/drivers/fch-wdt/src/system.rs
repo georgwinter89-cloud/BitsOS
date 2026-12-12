@@ -4,7 +4,8 @@
 //! - **Start** (`wdt.start` thread from a Service initcall): waits (bounded) for the PCI scan, looks for the FCH
 //!   SMBus function 00:14.0 = 1022:790B revision >= 0x51 (`V1:hw/watchdog.asm:135-154`), maps the ACPI MMIO
 //!   window uncached, enables decode and seconds, reads and clears FIRED (`watchdog.fired`), then arms with
-//!   the timeout (a Reload's earlier kernel may have left it running).
+//!   the timeout. After a Reload that left the chip running (R-6) the same sequence runs from `fch-wdt.early`
+//!   instead, before the PCI scan, on the kernel before's note (`reload`).
 //! - **Kicker**: a `time::HrTimer` once a second (timer context: no heap, no lock, no log) runs `Dog::check` and
 //!   kicks only when every online CPU is alive (`live`). Not starvable by threads: while CP-5 is missing the
 //!   timers are polled by the poll-duty CPU; with CP-5 they fire from the LAPIC timer interrupt.
@@ -13,14 +14,15 @@
 //!   backtrace before the reset comes (the kick was withheld; the chip resets `timeout` s after the last kick);
 //!   CRASHDISK: a stall still there 3 s before that reset becomes a panic, so its record is written like any
 //!   panic's (RAM and the boot ESP).
-//! - **Quiesce** (`fch-wdt`): Reload stops it (held until the jump, RB-17);
-//!   anything else (reboot) keeps it armed with the grace count and stops the kicks (a safety net). A Reload
-//!   whose jump fails arms it again without kicks (the machine has no network then; the reset brings it back).
+//! - **Quiesce** (`fch-wdt`, `reload`): a Reload holds it without kicks and leaves it running through the jump
+//!   (R-6), the next kernel serves it from its Subsys level (`fch-wdt.early`); anything else (reboot) keeps it
+//!   armed with the grace count and stops the kicks (a safety net). A Reload whose jump fails arms it again
+//!   without kicks (the machine has no network then; the reset brings it back).
 
 use crate::config::{self, Config};
 use crate::dog::{CpuSource, Dog};
-use crate::live::{Live, Policy, Sample};
-use crate::regs::{self, ChipError, Regs};
+use crate::live::{Policy, Sample};
+use crate::regs::{self, Regs};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -28,6 +30,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use ksync::{Once, OnceRef, WaitQueue};
+
+mod reload;
+pub use reload::{quiesce_for_jump, quiesce_for_reboot};
+pub(crate) use reload::{ChipNote, NOTE_TAG, after_failed_jump, panic_grace, served_early};
 
 const MS: u64 = 1_000_000;
 const SEC: u64 = 1_000_000_000;
@@ -52,7 +58,7 @@ pub enum State {
     /// Found but not usable (decode refused, disabled by the firmware, the window could not be mapped).
     Unusable = 4,
     Armed = 5,
-    /// Stopped by Quiesce (Reload).
+    /// The chip does not run: a Quiesce or the panic hook found it stopped.
     Stopped = 6,
     /// Armed with the grace count, no kicks (Quiesce before a reboot, or a Reload whose jump failed).
     Grace = 7,
@@ -123,9 +129,11 @@ static KEEP_STORE: KeepStore = KeepStore;
 
 impl klog::crumb::Store for KeepStore {
     fn leave(&self, c: &klog::crumb::Crumb<'_>) -> bool {
-        let Some(d) = SYSTEM.get() else { return false };
-        let Some(code) = crate::crumb::code(crate::crumb::id(c.stage, c.what), crumb_base()) else { return false };
-        d.crumb(code)
+        let (Some(d), Some(cfg)) = (SYSTEM.get(), CONFIG.get()) else { return false };
+        let base = crumb_base();
+        let Some(count) = crate::crumb::count(crate::crumb::id(c.stage, c.what), base, cfg.longest_s()) else { return false };
+        // Without the crumb range the count still bounds the step (R-6: the jump too), but no crumb is kept.
+        d.crumb(count) && base != 0
     }
     fn clear(&self) {
         if let Some(d) = SYSTEM.get() {
@@ -237,8 +245,35 @@ fn read_config() -> (Config, Option<&'static str>) {
     config::parse(c("watchdog_timeout").as_deref(), c("watchdog_alive").as_deref(), c("watchdog_grace").as_deref())
 }
 
+/// This start's configuration, read once; a bad value is logged.
+fn take_config() -> Config {
+    let (cfg, problem) = read_config();
+    let cfg = *CONFIG.get_or_init(|| cfg);
+    if let Some(key) = problem {
+        klog::event!(Warn, "watchdog", "config.bad", key = key, timeout_s = cfg.timeout_s, alive_s = cfg.alive_s, grace_s = cfg.grace_s; "a bad value: its default is used");
+    }
+    cfg
+}
+
+/// The FCH's ACPI MMIO window, mapped uncached (`None`: logged, the watchdog is unusable).
+fn map_window() -> Option<Box<dyn Regs>> {
+    match hal::mmio::map_device(regs::ACPI_MMIO, regs::WINDOW, hal::paging::CacheType::Uncached) {
+        Ok(io) => Some(Box::new(regs::Mmio(io))),
+        Err(e) => {
+            klog::event!(Error, "watchdog", "unusable", reason = format!("map {:#x}: {e:?}", regs::ACPI_MMIO); "the FCH's ACPI MMIO window could not be mapped");
+            start_verdict(State::Unusable);
+            None
+        }
+    }
+}
+
 kreg::initcall!(kreg::Level::Service, "fch-wdt.start", start_thread);
 fn start_thread() -> Result<(), &'static str> {
+    // R-6: `fch-wdt.early` took the chip a Reload left running (or found it unusable): no second start.
+    if state() != State::NotStarted {
+        klog::event!(Info, "watchdog", "start.skipped", state = state().name(), early = served_early(); "the chip was taken at the Subsys level");
+        return Ok(());
+    }
     set_state(State::Starting);
     sched::spawn("wdt.start", sched::Class::Normal, start).map(|_| ()).map_err(|_| "the start thread could not be spawned")
 }
@@ -250,6 +285,12 @@ fn scanned(round: u64) -> bool {
     pci::function(pci::Loc::new(0, 0, 0x14, 0)).is_some()
         || pci::function(pci::Loc::new(0, 0, 0, 0)).is_some()
         || (round % 20 == 19 && !pci::devices().is_empty())
+}
+
+/// The FCH SMBus function whose watchdog sits in the ACPI MMIO block (the start's check, and the next kernel's
+/// check of a Reload's chip note).
+pub(crate) fn is_fch(vendor: u16, device: u16, revision: u8) -> bool {
+    vendor == FCH_VENDOR && device == FCH_SMBUS && revision >= FCH_MIN_REV
 }
 
 /// The FCH SMBus function, if it is one whose watchdog sits in the ACPI MMIO block.
@@ -273,18 +314,14 @@ fn find_fch() -> Result<pci::PciFunction, String> {
         round += 1;
     }
     match pci::function(at) {
-        Some(f) if f.vendor == FCH_VENDOR && f.device == FCH_SMBUS && f.revision >= FCH_MIN_REV => Ok(f),
+        Some(f) if is_fch(f.vendor, f.device, f.revision) => Ok(f),
         Some(f) => Err(format!("00:14.0 is {:04x}:{:04x} rev {:#x}, not an FCH 1022:790b rev >= 0x51", f.vendor, f.device, f.revision)),
         None => Err(String::from("no function at 00:14.0")),
     }
 }
 
 fn start() {
-    let (cfg, problem) = read_config();
-    let cfg = *CONFIG.get_or_init(|| cfg);
-    if let Some(key) = problem {
-        klog::event!(Warn, "watchdog", "config.bad", key = key, timeout_s = cfg.timeout_s, alive_s = cfg.alive_s, grace_s = cfg.grace_s; "a bad value: its default is used");
-    }
+    let cfg = take_config();
     let f = match find_fch() {
         Ok(f) => f,
         Err(why) => {
@@ -294,17 +331,19 @@ fn start() {
             return;
         }
     };
-    FOUND.get_or_init(|| format!("{} {:04x}:{:04x} rev {:#x}", f.loc(), f.vendor, f.device, f.revision));
-    let io = match hal::mmio::map_device(regs::ACPI_MMIO, regs::WINDOW, hal::paging::CacheType::Uncached) {
-        Ok(io) => io,
-        Err(e) => {
-            klog::event!(Error, "watchdog", "unusable", reason = format!("map {:#x}: {e:?}", regs::ACPI_MMIO); "the FCH's ACPI MMIO window could not be mapped");
-            start_verdict(State::Unusable);
-            return;
-        }
-    };
-    let r: Box<dyn Regs> = Box::new(regs::Mmio(io));
-    boot_with(r, cfg);
+    let chip = *reload::CHIP.get_or_init(|| ChipNote::new(f.vendor, f.device, f.revision));
+    FOUND.get_or_init(|| chip.text());
+    if let Some(r) = map_window() {
+        boot_with(r, cfg);
+    }
+}
+
+/// The boot's first look at the chip, before anything is written but FIRED's clear: control and count as found, and
+/// the crumb the count stands for. R-6: after a Reload the chip still runs, counting down from the jump's crumb, so
+/// this is read before `arm` loads the timeout.
+pub(crate) fn first_look(r: &dyn Regs, cfg: &Config) -> (regs::BootStatus, crate::crumb::Previous) {
+    let st = regs::read_and_clear_fired(r);
+    (st, crate::crumb::Previous::read_with(st.count, crate::crumb::base(cfg.timeout_s, cfg.grace_s), st.was_running))
 }
 
 /// The boot sequence on a register block: decode on, FIRED read and cleared (logged), then armed with the kicker
@@ -312,19 +351,26 @@ fn start() {
 fn boot_with(r: Box<dyn Regs>, cfg: Config) {
     let enabled = regs::enable(&*r);
     // FIRED before the verdict (V1 order): a reset by the watchdog is logged even when the chip now refuses.
-    let st = regs::read_and_clear_fired(&*r);
+    let (st, first) = first_look(&*r, &cfg);
     BOOT.get_or_init(|| st);
     let pm4 = r.pm_read8(regs::PM_ISACONTROL);
     klog::event!(Info, "watchdog", "found", chip = found().unwrap_or("?"), control = klog::Hex(st.ctl as u64), count = st.count,
         was_running = st.was_running, fired = st.fired, pm0 = klog::Hex(r.pm_read8(0) as u64), pm3 = klog::Hex(r.pm_read8(3) as u64),
-        mmio_en = pm4 & regs::PM4_MMIOEN != 0, fake = on_fake());
+        mmio_en = pm4 & regs::PM4_MMIOEN != 0, fake = on_fake(), early = served_early());
     if !on_fake() {
         let s5 = regs::s5_reset_status(&*r);
         RESET_STATUS.store(s5 as u64 | RESET_STATUS_READ, Ordering::Release);
         klog::event!(Info, "watchdog", "reset_status", value = klog::Hex(s5 as u64), reasons = regs::s5_reset_reasons(s5).as_str();
             "FCH S5_RESET_STATUS: why the last start happened (sticky, not cleared)");
         // RB-16: the count the previous start's last breadcrumb left (before `arm` overwrites it).
-        let prev = PREVIOUS.get_or_init(|| crate::crumb::Previous::read_with(st.count, crate::crumb::base(cfg.timeout_s, cfg.grace_s), st.was_running));
+        let prev = PREVIOUS.get_or_init(|| first);
+        let reload = kexec::boot::boot_info().and_then(|(bi, _)| bi.reload()).map_or(0, |r| r.counter);
+        if st.was_running && reload > 0 && !served_early() {
+            // R-6: the Reload left it running but handed on no note (it could not be written, or no free slot):
+            // served only from here on, inside the jump crumb's count.
+            klog::event!(Warn, "watchdog", "running_without_note", reload = reload, count = st.count;
+                "the chip ran through the Reload without the kernel before's note: served from the Service start on, not early");
+        }
         let text = prev.text();
         klog::event!(Info, "watchdog", "last_crumb", count = prev.count, base = prev.base, found = prev.id.is_some(); "{}", text.as_str());
         if regs::is_sync_flood(s5) {
@@ -380,15 +426,7 @@ fn go(dog: &'static Dog, cfg: &Config) {
         }
     }
     if !QUIESCE_REGISTERED.swap(true, Ordering::AcqRel) {
-        devmodel::register_quiesce(Arc::new(WdtQuiesce));
-        // RB-16: last of all (its grace covers everything before the reset), after the mirror's transport.
-        devmodel::set_place("fch-wdt", devmodel::Place::Final);
-        static HOOK: fn() = after_failed_jump;
-        kexec::tool::set_jump_failed_hook(&HOOK);
-        static BEFORE_JUMP: fn() = before_jump;
-        kexec::tool::set_before_jump_hook(&BEFORE_JUMP);
-        static PANIC: kexec::crash::WatchdogHook = panic_grace;
-        kexec::crash::set_watchdog_hook(&PANIC);
+        reload::register();
     }
     let t = TIMER.get_or_init(|| time::HrTimer::new(tick, 0));
     t.arm_in(PERIOD_NS);
@@ -493,11 +531,7 @@ fn end_hang(d: &Dog, cpus: &[usize]) {
 /// chip counts from the panic's delay plus the margin now, as for any panic; a halting panic (`panic=halt`) gets
 /// the margin alone, so the reset still comes.
 pub(crate) fn hang_grace() -> kexec::crash::Watchdog {
-    let delay = match kexec::crash::action() {
-        kexec::crash::Action::Reboot { secs } => secs,
-        kexec::crash::Action::Halt { .. } => 0,
-    };
-    panic_grace(kexec::crash::watchdog_secs(delay))
+    panic_grace(kexec::crash::action().chip_grace_s())
 }
 
 /// NMI-samples the other CPUs (RB-2) and logs registers and backtrace of `cpus` (all when empty).
@@ -570,141 +604,17 @@ pub fn backtraces(cpus: &[usize], why: &str) -> Vec<String> {
     out
 }
 
-// ---------------------------------------------------------------------------------------------------------
-// Quiesce, Reload, reboot
-
-struct WdtQuiesce;
-
-impl devmodel::Quiesce for WdtQuiesce {
-    fn name(&self) -> &str {
-        "fch-wdt"
-    }
-    /// No lock, no log (the Reload path runs it with interrupts off and the other CPUs parked).
-    fn quiesce(&self) {
-        if kexec::tool::reload_jumping() {
-            quiesce_for_jump();
-        } else {
-            quiesce_now(false);
-        }
-    }
-}
-
-/// RB-17: set by a Reload's quiesce that holds the chip for the stop at the jump ([`stop_at_jump`]).
-static STOP_AT_JUMP: AtomicBool = AtomicBool::new(false);
-
-/// RB-17: a Reload's quiesce. The chip is held
-/// (no kicks, still counting) instead of stopped: a stopped chip keeps the count it stopped with, so the crumbs
-/// after this one (`reload_sweep`, `reload_jump`) would not reach the next start (on the Mini-PC it read this
-/// Quiesce's own crumb, `device fch-wdt`, after every Reload). kexec's before-jump hook stops it right after the
-/// `reload_jump` crumb. Until then a hang between here and the jump is reset by the crumbs' own counts (minutes);
-/// before RB-17 it stayed hung. Returns the state it left. No lock, no log.
-pub fn quiesce_for_jump() -> State {
-    QUIESCED.store(true, Ordering::Release);
-    let Some(d) = SYSTEM.get() else { return state() };
-    if !d.armed() && state() != State::Armed {
-        return state();
-    }
-    if d.hold() {
-        STOP_AT_JUMP.store(true, Ordering::Release);
-        set_state(State::Grace);
-    } else {
-        d.stop();
-        set_state(State::Stopped);
-    }
-    state()
-}
-
-/// RB-17: kexec's hook right after the `reload_jump` crumb: the held chip stops, the count it reads is that
-/// crumb's. A no-op without a held chip (grace, a stop, no watchdog). Returns whether it stopped one. No lock,
-/// no log, no heap (interrupts off, the other CPUs halted).
-pub fn stop_at_jump() -> bool {
-    if !STOP_AT_JUMP.swap(false, Ordering::AcqRel) {
-        return false;
-    }
-    let Some(d) = SYSTEM.get() else { return false };
-    d.stop();
-    set_state(State::Stopped);
-    true
-}
-
-/// `reload`: true on a Reload's way out. Returns the state it left.
-pub fn quiesce_now(reload: bool) -> State {
-    QUIESCED.store(true, Ordering::Release);
-    let Some(d) = SYSTEM.get() else { return state() };
-    let grace = CONFIG.get().map_or(config::DEFAULT_GRACE_S, |c| c.grace_s);
-    let keep = !reload;
-    if !d.armed() && state() != State::Armed {
-        return state();
-    }
-    if keep {
-        let _ = d.grace(grace);
-        set_state(State::Grace);
-    } else {
-        d.stop();
-        set_state(State::Stopped);
-    }
-    state()
-}
-
-fn before_jump() {
-    stop_at_jump();
-}
-
-/// kexec's hook after a failed jump: devices quiesced, other CPUs halted. Armed without kicks so the reset
-/// brings the machine back. No lock (try_event only).
-pub(crate) fn after_failed_jump() {
-    let Some(d) = SYSTEM.get() else { return };
-    if d.arm_unkicked().is_ok() {
-        set_state(State::Grace);
-        klog::try_event!(Error, "watchdog", "rearmed", timeout_s = d.timeout_s(); "the Reload failed after the quiesce: the watchdog resets the machine");
-    }
-}
-
-/// kexec's panic hook (RB-13): the chip counts from `secs` without kicks (the CPUs are stopped), so the panic's
-/// own reset, due earlier, comes first and the watchdog resets only if that one fails. Before RB-13 the 30 s
-/// timeout ran out during a 90 s `panic_delay` (27.10.). No lock (the dog's exclusive flag is tried), no heap,
-/// no log (the panic path logs the answer).
-pub(crate) fn panic_grace(secs: u32) -> kexec::crash::Watchdog {
-    let Some(d) = SYSTEM.get() else { return kexec::crash::Watchdog::Absent };
-    if !d.armed() && state() != State::Armed {
-        return kexec::crash::Watchdog::NotArmed;
-    }
-    let secs = secs.clamp(1, regs::MAX_SECONDS);
-    QUIESCED.store(true, Ordering::Release);
-    // RB-13 fixer: only a running chip that took the count is reported as counting (the record must not claim a
-    // safety net a stopped chip does not give).
-    if !d.grace(secs) {
-        set_state(State::Stopped);
-        return kexec::crash::Watchdog::NotArmed;
-    }
-    set_state(State::Grace);
-    kexec::crash::Watchdog::Grace { secs }
-}
-
-/// Arms the system dog again after a Quiesce (tests; a later `Quiesce::resume`).
-pub fn resume() -> Result<(), ChipError> {
-    let Some(d) = SYSTEM.get() else { return Err(ChipError::NoChip) };
-    let cfg = CONFIG.get().copied().unwrap_or_else(|| read_config().0);
-    d.arm()?;
-    STOP_AT_JUMP.store(false, Ordering::Release);
-    QUIESCED.store(false, Ordering::Release);
-    set_state(State::Armed);
-    if let Some(t) = TIMER.get() {
-        t.arm_in(PERIOD_NS);
-    }
-    klog::event!(Info, "watchdog", "resumed", timeout_s = cfg.timeout_s, fake = on_fake());
-    Ok(())
-}
-
 /// Under a hypervisor only: the system watchdog on a fake register block, armed, with the real kicker, reporter
 /// and Quiesce (a ktest's way to run the whole path where QEMU has no FCH). False when a real chip runs or the
-/// start found something else to do with it.
-pub fn start_fake(fake: Box<dyn Regs>) -> bool {
-    if !hal::cpu::detect().hypervisor || SYSTEM.get().is_some_and(|_| !on_fake()) {
+/// start found one (then the fake never stands in for it, and never hands on a chip note). Once the fake is the
+/// system's, a later call arms it again after a Quiesce the way the start does (`go`); `fake` is then not used.
+pub(crate) fn start_fake(fake: Box<dyn Regs>) -> bool {
+    if !hal::cpu::detect().hypervisor || SYSTEM.get().is_some_and(|_| !on_fake()) || reload::CHIP.get().is_some() {
         return false;
     }
-    if SYSTEM.get().is_some() {
-        return resume().is_ok();
+    if let Some(d) = SYSTEM.get() {
+        go(d, &CONFIG.get().copied().unwrap_or_else(|| read_config().0));
+        return state() == State::Armed;
     }
     FAKE.store(true, Ordering::Release);
     let (cfg, _) = read_config();
@@ -790,8 +700,4 @@ pub fn deliberate_hang(mode: HangMode) -> ! {
 /// Views of every CPU (the tool).
 pub fn views() -> Vec<crate::dog::CpuView> {
     SYSTEM.get().map(|d| (0..d.cpus()).filter_map(|c| d.view(c)).collect()).unwrap_or_default()
-}
-
-pub fn live_name(l: Live) -> &'static str {
-    l.name()
 }

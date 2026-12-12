@@ -13,8 +13,9 @@
 //!   **checker** (`lockdep`) checks every acquisition against the locks the thread holds and records
 //!   violations (never a panic); the scheduler reports new ones as `klog` events (`ksync lock.violation`) and
 //!   ktests fail on unexpected ones.
-//! - **Statistics** per class in every build (`stats`): taken, contended, wait and hold times; the `locks` MCP
-//!   tool shows them (`stats::report`). Counted per CPU and summed when read (`slots`, PF-2).
+//! - **Statistics** per class in the test kernel only (RV-15, feature `lockstat`, turned on by the kernel's
+//!   `ktest` feature; `stats`): taken, contended, wait and hold times; the `locks` MCP tool shows them
+//!   (`stats::report`). Counted per CPU and summed when read (`slots`, PF-2).
 //! - SMP: lock words use Acquire/Release; the bookkeeping is per CPU (`cpu`) and per thread, lock-free and
 //!   allocation-free on the lock path. CP-4 calls `prepare_cpus(n)` before the APs take locks.
 //!
@@ -28,7 +29,6 @@
 //! Preemption (SC-3): every spin lock counts in this CPU's `preempt_count` while held; `PreemptGuard` does the
 //! same for per-CPU work without a lock. The scheduler's interrupt-exit hook preempts only at count 0.
 #![cfg_attr(target_os = "none", no_std)]
-#![allow(clippy::new_without_default)]
 
 extern crate alloc;
 
@@ -38,22 +38,28 @@ pub mod lockdep;
 mod mutex;
 pub mod order;
 mod raw;
+#[cfg_attr(not(feature = "lockstat"), path = "lockstat_off.rs")]
+mod lockstat;
+#[cfg(feature = "lockstat")]
 mod slots;
 pub mod spare;
 mod spin;
 pub mod stats;
 pub mod user_word;
 mod wait;
+pub mod wake_q;
 
 pub use class::LockClass;
 pub use cpu::{IrqState, PreemptGuard, heap_ready, irq_lock_depth, preempt_count, prepare_cpus, put_irq_state, take_irq_state};
 pub use lockdep::{LockKind, Violation, ViolationKind};
 pub use mutex::{AsClass, Mutex, MutexGuard};
 pub use spin::{IrqSpinLock, IrqSpinLockGuard, ReadGuard, RwSpinLock, SpinLock, SpinLockGuard, WriteGuard};
-pub use raw::set_slow_wait_hook;
+pub use mutex::HOLD_SLICE_NS;
+pub use raw::{Holder, LongWait, set_long_wait_hook, set_slow_wait_hook};
 pub use spare::Spare;
 pub use stats::set_tsc_hz;
 pub use wait::{Completion, WaitQueue, clockless_timeouts};
+pub use wake_q::{WakeNode, WakeQ, Wakeable};
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -104,6 +110,39 @@ pub trait SchedHooks: Sync {
     /// default knows of none.
     fn holds_waited(&self) -> bool {
         false
+    }
+    /// W67: what thread `id` does now, for a waiter naming a lock's holder (slow path; may take the scheduler's
+    /// table and priority-passing locks, never sleeps). The default knows nothing.
+    fn holder_state(&self, _id: u64) -> HolderState {
+        HolderState::Unknown
+    }
+}
+
+/// What a lock's holder does while others wait (`SchedHooks::holder_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HolderState {
+    Unknown = 0,
+    /// On a CPU.
+    Running = 1,
+    /// Runnable but waiting for a CPU.
+    Ready = 2,
+    /// Asleep, not for a `Mutex` (an I/O completion, a timer, a wait queue).
+    Sleeping = 3,
+    /// Asleep for another `Mutex` (its own long wait names that lock's holder in turn).
+    OnLock = 4,
+    /// No such thread any more.
+    Gone = 5,
+}
+
+impl HolderState {
+    pub const ALL: [HolderState; 6] =
+        [HolderState::Unknown, HolderState::Running, HolderState::Ready, HolderState::Sleeping, HolderState::OnLock, HolderState::Gone];
+    pub fn word(self) -> &'static str {
+        ["unknown", "running", "ready", "sleeping", "on_lock", "gone"][self as usize]
+    }
+    pub fn from_u8(v: u8) -> Option<HolderState> {
+        Self::ALL.get(v as usize).copied()
     }
 }
 
@@ -186,6 +225,7 @@ pub struct OnceRef<T: ?Sized + 'static> {
 unsafe impl<T: ?Sized + Sync> Sync for OnceRef<T> {}
 
 impl<T: ?Sized> OnceRef<T> {
+    #[allow(clippy::new_without_default, reason = "made in statics by this const fn; Default is not const")]
     pub const fn new() -> Self {
         OnceRef { state: AtomicU8::new(0), val: UnsafeCell::new(None) }
     }
@@ -219,6 +259,7 @@ pub struct Once<T> {
 unsafe impl<T: Send + Sync> Sync for Once<T> {}
 
 impl<T> Once<T> {
+    #[allow(clippy::new_without_default, reason = "made in statics by this const fn; Default is not const")]
     pub const fn new() -> Self {
         Once { state: AtomicU8::new(0), val: UnsafeCell::new(None) }
     }

@@ -1,7 +1,7 @@
 //! GM-6d: the look of the sofa mode's search (DS rule "new look files"; plan/spec/sofa-mode.md §1, 2.6, board
 //! Tastatur.dc.html): the field (96 board px high, radius 28, panel with the token ring, the magnifier 34 px, the
 //! text Bricolage 44 600 with its caret, "SPIELE · VIDEOS · MUSIK · WEB" at the right), the hit cards (120 high,
-//! radius 20; the best program in its tile colour, YouTube and Web · Brave on panel), the second row of further
+//! radius 20; the best program in its tile colour, Web · Brave on panel), the second row of further
 //! programs, and the keyboard panel at the foot (panel at 86 %, a line at its top; keys 76 high, radius 14, 28 600,
 //! the wide keys 22, Suchen filled with the accent; the focused key accent_soft with the token ring) with its hint
 //! line. The whole screen (no header, no footer); physical px = board px x k; always the dark tokens, no caret
@@ -232,7 +232,7 @@ mod tests {
         }
         let typed = "Größe Dungeon Keeper 2 äöüÄÖÜß€§@\"'»«•";
         texts.push((font(Typeface::Bricolage, 44.0, Weight::SemiBold, k), format!("{typed} Suchen Tippen")));
-        texts.push((label(k), format!("{KINDS} SPIEL PROGRAMM YOUTUBE · KOMMT BALD WEB · BRAVE WLAN-NAME WLAN-PASSWORT")));
+        texts.push((label(k), format!("{KINDS} SPIEL PROGRAMM WEB · BRAVE WLAN-NAME WLAN-PASSWORT")));
         texts.push((font(Typeface::Figtree, 26.0, Weight::SemiBold, k), format!("»{typed}« Im Netz suchen Nichts gefunden")));
         texts.push((font(Typeface::Bricolage, 30.0, Weight::SemiBold, k), "Dungeon Keeper 2 Größe".into()));
         for (s, w) in HINTS {
@@ -254,7 +254,7 @@ mod tests {
         let card = |c: Option<usize>| Card { label: "SPIEL".into(), name: "Dungeon Keeper 2".into(), colour: c, greyed: false };
         let look = SearchLook {
             frame: f, bw, bh, text: "dung".into(), cursor: 4, title: String::new(), secret: false,
-            cards: vec![card(Some(0)), card(None), card(None)], first: 0, items: items.clone(), focus: Some("key:z".into()), shift: false, note: None,
+            cards: vec![card(Some(0)), card(None)], first: 0, items: items.clone(), focus: Some("key:z".into()), shift: false, note: None,
         };
         let o = Rect { x: 0, y: 0, w: 2560, h: 1440 };
         let c = draw_search(&look, o, &ink);

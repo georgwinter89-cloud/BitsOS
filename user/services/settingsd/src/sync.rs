@@ -36,6 +36,11 @@ const BUSY_GRACE: Duration = Duration::from_secs(10);
 /// and stay for the rest of that creation: `busy_since` is kept, so `busy_now` stays false).
 pub(crate) const BUSY_MAX: Duration = Duration::from_secs(15 * 60);
 
+/// The fallback's reason while the kernel makes data.img on the stick.
+fn busy_reason() -> String {
+    format!("{}the stick is making the data volume (data.img)", store::BUSY)
+}
+
 impl Registry {
     /// Parses what [`store::read_raw`] read on the worker; bad lines and unreadable files become events.
     pub(crate) fn parse_place(&self, raw: RawPlace) -> Loaded {
@@ -61,15 +66,17 @@ impl Registry {
                 }
             }
         }
-        let config = raw.config.unwrap_or_else(|e| {
-            self.ev.emit(Level::Warn, "file.unreadable", &format!("file=CONFIG.TXT error={}", q(&e)));
-            String::new()
-        });
-        let (journal, bad) = Journal::load(&raw.journal);
+        let config = self.text_or_empty(raw.config, "CONFIG.TXT");
+        for t in &raw.trouble {
+            self.ev.emit(Level::Warn, "place.trouble", &format!("what={}", q(t)));
+        }
+        let (journal_text, owners_text) =
+            (self.text_or_empty(raw.journal, "journal.log"), self.text_or_empty(raw.owners, owners::FILE));
+        let (journal, bad) = Journal::load(&journal_text);
         if bad > 0 {
             self.ev.emit(Level::Warn, "journal.bad_lines", &format!("count={bad}"));
         }
-        let (owners, bad) = owners::parse(&raw.owners);
+        let (owners, bad) = owners::parse(&owners_text);
         if bad > 0 {
             self.ev.emit(Level::Warn, "owners.bad_lines", &format!("count={bad}"));
         }
@@ -79,11 +86,11 @@ impl Registry {
     /// Says once per load when secrets lie where others can read them: a kernel whose FAT shows `settings\`
     /// open to every user (before INT-CL3T made the folder root's), a fallback someone made by hand.
     fn report_open(&self, l: &Loaded) {
-        if let Some(bits) = l.open_bits.filter(|b| *b != 0 && !self.secrets.is_empty()) {
+        if let Some(bits) = l.open_bits.filter(|b| *b != 0 && !self.records.secrets.is_empty()) {
             self.ev.emit(
                 Level::Warn,
                 "secrets.readable",
-                &format!("dir={} others={bits:03o} secrets={}", self.paths.dir(&self.place).display(), self.secrets.len()),
+                &format!("dir={} others={bits:03o} secrets={}", self.paths.dir(&self.place).display(), self.records.secrets.len()),
             );
         }
     }
@@ -107,16 +114,29 @@ impl Registry {
         }
     }
 
+    /// A file's text as the reader gave it (no file is already empty there); one that cannot be read is read as
+    /// empty, said with its `name`.
+    fn text_or_empty(&self, r: Result<String, String>, name: &str) -> String {
+        r.unwrap_or_else(|e| {
+            self.ev.emit(Level::Warn, "file.unreadable", &format!("file={name} error={}", q(&e)));
+            String::new()
+        })
+    }
+
     /// Reads the fallback directory (RAM) on the worker; an empty place when even that fails.
     fn read_fallback(&mut self) -> Loaded {
         let paths = self.paths.clone();
         let raw = self.writer.call(move || {
-            let _ = store::private_dir(&paths.fallback);
-            let pending = store::read_text(&paths.pending()).unwrap_or_default();
-            (store::read_raw(&paths, &Place::Fallback(String::new())), pending)
+            let made = store::private_dir(&paths.fallback).map_err(|e| format!("{}: {e}", paths.fallback.display()));
+            let pending = store::read_text(&paths.pending());
+            (store::read_raw(&paths, &Place::Fallback(String::new())), pending, made)
         });
         match raw {
-            Ok((raw, pending)) => {
+            Ok((raw, pending, made)) => {
+                if let Err(e) = made {
+                    self.ev.emit(Level::Warn, "fallback.unmade", &format!("error={}", q(&e)));
+                }
+                let pending = self.text_or_empty(pending, "PENDING");
                 self.pending = pending.lines().map(str::to_string).filter(|k| !k.is_empty()).collect();
                 self.parse_place(raw)
             }
@@ -127,7 +147,7 @@ impl Registry {
                     groups: Vec::new(),
                     config: String::new(),
                     journal: Journal::default(),
-                    owners: Records::new(),
+                    owners: Records::default(),
                     open_bits: None,
                 }
             }
@@ -179,18 +199,16 @@ impl Registry {
                 self.place = Place::Stick;
                 let base = self.parse_place(raw);
                 self.take(&base);
-                self.secrets = base.owners.clone();
+                self.records = base.owners.clone();
                 self.report_open(&base);
                 self.journal = base.journal;
                 if let Some(fb) = fb {
                     // settingsd ran on the fallback earlier in this boot: carry those changes over.
                     let fb = self.parse_place(fb);
                     // Records made on the fallback come along; where both name a key, the stick's is the older.
-                    for (k, b) in &fb.owners {
-                        self.secrets.entry(k.clone()).or_insert_with(|| b.clone());
-                    }
-                    let keys: BTreeSet<String> = store::read_text(&self.paths.pending())
-                        .unwrap_or_default()
+                    self.records.add_missing(&fb.owners);
+                    let keys: BTreeSet<String> = self
+                        .text_or_empty(store::read_text(&self.paths.pending()), "PENDING")
                         .lines()
                         .map(str::to_string)
                         .filter(|k| !k.is_empty())
@@ -219,12 +237,13 @@ impl Registry {
                 let (why, level) = self.off_stick(why);
                 self.place = Place::Fallback(why.clone());
                 // At boot the stick may not be decided yet (read-only until `fat stick.decided`, about 1 s after
-                // settingsd starts): try again soon, 1, 2, 4, 8 s apart, then every 10 s (MM-9 CR6).
+                // settingsd starts): that wait is quiet (`waits_for_decision`); other refusals are tried again
+                // soon, 1, 2, 4, 8 s apart, then every 10 s (MM-9 CR6).
                 self.retry_every = START_RETRY;
                 self.retry_at = Instant::now() + START_RETRY;
                 let l = self.read_fallback();
                 self.take(&l);
-                self.secrets = l.owners.clone();
+                self.records = l.owners.clone();
                 self.report_open(&l);
                 self.journal = l.journal;
                 self.ev.emit(level, "fallback", &format!("reason={} dir={}", q(&why), self.paths.fallback.display()));
@@ -310,11 +329,14 @@ impl Registry {
             Ok(()) => {
                 let n = self.pending.len();
                 self.pending.clear();
-                for f in ["PENDING", "CONFIG.TXT", "journal.log", owners::FILE] {
-                    let _ = std::fs::remove_file(self.paths.fallback.join(f));
-                }
-                for g in &groups {
-                    let _ = std::fs::remove_file(self.paths.fallback.join(format!("{g}.toml")));
+                let gone = ["PENDING", "CONFIG.TXT", "journal.log", owners::FILE].map(String::from).into_iter().chain(groups.iter().map(|g| format!("{g}.toml")));
+                for f in gone {
+                    match std::fs::remove_file(self.paths.fallback.join(&f)) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            self.ev.emit(Level::Warn, "fallback.kept", &format!("file={} error={}", q(&f), q(&e.to_string())))
+                        }
+                        _ => {}
+                    }
                 }
                 self.ev.emit(Level::Info, "resync", &format!("when={why} keys={n}"));
                 true
@@ -345,6 +367,7 @@ impl Registry {
     /// read-only) is said as a warning, since the fallback's first line was only Info, and no later line
     /// claims the stick was busy with data.img.
     fn end_busy_wait(&mut self, reason: &str, refused: bool) {
+        self.end_decision_wait(reason);
         let was_busy = matches!(&self.place, Place::Fallback(w) if w.starts_with(store::BUSY));
         if was_busy {
             self.place = Place::Fallback(reason.to_string());
@@ -364,14 +387,59 @@ impl Registry {
 
     /// GP-START: a deadline that passed while the kernel made data.img is the system's own big write, not a hang:
     /// the reason says so (`store::BUSY`) and the line is Info; the fallback then waits for that write quietly.
+    /// A refusal while the kernel still decides about writing to the stick is the boot's ordinary state: the
+    /// reason says so (`store::DECIDING`) and the line is Info. A hang (`store::SLOW`) is no part of that decision.
     fn off_stick(&mut self, why: String) -> (String, Level) {
-        if !why.starts_with(store::SLOW) || !self.busy_now() {
-            return (why, Level::Warn);
+        let slow = why.starts_with(store::SLOW);
+        if slow && self.busy_now() {
+            let now = Instant::now();
+            self.busy_since.get_or_insert(now);
+            self.busy_seen = Some(now);
+            return (busy_reason(), Level::Info);
+        }
+        if !slow && self.deciding_now() {
+            self.deciding_since.get_or_insert_with(Instant::now);
+            return (format!("{}{why}", store::DECIDING), Level::Info);
+        }
+        (why, Level::Warn)
+    }
+
+    /// The kernel decides about writing to the stick, and not for longer than `busy_max` (a decision that never
+    /// ends must not keep the fallback quiet).
+    fn deciding_now(&self) -> bool {
+        self.paths.stick_deciding() && self.deciding_since.is_none_or(|t| t.elapsed() < self.busy_max)
+    }
+
+    /// While the kernel decides, the stick is not tried (it refuses every write until then): looked at again every
+    /// second, quietly. False: go on with the ordinary try.
+    fn waits_for_decision(&mut self) -> bool {
+        if !self.deciding_now() {
+            return false;
         }
         let now = Instant::now();
-        self.busy_since.get_or_insert(now);
-        self.busy_seen = Some(now);
-        (format!("{}the stick is making the data volume (data.img)", store::BUSY), Level::Info)
+        if self.deciding_since.is_none() {
+            self.deciding_since = Some(now);
+            self.ev.emit(Level::Info, "resync.waiting", "reason=deciding");
+        }
+        self.retry_at = now + BUSY_LOOK;
+        true
+    }
+
+    /// A try failed after the decision (or past `busy_max`): a fallback that only waited for it says its true
+    /// reason now, as a warning, since its first line was Info. Past the limit while the kernel still decides, the
+    /// start is kept, so the quiet wait does not begin again for that decision.
+    fn end_decision_wait(&mut self, reason: &str) {
+        if !self.paths.stick_deciding() {
+            self.deciding_since = None;
+        }
+        if matches!(&self.place, Place::Fallback(w) if w.starts_with(store::DECIDING)) {
+            self.place = Place::Fallback(reason.to_string());
+            self.ev.emit(
+                Level::Warn,
+                "fallback",
+                &format!("reason={} dir={} pending={}", q(reason), self.paths.fallback.display(), self.pending.len()),
+            );
+        }
     }
 
     /// While the kernel makes data.img the stick is not touched (a probe would only queue behind that write and
@@ -382,7 +450,18 @@ impl Registry {
         if self.busy_now() {
             if self.busy_since.is_none() {
                 self.busy_since = Some(now);
-                self.ev.emit(Level::Info, "resync.waiting", "reason=busy");
+                if matches!(&self.place, Place::Fallback(w) if w.starts_with(store::DECIDING)) {
+                    // Decided, and the kernel makes data.img at once: the wait goes on for that write, said once.
+                    self.deciding_since = None;
+                    self.place = Place::Fallback(busy_reason());
+                    self.ev.emit(
+                        Level::Info,
+                        "fallback",
+                        &format!("reason={} dir={} pending={}", q(&busy_reason()), self.paths.fallback.display(), self.pending.len()),
+                    );
+                } else {
+                    self.ev.emit(Level::Info, "resync.waiting", "reason=busy");
+                }
             }
             self.busy_seen = Some(now);
         } else if !(self.busy_seen.is_some_and(|t| now.duration_since(t) < BUSY_GRACE) && self.still_hung()) {
@@ -413,7 +492,7 @@ impl Registry {
         if !matches!(self.place, Place::Fallback(_)) || Instant::now() < self.retry_at {
             return false;
         }
-        if self.waits_for_busy_stick() {
+        if self.waits_for_busy_stick() || self.waits_for_decision() {
             return false;
         }
         if self.still_hung() {
@@ -427,7 +506,8 @@ impl Registry {
             Ok((raw, _)) => raw,
             Err(e) => {
                 if e.starts_with(store::SLOW) && self.busy_now() {
-                    // The write began while this probe waited: wait for it like the others.
+                    // The write began while this probe waited: wait for it like the others (quietly: the
+                    // busy wait says what it waits for, `off_stick`'s text is not needed here).
                     let _ = self.off_stick(e);
                     self.retry_at = Instant::now() + BUSY_LOOK;
                 } else if e.starts_with(store::SLOW) {
@@ -452,7 +532,7 @@ impl Registry {
         self.merge_records(&base.owners);
         self.take(&base);
         self.overlay(&self.without_redirects(&self.pending), &mem.0, &mem.1);
-        let records = self.secrets.clone();
+        let records = self.records.clone();
         self.drop_forgotten_records();
         let last = base.journal.entries.last().map_or(0, |e| e.seq);
         self.journal = base.journal;
@@ -463,6 +543,14 @@ impl Registry {
         if self.push_pending("stick back") {
             self.retry_every = RETRY_STEADY;
             self.busy_seen = None;
+            if let Some(t) = self.deciding_since.take() {
+                // Quiet like the wait: the stick being decided at boot is no news for the console.
+                self.ev.emit(
+                    Level::Info,
+                    "back_on_stick",
+                    &format!("keys={carried} waited_ms={} after=decision", t.elapsed().as_millis()),
+                );
+            }
             if let Some(t) = self.busy_since.take() {
                 // The one line Georg sees after the wait (the console shows warnings, not Info).
                 self.ev.emit(
@@ -490,7 +578,7 @@ impl Registry {
             }
             self.settle_load();
         } else {
-            self.secrets = records;
+            self.records = records;
             (self.values, self.orphans, self.journal) = mem;
             self.back_off();
         }

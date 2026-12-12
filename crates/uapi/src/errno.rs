@@ -1,4 +1,5 @@
-//! errno values (returned negated from syscalls).
+//! errno values (returned negated from syscalls): Linux's `asm-generic/errno-base.h` and `errno.h`, kept whole as a
+//! mirror of the ABI (not every value has a user).
 pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const ESRCH: i64 = 3;

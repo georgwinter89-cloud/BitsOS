@@ -3,6 +3,10 @@
 # stick reads (transfer ends on the Normal completion thread) going on while the HID pipes flood. One boot with
 # usb-kbd, usb-tablet and usb-mouse next to the boot stick on xhci.0; the test key usb_ev_test=on leaves them to the test's own
 # timed pipes (idle 4 ms: a report every 4 ms from each). Timing is only logged (Mini-PC check list).
+# proves: HID reports from three devices flowing every 4 ms are stamped and handed on while stick reads go on
+# run: gate
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/us-60-ev}"

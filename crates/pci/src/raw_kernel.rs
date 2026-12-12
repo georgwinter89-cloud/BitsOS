@@ -185,7 +185,6 @@ fn decode_state(nodes: &[crate::Node], i: usize) -> raw::DecodeState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn mmio_span(tool: &str, at: Loc, bar: u8, off: u64, width: u8, count: u64, write: bool) -> Result<MmioSpan, RawError> {
     let nodes = NODES.get();
     let Some(i) = node_index(&nodes, at) else { return Err(refused(tool, at, Refusal::NotFound, String::new())) };

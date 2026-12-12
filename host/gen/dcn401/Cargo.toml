@@ -1,0 +1,11 @@
+[package]
+name = "dcn401-gen"
+version = "0.1.0"
+edition = "2024"
+description = "Generates crates/dcn401-regs from Linux 7.3.1's asic_reg/dcn/dcn_4_1_0 headers, the RX 9070 XT's display (owner: GX)"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

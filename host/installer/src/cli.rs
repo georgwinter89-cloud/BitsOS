@@ -62,14 +62,16 @@ shortcut, and sets QEMU up if this computer lacks it. Run again to add a newer r
   --yes                        with --uninstall: no question
   --help";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Net {
+    #[default]
     Ask,
     Cable,
     Wifi { ssid: String, psk_file: PathBuf },
 }
 
-#[derive(Clone, Debug)]
+/// Nothing given: every field empty, off or `Net::Ask` (what `parse` starts from).
+#[derive(Clone, Debug, Default)]
 pub struct Opts {
     pub list: bool,
     pub erase: Option<String>,
@@ -126,28 +128,7 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
 
 impl Opts {
     pub fn parse(args: Vec<String>) -> Result<Option<Opts>, String> {
-        let mut o = Opts {
-            list: false,
-            erase: None,
-            update: None,
-            net: Net::Ask,
-            remote: None,
-            screen: None,
-            trees: None,
-            steam: None,
-            brave: None,
-            assets: None,
-            manifest_sha256: None,
-            vendor_cache: Vec::new(),
-            offline: false,
-            host_dir: None,
-            cache: None,
-            image: None,
-            image_size: None,
-            extra_config: Vec::new(),
-            allow_missing: false,
-            qemu: None,
-        };
+        let mut o = Opts::default();
         let mut q = QemuOpts::default();
         let (mut qemu, mut qemu_only) = (false, None::<String>);
         let (mut wifi, mut psk, mut cable) = (None, None, false);

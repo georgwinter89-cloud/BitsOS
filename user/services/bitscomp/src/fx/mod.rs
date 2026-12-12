@@ -1,5 +1,7 @@
 //! WY-19: the desktop's effects (plan/spec/bitscomp.md §3), always on: every frame gets extra render elements, live
-//! backdrop blur behind glass, soft drop shadows and glows (19a), the ambient motion (19b) and the transitions (19c).
+//! backdrop blur behind glass, soft drop shadows and glows, the scanlines, the map's disc and design v2's dots and
+//! dashes at rest where no set draws them: what is still, the same in every animation set (A-4). What moves is the chosen set's (`animset`, AS-1), drawn through the same element
+//! type as `Kind::Set`.
 //!
 //! This module says which effects a frame shows, as data (`Kind`), in one element type (`FxElement`) that hands its
 //! drawing to the renderer (`CompRenderer::fx_draw`). The shaders are in `fx_gl`.
@@ -10,22 +12,19 @@
 //! frame (`CompRenderer::fx_prepare`). A desktop whose wallpaper is all that lies under its glass blurs once.
 
 pub mod ctl;
-pub mod motion;
 pub mod plan;
-pub mod trans;
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
 use std::time::Duration;
 
 use smithay::backend::renderer::element::{Element, Id, Kind as ElementKind, RenderElement};
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::utils::{Buffer, Physical, Rectangle, Scale};
 
+use crate::animset::draw::SetDraw;
 use crate::render::{CompElement, CompRenderer};
-use crate::theme::{Motion, Rgba};
-use trans::{Look, Play, Playing, Title};
+use crate::theme::Rgba;
 
 /// An effect's name and instance (a panel's part, a window's surface): stays the same over the frames.
 pub type Key = (&'static str, u64);
@@ -39,22 +38,19 @@ pub enum Kind {
     Glass { radius: f32, sigma: f32, saturate: f32 },
     /// The element above this one, blurred under itself (text-shadow, the stroke glow): `rect` reaches 3 sigma around it.
     Halo { sigma: f32, gain: f32 },
-    /// `.beam`: the band's gradient, `peak` its strongest alpha, `color` straight.
-    Beam { color: [f32; 3], peak: f32, mid: f32 },
     /// `.scan`: one row every `period` rows.
     Scan { period: f32, color: Rgba },
-    /// The map's disc with its rings and cross, and `.radar`'s conic sweep turned by `angle`.
-    Radar { angle: f32, accent: [f32; 3], ground: Rgba },
-    /// A dashed ring around the rectangle's middle: on/off along the arc, `phase` turns, with its stroke glow.
-    Ring { r: f32, width: f32, on: f32, off: f32, phase: f32, color: Rgba, glow: f32 },
-    /// A disc (`stroke` 0) or a circle line around the rectangle's middle, with a glow.
+    /// The map's disc with its rings and cross, and the radar's sweep at rest when `sweep` is 1 (where the set's
+    /// ambient draws the part `map`, the sweep is the set's, over the disc).
+    Disc { accent: [f32; 3], ground: Rgba, sweep: f32 },
+    /// A dashed ring around the rectangle's middle, its dash at rest (on/off along the arc), with its stroke glow:
+    /// Claude's ring where no set draws it (A-4).
+    Ring { r: f32, width: f32, on: f32, off: f32, color: Rgba, glow: f32 },
+    /// A disc (`stroke` 0) or a circle line around the rectangle's middle, with a glow: the mark's core, the
+    /// headline's dot and the Feld's ring at rest where no set draws them (A-4).
     Dot { r: f32, stroke: f32, color: Rgba, glow: f32 },
-    /// One stretch of a flowing dashed thread.
-    Flow { a: [f32; 2], b: [f32; 2], width: f32, on: f32, off: f32, offset: f32, color: Rgba, glow: f32 },
-    /// A transition: the last frame on the screen under `look`.
-    Snapshot { serial: u64, look: Look },
-    /// A picture coming out of a blur (the title's reveal).
-    Reveal { image: Rc<trans::Image>, sigma: f32, alpha: f32 },
+    /// A program of an animation set (`animset`).
+    Set(Box<SetDraw>),
 }
 
 /// One effect in the frame's element list.
@@ -114,41 +110,18 @@ struct Slot {
 /// with it, on purpose; no wait is ever longer than the renderer's own bound). A relaxed load per frame.
 pub static GPU_WAIT_CUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
-/// The test and measuring hook `ctl fx demo`: the primitives no screen uses yet (threads, a pinging or pulsing dot).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Demo {
-    Pulse([i32; 4]),
-    Ping([i32; 4]),
-    Flow([i32; 4]),
-}
-
 /// The effects' state in the App.
 #[derive(Default)]
 pub struct Fx {
     slots: HashMap<Key, Slot>,
     frame: u64,
-    /// The next ambient step's frame; set by a frame that draws moving effects, taken by `tick`.
+    /// The motion's next frame (`animset::app::frame_end`), taken by `tick`.
     next: Option<Duration>,
-    epoch: Option<Duration>,
-    /// `ctl fx freeze T`: the ambient clocks stand at T seconds, no frame is asked for them.
-    pub frozen: Option<f64>,
-    pub playing: Option<Playing>,
-    serial: u64,
-    pub title: Option<Title>,
-    pub demo: Vec<Demo>,
     /// How many effect elements the last frame had.
     pub elements: usize,
 }
 
 impl Fx {
-    /// Seconds on the ambient clocks.
-    pub fn time(&mut self, now: Duration) -> f64 {
-        if let Some(t) = self.frozen {
-            return t;
-        }
-        now.saturating_sub(*self.epoch.get_or_insert(now)).as_secs_f64()
-    }
-
     /// The element for `key`: a new commit when what it draws changed.
     pub fn element(&mut self, key: Key, rect: [i32; 4], kind: Kind) -> FxElement {
         let frame = self.frame;
@@ -177,7 +150,7 @@ impl Fx {
         }
     }
 
-    /// A frame drew moving effects: the next step is due after `step`.
+    /// A frame drew motion: the next step is due after `step`.
     pub fn shown(&mut self, now: Duration, step: Duration) {
         self.next = Some(now + step);
     }
@@ -196,21 +169,9 @@ impl Fx {
         false
     }
 
-    /// Stops asking for frames (level off, frozen, nothing moves).
+    /// Stops asking for frames (Bewegung aus, frozen, nothing moves).
     pub fn still(&mut self) {
         self.next = None;
-    }
-
-    /// Starts a transition; the renderer takes the snapshot before the next frame.
-    pub fn start(&mut self, what: Play, now: Duration) {
-        self.serial += 1;
-        self.playing = Some(Playing { what, since: now, serial: self.serial, hold: None });
-    }
-
-    /// The next serial number for a picture (`trans::Image`).
-    pub fn next_serial(&mut self) -> u64 {
-        self.serial += 1;
-        self.serial
     }
 
     /// Whether any effect is on screen or was on the last frame (`seal`'s quick way out).
@@ -247,8 +208,8 @@ pub fn seal<R: CompRenderer>(fx: &mut Fx, out: &mut [CompElement<R>], s: Scale<f
         match f.kind {
             Kind::Glass { .. } => {
                 (f.rect.loc.x, f.rect.loc.y, f.rect.size.w, f.rect.size.h).hash(&mut h);
-                // The beam goes behind a glass unseen: its every step would be a new blur.
-                for e in below.iter().filter(|e| e.geometry(s).overlaps(f.rect) && !e.is_beam()) {
+                // The set's motion goes behind a glass unseen: its every step would be a new blur.
+                for e in below.iter().filter(|e| e.geometry(s).overlaps(f.rect) && !e.is_set()) {
                     stamp_element(e, s, &mut h, true);
                 }
             }
@@ -273,18 +234,6 @@ pub fn seal<R: CompRenderer>(fx: &mut Fx, out: &mut [CompElement<R>], s: Scale<f
     let frame = fx.frame;
     fx.slots.retain(|_, slot| slot.frame == frame);
     fx.frame += 1;
-}
-
-impl crate::state::App {
-    /// A transition: `theme.motion` off has none, calm only the fade.
-    pub fn fx_play(&mut self, what: Play) {
-        if self.theme.motion == Motion::Off {
-            return;
-        }
-        let what = if self.theme.motion == Motion::Calm { Play::Fade } else { what };
-        self.fx.start(what, crate::pacer::now());
-        self.needs_frame = true;
-    }
 }
 
 #[cfg(test)]
@@ -339,7 +288,7 @@ mod tests {
     #[test]
     fn what_changes_gets_a_new_commit_and_old_effects_are_forgotten() {
         let mut fx = Fx::default();
-        let dot = |r: f32| Kind::Dot { r, stroke: 0.0, color: [1.0; 4], glow: 0.0 };
+        let dot = |period: f32| Kind::Scan { period, color: [1.0; 4] };
         let a = fx.element(("dot", 1), [0, 0, 8, 8], dot(3.0));
         let id = a.id().clone();
         let c0 = a.current_commit();
@@ -376,12 +325,4 @@ mod tests {
         assert_eq!(fx.due(), None);
     }
 
-    #[test]
-    fn frozen_clocks_stand_still() {
-        let mut fx = Fx::default();
-        assert_eq!(fx.time(Duration::from_secs(5)), 0.0);
-        assert_eq!(fx.time(Duration::from_secs(7)), 2.0);
-        fx.frozen = Some(1.5);
-        assert_eq!(fx.time(Duration::from_secs(9)), 1.5);
-    }
 }

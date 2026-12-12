@@ -7,7 +7,10 @@
 //! `fakegchub`'s walker through GFXHUB): the GART's table for an address inside the GART, valid and seen by
 //! GFXHUB's own walker (HDP-flushed and invalidated on GFXHUB, not only on MMHUB) or it is a fault, latched in
 //! GFXHUB's status and raised to its fault source (`Model::raise_fault`), never a silent success; VRAM through
-//! the hub's frame-buffer aperture.
+//! the hub's frame-buffer aperture; an address of a client VMID through the context GFXHUB took at its last
+//! invalidation, through its tables (`fakevm12`, wave 45), whose registers a job frame's flush writes with 7.0's register write. A
+//! register write the model does not know stops the engine (Linux takes no entry for SDMA's source 50), ahead of a
+//! later stop of the same run and with none of the run's later traps.
 //! VRAM the CPU wrote through BAR0 is seen by an engine only after an HDP flush, the driver's or the one the
 //! engine makes from its ring: until then it reads what lay there before. A trap goes into the IH ring as the
 //! entry the real card sent Linux (client 10, source 49, ring id engine << 4: plan/hw/gaming-pc-gpu-2026-11-18's
@@ -15,6 +18,7 @@
 //! 64 bits of bytes.
 
 use super::fakemodel::{MC_BASE, Model};
+use super::fakevm12::{Hit, Who};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -42,6 +46,8 @@ const LIMITS: Limits = Limits { max_dw: 1 << 16, max_bytes: 1 << 30, max_ib_dept
 pub(super) fn engine(base: u64, ring_dw: u64, start: u64) -> Result<Engine, EngineError> {
     let mut e = Engine::new(Isa::Sdma, base, ring_dw, start, LIMITS)?;
     e.speak_sdma7();
+    // Wave 46 (JB): an IB is a client's; a register write in it stops the engine (`Engine::run_client_ibs`).
+    e.run_client_ibs();
     Ok(e)
 }
 
@@ -87,7 +93,13 @@ impl Model {
     pub(super) fn gc_hub_fault(&mut self, i: usize, vmid: u8, mc: u64, write: bool) {
         self.sdma.hub_faults.push((mc, write));
         let known = mc < layout::GART_BYTES || self.in_vram(mc, 1);
-        let kind = if known { st::PERMISSION_FAULTS.put(0, PERM_VALID | if write { PERM_WRITE } else { PERM_READ }) } else { st::MAPPING_ERROR.put(0, 1) };
+        let kind = if vmid != 0 {
+            self.vm_fault_kind(vmid, mc, write)
+        } else if known {
+            st::PERMISSION_FAULTS.put(0, PERM_VALID | if write { PERM_WRITE } else { PERM_READ })
+        } else {
+            st::MAPPING_ERROR.put(0, 1)
+        };
         let status = st::VMID.put(st::RW.put(st::CID.put(kind, CID_SDMA0 + i as u32), u32::from(write)), u32::from(vmid));
         // A hub that is off, or an IH ring that is off, takes no fault: the engine has stopped in any case.
         let _ = self.raise_fault(hub41::Kind::Gc, mc, status, write);
@@ -125,9 +137,9 @@ impl Model {
         self.sdma.stale.clear();
     }
 
-    /// One piece of an engine's access, inside one page.
-    fn eng_piece(&mut self, mc: u64, read: Option<&mut [u8]>, write: Option<&[u8]>) -> bool {
-        let Some(b) = self.behind(mc) else { return false };
+    /// One piece of an engine's access, inside one page, at what lies behind its address: VMID 0's translation
+    /// (`behind`) or a client VMID's (`fakevm12`).
+    fn eng_at(&mut self, b: Behind, read: Option<&mut [u8]>, write: Option<&[u8]>) -> bool {
         match (b, read, write) {
             (Behind::Sys(sys), Some(out), _) => {
                 self.nb.sys_peek(sys, out);
@@ -184,12 +196,19 @@ impl Model {
         let wptr = self.sdma.e[i].wptr >> 2;
         let mut traps = 0u32;
         let mut stop = Stop::Budget;
+        let mut unknown = None;
         // A run that meets its bound goes on where it stopped; a ring's worth of runs is more than any ring holds.
         for _ in 0..64 {
-            let rep = eng.run(&mut Bus { m: self }, wptr);
-            traps += rep.events.iter().filter(|e| matches!(e, Event::Interrupt { src: IntSrc::Trap, .. })).count() as u32;
+            let rep = eng.run(&mut Bus { m: self, who: Who::Sdma(i as u32) }, wptr);
+            // The engine stops at a refused register write: what the run did after it raises nothing.
+            let upto = rep.events.iter().position(|e| matches!(e, Event::RegWrite { modelled: false, .. })).unwrap_or(rep.events.len());
+            traps += rep.events[..upto].iter().filter(|e| matches!(e, Event::Interrupt { src: IntSrc::Trap, .. })).count() as u32;
             stop = rep.stop;
-            if stop != Stop::Budget {
+            unknown = rep.events.get(upto).and_then(|e| match e {
+                Event::RegWrite { reg, .. } => Some(*reg),
+                _ => None,
+            });
+            if stop != Stop::Budget || unknown.is_some() {
                 break;
             }
         }
@@ -203,7 +222,12 @@ impl Model {
             }
         }
         self.sdma.e[i].rptr = eng.rptr() << 2;
-        if let Stop::Hang(h) = stop {
+        // A refused register write came before the run's own stop in packet order, so it is the halt.
+        if let Some(reg) = unknown {
+            let why = format!("SDMA{i} stopped at read pointer {:#x}: a register write to dword {reg:#x}, which the model does not know", eng.rptr() << 2);
+            self.refused.push(why.clone());
+            self.sdma.e[i].halted = Some(why);
+        } else if let Stop::Hang(h) = stop {
             let why = format!("SDMA{i} stopped at read pointer {:#x}: {h:?}", eng.rptr() << 2);
             if let Hang::Fault(MemFault { vmid, addr, write }) = h {
                 self.gc_hub_fault(i, vmid, addr, write);
@@ -237,17 +261,19 @@ impl Model {
 /// Memory and registers as an engine reaches them.
 struct Bus<'a> {
     m: &'a mut Model,
+    who: Who,
 }
 
 impl Bus<'_> {
-    /// Page by page: neighbouring pages of the GART need not be neighbours in system memory.
-    fn each(&mut self, vmid: u8, addr: u64, len: usize, write: bool, mut f: impl FnMut(&mut Model, u64, core::ops::Range<usize>) -> bool) -> Result<(), MemFault> {
+    /// Page by page: neighbouring pages of the GART need not be neighbours in system memory. VMID 0 is the
+    /// kernel's (`ring->vm_hub`'s GART and VRAM); a client VMID goes through GFXHUB's walker (`fakevm12`).
+    fn each(&mut self, vmid: u8, addr: u64, len: usize, write: bool, mut f: impl FnMut(&mut Model, Hit, core::ops::Range<usize>) -> bool) -> Result<(), MemFault> {
         let mut done = 0;
         while done < len {
             let at = addr.wrapping_add(done as u64);
             let n = ((pte12::PAGE - at % pte12::PAGE) as usize).min(len - done);
-            // Only the kernel's address space exists for these engines so far (VMID 0, `ring->vm_hub`'s GART).
-            if vmid != 0 || !f(self.m, at, done..done + n) {
+            let hit = if vmid == 0 { self.m.behind(at).map(Hit::Mem) } else { self.m.vm_hit(vmid, at, write, false).ok() };
+            if !hit.is_some_and(|h| f(self.m, h, done..done + n)) {
                 return Err(MemFault { vmid, addr: at, write });
             }
             done += n;
@@ -259,18 +285,36 @@ impl Bus<'_> {
 impl GpuBus for Bus<'_> {
     fn read(&mut self, vmid: u8, addr: u64, out: &mut [u8]) -> Result<(), MemFault> {
         let len = out.len();
-        self.each(vmid, addr, len, false, |m, at, r| m.eng_piece(at, Some(&mut out[r]), None))
+        self.each(vmid, addr, len, false, |m, h, r| match h {
+            Hit::Prt => {
+                out[r].fill(0);
+                true
+            }
+            Hit::Mem(b) => m.eng_at(b, Some(&mut out[r]), None),
+        })
     }
     fn write(&mut self, vmid: u8, addr: u64, data: &[u8]) -> Result<(), MemFault> {
-        self.each(vmid, addr, data.len(), true, |m, at, r| m.eng_piece(at, None, Some(&data[r])))
+        self.each(vmid, addr, data.len(), true, |m, h, r| match h {
+            Hit::Prt => true,
+            Hit::Mem(b) => m.eng_at(b, None, Some(&data[r])),
+        })
     }
-    /// The in-ring HDP flush polls NBIF's done register (`sdma_v7_0_ring_emit_hdp_flush`).
+    /// The in-ring HDP flush polls NBIF's done register (`sdma_v7_0_ring_emit_hdp_flush`), a frame's flush GFXHUB's
+    /// client registers.
     fn reg_read(&mut self, reg: u32) -> Option<u32> {
+        // Wave 45: a VM flush's wait (`fakevm12`).
+        if let Some(v) = self.m.vm_ring_read(reg) {
+            return Some(v);
+        }
         let (done, _) = self.m.sdma.r.hdp_flush_dwords()?;
         (reg == done).then_some(self.m.sdma.hdp_done)
     }
     /// ... after it wrote its bit to the request register: that is an HDP flush like the driver's own.
     fn reg_write(&mut self, reg: u32, value: u32) -> bool {
+        // Wave 45: a VM flush's writes and the PASID mapping (`fakevm12`).
+        if let Some(reached) = self.m.vm_ring_write(self.who, reg, value) {
+            return reached;
+        }
         match self.m.sdma.r.hdp_flush_dwords() {
             Some((_, req)) if reg == req => {
                 self.m.sdma.hdp_done |= value;

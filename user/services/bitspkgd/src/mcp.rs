@@ -7,6 +7,7 @@
 
 use crate::plans::Action;
 use crate::{Ctx, ops, planning, progress, work};
+use bitspkg::kind::Kind;
 use mcpreg::{Event, Replier, Reply, Safety, Service, Tool};
 use settingsd::json::Json;
 use std::sync::Arc;
@@ -42,9 +43,29 @@ fn tools() -> Result<Vec<Tool>, mcpreg::Error> {
     ])
 }
 
-/// The socket's texts name the page's button; Claude's way to the first refresh is its own tool.
-fn for_claude(msg: &str) -> String {
-    if msg.contains("keine Quelle geladen") { format!("{msg}. Für Claude: das Werkzeug programs_refresh lädt die Paketlisten (nach Georgs Ja)") } else { msg.to_string() }
+/// CR-PK-7a-8 over MCP: the reply carries only text (mcpreg's wire is shared with the kernel), so the kind
+/// stands first, in brackets: `[kind] message`. The socket's texts name the page's button; for `not_loaded`
+/// Claude is told its own tool for the first refresh.
+fn fail(kind: &str, msg: &str) -> Reply {
+    let hint = if kind == Kind::NotLoaded.word() { ". Für Claude: das Werkzeug programs_refresh lädt die Paketlisten (nach Georgs Ja)" } else { "" };
+    Reply::error(format!("[{kind}] {msg}{hint}"))
+}
+
+/// An error answer of the socket's ops (`kind`, `message`, the report's lines) for Claude.
+fn fail_json(j: &Json) -> Reply {
+    let report = lines(j, "report");
+    let msg = j.str("message").unwrap_or("abgelehnt");
+    let text = if report.is_empty() { msg.to_string() } else { format!("{msg}\n{}", report.join("\n")) };
+    fail(j.str("kind").unwrap_or(Kind::Other.word()), &text)
+}
+
+/// The kind of the first entry of the answer's list `key`: a plan's `refused` objects carry `kind`, refresh's
+/// `kinds` are the words themselves; `other` when the list has none.
+fn first_kind<'j>(j: &'j Json, key: &str) -> &'j str {
+    match j.get(key) {
+        Some(Json::Arr(a)) => a.first().and_then(|x| x.str("kind").or_else(|| x.as_str())).unwrap_or(Kind::Other.word()),
+        _ => Kind::Other.word(),
+    }
 }
 
 fn lines(j: &Json, key: &str) -> Vec<String> {
@@ -76,11 +97,12 @@ fn search_text(j: &Json) -> String {
 fn change(cx: &Arc<Ctx>, a: Action, name: &str, id: u64, r: &Replier) -> Reply {
     let m = match planning::make(cx, a, name) {
         Ok(m) => m,
-        Err(e) => return Reply::error(for_claude(&e)),
+        Err(e) => return fail(e.kind.word(), &e.text),
     };
     let shown = cx.plans().take_shown(a, name, std::time::Instant::now());
     let Some(p) = m.planned else {
-        return Reply::error(format!("{}\n{}", m.reply.str("summary").unwrap_or(name), m.reply.str("text").unwrap_or("")));
+        // A plan that cannot run names its first refusal's kind (planning: `refused`).
+        return fail(first_kind(&m.reply, "refused"), &format!("{}\n{}", m.reply.str("summary").unwrap_or(name), m.reply.str("text").unwrap_or("")));
     };
     // What Georg confirmed is what runs: the dialog's plan (bitsinstall asked with `shown`) must still hold. No
     // showing (a time grant, Strg+Alt+G, or a dialog that got no facts from here) leaves the plan made now.
@@ -88,21 +110,31 @@ fn change(cx: &Arc<Ctx>, a: Action, name: &str, id: u64, r: &Replier) -> Reply {
         && !planning::holds(&was, Some(&p))
     {
         crate::event("pkg.daemon.do_refused", &[("action", a.name()), ("name", name), ("reason", "stale_plan")]);
-        return Reply::error(format!("Plan veraltet: {name} bringt jetzt andere Teile, als der Dialog zeigte ({}); bitte neu fragen", m.reply.str("summary").unwrap_or(name)));
+        return fail("stale_plan", &format!("Plan veraltet: {name} bringt jetzt andere Teile, als der Dialog zeigte ({}); bitte neu fragen", m.reply.str("summary").unwrap_or(name)));
     }
     crate::event("pkg.daemon.do", &[("action", a.name()), ("name", name), ("peer", "mcp (bestätigt)")]);
     let mut b = progress::Bytes { done: 0, total: p.download };
     let what = format!("{} {name}", a.name());
+    let mut lost = false;
     let res = work::run(cx, &what, ops::DO_DEADLINE, work::BUSY_WAIT, move |cx| planning::run(cx, &p), &mut |i| {
         let j = progress::line(&i, &mut b);
         if j.str("progress") != Some("report") && j.str("progress") != Some("event") {
-            let _ = r.progress(id, &j.to_text());
+            progress_to(r, id, &j, &mut lost);
         }
     });
     match res {
         Ok(j) if j.get("ok").and_then(Json::as_bool) == Some(true) => Reply::text(lines(&j, "report").join("\n")),
-        Ok(j) => Reply::error(format!("{}\n{}", j.str("message").unwrap_or("abgelehnt"), lines(&j, "report").join("\n"))),
-        Err(e) => Reply::error(e),
+        Ok(j) => fail_json(&j),
+        Err(e) => fail(e.code, &e.text),
+    }
+}
+
+/// One progress line of a call; the first that cannot be sent is said (the run goes on, its answer follows).
+fn progress_to(r: &Replier, id: u64, j: &Json, lost: &mut bool) {
+    if let Err(e) = r.progress(id, &j.to_text())
+        && !std::mem::replace(lost, true)
+    {
+        crate::event("pkg.mcp.progress_failed", &[("id", &id.to_string()), ("reason", &e.to_string())]);
     }
 }
 
@@ -111,27 +143,30 @@ fn change(cx: &Arc<Ctx>, a: Action, name: &str, id: u64, r: &Replier) -> Reply {
 fn refresh(cx: &Arc<Ctx>, id: u64, r: &Replier) -> Reply {
     crate::event("pkg.daemon.do", &[("action", "refresh"), ("name", "-"), ("peer", "mcp (bestätigt)")]);
     let mut b = progress::Bytes { done: 0, total: 0 };
+    let mut lost = false;
     let res = work::run(cx, "refresh", ops::REFRESH_DEADLINE, work::BUSY_WAIT, ops::refresh_op, &mut |i| {
         let j = progress::line(&i, &mut b);
         if j.str("progress") != Some("report") && j.str("progress") != Some("event") {
-            let _ = r.progress(id, &j.to_text());
+            progress_to(r, id, &j, &mut lost);
         }
     });
     match res {
         Ok(j) => refresh_reply(&j),
-        Err(e) => Reply::error(e),
+        Err(e) => fail(e.code, &e.text),
     }
 }
 
-/// `refresh`'s answer as Claude reads it.
-pub fn refresh_text(j: &Json) -> Result<String, String> {
+/// `refresh`'s answer as Claude reads it; an error with its kind (no source loaded: the first refused source's
+/// kind, the reasons in the report; none set up: `policy`).
+pub fn refresh_text(j: &Json) -> Result<String, (String, String)> {
     let report = lines(j, "report").join("\n");
     if j.get("ok").and_then(Json::as_bool) != Some(true) {
-        return Err(format!("{}\n{report}", j.str("message").unwrap_or("abgelehnt")).trim_end().to_string());
+        let kind = j.str("kind").unwrap_or(Kind::Other.word()).to_string();
+        return Err((kind, format!("{}\n{report}", j.str("message").unwrap_or("abgelehnt")).trim_end().to_string()));
     }
     match (j.get("loaded").and_then(Json::as_i64), j.get("refused").and_then(Json::as_i64)) {
-        (Some(0), Some(n)) if n > 0 => Err(format!("keine Paketquelle ließ sich laden ({n} abgelehnt)\n{report}")),
-        (Some(0), _) => Err("keine Paketquelle eingerichtet: es gibt nichts zu laden".to_string()),
+        (Some(0), Some(n)) if n > 0 => Err((first_kind(j, "kinds").to_string(), format!("keine Paketquelle ließ sich laden ({n} abgelehnt)\n{report}"))),
+        (Some(0), _) => Err((Kind::Policy.word().into(), "keine Paketquelle eingerichtet: es gibt nichts zu laden".to_string())),
         _ => Ok(report),
     }
 }
@@ -139,7 +174,7 @@ pub fn refresh_text(j: &Json) -> Result<String, String> {
 fn refresh_reply(j: &Json) -> Reply {
     match refresh_text(j) {
         Ok(t) => Reply::text(t),
-        Err(e) => Reply::error(e),
+        Err((k, e)) => fail(&k, &e),
     }
 }
 
@@ -152,18 +187,18 @@ fn call(cx: &Arc<Ctx>, c: &mcpreg::Call, r: &Replier) -> Reply {
             let j = ops::search_op(cx, &q, limit);
             match j.get("ok").and_then(Json::as_bool) {
                 Some(true) => Reply::text(search_text(&j)),
-                _ => Reply::error(for_claude(j.str("message").unwrap_or("Suche fehlgeschlagen"))),
+                _ => fail_json(&j),
             }
         }
         "programs_info" => {
             let Some(n) = arg("name") else { return Reply::bad_argument("name") };
-            let j = ops::info_op(cx, &n);
+            let j = crate::info::info_op(cx, &n);
             if j.get("ok").and_then(Json::as_bool) != Some(true) {
-                return Reply::error(j.str("message").unwrap_or("unbekannt").to_string());
+                return fail_json(&j);
             }
             let mut o = String::new();
             if let Some(i) = j.get("installed") {
-                o.push_str(&format!("installiert: {} (vorher {})\n", i.str("current").unwrap_or("-"), i.str("previous").unwrap_or("-")));
+                o.push_str(&lines(i, "lines").iter().map(|l| format!("installiert: {l}\n")).collect::<String>());
             }
             if let Some(rp) = j.get("repo") {
                 o.push_str(&lines(rp, "lines").join("\n"));
@@ -179,7 +214,7 @@ fn call(cx: &Arc<Ctx>, c: &mcpreg::Call, r: &Replier) -> Reply {
             None => Reply::bad_argument("name"),
         },
         "programs_refresh" => refresh(cx, c.id, r),
-        other => Reply::error(format!("unknown tool {other}")),
+        other => fail("bad_request", &format!("unknown tool {other}")),
     }
 }
 
@@ -191,7 +226,9 @@ fn session(cx: &Arc<Ctx>, mut svc: Service) -> Result<(), mcpreg::Error> {
             let (cx, r) = (cx.clone(), svc.replier());
             let spawned = std::thread::Builder::new().name("pkg-mcp-call".into()).spawn(move || {
                 let reply = call(&cx, &c, &r);
-                let _ = r.reply(c.id, reply);
+                if let Err(e) = r.reply(c.id, reply) {
+                    crate::event("pkg.mcp.reply_failed", &[("id", &c.id.to_string()), ("reason", &e.to_string())]);
+                }
             });
             if let Err(e) = spawned {
                 crate::event("pkg.mcp.thread", &[("reason", &e.to_string())]);
@@ -253,13 +290,28 @@ mod tests {
         let ok = Json::obj().with("ok", true).with("loaded", 2usize).with("refused", 1usize).with("report", report(&["core: aktualisiert, 300 Pakete, von http://m/core", "extra: unverändert, 9 Pakete, von http://m/extra", "x: abgelehnt: HTTP 404"]));
         assert_eq!(refresh_text(&ok).unwrap().lines().count(), 3);
         assert!(refresh_text(&ok).unwrap().contains("x: abgelehnt: HTTP 404"));
-        let none = Json::obj().with("ok", true).with("loaded", 0usize).with("refused", 2usize).with("report", report(&["a: abgelehnt: zu alt", "b: abgelehnt: HTTP 404"]));
-        let e = refresh_text(&none).unwrap_err();
+        let none = Json::obj().with("ok", true).with("loaded", 0usize).with("refused", 2usize).with("kinds", report(&["mirror", "signature"])).with("report", report(&["a: abgelehnt: zu alt", "b: abgelehnt: HTTP 404"]));
+        let (_, e) = refresh_text(&none).unwrap_err();
         assert!(e.starts_with("keine Paketquelle ließ sich laden (2 abgelehnt)") && e.contains("b: abgelehnt: HTTP 404"), "{e}");
         let empty = Json::obj().with("ok", true).with("loaded", 0usize).with("refused", 0usize).with("report", report(&[]));
-        assert!(refresh_text(&empty).unwrap_err().contains("keine Paketquelle eingerichtet"));
-        assert_eq!(refresh_text(&ops::err("refused", "Schlüsselbund fehlt")).unwrap_err(), "Schlüsselbund fehlt");
-        assert!(for_claude("keine Quelle geladen: zuerst Aktualisieren (refresh)").contains("programs_refresh"));
-        assert_eq!(for_claude("jq: unbekannt"), "jq: unbekannt");
+        assert!(refresh_text(&empty).unwrap_err().1.contains("keine Paketquelle eingerichtet"));
+        assert_eq!(refresh_text(&ops::refused(bitspkg::kind::Refusal::new(Kind::Signature, "Schlüsselbund fehlt"))).unwrap_err(), ("signature".to_string(), "Schlüsselbund fehlt".to_string()));
+        assert_eq!(refresh_text(&none).unwrap_err().0, "mirror");
+        assert_eq!(refresh_text(&empty).unwrap_err().0, "policy");
+    }
+
+    /// CR-PK-7a-8 over MCP: the kind first, in brackets; `not_loaded` names Claude's own tool.
+    #[test]
+    fn errors_for_claude_carry_their_kind() {
+        let text = |r: Reply| match r {
+            Reply::Error(t) => t,
+            other => panic!("not an error: {other:?}"),
+        };
+        let t = text(fail("not_loaded", "keine Quelle geladen: zuerst Aktualisieren (refresh)"));
+        assert!(t.starts_with("[not_loaded] keine Quelle geladen") && t.contains("programs_refresh"), "{t}");
+        assert_eq!(text(fail("not_found", "jq: unbekannt")), "[not_found] jq: unbekannt");
+        let j = ops::refused(bitspkg::kind::Refusal::new(Kind::Space, "zu wenig Platz")).with("report", Json::Arr(vec![Json::Str("Platz: 1 GB".into())]));
+        assert_eq!(text(fail_json(&j)), "[space] zu wenig Platz\nPlatz: 1 GB");
+        assert_eq!(text(fail_json(&ops::err("busy", "bitspkgd arbeitet gerade an: x"))), "[busy] bitspkgd arbeitet gerade an: x");
     }
 }

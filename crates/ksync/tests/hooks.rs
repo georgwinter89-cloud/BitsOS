@@ -3,8 +3,8 @@
 //! allowed). Checks no lost wake-ups under stress, timeouts, wake_one not being swallowed by a waiter that
 //! times out, and that waiting with a spin lock held is reported.
 
-use ksync::{Completion, Mutex, SchedHooks, SpinLock, ThreadRef, WaitQueue, lockdep, stats};
-use std::collections::HashMap;
+use ksync::{Completion, HolderState, LongWait, Mutex, SchedHooks, SpinLock, ThreadRef, WaitQueue, lockdep, stats};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, OnceLock};
 use std::time::{Duration, Instant};
@@ -23,6 +23,8 @@ struct StdSched {
     pi: std::sync::Mutex<HashMap<usize, (usize, Option<u64>)>>,
     pi_waits: AtomicU64,
     pi_ends: AtomicU64,
+    /// Threads inside `block` now, by `ksync::thread_id` (W67: `holder_state`).
+    asleep: std::sync::Mutex<HashSet<u64>>,
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -51,7 +53,12 @@ impl SchedHooks for StdSched {
     }
     fn block(&self, deadline_ns: Option<u64>) {
         self.blocks.fetch_add(1, Ordering::Relaxed);
-        let s = self.slot(self.current().0);
+        let me = self.current().0;
+        // Keyed as the owner word names threads.
+        let tid = ksync::thread_id();
+        self.asleep.lock().unwrap().insert(tid);
+        let _awake = Awake(self, tid);
+        let s = self.slot(me);
         let mut w = s.woken.lock().unwrap();
         while !*w {
             match deadline_ns {
@@ -104,6 +111,9 @@ impl SchedHooks for StdSched {
         }
         self.pi_ends.fetch_add(1, Ordering::Relaxed);
     }
+    fn holder_state(&self, id: u64) -> HolderState {
+        if self.asleep.lock().unwrap().contains(&id) { HolderState::Sleeping } else { HolderState::Running }
+    }
     fn pi_released(&self, lock: usize) {
         let mut m = self.pi.lock().unwrap();
         if let Some(e) = m.get_mut(&lock)
@@ -111,6 +121,14 @@ impl SchedHooks for StdSched {
         {
             e.1 = None;
         }
+    }
+}
+
+/// Takes a thread out of `asleep` however `block` returns.
+struct Awake<'a>(&'a StdSched, u64);
+impl Drop for Awake<'_> {
+    fn drop(&mut self) {
+        self.0.asleep.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -133,8 +151,10 @@ fn install() -> &'static StdSched {
                 pi: Default::default(),
                 pi_waits: AtomicU64::new(0),
                 pi_ends: AtomicU64::new(0),
+                asleep: Default::default(),
             }));
         ksync::set_sched_hooks(s);
+        ksync::set_long_wait_hook(record_long_wait);
         s
     })
 }
@@ -372,4 +392,150 @@ fn waiting_with_a_spin_lock_held_is_reported() {
     });
     assert!(n >= 1);
     assert!(lockdep::list().iter().any(|v| v.kind == ksync::ViolationKind::SleepUnderSpin && v.held == "t.hooks.spin_wait"));
+}
+
+// ---- W67: a long waiter names the holder ----
+
+/// The long-wait reports so far with the reporting waiter's thread (every test's; each filters by its own lock name).
+static LONG: std::sync::Mutex<Vec<(u64, LongWait)>> = std::sync::Mutex::new(Vec::new());
+
+fn record_long_wait(w: &LongWait) {
+    LONG.lock().unwrap().push((ksync::thread_id(), *w));
+}
+
+fn reports(name: &str) -> Vec<LongWait> {
+    LONG.lock().unwrap().iter().filter(|w| w.1.name == name).map(|w| w.1).collect()
+}
+
+fn reports_by(name: &str, waiter: u64) -> Vec<LongWait> {
+    LONG.lock().unwrap().iter().filter(|w| w.1.name == name && w.0 == waiter).map(|w| w.1).collect()
+}
+
+/// W67: a thread that sleeps longer than a slice for a mutex names who holds it, what that thread does (asleep
+/// here), where it took the lock (this file, the holder's `lock` line) and how long it has held it at least. Fails
+/// without the slice reports (no report), without the site (`#[track_caller]`) or with the waiter's own line.
+#[test]
+fn a_long_waiter_names_the_holder_and_its_site() {
+    install();
+    let m = Arc::new(Mutex::named("t.hooks.hold", ()));
+    let taken = Arc::new(Completion::new());
+    let (m2, t2) = (m.clone(), taken.clone());
+    let line = line!() + 2;
+    let holder = std::thread::spawn(move || {
+        let _g = m2.lock();
+        let id = ksync::thread_id();
+        t2.complete();
+        // Asleep through the scheduler (`block`), as a holder waiting for its disk is; its end half a slice off the
+        // waiter's slice beat, so no report meets the holder awake on its way to the release.
+        Completion::new().wait_timeout(3 * ksync::HOLD_SLICE_NS + ksync::HOLD_SLICE_NS / 2);
+        id
+    });
+    taken.wait();
+    let t0 = Instant::now();
+    drop(m.lock());
+    let waited = t0.elapsed().as_nanos() as u64;
+    let id = holder.join().unwrap();
+    let r = reports("t.hooks.hold");
+    assert!(r.len() >= 2, "a wait of {waited} ns gave {} reports, want one per slice of {} ns", r.len(), ksync::HOLD_SLICE_NS);
+    for w in &r {
+        let h = w.holder.expect("the owner word names the holder");
+        assert_eq!(h.id, id, "the report names another thread than the holder");
+        assert_eq!(h.state, HolderState::Sleeping, "the holder sleeps in block");
+        let site = w.site.expect("the site of the holder's lock");
+        assert!(site.file().ends_with("hooks.rs") && site.line() == line, "site {site} is not the holder's lock at line {line}");
+    }
+    let last = r.last().unwrap();
+    assert!(last.held_ns >= ksync::HOLD_SLICE_NS, "held {} ns at least by its last report", last.held_ns);
+    assert!(r.windows(2).all(|p| p[1].held_ns > p[0].held_ns), "the hold grows from report to report");
+}
+
+/// W67: the slices keep a waiter in its place: of two threads sleeping for one mutex across several slices, the
+/// one that came first takes it first. Fails when a slice takes the waiter off the queue and queues it again at the
+/// back (the second waiter overtakes at its own slice).
+#[test]
+fn slices_keep_the_waiters_order() {
+    install();
+    let m = Arc::new(Mutex::named("t.hooks.order", ()));
+    let g = m.lock();
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let start = |who: u32| {
+        let (m, order) = (m.clone(), order.clone());
+        std::thread::spawn(move || {
+            let _g = m.lock();
+            order.lock().unwrap().push(who);
+        })
+    };
+    let first = start(1);
+    // The first waiter sleeps (a wait queue's waiter count), then the second comes, a slice minus a bit later, so
+    // their slice timers fall apart.
+    while m.waiters() == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_nanos(ksync::HOLD_SLICE_NS / 2));
+    let second = start(2);
+    while m.waiters() < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_nanos(3 * ksync::HOLD_SLICE_NS));
+    assert!(reports("t.hooks.order").len() >= 4, "both waiters reported across their slices");
+    drop(g);
+    first.join().unwrap();
+    second.join().unwrap();
+    assert_eq!(*order.lock().unwrap(), vec![1, 2], "the waiter that came first took the lock first");
+}
+
+/// W67: a bounded wait reports per slice too and still ends at its own deadline: the slices make it neither
+/// shorter nor longer (B4).
+#[test]
+fn a_timed_lock_reports_and_ends_at_its_deadline() {
+    install();
+    let m = Arc::new(Mutex::named("t.hooks.timed_hold", ()));
+    let g = m.lock();
+    let m2 = m.clone();
+    let t0 = Instant::now();
+    let r = std::thread::spawn(move || m2.lock_timeout(2 * ksync::HOLD_SLICE_NS + ksync::HOLD_SLICE_NS / 2).is_none()).join().unwrap();
+    let took = t0.elapsed().as_nanos() as u64;
+    drop(g);
+    assert!(r, "the timed lock gave up");
+    assert!(took >= 2 * ksync::HOLD_SLICE_NS + ksync::HOLD_SLICE_NS / 2, "it gave up after {took} ns, before its deadline");
+    assert_eq!(reports("t.hooks.timed_hold").len(), 2, "one report per whole slice of the bounded wait");
+}
+
+/// W67: a lock handed on while a thread still waits for it: that waiter's reports name the new holder, and its hold
+/// counts from the hand-over, not from the first holder's. H1 holds for one and a half slices with W1 and W2 queued;
+/// W1 takes it next and holds for two slices; W2's first report on W1 shows less held time than its last one on H1.
+/// Fails without the reset at a change of holder (W1 would be charged with H1's time).
+#[test]
+fn a_waiter_counts_the_hold_from_the_hand_over() {
+    install();
+    let m = Arc::new(Mutex::named("t.hooks.handover", ()));
+    let taken = Arc::new(Completion::new());
+    let (m1, t1) = (m.clone(), taken.clone());
+    let h1 = std::thread::spawn(move || {
+        let _g = m1.lock();
+        t1.complete();
+        Completion::new().wait_timeout(ksync::HOLD_SLICE_NS + ksync::HOLD_SLICE_NS / 2);
+        ksync::thread_id()
+    });
+    taken.wait();
+    let waiter = |hold_ns: u64| {
+        let m = m.clone();
+        std::thread::spawn(move || {
+            let _g = m.lock();
+            Completion::new().wait_timeout(hold_ns);
+            ksync::thread_id()
+        })
+    };
+    let w1 = waiter(2 * ksync::HOLD_SLICE_NS);
+    while m.waiters() < 1 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let w2 = waiter(0);
+    let (h1, w1, w2) = (h1.join().unwrap(), w1.join().unwrap(), w2.join().unwrap());
+    let r = reports_by("t.hooks.handover", w2);
+    let on = |id: u64| r.iter().filter(|w| w.holder.is_some_and(|h| h.id == id)).collect::<Vec<_>>();
+    let (first, second) = (on(h1), on(w1));
+    assert!(!first.is_empty() && !second.is_empty(), "W2 reported on both holders: {r:?}");
+    let (last_h1, first_w1) = (first.last().unwrap().held_ns, second[0].held_ns);
+    assert!(first_w1 < last_h1, "W2's first report on the new holder says {first_w1} ns held, its last on the first one {last_h1} ns");
 }

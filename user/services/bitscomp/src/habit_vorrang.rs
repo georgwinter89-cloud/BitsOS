@@ -101,7 +101,7 @@ pub fn stat_nice(stat: &str) -> Option<i32> {
 }
 
 fn nice_now(pid: u32) -> Option<i32> {
-    stat_nice(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    stat_nice(&crate::report::text::read(std::path::Path::new(&format!("/proc/{pid}/stat")), u64::MAX)?)
 }
 
 fn prio(which: libc::c_int, who: u32, nice: i32) -> std::io::Result<()> {
@@ -115,6 +115,8 @@ pub fn set(t: Target, nice: i32) -> std::io::Result<()> {
     match t {
         Target::Group(g) => prio(libc::PRIO_PGRP as _, g, nice),
         Target::Process(p) => {
+            // No task list (the process is gone) leaves the one call below, whose error is the answer; an entry that
+            // fails is a thread that ended while listed.
             let tids: Vec<u32> = std::fs::read_dir(format!("/proc/{p}/task")).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
             if tids.is_empty() {
                 return prio(libc::PRIO_PROCESS as _, p, nice);
@@ -145,8 +147,8 @@ impl App {
     /// The program `w` belongs to as a priority target (None: BitsOS's own, not Georg's, or unknown).
     pub fn vorrang_target(&self, w: &Window, app: &str) -> Option<Target> {
         let pid = u32::try_from(self.pid_of(w)).ok().filter(|p| *p > 1)?;
-        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned());
-        let uid = std::fs::read_to_string(format!("/proc/{pid}/status")).ok().as_deref().and_then(status_uid);
+        let exe = crate::report::text::exe_of(pid);
+        let uid = crate::report::text::read(std::path::Path::new(&format!("/proc/{pid}/status")), u64::MAX).as_deref().and_then(status_uid);
         // SAFETY: getuid has no arguments and cannot fail.
         if not_georgs(app, exe.as_deref(), uid, unsafe { libc::getuid() }) {
             eprintln!("bitscomp: habits: no Vorrang for {app} (pid {pid}): a service of BitsOS or not Georg's");
@@ -206,6 +208,7 @@ impl App {
     pub fn vorrang_undo(&mut self, t: Target, id: &str) {
         let app = id.split_once(':').map_or(id, |(_, a)| a).to_string();
         let name = self.habit_name(&app);
+        // A refusal is told inside: a journal line and Georg's notice once per program.
         let _ = self.vorrang_set(t, "normal", &name);
     }
 
@@ -223,7 +226,7 @@ impl App {
 
     pub fn vorrang_report(&self) -> String {
         // The notice line shows what Georg reads after a refused Vorrang (or another notice now on screen).
-        let mut out = self.desk.notice.as_ref().map_or_else(String::new, |(n, _)| format!("notice {n:?}\n"));
+        let mut out = self.desk.notice.as_ref().map_or_else(String::new, |n| format!("notice {:?}\n", n.text));
         for r in &self.habit.vorrang {
             out.push_str(&format!("vorrang id={} app={} value={} ask={} hinted={}\n", r.id, r.app, r.value, r.ask, r.hinted));
         }

@@ -10,11 +10,12 @@
 //! mmap base (`load_bias` 0, then `elf_map` picks the address), aligned down to the largest segment alignment
 //! when that is above a page; its break starts at `PAGE_ALIGN(ELF_ET_DYN_BASE)` (Linux 6.10 "Move brk for
 //! static PIE even if ASLR disabled"). Checked on CachyOS 7.2.9 with `setarch -R` on a static-PIE program: the
-//! image ends at the mmap base 0x7ffff7fff000, the break is at 0x555555555000. No randomisation yet
-//! (plan/spec/abi.md §3).
+//! image ends at the mmap base 0x7ffff7fff000, the break is at 0x555555555000. The mmap base and the break's
+//! randomization come from the caller (`aslr`).
 //!
 //! AB-8, dynamic programs (`load_elf_binary` :1105-1137): an ET_DYN with PT_INTERP loads at `ELF_ET_DYN_BASE`
-//! aligned down to its largest segment alignment, less its first segment's page; its break follows its image.
+//! (plus the random part, W53 AS) aligned down to its largest segment alignment, less its first segment's page;
+//! its break follows its image.
 //! The interpreter itself is a static-PIE for this module (top-down below the mmap base). `segs` is the same
 //! image as file-backed mappings (`elf_map` per segment, `padzero` of the last file page, the bss anonymous).
 
@@ -70,7 +71,7 @@ pub struct Plan {
     pub entry: u64,
     /// AT_PHDR.
     pub phdr: u64,
-    /// Start of the heap: the page after the highest segment (ET_EXEC), `PIE_BRK` (static-PIE).
+    /// Start of the heap without randomization: the page after the highest segment, `PIE_BRK` (static-PIE).
     pub brk: u64,
 }
 
@@ -100,16 +101,22 @@ fn insert(v: &mut Vec<Region>, r: Region) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether Linux starts the break at ELF_ET_DYN_BASE instead of after the image: a static-PIE (ET_DYN without
+/// PT_INTERP, binfmt_elf.c:1326), "moved" whether randomized or not.
+pub fn moves_brk(elf: &Elf) -> bool {
+    elf.is_pie && elf.interp.is_none()
+}
+
 /// The load plan for `elf`. A static-PIE (and an interpreter) goes top-down below `mmap_top` (the address
-/// space is still empty), a dynamic PIE to `ELF_ET_DYN_BASE`; the image must end at or below `limit` (where the
-/// stack area starts).
-pub fn plan(elf: &Elf, mmap_top: u64, limit: u64) -> Result<Plan, &'static str> {
+/// space is still empty), a dynamic PIE to `dyn_base` (`ELF_ET_DYN_BASE` plus its random part); the image must
+/// end at or below `limit` (where the stack area starts).
+pub fn plan(elf: &Elf, mmap_top: u64, limit: u64, dyn_base: u64) -> Result<Plan, &'static str> {
     let (lo, hi) = elf.span();
     let len = hi.checked_sub(lo).ok_or("image outside user space")?;
     let start = if elf.is_pie && elf.interp.is_some() {
-        // `load_bias = ELF_PAGESTART(ELF_ET_DYN_BASE & ~(alignment - 1) - first p_vaddr)`.
+        // `load_bias = ELF_PAGESTART(dyn_base & ~(alignment - 1) - first p_vaddr)`.
         let first = elf.loads.first().map_or(0, |l| l.vaddr);
-        let bias = ((ELF_ET_DYN_BASE & !(elf.max_align - 1)).wrapping_sub(first)) & !(PAGE - 1);
+        let bias = ((dyn_base & !(elf.max_align - 1)).wrapping_sub(first)) & !(PAGE - 1);
         bias.wrapping_add(lo)
     } else if elf.is_pie {
         let top = mmap_top.min(limit);
@@ -146,7 +153,7 @@ pub fn plan(elf: &Elf, mmap_top: u64, limit: u64) -> Result<Plan, &'static str> 
         let zero = (l.memsz > l.filesz && l.filesz > 0 && tail < file_end && prot.write).then_some((tail, file_end));
         segs.push(Seg { start: s, file_end, end: e, off: l.offset - lead, prot, zero });
     }
-    let brk = if elf.is_pie && elf.interp.is_none() { PIE_BRK } else { end };
+    let brk = if moves_brk(elf) { PIE_BRK } else { end };
     Ok(Plan { bias, regions, copies, segs, start, end, entry: elf.entry.wrapping_add(bias), phdr: elf.phdr_vaddr.wrapping_add(bias), brk })
 }
 
@@ -170,7 +177,7 @@ mod tests {
     fn static_exec_like_gnu_ld() {
         // text at 0x400000 (headers inside), data+bss at 0x601e10 sharing the file page with text.
         let e = elf(ET_EXEC, 0x400100, &[(PT_LOAD, PF_R | PF_X, 0, 0x400000, 0x1e10, 0x1e10, 0x200000), (PT_LOAD, PF_R | PF_W, 0x1e10, 0x601e10, 0x200, 0x5000, 0x200000)], 0x2010);
-        let p = plan(&e, MMAP, LIMIT).unwrap();
+        let p = plan(&e, MMAP, LIMIT, ELF_ET_DYN_BASE).unwrap();
         assert_eq!(p.bias, 0);
         assert_eq!(p.entry, 0x400100);
         assert_eq!(p.phdr, 0x400040);
@@ -183,7 +190,7 @@ mod tests {
     fn static_pie_like_lld() {
         // R (headers), RX, RW at consecutive pages from 0, as lld/rcrt1 lay out a static-PIE.
         let e = elf(ET_DYN, 0x1230, &[(PT_LOAD, PF_R, 0, 0, 0x500, 0x500, 0x1000), (PT_LOAD, PF_R | PF_X, 0x500, 0x1500, 0x300, 0x300, 0x1000), (PT_LOAD, PF_R | PF_W, 0x800, 0x2800, 0x100, 0x900, 0x1000)], 0x900);
-        let p = plan(&e, MMAP, LIMIT).unwrap();
+        let p = plan(&e, MMAP, LIMIT, ELF_ET_DYN_BASE).unwrap();
         // Top-down below the mmap base, like `setarch -R` on Linux: the image (4 pages) ends at the base.
         let base = MMAP - 0x4000;
         assert_eq!(p.bias, base);
@@ -200,7 +207,7 @@ mod tests {
     fn linux_mmap_base_gives_linux_addresses() {
         // CachyOS 7.2.9, setarch -R, a glibc static-PIE of 0xd9000 bytes: mapped at 0x7ffff7f26000.
         let e = elf(ET_DYN, 0x98e0, &[(PT_LOAD, PF_R, 0, 0, 0x7000, 0x7000, 0x1000), (PT_LOAD, PF_R | PF_W, 0xd0000, 0xd1000, 0x2000, 0x8000, 0x1000)], 0xd2000);
-        let p = plan(&e, 0x7fff_f7ff_f000, LIMIT).unwrap();
+        let p = plan(&e, 0x7fff_f7ff_f000, LIMIT, ELF_ET_DYN_BASE).unwrap();
         assert_eq!(p.bias, 0x7fff_f7f2_6000);
         assert_eq!(p.entry, 0x7fff_f7f2_f8e0);
     }
@@ -212,7 +219,7 @@ mod tests {
         b[0x318..0x318 + 0x1c].copy_from_slice(b"/lib64/ld-linux-x86-64.so.2\0");
         let e = Elf::parse(&b, TOP).unwrap();
         assert_eq!(e.interp.as_deref(), Some(&b"/lib64/ld-linux-x86-64.so.2"[..]));
-        let p = plan(&e, MMAP, LIMIT).unwrap();
+        let p = plan(&e, MMAP, LIMIT, ELF_ET_DYN_BASE).unwrap();
         assert_eq!(p.bias, 0x5555_5555_4000);
         assert_eq!(p.entry, 0x5555_5555_5040);
         assert_eq!(p.phdr, 0x5555_5555_4040);
@@ -226,14 +233,22 @@ mod tests {
         let e = elf(ET_DYN, 0, &[(PT_LOAD, PF_R | PF_X, 0, 0, 0x100, 0x100, 0x20_0000)], 0x100);
         let mut e2 = e.clone();
         e2.interp = Some(b"/l".to_vec());
-        assert_eq!(plan(&e2, MMAP, LIMIT).unwrap().bias, 0x5555_5540_0000);
+        assert_eq!(plan(&e2, MMAP, LIMIT, ELF_ET_DYN_BASE).unwrap().bias, 0x5555_5540_0000);
+        // W53 AS: the random part goes in before the alignment (binfmt_elf.c:1141-1146).
+        let rnd = 0x0123_4567_8000;
+        assert_eq!(plan(&e2, MMAP, LIMIT, ELF_ET_DYN_BASE + rnd).unwrap().bias, (ELF_ET_DYN_BASE + rnd) & !0x1f_ffff);
+        let gcc = Elf::parse(&b, TOP).unwrap();
+        let p = plan(&gcc, MMAP, LIMIT, ELF_ET_DYN_BASE + rnd).unwrap();
+        assert_eq!(p.bias, (ELF_ET_DYN_BASE + rnd) & !0xfff);
+        assert_eq!((p.start, p.brk), (0x5555_5555_4000 + rnd, p.end), "the break still follows the image");
+        assert!(!moves_brk(&gcc) && !moves_brk(&e2) && moves_brk(&e), "only a static-PIE moves its break");
     }
 
     #[test]
     fn bss_segments_split_into_file_and_anonymous() {
         // Read-only segment with memsz > filesz: no clearing (Linux's clear_user fails on it and is ignored).
         let e = elf(ET_EXEC, 0x400000, &[(PT_LOAD, PF_R, 0, 0x400000, 0x100, 0x3000, 0x1000), (PT_LOAD, PF_R | PF_W, 0x1000, 0x404000, 0, 0x2000, 0x1000), (PT_LOAD, PF_R | PF_W, 0x1000, 0x407000, 0x1000, 0x2000, 0x1000)], 0x2000);
-        let p = plan(&e, MMAP, LIMIT).unwrap();
+        let p = plan(&e, MMAP, LIMIT, ELF_ET_DYN_BASE).unwrap();
         assert_eq!(p.segs[0], Seg { start: 0x400000, file_end: 0x401000, end: 0x403000, off: 0, prot: R, zero: None });
         assert_eq!(p.segs[1], Seg { start: 0x404000, file_end: 0x404000, end: 0x406000, off: 0x1000, prot: RW, zero: None }, "bss only");
         assert_eq!(p.segs[2], Seg { start: 0x407000, file_end: 0x408000, end: 0x409000, off: 0x1000, prot: RW, zero: None }, "file part ends on a page");
@@ -242,7 +257,7 @@ mod tests {
     #[test]
     fn large_alignment_aligns_down() {
         let e = elf(ET_DYN, 0, &[(PT_LOAD, PF_R | PF_X, 0, 0, 0x100, 0x100, 0x20_0000)], 0x100);
-        let p = plan(&e, MMAP, LIMIT).unwrap();
+        let p = plan(&e, MMAP, LIMIT, ELF_ET_DYN_BASE).unwrap();
         assert_eq!(p.bias % 0x20_0000, 0);
         assert!(p.bias < MMAP && MMAP - p.bias <= 0x20_0000);
     }
@@ -250,7 +265,7 @@ mod tests {
     #[test]
     fn shared_page_takes_the_later_segment() {
         let e = elf(ET_EXEC, 0x400000, &[(PT_LOAD, PF_R | PF_X, 0, 0x400000, 0x1800, 0x1800, 0x1000), (PT_LOAD, PF_R, 0x1800, 0x401800, 0x100, 0x100, 0x1000)], 0x1900);
-        let p = plan(&e, MMAP, LIMIT).unwrap();
+        let p = plan(&e, MMAP, LIMIT, ELF_ET_DYN_BASE).unwrap();
         assert_eq!(p.regions, [Region { start: 0x400000, end: 0x401000, prot: RX }, Region { start: 0x401000, end: 0x402000, prot: R }]);
         // The second copy brings the page's leading file bytes too (they are the same bytes as the first's).
         assert_eq!(p.copies[1], CopyOp { dst: 0x401000, src: 0x1000, len: 0x900 });
@@ -259,17 +274,17 @@ mod tests {
     #[test]
     fn refusals() {
         let low = elf(ET_EXEC, 0x1000, &[(PT_LOAD, PF_R | PF_X, 0, 0x1000, 0x100, 0x100, 0x1000)], 0x100);
-        assert_eq!(plan(&low, MMAP, LIMIT).err(), Some("segment below 64 KiB (mmap_min_addr)"));
+        assert_eq!(plan(&low, MMAP, LIMIT, ELF_ET_DYN_BASE).err(), Some("segment below 64 KiB (mmap_min_addr)"));
         let high = elf(ET_EXEC, 0, &[(PT_LOAD, PF_R, 0, LIMIT - 0x1000, 0x100, 0x2000, 0x1000)], 0x100);
-        assert_eq!(plan(&high, MMAP, LIMIT).err(), Some("image reaches into the stack area"));
+        assert_eq!(plan(&high, MMAP, LIMIT, ELF_ET_DYN_BASE).err(), Some("image reaches into the stack area"));
         // A PIE linked high still goes below the mmap base (Linux ignores its addresses: load_bias 0, no hint).
         let pie = elf(ET_DYN, 0x6000_0000_0010, &[(PT_LOAD, PF_R, 0, 0x6000_0000_0000, 0x100, 0x100, 0x1000)], 0x100);
-        let p = plan(&pie, MMAP, LIMIT).unwrap();
+        let p = plan(&pie, MMAP, LIMIT, ELF_ET_DYN_BASE).unwrap();
         assert_eq!((p.regions[0].start, p.entry), (MMAP - 0x1000, MMAP - 0x1000 + 0x10));
         let up = elf(ET_DYN, 0x7f80_0000_0000, &[(PT_LOAD, PF_R, 0, 0x7f80_0000_0000, 0x100, 0x100, 0x1000)], 0x100);
-        let p = plan(&up, MMAP, LIMIT).unwrap();
+        let p = plan(&up, MMAP, LIMIT, ELF_ET_DYN_BASE).unwrap();
         assert_eq!((p.regions[0].start, p.entry), (MMAP - 0x1000, MMAP - 0x1000), "a negative bias wraps");
         let huge = elf(ET_DYN, 0, &[(PT_LOAD, PF_R, 0, 0, 0x100, 0x7F00_0000_0000, 0x1000)], 0x100);
-        assert!(plan(&huge, MMAP, LIMIT).is_err());
+        assert!(plan(&huge, MMAP, LIMIT, ELF_ET_DYN_BASE).is_err());
     }
 }

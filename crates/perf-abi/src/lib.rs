@@ -1,6 +1,7 @@
 //! perf_event_open's ABI after linux-7.3.1/include/uapi/linux/perf_event.h, shared by the kernel's sampling
 //! profiler and `bitsprof` (SELFOPT-1): the constants, `Attr` (the attribute as the kernel reads it), the
-//! record layouts (`record`), and the ring buffer's space rule (`ring`).
+//! record layouts (`record`), and the ring buffer's space rule (`ring`). The constant lists mirror the header's
+//! whole enums and bit sets, so not every entry has a user.
 #![no_std]
 #![forbid(unsafe_code)]
 

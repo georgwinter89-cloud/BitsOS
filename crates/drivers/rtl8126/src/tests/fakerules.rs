@@ -55,7 +55,7 @@ fn works(cleanup: &[Step], start: &[Step]) -> bool {
     b.rx.arm_all().unwrap();
     b.tx.reset(0).unwrap();
     let _ = play(&b.f, &[start], Some(&b.ctx));
-    phy::config_aneg(&b.f, &mut Mdio::default(), phy::advert(phy::mode::GAMING_PC)).unwrap();
+    phy::config_aneg(&b.f, &mut Mdio::default(), phy::advert(super::phy::GAMING_PC)).unwrap();
     b.f.advance(AN_DELAY_NS + 1);
     let mut buf = [0u8; 2048];
     let rx = b.f.rx(&frame(1, 100)) && b.rx.take(&mut buf) == Ok(crate::ring::RxOut::Frame(100));

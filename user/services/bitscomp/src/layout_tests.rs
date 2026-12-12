@@ -369,3 +369,24 @@ fn a_window_opened_under_a_fullscreen_one_stays_behind() {
     ws.add_behind(4);
     assert_eq!(ws.focused(), Some(&4));
 }
+
+/// Wave 63: a float takes its client's own size around its centre, cut to the area and moved into it; a size that
+/// stays keeps the place (also half off the screen); a maximised float and a tile do not follow.
+#[test]
+fn a_float_follows_its_clients_size_around_its_centre_inside_the_area() {
+    let mut ws = ws(2);
+    ws.toggle_float(&2, AREA);
+    let r = ws.floating[0].rect;
+    assert!(ws.follow_float(&2, (400, 200), AREA));
+    let f = ws.floating[0].rect;
+    assert_eq!((f.w, f.h, f.x + f.w / 2, f.y + f.h / 2), (400, 200, r.x + r.w / 2, r.y + r.h / 2));
+    assert!(ws.follow_float(&2, (3000, 3000), AREA));
+    assert_eq!(ws.floating[0].rect, AREA, "larger than the area: the area");
+    ws.floating[0].rect.x = -900;
+    assert!(!ws.follow_float(&2, (4000, 3500), AREA), "cut to the same size: no change");
+    assert_eq!(ws.floating[0].rect.x, -900, "a frame whose size stays keeps its place");
+    assert!(!ws.follow_float(&1, (400, 200), AREA), "a tile does not follow");
+    assert!(ws.toggle_max(&2, FULL));
+    assert!(!ws.follow_float(&2, (400, 200), AREA), "a maximised float keeps the screen");
+    assert_eq!(fit_in(Rect { x: 5, y: 5, w: 10, h: 10 }, Rect { x: 0, y: 0, w: 0, h: 0 }), Rect { x: 0, y: 0, w: 1, h: 1 });
+}

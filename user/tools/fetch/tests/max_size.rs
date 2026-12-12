@@ -50,6 +50,8 @@ fn run(name: &str, response: Vec<u8>) -> (Option<i32>, Vec<String>) {
     (st.code(), left)
 }
 
+/// A body longer than --max-size ends with code 12 and leaves no file, whether its length was announced or it
+/// came chunked; without the check the 5000 bytes would land in the output file.
 #[test]
 fn max_size_refuses_long_and_chunked_bodies_and_keeps_nothing() {
     let mut big = b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n".to_vec();

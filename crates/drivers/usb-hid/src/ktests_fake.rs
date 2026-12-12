@@ -20,6 +20,7 @@ use usb_core::{
     Urb, UsbError, XferResult, registry,
 };
 
+mod acpan;
 mod battery;
 
 const MS: u64 = 1_000_000;

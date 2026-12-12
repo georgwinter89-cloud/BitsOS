@@ -12,6 +12,8 @@ import http.client
 import json
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, MODE = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 SECONDS = int(sys.argv[4]) if len(sys.argv) > 4 else 0
@@ -40,7 +42,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=30)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "gp-guard-scenario", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -67,7 +69,7 @@ need(not err and "profile=gaming-pc reason=dmi" in t, "hw_info names the Gaming-
 err, t = call(c, "net_info")
 need(not err and "addr=10.0.2.15/24" in t, "net_info shows the lease of the cable card", t[:2000])
 # A wrong token opens nothing (the profile changes nothing about that).
-bad = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+bad = mcp_tls.Qemu("127.0.0.1", PORT, timeout=30)
 bad.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
             {"Authorization": "Bearer wrong-token-000", "Content-Type": "application/json"})
 need(bad.getresponse().status in (401, 403), "a wrong token is refused")

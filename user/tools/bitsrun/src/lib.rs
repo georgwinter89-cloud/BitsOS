@@ -8,6 +8,7 @@ pub mod browser_run;
 pub mod bwrap;
 pub mod facts;
 pub mod plan;
+pub mod windows;
 
 /// One B6 event line on stderr, in bitspkg's format (`bitsrun: event=NAME k=v ...`).
 pub fn event(name: &str, kv: &[(&str, &str)]) {
@@ -15,13 +16,5 @@ pub fn event(name: &str, kv: &[(&str, &str)]) {
 }
 
 pub fn event_line(name: &str, kv: &[(&str, &str)]) -> String {
-    let mut l = format!("bitsrun: event={name}");
-    for (k, v) in kv {
-        if v.is_empty() || v.contains([' ', '"', '=']) {
-            l.push_str(&format!(" {k}=\"{}\"", v.replace('"', "'")));
-        } else {
-            l.push_str(&format!(" {k}={v}"));
-        }
-    }
-    l
+    bitspkg::repo::refresh::event_line("bitsrun", name, kv)
 }

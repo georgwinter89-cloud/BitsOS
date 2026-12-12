@@ -24,26 +24,6 @@ const PROG: &str = "/bin/fs-memfd-lazy";
 const LINUX: &str = include_str!("../../../host/tests/fs/memfd-lazy-linux.txt");
 static RUN: AtomicU64 = AtomicU64::new(0);
 
-/// The block of `mode` in memfd-lazy-linux.txt without setup lines: (end line, stdout lines).
-fn block(mode: &str) -> Option<(&'static str, Vec<&'static str>)> {
-    let mut inside = false;
-    let mut end = None;
-    let mut v = Vec::new();
-    for l in LINUX.lines().filter(|l| !l.starts_with('#')) {
-        if let Some(m) = l.strip_prefix("=== ") {
-            if inside {
-                break;
-            }
-            inside = m == mode;
-        } else if inside && end.is_none() {
-            end = Some(l);
-        } else if inside && !l.starts_with("setup:") {
-            v.push(l);
-        }
-    }
-    end.map(|e| (e, v))
-}
-
 /// Runs the program with `args`, kills it after 60 s; (end line, stdout).
 fn run(args: &[&str]) -> Result<(String, String), String> {
     let mut argv = Vec::from(["fs-memfd-lazy"]);
@@ -67,7 +47,7 @@ fn run(args: &[&str]) -> Result<(String, String), String> {
 }
 
 fn compare(mode: &str, args: &[&str], pending: &[(&str, &str, &str)]) -> TestResult {
-    let (end, lines) = block(mode).ok_or_else(|| format!("memfd-lazy-linux.txt has no {mode} block"))?;
+    let (end, lines) = crate::linux_txt::block(LINUX, mode).ok_or_else(|| format!("memfd-lazy-linux.txt has no {mode} block"))?;
     let (got_end, text) = run(args)?;
     let got: Vec<&str> = text.lines().collect();
     kassert!(got_end == end, "{mode}: {got_end} vs Linux {end}; it said {text:?}");

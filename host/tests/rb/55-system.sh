@@ -10,8 +10,14 @@
 #   install_system of the good bundle as 4 (3 replaced; its own KERNEL, four/) -> reset: 4 comes up and confirms
 #   itself (OK); a pin still goes back to 1; URL Reloads from there are named by their kernel id; off: 4 runs.
 # Afterwards on the host: fsck.fat -n clean, no PIN, SYS holds 1, 2, 4 with 4 OK.
+# proves: system generations pin, unpin, Reload and install at run time, a broken one falls back, a good one confirms itself, and the stick stays clean
+# run: fullrun
+# vcpus: 2
+# mem: 4G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/rb-55-system}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -51,7 +57,7 @@ cleanup() {
 trap cleanup EXIT
 
 # ---- the image: generations 1 and 2 confirmed, stripped kernels ----
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=3;stick_write=off" | tail -1
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=3;stick_write=off" | tail -1
 ESP="target/xtask/esp-$NAME"
 B="$RUN_DIR/bundles"
 rm -rf "$B"

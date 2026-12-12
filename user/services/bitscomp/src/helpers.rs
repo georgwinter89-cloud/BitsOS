@@ -146,12 +146,30 @@ fn own(m: &std::fs::Metadata, uid: u32) -> bool {
 
 /// The helpers described in `dir` for the user `uid`, by name. Each one left out is logged with why.
 pub fn scan(dir: &Path, uid: u32) -> Vec<Helper> {
-    let Ok(m) = std::fs::symlink_metadata(dir) else { return Vec::new() };
+    let m = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::report::text::failed(&dir.to_string_lossy(), &e);
+            }
+            return Vec::new();
+        }
+    };
     if !m.is_dir() || !own(&m, uid) {
         eprintln!("bitscomp: helpers: {} is not a folder only its owner writes: nothing listed", dir.display());
         return Vec::new();
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            crate::report::text::works(&dir.to_string_lossy());
+            rd
+        }
+        Err(e) => {
+            crate::report::text::failed(&dir.to_string_lossy(), &e);
+            return Vec::new();
+        }
+    };
+    // A name that is not UTF-8 is no provider name (a-z, 0-9, - and _).
     let mut names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(SUFFIX)).collect();
     names.sort();
     if names.len() > FILES_MAX {

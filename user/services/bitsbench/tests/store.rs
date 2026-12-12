@@ -165,8 +165,9 @@ fn the_settings_register_as_settingsd_reads_them() {
     assert_eq!(defs[0].safety, settingsd::key::Safety::Confirm, "only Georg's own yes turns it off and on again");
     assert_eq!(defs[0].default, settingsd::value::Value::Bool(true), "on by default (DECISIONS 18.11.)");
     let mut s = bitsbench::rules::Settings::default();
-    bitsbench::settings::set(&mut s, "leistung.von", &mcpreg::Json::Num(99.0));
-    bitsbench::settings::set(&mut s, "leistung.nachts", &mcpreg::Json::str("ja"));
+    bitsbench::settings::set(&mut s, "leistung.von", &mcpreg::Json::Num(99.0)).unwrap();
+    let e = bitsbench::settings::set(&mut s, "leistung.nachts", &mcpreg::Json::str("ja")).unwrap_err();
+    assert!(e.starts_with("leistung.nachts: "), "the wrong type is said: {e}");
     assert_eq!(s, bitsbench::rules::Settings { on: true, from_h: 23, to_h: 5 }, "a wrong type keeps the value before");
     let (d, why) = bitsbench::settings::load("/nonexistent/settings.sock");
     assert_eq!(d, bitsbench::rules::Settings::default());

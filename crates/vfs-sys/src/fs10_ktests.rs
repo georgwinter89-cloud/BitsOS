@@ -31,29 +31,6 @@ fn have_prog() -> Result<(), TestResult> {
     }
 }
 
-/// The block of `mode` in memfd-linux.txt: (end line, stdout lines).
-fn block(mode: &str) -> Option<(&'static str, Vec<&'static str>)> {
-    let mut cur: Option<(&str, Vec<&str>)> = None;
-    let mut inside = false;
-    for l in LINUX.lines().filter(|l| !l.starts_with('#')) {
-        if let Some(m) = l.strip_prefix("=== ") {
-            if inside {
-                break;
-            }
-            inside = m == mode;
-            continue;
-        }
-        if !inside {
-            continue;
-        }
-        match &mut cur {
-            None => cur = Some((l, Vec::new())),
-            Some((_, v)) => v.push(l),
-        }
-    }
-    cur
-}
-
 /// Kills what still runs when the test ends (also on a failed kassert).
 #[derive(Default)]
 struct Cleanup {
@@ -130,7 +107,7 @@ fn one_mode(mode: &str, skip_on: &[&str]) -> TestResult {
     if let Err(skip) = have_prog() {
         return skip;
     }
-    let (end, lines) = block(mode).ok_or_else(|| format!("memfd-linux.txt has no {mode} block"))?;
+    let (end, lines) = crate::linux_txt::block(LINUX, mode).ok_or_else(|| format!("memfd-linux.txt has no {mode} block"))?;
     let mut c = Cleanup::default();
     let out = proc::stdio::Capture::new(1 << 16);
     let p = spawn(&mut c, mode, None, &out, false)?;
@@ -164,7 +141,7 @@ fn wl_shm() -> TestResult {
     if let Err(skip) = have_prog() {
         return skip;
     }
-    let (end, lines) = block("wl-fork").ok_or("memfd-linux.txt has no wl-fork block")?;
+    let (end, lines) = crate::linux_txt::block(LINUX, "wl-fork").ok_or("memfd-linux.txt has no wl-fork block")?;
     let client_lines: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("client:")).collect();
     let comp_lines: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with("compositor:")).collect();
     let mut c = Cleanup::default();

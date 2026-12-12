@@ -255,6 +255,8 @@ fn a_failed_move_is_undone() {
     fs::remove_dir_all(&d).unwrap();
 }
 
+/// The accessibility bus, the session bus (portald's) and the cursor size reach Brave when they are there; without
+/// them the bridge is off and the session bus disabled, as before.
 #[test]
 fn accessibility_bus_and_cursor_reach_brave() {
     use bitsrun::browser::{BRAVE, Facts, adjust};
@@ -268,7 +270,7 @@ fn accessibility_bus_and_cursor_reach_brave() {
     };
     let env = |p: &Plan, k: &str| p.env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     let mut p = base();
-    adjust(&mut p, &BRAVE, &Facts { dark: true, a11y_bus: Some("/run/user/1000/at-spi/bus".into()), cursor_size: Some("48".into()) });
+    adjust(&mut p, &BRAVE, &Facts { dark: true, a11y_bus: Some("/run/user/1000/at-spi/bus".into()), session_bus: Some("/run/user/1000/session/bus".into()), cursor_size: Some("48".into()) });
     let argv: Vec<String> = p.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let mut want: Vec<String> = vec!["/opt/brave-bin/brave".into()];
     want.extend(FLAGS.iter().map(|f| f.to_string()));
@@ -277,6 +279,8 @@ fn accessibility_bus_and_cursor_reach_brave() {
     assert_eq!(env(&p, "AT_SPI_BUS_ADDRESS").as_deref(), Some("unix:path=/run/user/1000/at-spi/bus"));
     assert_eq!(env(&p, "ACCESSIBILITY_ENABLED").as_deref(), Some("1"));
     assert_eq!(env(&p, "NO_AT_BRIDGE"), None);
+    assert_eq!(env(&p, "DBUS_SESSION_BUS_ADDRESS").as_deref(), Some("unix:path=/run/user/1000/session/bus"));
+    assert_eq!(env(&p, "DBUS_SYSTEM_BUS_ADDRESS").as_deref(), Some("disabled:"), "never the system bus");
     assert_eq!(env(&p, "XCURSOR_SIZE").as_deref(), Some("48"));
     assert_eq!(env(&p, "LANG").as_deref(), Some("en_US.UTF-8"), "the caller's language stays");
     assert_eq!(env(&p, "TMPDIR").as_deref(), Some("/run/user/1000"));
@@ -287,6 +291,7 @@ fn accessibility_bus_and_cursor_reach_brave() {
     assert!(!p.argv.iter().any(|a| a == "--force-renderer-accessibility" || a == "--force-dark-mode"));
     assert_eq!(env(&p, "NO_AT_BRIDGE").as_deref(), Some("1"));
     assert_eq!(env(&p, "AT_SPI_BUS_ADDRESS"), None);
+    assert_eq!(env(&p, "DBUS_SESSION_BUS_ADDRESS").as_deref(), Some("disabled:"), "no portald: no session bus");
     assert_eq!(env(&p, "XCURSOR_SIZE").as_deref(), Some("32"));
     assert!(env(&p, "TMPDIR").is_none() && p.notes.iter().any(|n| n.contains("kein Laufzeitordner")), "{:?}", p.notes);
 }

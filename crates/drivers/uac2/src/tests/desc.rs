@@ -1,5 +1,6 @@
 use super::fixture::{self, ALTS};
 use crate::desc::*;
+use crate::feature::{self, MUTE, VOLUME};
 use std::vec::Vec;
 
 fn function() -> Function {
@@ -62,12 +63,13 @@ fn feature_units_keep_a_master_and_their_channels() {
     let speaker = f.feature(29).unwrap();
     assert_eq!(speaker.source, 13);
     assert_eq!(speaker.controls.len(), 9);
-    assert!(speaker.mute_writable());
-    assert!(speaker.volume_writable());
+    // Mute on the master channel, volume on every logical channel; the headphones' unit has mute only.
+    assert!(feature::writable(speaker, MUTE).any(|ch| ch == 0));
+    assert!(feature::writable(speaker, VOLUME).eq(1..speaker.controls.len() as u8));
     let headphones = f.feature(30).unwrap();
     assert_eq!(headphones.controls, [3, 0, 0]);
-    assert!(headphones.mute_writable());
-    assert!(!headphones.volume_writable());
+    assert!(feature::writable(headphones, MUTE).any(|ch| ch == 0));
+    assert_eq!(feature::writable(headphones, VOLUME).count(), 0);
 }
 
 #[test]

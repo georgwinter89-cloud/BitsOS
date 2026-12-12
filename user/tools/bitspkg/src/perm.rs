@@ -165,9 +165,40 @@ impl Permission {
         v
     }
 
+    /// The German line people read (`bitspkg info`, bitspkgd's `info`, CR-PK-7a-5); the wording is the one the
+    /// program library's page uses (bitscomp library_facts.rs `permission`, which reads the manifest itself).
+    pub fn describe_de(&self) -> String {
+        let what = match &self.want {
+            Want::Path { path, write, create } => format!("Ordner {path} {}", if *write || *create { "lesen und schreiben" } else { "lesen" }),
+            Want::NetConnect { proto, host, port } => {
+                format!("Netz: {} zu {}{}", proto.to_uppercase(), host.as_deref().unwrap_or("jedem Rechner"), port.map_or(String::new(), |p| format!(", Port {p}")))
+            }
+            Want::NetBind { port, .. } | Want::NetListen { port } => format!("Netz: auf Port {port} annehmen"),
+            Want::Device { class, .. } => format!("Gerät: {}", device_de(class)),
+            Want::Signal { program } => format!("Signale an {program}"),
+            Want::McpAction { tool } => format!("Werkzeug {tool}"),
+            Want::Scheduling { grant } => format!("Vorrang: {grant}"),
+        };
+        if self.why.is_empty() { what } else { format!("{what} – {}", self.why) }
+    }
+
     /// One line for `bitspkg info`.
     pub fn describe(&self) -> String {
         let e: Vec<String> = self.to_entries().iter().skip(1).map(|(k, v)| format!("{k}={}", crate::toml::write_value(v))).collect();
         format!("{} {}", self.kind(), e.join(" "))
+    }
+}
+
+fn device_de(class: &str) -> &str {
+    match class {
+        "microphone" => "Mikrofon",
+        "audio" => "Ton",
+        "camera" => "Kamera",
+        "input_grab" => "Eingaben abgreifen",
+        "screen_capture" => "Bildschirm aufnehmen",
+        "raw_usb" => "USB direkt",
+        "disk" => "Datenträger",
+        "gpu" => "Grafik",
+        _ => "anderes Gerät",
     }
 }

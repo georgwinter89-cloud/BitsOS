@@ -256,10 +256,6 @@ impl HubDescriptor {
     pub fn tt_think_time(&self) -> u8 {
         ((self.characteristics >> 5) & 3) as u8
     }
-    /// Bytes of a status change report: one bit for the hub and one per port.
-    pub fn change_report_len(&self) -> usize {
-        (self.ports as usize + 1).div_ceil(8)
-    }
 }
 
 #[cfg(test)]
@@ -362,13 +358,18 @@ mod tests {
         }
     }
 
+    /// Bytes of a status change report: one bit for the hub and one per port.
+    fn change_report_len(h: &HubDescriptor) -> usize {
+        (h.ports as usize + 1).div_ceil(8)
+    }
+
     #[test]
     fn hub_descriptors() {
         // QEMU usb-hub: 8 ports, characteristics 0x0A, power on 1 (2 ms).
         let h = HubDescriptor::parse(&[10, 0x29, 8, 0x0A, 0, 1, 0, 0, 0xFF, 0xFF], false).unwrap();
-        assert_eq!((h.ports, h.power_on_ms, h.change_report_len()), (8, 2, 2));
+        assert_eq!((h.ports, h.power_on_ms, change_report_len(&h)), (8, 2, 2));
         let hs = HubDescriptor::parse(&[9, 0x29, 4, 0x40, 0, 50, 100, 0, 0xFF], false).unwrap();
-        assert_eq!((hs.tt_think_time(), hs.power_on_ms, hs.change_report_len()), (2, 100, 1));
+        assert_eq!((hs.tt_think_time(), hs.power_on_ms, change_report_len(&hs)), (2, 100, 1));
         let ss = HubDescriptor::parse(&[12, 0x2A, 4, 0, 0, 50, 0, 0, 0, 0, 0, 0], true).unwrap();
         assert!(ss.superspeed);
         assert_eq!(HubDescriptor::parse(&[12, 0x29, 4, 0, 0, 50, 0], true), Err(DescError::WrongType));

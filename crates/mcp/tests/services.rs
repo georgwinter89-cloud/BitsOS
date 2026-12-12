@@ -1,13 +1,11 @@
 //! MC-6 host tests: user-space services register tools over a Unix socket (std's here, AF_UNIX of NW in the
 //! kernel: `mc.svc.*`), calls are forwarded with deadlines, tools vanish with the service, and a hung or
-//! crashing service leaves the kernel's own tools and the lifeline's connections alone.
+//! crashing service leaves the kernel's own tools alone (through the kernel's call machinery, as the gate calls).
 
 mod common;
 use common::*;
 use mcp::host::{StdEnv, StdListen};
-use mcp::{Json, Registry, ServerConfig, ServerHandle};
-use net::host::StdSockets;
-use net::{Ipv4, SockAddr};
+use mcp::{Json, Registry};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -15,42 +13,29 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-static STD: StdSockets = StdSockets;
-
 struct Svc {
-    port: u16,
-    srv: ServerHandle,
+    srv: Srv,
     reg: Arc<Registry>,
     path: PathBuf,
     lis: Arc<StdListen>,
 }
 
 impl Svc {
-    fn start(tweak: impl Fn(&mut ServerConfig)) -> Svc {
+    fn start(tweak: impl FnOnce(&mut mcp::Config)) -> Svc {
         init();
         static N: AtomicUsize = AtomicUsize::new(0);
         let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("mcp-svc-{}-{}.sock", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let reg = Registry::new(Arc::new(StdEnv), mcp::TOOLS.entries());
         let lis = Arc::new(StdListen::bind(&path).expect("bind"));
         reg.listen(lis.clone()).expect("listen");
-        for _ in 0..50 {
-            let port = free_port();
-            let mut cfg = ServerConfig::new(TOKEN);
-            cfg.addr = SockAddr { ip: Ipv4::LOCALHOST, port };
-            tweak(&mut cfg);
-            match mcp::start_with(&STD, Arc::new(StdEnv), cfg, mcp::TOOLS.entries(), Some(reg.clone())) {
-                Ok(srv) => return Svc { port, srv, reg, path, lis },
-                Err(mcp::StartError::Listen(net::NetError::AddrInUse)) => continue,
-                Err(e) => panic!("server start: {e:?}"),
-            }
-        }
-        panic!("no free port");
+        let srv = serve_with(Some(reg.clone()), tweak);
+        Svc { srv, reg, path, lis }
     }
     fn call(&self, id: u64, name: &str, args: &str) -> Answer {
-        ask(self.port, &tool_call(id, name, args), 15_000).expect("an answer").0
+        ask(&self.srv, &tool_call(id, name, args), 15_000).expect("an answer")
     }
     fn list(&self) -> Vec<Json> {
-        let (a, _) = ask(self.port, &rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#), 5000).expect("tools/list");
+        let a = ask(&self.srv, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, 5000).expect("tools/list");
         result_of(&a).get("tools").and_then(Json::as_array).expect("tools").to_vec()
     }
     fn names(&self) -> Vec<String> {
@@ -213,7 +198,7 @@ fn schema_errors_and_clashes_register_nothing() {
 
 #[test]
 fn hung_service_never_blocks_the_lifeline() {
-    let s = Svc::start(|c| c.conns = 3);
+    let s = Svc::start(|c| c.conns = 5);
     let f = Fake::connect(&s.path, Mode::Hang);
     f.send(&register(1, "hangsvc", &[tool("h_hang", "read")]));
     f.answer(1);
@@ -223,14 +208,19 @@ fn hung_service_never_blocks_the_lifeline() {
     assert!(is_error(&a) && texts(&a).contains("did not answer h_hang within") && t0.elapsed() < Duration::from_secs(3), "{}", a.body);
     until(3000, || f.count("notifications/cancelled") == 1);
     assert_eq!(f.count("notifications/cancelled"), 1);
-    // mcp_conns calls wait on the hung service at once ...
-    let port = s.port;
-    let waiting: Vec<_> = (0..3).map(|i| std::thread::spawn(move || ask(port, &tool_call(10 + i, "h_hang", r#"{"timeout_ms":2500}"#), 10_000).unwrap().0)).collect();
+    // mcp_conns - 2 calls wait on the hung service at once (two of bitsmcp's connections stay for the kernel's
+    // own tools) ...
+    let waiting: Vec<_> = (0..3)
+        .map(|i| {
+            let srv = s.srv.share();
+            std::thread::spawn(move || ask(&srv, &tool_call(10 + i, "h_hang", r#"{"timeout_ms":2500}"#), 10_000).unwrap())
+        })
+        .collect();
     until(3000, || f.count("tools/call") == 4);
-    // ... a fourth is refused at once; the lifeline answers on further connections, also output and stop.
+    // ... a fourth is refused at once; the kernel's own tools answer further callers, also output and stop.
     let t1 = Instant::now();
     let busy = s.call(20, "h_hang", r#"{"timeout_ms":2500}"#);
-    assert!(is_error(&busy) && texts(&busy).contains("waiting already") && t1.elapsed() < Duration::from_secs(1), "{}", busy.body);
+    assert!(is_error(&busy) && texts(&busy).contains("3 calls to user-space services are waiting already") && t1.elapsed() < Duration::from_secs(1), "{}", busy.body);
     let v = s.call(21, "version", "{}");
     assert!(texts(&v).starts_with("BitsOS V2"));
     let o = s.call(22, "output", r#"{"call":999999}"#);
@@ -250,11 +240,11 @@ fn stop_cancels_a_forwarded_call() {
     let f = Fake::connect(&s.path, Mode::Hang);
     f.send(&register(1, "stopsvc", &[tool("s_wait", "read")]));
     f.answer(1);
-    let port = s.port;
-    let w = std::thread::spawn(move || ask(port, &tool_call(2, "s_wait", r#"{"timeout_ms":20000}"#), 30_000).unwrap().0);
+    let srv = s.srv.share();
+    let w = std::thread::spawn(move || ask(&srv, &tool_call(2, "s_wait", r#"{"timeout_ms":20000}"#), 30_000).unwrap());
     until(3000, || f.count("tools/call") == 1);
     let t0 = Instant::now();
-    // The forwarded call is call 1 of this fresh server (only worker calls get numbers).
+    // The forwarded call is call 1 of this fresh machinery (only worker calls get numbers).
     let st = s.call(3, "stop", r#"{"call":1}"#);
     let a = w.join().unwrap();
     assert!(is_error(&a) && texts(&a).contains("stopped; stopsvc was told to cancel"), "{} / stop said {}", a.body, st.body);
@@ -310,7 +300,7 @@ fn a_hundred_tools_and_the_list_budget() {
         }
     }
     assert!(refused.as_deref().is_some_and(|e| e.contains("would take")), "{refused:?}");
-    let (a, _) = ask(s.port, &rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#), 5000).unwrap();
+    let a = ask(&s.srv, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, 5000).unwrap();
     assert!(a.status == 200 && a.body.len() <= mcp::rpc::ANSWER_MAX && a.body.contains("\"version\""));
     s.end();
 }
@@ -342,15 +332,15 @@ fn registry_stop_fails_waiting_calls_at_once() {
     let f = Fake::connect(&s.path, Mode::Hang);
     f.send(&register(1, "endsvc", &[tool("e_wait", "read")]));
     f.answer(1);
-    let port = s.port;
-    let w = std::thread::spawn(move || ask(port, &tool_call(2, "e_wait", r#"{"timeout_ms":20000}"#), 30_000).unwrap().0);
+    let srv = s.srv.share();
+    let w = std::thread::spawn(move || ask(&srv, &tool_call(2, "e_wait", r#"{"timeout_ms":20000}"#), 30_000).unwrap());
     until(3000, || f.count("tools/call") == 1);
     let t0 = Instant::now();
     s.reg.stop();
     let a = w.join().unwrap();
     assert!(is_error(&a) && texts(&a).contains("ended before it answered") && t0.elapsed() < Duration::from_secs(3), "{}", a.body);
     assert!(s.reg.wait_stopped(3_000_000_000));
-    // The server goes on with its own tools.
+    // The machinery goes on with its own tools.
     assert!(texts(&s.call(3, "version", "{}")).starts_with("BitsOS V2"));
     s.end();
 }
@@ -410,8 +400,8 @@ fn hint(t: &Json, key: &str) -> Option<bool> {
 }
 
 /// A call in a thread of its own (the test answers for the fake service meanwhile).
-fn call_in_thread(port: u16, id: u64, name: &'static str, args: &'static str) -> std::thread::JoinHandle<Answer> {
-    std::thread::spawn(move || ask(port, &tool_call(id, name, args), 15_000).expect("an answer").0)
+fn call_in_thread(srv: Srv, id: u64, name: &'static str, args: &'static str) -> std::thread::JoinHandle<Answer> {
+    std::thread::spawn(move || ask(&srv, &tool_call(id, name, args), 15_000).expect("an answer"))
 }
 
 /// The id of the n-th (from 1) tools/call the fake saw.
@@ -447,12 +437,12 @@ fn late_unknown_and_garbage_answers() {
     f.send(&register(1, "garbsvc", &[tool("g_t", "read")]));
     assert!(f.answer(1).get("result").is_some());
     // A result that is no object, then one without content: bounded errors, the service stays.
-    let h = call_in_thread(s.port, 2, "g_t", r#"{"timeout_ms":10000}"#);
+    let h = call_in_thread(s.srv.share(), 2, "g_t", r#"{"timeout_ms":10000}"#);
     let id = nth_call(&f, 1);
     f.send(&format!(r#"{{"jsonrpc":"2.0","id":{id},"result":5}}"#));
     let a = h.join().unwrap();
     assert!(is_error(&a) && texts(&a).contains("no result object"), "{}", a.body);
-    let h = call_in_thread(s.port, 3, "g_t", r#"{"timeout_ms":10000}"#);
+    let h = call_in_thread(s.srv.share(), 3, "g_t", r#"{"timeout_ms":10000}"#);
     let id = nth_call(&f, 2);
     f.send(&format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":"x"}}}}"#));
     let a = h.join().unwrap();
@@ -592,9 +582,9 @@ fn a_service_that_does_not_read_fails_the_call_early() {
     let pad: &'static str = Box::leak("x".repeat(200_000).into_boxed_str());
     let args: &'static str = Box::leak(format!(r#"{{"timeout_ms":60000,"pad":"{pad}"}}"#).into_boxed_str());
     let t0 = Instant::now();
-    let a = call_in_thread(s.port, 10, "d_deaf", args);
+    let a = call_in_thread(s.srv.share(), 10, "d_deaf", args);
     std::thread::sleep(Duration::from_millis(500));
-    let (b, _) = ask(s.port, &tool_call(11, "d_deaf", args), 30_000).expect("an answer");
+    let b = ask(&s.srv, &tool_call(11, "d_deaf", args), 30_000).expect("an answer");
     let a = a.join().unwrap();
     assert!(t0.elapsed() < Duration::from_secs(20), "bounded by the write limit, not the 60 s deadline: {:?}", t0.elapsed());
     assert!(is_error(&a) && is_error(&b), "{} / {}", a.body, b.body);

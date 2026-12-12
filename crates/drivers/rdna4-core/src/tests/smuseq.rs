@@ -27,6 +27,7 @@ pub fn table() -> Pptable {
         features_to_run: [FEATURES as u32, (FEATURES >> 32) as u32],
         pcie: PcieLevels { gen_speed: [0, 2, 4], lane_count: [6, 6, 6], lclk_freq: [310, 619, 619] },
         game_clock_ac: 2400,
+        base_clock_ac: 1660,
         temperature_limit: [100, 110, 108],
         fan_abnormal_temp_limit_offset: 0,
         socket_power_limit_ac: 304,

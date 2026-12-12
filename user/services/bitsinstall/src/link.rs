@@ -3,37 +3,9 @@
 //! boot's /bin/bitsinstall.
 
 use mcp_wire::installer::{self as inst, Asked, Decision};
-use std::io::{Read, Write};
+pub use gatelink::{DevLink, EIO, EPERM, Link};
 
-pub const EPERM: i32 = 1;
-pub const EIO: i32 = 5;
 pub const EBUSY: i32 = 16;
-
-/// One gate session: a command in, its answer or the write's errno out.
-pub trait Link: Send {
-    fn command(&mut self, line: &[u8]) -> Result<String, i32>;
-}
-
-pub struct DevLink(std::fs::File);
-
-impl DevLink {
-    pub fn open(path: &str) -> std::io::Result<DevLink> {
-        std::fs::OpenOptions::new().read(true).write(true).open(path).map(DevLink)
-    }
-}
-
-impl Link for DevLink {
-    fn command(&mut self, line: &[u8]) -> Result<String, i32> {
-        match self.0.write(line) {
-            Ok(n) if n == line.len() => {}
-            Ok(_) => return Err(EIO),
-            Err(e) => return Err(e.raw_os_error().unwrap_or(EIO)),
-        }
-        let mut out = Vec::new();
-        self.0.read_to_end(&mut out).map_err(|e| e.raw_os_error().unwrap_or(EIO))?;
-        String::from_utf8(out).map_err(|_| EIO)
-    }
-}
 
 /// `claim`: the pid the kernel saw.
 pub fn claim(l: &mut dyn Link) -> Result<u32, i32> {

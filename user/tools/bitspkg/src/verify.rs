@@ -74,7 +74,11 @@ pub fn list(st: &Store) -> Result<Vec<Info>, String> {
                 current: st.current(&name),
                 previous: st.previous(&name),
                 versions: st.versions(&name)?,
-                program_id: st.program_id(&name),
+                // The list only shows the id: one that cannot be read shows as none and is said.
+                program_id: st.program_id(&name).unwrap_or_else(|e| {
+                    crate::repo::refresh::event("list.id_unreadable", &[("name", &name), ("reason", &e)]);
+                    None
+                }),
                 name,
             })
         })
@@ -160,7 +164,7 @@ pub fn verify_wait(st: &Store, only: Option<&str>, store: bool, wait: Duration) 
 }
 
 fn is_package(st: &Store, name: &str) -> bool {
-    fs::symlink_metadata(st.pkg(name)).map(|m| m.is_dir()).unwrap_or(false)
+    fsx::look(&st.pkg(name), "verify.unreadable").is_some_and(|m| m.is_dir())
 }
 
 /// One package: its links and every version. Never an Err: a package that vanishes while it is read gives a
@@ -277,13 +281,18 @@ fn add_with_parents(set: &mut HashSet<String>, p: &str) {
 }
 
 fn walk_extra(dir: &Path, rel: &str, expected: &HashSet<String>, at: &str, bad: &mut Vec<String>) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
+    // Decision for Georg, cleanup-survey.md: a folder that cannot be listed (or an entry or its type that cannot be
+    // read) is passed over and verify stays clean; listing it as a problem would be right. Now it is an event.
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => return fsx::io_event("verify.unreadable", dir, &e),
+    };
+    for e in fsx::entries(rd, dir, "verify.unreadable") {
         let n = e.file_name().to_string_lossy().to_string();
         let r = if rel.is_empty() { n } else { format!("{rel}/{n}") };
         if !expected.contains(&r) {
             bad.push(format!("{at}: {r} is not part of the package"));
-        } else if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        } else if e.file_type().map_err(|x| fsx::io_event("verify.unreadable", &e.path(), &x)).is_ok_and(|t| t.is_dir()) {
             walk_extra(&e.path(), &r, expected, at, bad);
         }
     }
@@ -293,10 +302,21 @@ fn walk_extra(dir: &Path, rel: &str, expected: &HashSet<String>, at: &str, bad: 
 /// again under the lock by the caller) and how many regular files were read.
 fn check_store(st: &Store, h: &mut Hashes) -> (Vec<String>, usize) {
     let (mut wrong, mut n) = (Vec::new(), 0);
-    let Ok(rd) = fs::read_dir(st.content()) else { return (wrong, n) };
-    for e in rd.flatten() {
+    // Decision for Georg, cleanup-survey.md: a store that cannot be listed checks nothing and verify stays clean; a
+    // problem line would be right. NotFound is an empty store; anything else is an event now.
+    let content = st.content();
+    let rd = match fs::read_dir(&content) {
+        Ok(rd) => rd,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                fsx::io_event("verify.unreadable", &content, &e);
+            }
+            return (wrong, n);
+        }
+    };
+    for e in fsx::entries(rd, &content, "verify.unreadable") {
         let name = e.file_name().to_string_lossy().to_string();
-        if fs::symlink_metadata(e.path()).map(|m| m.is_file()).unwrap_or(false) {
+        if fsx::look(&e.path(), "verify.unreadable").is_some_and(|m| m.is_file()) {
             n += 1;
         }
         if check_store_file(st, &name, h).is_some() {
@@ -313,7 +333,14 @@ fn check_store_file(st: &Store, n: &str, h: &mut Hashes) -> Option<String> {
     let r = match fs::symlink_metadata(&p) {
         Ok(md) if md.is_file() => h.get(&p, &md),
         Ok(_) => fsx::hash_file(&p),
-        Err(_) => return None,
+        // Gone (gc removed it): not damage. Decision for Georg, cleanup-survey.md: another failed look counts as
+        // good too; a problem line would be right. It is an event now.
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                fsx::io_event("verify.unreadable", &p, &e);
+            }
+            return None;
+        }
     };
     match r {
         Ok((x, _)) if x == sha => None,

@@ -14,6 +14,8 @@
 
 pub mod dhcp;
 pub mod iface;
+pub(crate) mod kept;
+pub use kept::KeptInfo;
 #[cfg(target_os = "none")]
 mod kernel;
 mod phy;
@@ -30,7 +32,6 @@ use crate::route::{self, IfRoute, Pick};
 use crate::{Ipv4, NetError};
 #[cfg(test)]
 use crate::{KSocket, SockAddr, TcpStream};
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -39,6 +40,8 @@ use devmodel::net::NetDevice;
 use iface::{Iface, Note};
 #[cfg(target_os = "none")]
 pub use kernel::{hold_cards, kernel, seed, start};
+#[cfg(target_os = "none")]
+pub(crate) use kernel::SEED_WITHOUT_HW;
 
 /// Off the kernel there is no kernel stack to hold (the drivers' ktest files also build on the host).
 #[cfg(not(target_os = "none"))]
@@ -95,18 +98,28 @@ pub struct ListenShared {
     pub queue: Arc<AcceptQueue>,
     /// Spec §2.4: SYNs from outside the private networks get RST (MCP always; a per-listener policy).
     pub private_only: bool,
-    /// The lifeline's reserve (MCP, NW-4): the listening sockets come from the stack's kept pool and go back
-    /// there, at least `iface::RESERVE_MIN` per card.
-    pub reserve: bool,
     /// Who listens (named in the connection records of what it accepts, B3).
     pub owner: policy::Subject,
-    /// A program's listener (NW-5): its connections' buffer sizes (receive, send), and at most
-    /// `iface::PROG_PRECREATE` listening sockets made ahead per card (its backlog is still honoured: refills
-    /// come every round while the accept queue is below the backlog).
-    pub prog: Option<(usize, usize)>,
+    /// A program's listener (NW-5): its connections' buffers, and at most `iface::PROG_PRECREATE` listening
+    /// sockets made ahead per card (its backlog is still honoured: refills come every round while the accept
+    /// queue is below the backlog). `ProgBufs::Reserve` (bitsmcp's listener, `TCP_BITSOS_RESERVE`): the
+    /// listening sockets come from the stack's kept pool and go back there, at least `iface::RESERVE_MIN` per card.
+    pub(crate) prog: Option<sockets::ProgBufs>,
     /// Its creator is still giving it its first sockets (`Iface::add_listener`, made with no lock held): the
     /// poll rounds leave it alone until then, so the two never both make the sockets it is missing.
     pub settling: AtomicBool,
+}
+
+impl ListenShared {
+    /// A reserved listener (`ProgBufs::Reserve`).
+    pub(crate) fn reserve(&self) -> bool {
+        matches!(self.prog, Some(sockets::ProgBufs::Reserve))
+    }
+
+    /// Its sockets come from the kept pool: reserved and heard by the cards (a loopback listener is not pooled).
+    pub(crate) fn pooled(&self) -> bool {
+        self.reserve() && !self.ip.is_loopback()
+    }
 }
 
 /// One card as `interfaces()` reports it.
@@ -144,6 +157,10 @@ pub struct Stack {
     /// Last round with traffic or the last kick (for the fast poll interval).
     last_active_ns: AtomicU64,
     hold: AtomicUsize,
+    /// Poll rounds on their way (`Poller::round`), and how many ended: `hold` waits for the first to reach 0.
+    rounds_in: AtomicUsize,
+    rounds_done: AtomicU64,
+    round_wq: WaitQueue,
     lease_seq: AtomicU64,
     default_if: AtomicUsize,
     seed: u64,
@@ -163,73 +180,23 @@ pub struct Stack {
     bg_gap_ns: AtomicU64,
     /// Connections smoltcp woke since the last round (NW-7, `wake.rs`), woken after the round.
     pub(crate) wakes: Arc<wake::WakeList>,
-    /// The kept pool (MCP reserve, NW-4): TCP sockets with their buffers, made while memory was there, reused
-    /// by reserved listeners and never handed back to the heap below `kept_idle_cap` idle ones.
-    kept: SpinLock<Vec<smoltcp::socket::tcp::Socket<'static>>>,
-    /// Kept sockets made so far (in the pool, listening, or carrying a connection).
-    kept_made: AtomicUsize,
-    /// Idle kept sockets the pool holds at most per card: what every reserved listener wants (its listening
-    /// sockets plus its spares). Beyond it a returning socket is freed (a burst of connections does not pin
-    /// memory for good).
-    kept_want: AtomicUsize,
-    /// Idle spares the pool keeps ready per card (`RESERVE_MIN` per reserved listener): made while memory is
-    /// there (at `tcp_listen_private`, topped up every round), so the listening sockets an accept used are
-    /// refilled from the pool even when the heap is empty.
-    kept_spare: AtomicUsize,
-    /// Spares being made right now (claimed under `kept`'s lock).
-    kept_pending: AtomicUsize,
-    /// The last top-up ran out of memory (logged once per change).
-    kept_short: AtomicBool,
-    /// Kept sockets taken again from the pool (this stack's share of `net.kept_reused`).
-    kept_reused: AtomicU64,
-    /// Kept sockets given back after their connection or listener ended.
-    kept_returned: AtomicU64,
-}
-
-/// What `give_back` takes: a TCP socket, either as smoltcp's socket enum (fresh out of a socket set; anything
-/// but TCP is dropped) or as the TCP socket itself.
-pub(crate) struct KeptSock(Option<smoltcp::socket::tcp::Socket<'static>>);
-
-impl From<smoltcp::socket::tcp::Socket<'static>> for KeptSock {
-    fn from(s: smoltcp::socket::tcp::Socket<'static>) -> Self {
-        KeptSock(Some(s))
-    }
-}
-
-impl From<smoltcp::socket::Socket<'static>> for KeptSock {
-    fn from(s: smoltcp::socket::Socket<'static>) -> Self {
-        match s {
-            smoltcp::socket::Socket::Tcp(t) => KeptSock(Some(t)),
-            _ => KeptSock(None),
-        }
-    }
-}
-
-klog::counter!(pub KEPT_REUSED, "net.kept_reused");
-klog::counter!(pub KEPT_MADE, "net.kept_made");
-klog::counter!(KEPT_FREED, "net.kept_freed");
-
-/// The kept pool's numbers (net_info, ktests).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct KeptInfo {
-    /// Idle sockets in the pool.
-    pub idle: usize,
-    /// Made in total and not freed (idle + listening + carrying a connection).
-    pub made: usize,
-    /// Idle sockets the pool keeps at most.
-    pub cap: usize,
-    /// Idle spares the pool keeps ready (topped up while memory is there).
-    pub spare: usize,
-    /// Taken again from the pool so far.
-    pub reused: u64,
-    /// Given back after their connection (or listener) ended, so far.
-    pub returned: u64,
+    /// The kept pool behind reserved listeners (`kept.rs`).
+    pub(crate) kept: kept::Pool,
 }
 
 const ANY_THREAD: u64 = u64::MAX;
 
 pub const EPHEMERAL: core::ops::RangeInclusive<u16> = 49152..=65535;
 const NO_IF: usize = usize::MAX;
+
+/// The stack's seed from a TSC reading, the clock and the CPU's random value (None: the CPU gave none). Pure.
+pub fn seed_from(tsc: u64, now_ns: u64, hw: Option<u64>) -> u64 {
+    let weak = mix64(tsc ^ now_ns.rotate_left(32) ^ 0x6274_736f_7332_6e33);
+    match hw {
+        Some(r) => weak ^ mix64(r),
+        None => weak,
+    }
+}
 
 /// SplitMix64's finaliser: spreads every bit of a weak seed (a TSC reading) over the result.
 pub fn mix64(mut x: u64) -> u64 {
@@ -266,6 +233,9 @@ impl Stack {
             kicked: AtomicBool::new(false),
             last_active_ns: AtomicU64::new(0),
             hold: AtomicUsize::new(0),
+            rounds_in: AtomicUsize::new(0),
+            rounds_done: AtomicU64::new(0),
+            round_wq: WaitQueue::new(),
             lease_seq: AtomicU64::new(1),
             default_if: AtomicUsize::new(NO_IF),
             seed,
@@ -277,198 +247,14 @@ impl Stack {
             bg_next_ns: AtomicU64::new(0),
             bg_gap_ns: AtomicU64::new(0),
             wakes: wake::WakeList::new(),
-            kept: SpinLock::named("net.kept", Vec::new()),
-            kept_made: AtomicUsize::new(0),
-            kept_want: AtomicUsize::new(0),
-            kept_spare: AtomicUsize::new(0),
-            kept_pending: AtomicUsize::new(0),
-            kept_short: AtomicBool::new(false),
-            kept_reused: AtomicU64::new(0),
-            kept_returned: AtomicU64::new(0),
-        }
-    }
-
-    /// A socket for a reserved listener: one from the kept pool (its spares, or one a closed connection gave
-    /// back), else a new one (made with memory asked for, `NoMemory` when there is none: the spares are made
-    /// while memory is there, `top_up_kept`, so that this rarely happens).
-    pub(crate) fn take_kept(&self) -> Result<smoltcp::socket::tcp::Socket<'static>, NetError> {
-        if let Some(s) = self.kept.lock().pop() {
-            KEPT_REUSED.inc();
-            self.kept_reused.fetch_add(1, Ordering::Relaxed);
-            return Ok(s);
-        }
-        let s = tcp::new_socket(self, tcp::LISTEN_RX, tcp::LISTEN_TX)?;
-        self.kept_made.fetch_add(1, Ordering::AcqRel);
-        KEPT_MADE.inc();
-        Ok(s)
-    }
-
-    /// A kept socket whose connection ended (or whose listener went): back into the pool, or freed when the pool
-    /// already holds what every reserved listener wants on every card. Short (the card's lock may be held).
-    pub(crate) fn give_back(&self, s: impl Into<KeptSock>) {
-        let KeptSock(Some(mut s)) = s.into() else { return };
-        self.kept_returned.fetch_add(1, Ordering::Relaxed);
-        // Its old connection must never answer again: an abort only changes state here (the socket is out of
-        // every socket set, nothing is sent); `listen` resets it fully when it is taken.
-        s.abort();
-        let cap = self.kept_cap();
-        let mut p = self.kept.lock();
-        // Never beyond the pool's room (`kept_room` makes it for the cap with no lock held): a push that grew
-        // the pool here would ask for pages under two spin locks.
-        if p.len() < cap.min(p.capacity()) {
-            p.push(s);
-            return;
-        }
-        drop(p);
-        self.kept_made.fetch_sub(1, Ordering::AcqRel);
-        KEPT_FREED.inc();
-        drop(s);
-    }
-
-    /// Frees idle kept sockets beyond the cap (a reserved listener went).
-    pub(crate) fn trim_kept(&self) {
-        let cap = self.kept_cap();
-        // The list for what goes is made before the lock (`split_off` made it under it: eight sockets are more
-        // than a page).
-        let mut extra: Vec<smoltcp::socket::tcp::Socket<'static>> = Vec::new();
-        loop {
-            let mut p = self.kept.lock();
-            let n = p.len().saturating_sub(cap);
-            if n <= extra.capacity() {
-                let at = p.len() - n;
-                extra.extend(p.drain(at..));
-                break;
-            }
-            drop(p);
-            extra.reserve_exact(n);
-        }
-        self.kept_made.fetch_sub(extra.len(), Ordering::AcqRel);
-        KEPT_FREED.add(extra.len() as u64);
-        drop(extra);
-    }
-
-    /// Makes idle spares until the pool holds `kept_spare` per card (the poll thread every round, and
-    /// `tcp_listen_private` before it returns). Allocates nothing when the pool is full (a quiet round stays
-    /// allocation-free) and stops at the first buffer the heap refuses (R2; the next round tries again). Returns
-    /// whether the pool is full afterwards.
-    pub(crate) fn top_up_kept(&self, background: bool) -> bool {
-        let per_card = self.kept_spare.load(Ordering::Acquire);
-        if per_card == 0 {
-            self.kept_short.store(false, Ordering::Release);
-            return true;
-        }
-        let target = per_card.saturating_mul(self.ifaces.lock().len().max(1));
-        self.kept_room();
-        let mut made = 0usize;
-        let full = loop {
-            {
-                // A slot is claimed under the pool's lock, so the poll thread and `tcp_listen_private` topping up
-                // at once never make more than the target together.
-                let p = self.kept.lock();
-                if p.len() + self.kept_pending.load(Ordering::Acquire) >= target {
-                    break true;
-                }
-                self.kept_pending.fetch_add(1, Ordering::AcqRel);
-            }
-            // Made outside the pool's lock (the allocation may take long; `take_kept` must not wait for it).
-            let s = if background && !self.bg_alloc_open() {
-                Err(NetError::NoMemory)
-            } else {
-                let s = tcp::new_socket(self, tcp::LISTEN_RX, tcp::LISTEN_TX);
-                if background {
-                    self.bg_alloc_done(s.is_ok());
-                }
-                s
-            };
-            let mut p = self.kept.lock();
-            self.kept_pending.fetch_sub(1, Ordering::AcqRel);
-            match s {
-                // (Without room in the pool, which `kept_room` found no memory for, the spare goes again.)
-                Ok(s) if p.len() < p.capacity() => {
-                    self.kept_made.fetch_add(1, Ordering::AcqRel);
-                    KEPT_MADE.inc();
-                    p.push(s);
-                    made += 1;
-                }
-                r => {
-                    drop(p);
-                    drop(r);
-                    break false;
-                }
-            }
-        };
-        if self.kept_short.swap(!full, Ordering::AcqRel) != !full {
-            let idle = self.kept.lock().len();
-            if full {
-                klog::event!(Info, "net", "kept.spares_back", idle = idle, target = target, made = made);
-            } else {
-                klog::event!(Warn, "net", "kept.spares_short", idle = idle, target = target, made = made;
-                    "no memory for the MCP reserve's spares; listening sockets refill from what is idle; retried after a growing pause (up to 250 ms)");
-            }
-        }
-        full
-    }
-
-    /// The pool's list gets its room for the cap (it rises with a reserved listener or a card) with the lock
-    /// dropped, so `give_back` and the top-up never grow it under `net.kept`, which `give_back` takes under a
-    /// card's lock: eight sockets are more than a page. Nothing is allocated when the room is there (every
-    /// round asks). Without memory the pool keeps the room it has.
-    fn kept_room(&self) {
-        let mut spare = ksync::Spare::new();
-        loop {
-            let cap = self.kept_cap();
-            let mut p = self.kept.lock();
-            let more = cap.saturating_sub(p.len());
-            if spare.fits(&mut *p, more) {
-                return;
-            }
-            drop(p);
-            if spare.grow().is_err() {
-                NO_MEMORY.inc();
-                return;
-            }
-        }
-    }
-
-    /// Kept sockets one card may carry at most while the pool is all there is (`kept_want`).
-    pub(crate) fn kept_per_card(&self) -> usize {
-        self.kept_want.load(Ordering::Acquire)
-    }
-
-    fn kept_cap(&self) -> usize {
-        let cards = self.ifaces.lock().len().max(1);
-        self.kept_want.load(Ordering::Acquire).saturating_mul(cards)
-    }
-
-    pub fn kept_info(&self) -> KeptInfo {
-        let cards = self.ifaces.lock().len().max(1);
-        KeptInfo {
-            idle: self.kept.lock().len(),
-            made: self.kept_made.load(Ordering::Acquire),
-            cap: self.kept_cap(),
-            spare: self.kept_spare.load(Ordering::Acquire).saturating_mul(cards),
-            reused: self.kept_reused.load(Ordering::Relaxed),
-            returned: self.kept_returned.load(Ordering::Relaxed),
-        }
-    }
-
-    /// A reserved listener comes (`on`) or goes: the pool's cap and spare target per card follow it.
-    pub(crate) fn kept_reserve(&self, listen_want: usize, on: bool) {
-        let want = listen_want.saturating_add(iface::RESERVE_MIN);
-        if on {
-            self.kept_want.fetch_add(want, Ordering::AcqRel);
-            self.kept_spare.fetch_add(iface::RESERVE_MIN, Ordering::AcqRel);
-            self.kept_room();
-        } else {
-            self.kept_want.fetch_sub(want, Ordering::AcqRel);
-            self.kept_spare.fetch_sub(iface::RESERVE_MIN, Ordering::AcqRel);
-            self.trim_kept();
+            kept: kept::Pool::new(),
         }
     }
 
     /// A stack in its final place (leaked; host tests make several).
-    pub fn new_static(clock: fn() -> u64, seed: u64, auto_devices: bool) -> &'static Stack {
-        let s: &'static Stack = Box::leak(Box::new(Stack::new(clock, seed, auto_devices)));
+    #[cfg(any(test, target_os = "none"))]
+    pub(crate) fn new_static(clock: fn() -> u64, seed: u64, auto_devices: bool) -> &'static Stack {
+        let s: &'static Stack = alloc::boxed::Box::leak(alloc::boxed::Box::new(Stack::new(clock, seed, auto_devices)));
         s.me.set(s);
         s
     }
@@ -505,15 +291,9 @@ impl Stack {
         now.saturating_sub(self.last_active_ns.load(Ordering::Relaxed)) < ACTIVE_NS
     }
 
-    /// Wakes every socket call waiting for readiness.
-    pub(crate) fn wake_sockets(&self) {
-        self.wake_kernel_waiters();
-        crate::sock::inet::notify();
-    }
-
     /// Wakes the kernel's waits on the stack's queue (connects, UDP, ping; NW-7: no stream reads or writes,
-    /// those sleep on their own connection).
-    fn wake_kernel_waiters(&self) {
+    /// those sleep on their own connection; program sockets sleep on their own queues).
+    pub(crate) fn wake_kernel_waiters(&self) {
         if self.wq.waiter_count() > 0 {
             self.wq.wake_all();
         }
@@ -651,7 +431,8 @@ impl Stack {
 
     /// Tests: the next `count` socket buffer allocations fail with `NoMemory` (only on thread `thread` if given,
     /// a `sched::current_id()`); 0 ends the injection.
-    pub fn inject_no_memory(&self, count: u32, thread: Option<u64>) {
+    #[cfg(any(test, target_os = "none"))]
+    pub(crate) fn inject_no_memory(&self, count: u32, thread: Option<u64>) {
         self.inject_thread.store(thread.unwrap_or(ANY_THREAD), Ordering::Release);
         self.inject_nomem.store(count, Ordering::Release);
     }
@@ -752,10 +533,31 @@ impl Stack {
     }
 
     /// While a guard lives the poll thread leaves the cards alone (drivers' own ktests send and receive raw
-    /// frames on the same card).
+    /// frames on the same card). It returns once the rounds that began before it ended, as Linux's
+    /// `napi_disable` waits for the poll in flight. Never called from the poll thread (it would wait for itself).
     pub fn hold(&'static self) -> Hold {
-        self.hold.fetch_add(1, Ordering::AcqRel);
+        self.hold.fetch_add(1, Ordering::SeqCst);
+        self.wait_rounds_out();
         Hold(self)
+    }
+
+    /// Waits until no round is on its way. A round that does not end while no other round ends in a whole look
+    /// is stuck (B4): counted and reported, and the hold returns without it.
+    fn wait_rounds_out(&self) {
+        let mut done = self.rounds_done.load(Ordering::SeqCst);
+        loop {
+            if self.round_wq.wait_until_timeout(|| self.rounds_in.load(Ordering::SeqCst) == 0, HOLD_LOOK_NS) {
+                return;
+            }
+            let now = self.rounds_done.load(Ordering::SeqCst);
+            if now == done {
+                HOLD_STUCK.inc();
+                klog::event!(Warn, "net", "stack.hold_round_stuck", rounds_in = self.rounds_in.load(Ordering::SeqCst), stuck = HOLD_STUCK.get();
+                    "a poll round did not end within the look: the hold returns while it may still be on the cards");
+                return;
+            }
+            done = now;
+        }
     }
 
     fn check_default_route(&self) {
@@ -845,8 +647,12 @@ impl Poller {
     /// One poll round over every card.
     pub fn round(&mut self) -> Round {
         let st = self.stack;
+        // Counted in before the hold is read, as `hold` counts itself in before it reads the rounds (SeqCst on
+        // both sides): either the hold sees this round and waits for it, or this round sees the hold.
+        st.rounds_in.fetch_add(1, Ordering::SeqCst);
+        let _in = InRound(st);
         let now = st.now();
-        if st.hold.load(Ordering::Acquire) > 0 {
+        if st.hold.load(Ordering::SeqCst) > 0 {
             return Round { next_ns: None, busy: false, woke: false };
         }
         POLL_ROUNDS.inc();
@@ -891,8 +697,8 @@ impl Poller {
             }
         }
         // NW-7: the connections smoltcp woke in this round, now that no card's lock is held. A program's
-        // connection among them wakes the program sockets' queue too.
-        let prog_woke = st.wakes.fire_all();
+        // connection among them wakes its own socket's queue too.
+        st.wakes.fire_all();
         // The MCP reserve's spares, after the listeners took what they needed this round.
         st.top_up_kept(true);
         if busy {
@@ -910,16 +716,12 @@ impl Poller {
             st.last_active_ns.store(now, Ordering::Relaxed);
         }
         // B4: a socket that a timer closed (smoltcp's stall timeout) or a link change wakes its waiter even when
-        // nothing was sent or received; `wake_sockets` costs nothing without waiters.
+        // nothing was sent or received; `wake_kernel_waiters` costs nothing without waiters. Program sockets hear
+        // only of their own connections (smoltcp wakes a connection a timer ends, `set_state`); links and
+        // addresses reach programs through rtnetlink, as on Linux, where no socket is woken by them.
         let woke = any || noted || timers_ran;
         if woke {
             st.wake_kernel_waiters();
-        }
-        // Program sockets (one queue for all, `inet::READY`) hear about their own connections' changes and about
-        // links and addresses; a round that moved only kernel connections (MCP, downloads) leaves them asleep.
-        // Their waits look again every slice anyway (B4).
-        if prog_woke || noted {
-            crate::sock::inet::notify();
         }
         self.last_next = next;
         Round { next_ns: next, busy, woke }
@@ -927,6 +729,24 @@ impl Poller {
 }
 
 pub struct Hold(&'static Stack);
+
+/// One round on its way; the drop counts it out and wakes a waiting `hold`.
+struct InRound(&'static Stack);
+
+impl Drop for InRound {
+    fn drop(&mut self) {
+        let st = self.0;
+        st.rounds_done.fetch_add(1, Ordering::SeqCst);
+        st.rounds_in.fetch_sub(1, Ordering::SeqCst);
+        if st.round_wq.waiter_count() > 0 {
+            st.round_wq.wake_all();
+        }
+    }
+}
+
+/// How long `hold` waits for a round to end before it looks whether any round ended meanwhile.
+const HOLD_LOOK_NS: u64 = 1_000_000_000;
+klog::counter!(HOLD_STUCK, "net.hold_round_stuck");
 
 impl Drop for Hold {
     fn drop(&mut self) {

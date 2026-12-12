@@ -18,7 +18,10 @@ struct Restore {
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        let _ = usys::dev::ioctl_buf(self.fd, TCSETS, &mut self.t);
+        // Echo stays off when this fails: said, so whoever sees a mute console knows why.
+        if let Err(e) = usys::dev::ioctl_buf(self.fd, TCSETS, &mut self.t) {
+            crate::report("tty.restore_failed", &format!("err={}", e.name()));
+        }
     }
 }
 
@@ -26,7 +29,7 @@ fn no_echo(fd: usize) -> Option<Restore> {
     let mut t = [0u8; 36];
     usys::dev::ioctl_buf(fd, TCGETS, &mut t).ok()?;
     let old = Restore { fd, t };
-    let lflag = u32::from_ne_bytes(t[LFLAG..LFLAG + 4].try_into().ok()?);
+    let lflag = u32::from_ne_bytes(*t[LFLAG..].first_chunk().expect("termios holds c_lflag"));
     t[LFLAG..LFLAG + 4].copy_from_slice(&(lflag & !ECHO).to_ne_bytes());
     usys::dev::ioctl_buf(fd, TCSETS, &mut t).ok()?;
     Some(old)
@@ -41,7 +44,9 @@ pub fn read_secret_line(prompt: &str) -> Result<String, String> {
         return Err(String::from("Die Konsole lässt das Verbergen nicht zu; nichts gelesen."));
     }
     println!("{prompt}");
-    let _ = std::io::Write::flush(&mut std::io::stdout());
+    if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
+        crate::report("stdout.failed", &format!("err={}", svcevents::q(&e.to_string())));
+    }
     let mut line = String::new();
     let r = std::io::stdin().lock().read_line(&mut line);
     drop(restore);

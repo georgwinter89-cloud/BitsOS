@@ -20,7 +20,7 @@ impl Comp {
     /// The control socket by bitscomp's own rule (rundir.rs): XDG_RUNTIME_DIR, else /run/user/<uid>.
     pub fn from_env() -> Comp {
         let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
-            let uid = usys::getuid().unwrap_or(1000);
+            let uid = usys::getuid().expect("getuid cannot fail");
             PathBuf::from(format!("/run/user/{uid}"))
         });
         let sock = std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.is_empty() && !s.contains('/')).unwrap_or_else(|| "wayland-bits-0".into());
@@ -63,6 +63,7 @@ pub fn parse_idle(a: &str) -> Option<Desk> {
         inputs: get("inputs")? as u64,
         fullscreen: get("fullscreen")? != 0.0,
         games: get("games")? as u32,
+        // A compositor from before the zone offset sends none: UTC.
         offset_min: get("offset_min").unwrap_or(0.0) as i32,
     })
 }

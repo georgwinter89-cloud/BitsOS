@@ -10,21 +10,24 @@
 #           (try_event! + NetDevice::poll_tx). Needs the desk's panic-handler lines and an allocation-free
 #           console emergency write (RB-4's change requests 1 and 2). Without them: RED.
 # Ports: the listener on LO+300 (never 6666, the real listener's).
+# proves: the console mirror sends the boot lines before DHCP, an emergency line once, a quiesce and resume, and a forced panic's line, to V1's listener
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/rb-30-mirror}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
+# A boot ends on progress, not on a budget (lib-wait.bash; W63 KR: it had a fixed 150 s, build rule 9).
+. host/tests/lib-wait.bash
 LO="${BITSOS_PORT_LO:-23000}"
 PORT=$((LO + 300))
 # V1's host listener, unchanged (BITSOS_LISTENER overrides where V1 lies; no home value in the public tree).
 LISTENER="${BITSOS_LISTENER:-$HOME/BitsOS/BitsOS-Plattform/console-listen.mjs}"
 BOOT_LINE="BdsDxe: loading"
 
-if ! command -v node > /dev/null; then
-    echo "SKIP: node is not installed (console-listen.mjs needs it)"
-    exit 0
-fi
+command -v node > /dev/null || { echo "RED: node is not installed (console-listen.mjs needs it)"; exit 1; }
 [ -f "$LISTENER" ] || { echo "RED: $LISTENER missing"; exit 1; }
 
 LPID=""
@@ -46,7 +49,13 @@ listen() { # $1 = output file
     rm -f "$1"
     node "$LISTENER" "$PORT" "$1" > "$1.out" 2>&1 &
     LPID=$!
-    for _ in $(seq 50); do grep -q "listening on UDP port $PORT" "$1" 2> /dev/null && return 0; sleep 0.1; done
+    # node may take seconds to start on a loaded host: waited for while it runs (a minute at most); one that
+    # ended is red at once.
+    for _ in $(seq 600); do
+        grep -q "listening on UDP port $PORT" "$1" 2> /dev/null && return 0
+        kill -0 "$LPID" 2> /dev/null || break
+        sleep 0.1
+    done
     echo "RED: the listener did not start"; cat "$1.out"; exit 1
 }
 
@@ -60,7 +69,7 @@ stop_listen() {
 boot() { # $1 = image name, $2 = net, $3 = serial log; QEMU's exit status is the caller's business
     QNAME="$1"
     for attempt in 1 2; do
-        if cargo xtask qemu --name "$1" --net "$2" --timeout 150 --serial-log "$3" > "$3.qemu" 2>&1; then
+        if cargo xtask qemu --name "$1" --net "$2" --timeout "$CEILING_S" --quiet "$QUIET_S" --serial-log "$3" > "$3.qemu" 2>&1; then
             return 0
         fi
         grep -aq "$BOOT_LINE" "$3" && return 1
@@ -103,7 +112,9 @@ for NET in user igb; do
     [ -n "$early" ] && [ -n "$start" ] && [ -n "$lease" ] && [ -n "$live" ] || { echo "RED: boot lines missing on the listener"; head -40 "$OUT"; exit 1; }
     [ "$early" -lt "$lease" ] && [ "$start" -lt "$lease" ] || { echo "RED: boot lines not before the lease"; exit 1; }
     n=$(grep -c "E rb mirror.emergency_line marker=" "$OUT" || true)
-    [ "$n" -eq 1 ] || { echo "RED: emergency line arrived $n times (want exactly 1)"; exit 1; }
+    # The red shows the copies with their neighbours (W63 KR: 2 copies once on igb, 1 of 3 runs; the stream lines
+    # tell a raw resend from a late datagram of the stack).
+    [ "$n" -eq 1 ] || { echo "RED: emergency line arrived $n times (want exactly 1)"; grep -n -B3 -A3 "E rb mirror.emergency_line marker=" "$OUT"; grep -n "====" "$OUT"; exit 1; }
     if grep -q "bytes lost\|records lost" "$OUT"; then echo "RED: loss marker in a normal boot"; grep "lost" "$OUT"; exit 1; fi
     lines=$(grep -c "^log| " "$OUT")
     echo "listener: $lines log lines; ring.early at $early, kernel start at $start, dhcp.lease at $lease, mirror.live at $live"

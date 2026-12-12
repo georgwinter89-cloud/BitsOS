@@ -31,16 +31,16 @@ pub enum IoOp {
     Dsm = 0x09,
 }
 
-pub const ADMIN_OPS: [AdminOp; 7] =
+pub(crate) const ADMIN_OPS: [AdminOp; 7] =
     [AdminOp::CreateSq, AdminOp::GetLogPage, AdminOp::CreateCq, AdminOp::Abort, AdminOp::Identify, AdminOp::SetFeatures, AdminOp::GetFeatures];
-pub const IO_OPS: [IoOp; 4] = [IoOp::Flush, IoOp::Write, IoOp::Read, IoOp::Dsm];
+pub(crate) const IO_OPS: [IoOp; 4] = [IoOp::Flush, IoOp::Write, IoOp::Read, IoOp::Dsm];
 
 /// I/O opcodes that change media (NVM command set): Write, Write Uncorrectable, Write Zeroes, Dataset
 /// Management, Copy, Zone Management Send, Zone Append. Without an armed window none of them is ever placed in
 /// a queue (the ktest and host tests assert it).
 pub const MEDIA_WRITE_IO_OPS: [u8; 7] = [0x01, 0x04, 0x08, 0x09, 0x19, 0x79, 0x7D];
 /// Of those, the ones the builder has no constructor for at all.
-pub const NEVER_BUILT_IO_OPS: [u8; 5] = [0x04, 0x08, 0x19, 0x79, 0x7D];
+pub(crate) const NEVER_BUILT_IO_OPS: [u8; 5] = [0x04, 0x08, 0x19, 0x79, 0x7D];
 /// CDW12 bit 30, Force Unit Access (linux-7.3.1/include/linux/nvme.h:1120 `NVME_RW_FUA` = 1 << 14 in the upper half).
 pub const CDW12_FUA: u32 = 1 << 30;
 /// CDW11 bit 2 of Dataset Management: deallocate (nvme.h `NVME_DSMGMT_AD`).
@@ -53,7 +53,8 @@ pub const DSM_RANGE_BYTES: usize = 16;
 /// attachment, Format NVM, Security Send, Sanitize.
 pub const MEDIA_WRITE_ADMIN_OPS: [u8; 7] = [0x10, 0x11, 0x0D, 0x15, 0x80, 0x81, 0x84];
 
-/// Feature IDs (nvme.h:1205-1230): only Number of Queues may be set; Volatile Write Cache may be read.
+/// Feature IDs (nvme.h:1205-1230): only Number of Queues may be set; Volatile Write Cache may be read (the host
+/// tests do). Like the log page ids below, the spec's names for the values the builder takes.
 pub const FEAT_VOLATILE_WC: u8 = 0x06;
 pub const FEAT_NUM_QUEUES: u8 = 0x07;
 /// Log page ids.

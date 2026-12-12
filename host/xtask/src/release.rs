@@ -99,7 +99,8 @@ fn notice(root: &Path, what: &str) -> Result<Vec<Member>, String> {
 
 /// The firmware the drivers' lists name, decompressed with its licences (`firmware::copy`); a release needs all.
 fn firmware(root: &Path, work: &Path) -> Result<Vec<Member>, String> {
-    let _ = std::fs::remove_dir_all(work);
+    // Firmware an earlier release left there would go into this one.
+    clear_dir(work)?;
     crate::firmware::copy(root, work)?;
     let dir = work.join("BITSOS2/firmware");
     for list in [crate::firmware::LIST, "crates/drivers/rtw89/firmware.list"] {
@@ -115,8 +116,9 @@ fn firmware(root: &Path, work: &Path) -> Result<Vec<Member>, String> {
     Ok(files.into_iter().map(|(r, p)| Member::file(r, &p)).collect())
 }
 
+/// An entry that cannot be read is an error with its path: the release would lack the file without a word.
 fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
-    let mut es: Vec<_> = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten().collect();
+    let mut es = list_dir(dir)?;
     es.sort_by_key(|e| e.file_name());
     for e in es {
         let r = format!("{rel}/{}", e.file_name().to_string_lossy());
@@ -205,9 +207,33 @@ fn installer(root: &Path, out: &Path, version: &str, hash: &str, target: &str, n
     Ok(to)
 }
 
+/// Whether this host can build the Windows installer. No rustup counts as no target (the note says what is missing);
+/// a rustup that cannot start for another reason is reported and counts the same.
 fn windows_ready() -> bool {
-    let t = Command::new("rustup").args(["target", "list", "--installed"]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains("x86_64-pc-windows-gnu")).unwrap_or(false);
+    let listed = report_absent(Command::new("rustup").args(["target", "list", "--installed"]).output(), || "cannot start rustup".into());
+    let t = listed.is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("x86_64-pc-windows-gnu"));
     t && Command::new("x86_64-w64-mingw32-gcc").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// An asset of an older version left in `out` would be listed and uploaded with this one: one that stays is an error.
+fn clear_old_assets(out: &Path) -> Result<(), String> {
+    for e in list_dir(out)? {
+        if e.path().is_file() && ours(&e.file_name().to_string_lossy()) {
+            clear_file(&e.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// SHA256SUMS over every asset in `out`; an entry that cannot be read is an error (its sum would be missing).
+fn write_sums(out: &Path) -> Result<(), String> {
+    let mut sums = String::new();
+    let mut names: Vec<String> = list_dir(out)?.into_iter().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| ours(n) && !n.ends_with(".part")).collect();
+    names.sort();
+    for n in names.iter().filter(|n| *n != "SHA256SUMS") {
+        sums.push_str(&format!("{}  {n}\n", sha::of_file(&out.join(n)).map_err(|e| e.to_string())?.0));
+    }
+    std::fs::write(out.join("SHA256SUMS"), sums).map_err(|e| e.to_string())
 }
 
 pub fn cmd_release_assets(root: &Path, mut a: Args) -> Result<(), String> {
@@ -225,11 +251,7 @@ pub fn cmd_release_assets(root: &Path, mut a: Args) -> Result<(), String> {
     let no_installer = a.flag("--no-installer");
     a.positionals()?;
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    for e in std::fs::read_dir(&out).map_err(|e| e.to_string())?.flatten() {
-        if e.path().is_file() && ours(&e.file_name().to_string_lossy()) {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
+    clear_old_assets(&out)?;
 
     let art = image::build_with(root, BuildOpts { release: true, ktest: false }, true)?;
     // An image without them still boots; a release without a shell or Steam's container helper is not one.
@@ -238,25 +260,25 @@ pub fn cmd_release_assets(root: &Path, mut a: Args) -> Result<(), String> {
             return Err(format!("release-assets: the build has no /bin/{need}: build the musl sysroot first (user/sysroot/build.sh); the port's tarball must be in the download cache"));
         }
     }
-    let initrd = image::initrd_bytes_for(root, &art.programs, &art.kernel)?;
+    let initrd = image::initrd_bytes_for(root, &art.programs, &art.stick, &art.kernel)?;
     let mut members = vec![
         Member::file("EFI/BOOT/BOOTX64.EFI", &art.bitsboot),
         Member::file("SYS/KERNEL", &art.kernel),
         Member::bytes("SYS/INITRD", initrd),
     ];
     members.extend(firmware(root, &xdir(root).join("release-work"))?);
-    members.extend(art.stick.iter().filter(|(r, _)| !crate::image::package::is_tree_file(r)).map(|(r, p)| Member::file(r.clone(), p)));
+    members.extend(art.stick.iter().filter(|s| !crate::image::package::is_tree_file(&s.rel)).map(|s| Member::file(s.rel.clone(), &s.file)));
     members.extend(notice(root, &format!("BitsOS {version}: the system (bitsboot, kernel, initramfs, firmware, \\BITSOS2\\bin\\)."))?);
     let sys = out.join(rel::asset_name("system", &version));
     let mut assets = vec![asset_entry(&sys, Kind::System, None, &[], pack(&sys, &members, level)?, (0, 0))?];
 
     for (tree, needs) in TREES.iter().chain(RUNTIMES).filter(|(t, _)| trees.iter().any(|w| w == t)) {
         let prefix = format!("BITSOS2/{tree}/");
-        let files: Vec<(String, PathBuf)> = art.stick.iter().filter(|(r, _)| r.starts_with(&prefix)).cloned().collect();
+        let files: Vec<(String, PathBuf)> = art.stick.iter().filter(|s| s.rel.starts_with(&prefix)).map(|s| (s.rel.clone(), s.file.clone())).collect();
         if files.is_empty() {
             return Err(format!("release-assets: the build has no {tree} tree (its stage is missing; see user/packaging/manifest.txt)"));
         }
-        let list = image::tree_list_texts(files.iter().map(|(r, p)| (r.as_str(), p.clone())))?.remove(&format!("BITSOS2/{tree}")).unwrap_or_default();
+        let list = image::tree_list_texts(files.iter().map(|(r, p)| (r.as_str(), p.clone())))?.remove(&format!("BITSOS2/{tree}")).expect("every file of the tree lies below BITSOS2/<tree>/");
         let runtime = RUNTIMES.iter().any(|(t, _)| t == tree);
         let (keep, vendor_txt) = if runtime { vendor::split(root, tree, &files)? } else { (files.clone(), None) };
         let vendor_size = match &vendor_txt {
@@ -289,13 +311,7 @@ pub fn cmd_release_assets(root: &Path, mut a: Args) -> Result<(), String> {
             println!("note:     no Windows installer: rustup target x86_64-pc-windows-gnu or x86_64-w64-mingw32-gcc is missing");
         }
     }
-    let mut sums = String::new();
-    let mut names: Vec<String> = std::fs::read_dir(&out).map_err(|e| e.to_string())?.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| ours(n) && !n.ends_with(".part")).collect();
-    names.sort();
-    for n in names.iter().filter(|n| *n != "SHA256SUMS") {
-        sums.push_str(&format!("{}  {n}\n", sha::of_file(&out.join(n)).map_err(|e| e.to_string())?.0));
-    }
-    std::fs::write(out.join("SHA256SUMS"), sums).map_err(|e| e.to_string())?;
+    write_sums(&out)?;
     println!("release-assets: {} ready; upload every file there to the release v{version} of {}", out.display(), rel::REPOSITORY);
     println!("  an installer built by hand for it: BITSOS_RELEASE_VERSION={version} BITSOS_RELEASE_MANIFEST_SHA256={hash} cargo build -p bitsos-install --release");
     Ok(())
@@ -327,11 +343,53 @@ mod tests {
         let bad = d.join("bitsos-mesa-1.tar.zst");
         let packed = pack(&bad, &[Member::bytes("BITSOS2/mesa/lib/a.so", vec![1; 10]), Member::bytes("BITSOS2/bin/evil", vec![2; 5])], 12).unwrap();
         assert!(check_archive(&bad, Some("mesa"), packed).unwrap_err().contains("no place"));
+        // Wave 65: a QEMU test image's pairing or data volume has no place in a release: the installer could not
+        // put it anywhere, so release-assets refuses it before anything is published.
+        for member in ["BITSOS2/mcp/paired/first.der", "BITSOS2/mcp/confirmed", "BITSOS2/data.img"] {
+            let p = d.join("bitsos-system-9.tar.zst");
+            let packed = pack(&p, &[Member::bytes("SYS/KERNEL", vec![1; 10]), Member::bytes(member, vec![2; 5])], 3).unwrap();
+            assert!(check_archive(&p, None, packed).unwrap_err().contains(&format!("holds {member}, which the installer has no place for")), "{member}");
+        }
         let _ = std::fs::remove_dir_all(&d);
         assert!(ours("bitsos-system-1.tar.zst") && ours("manifest.json") && ours("SHA256SUMS") && ours("bitsos-install-1-linux-x86_64"));
         assert!(!ours("holiday.jpg") && !ours("notes.txt"), "a foreign file in --out stays");
         assert_eq!(parse_trees(Some("none".into())).unwrap(), Vec::<String>::new());
-        assert!(parse_trees(Some("cobalt".into())).is_err(), "Cobalt is not passed on");
-        assert!(!parse_trees(None).unwrap().iter().any(|t| t == "deqp" || t == "cobalt"));
+        assert!(parse_trees(Some("deqp".into())).is_err(), "a tree outside the release is not passed on");
+        assert!(!parse_trees(None).unwrap().iter().any(|t| t == "deqp"));
+    }
+
+    /// Made honest: what an earlier release left that cannot be taken away, and a firmware folder that cannot be
+    /// read, are errors: the release would carry old files or lack new ones.
+    #[test]
+    fn leftovers_and_unreadable_firmware_are_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("xt-rel-honest-{}", std::process::id()));
+        crate::util::unstick(&root);
+        let work = root.join("work");
+        crate::util::stuck_dir(&work);
+        assert!(firmware(&root, &work).err().is_some_and(|e| e.starts_with("cannot clear")));
+        crate::util::unstick(&work);
+        let fw = root.join("fw");
+        crate::util::unreadable_dir(&fw.join("amdgpu"));
+        assert!(walk(&fw, "BITSOS2/firmware", &mut Vec::new()).unwrap_err().contains("amdgpu"));
+        std::fs::set_permissions(fw.join("amdgpu"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(fw.join("amdgpu/a.bin"), "a").unwrap();
+        let mut files = Vec::new();
+        walk(&fw, "BITSOS2/firmware", &mut files).unwrap();
+        assert_eq!(files, [("BITSOS2/firmware/amdgpu/a.bin".to_string(), fw.join("amdgpu/a.bin"))]);
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("bitsos-old.tar.zst"), "old").unwrap();
+        std::fs::write(out.join("notes.txt"), "Georg's").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(clear_old_assets(&out).unwrap_err().contains("bitsos-old"), "an old asset would be uploaded again");
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+        clear_old_assets(&out).unwrap();
+        assert!(!out.join("bitsos-old.tar.zst").exists() && out.join("notes.txt").exists());
+        std::fs::write(out.join("bitsos-new.tar.zst"), "new").unwrap();
+        write_sums(&out).unwrap();
+        let sums = std::fs::read_to_string(out.join("SHA256SUMS")).unwrap();
+        assert!(sums.ends_with("  bitsos-new.tar.zst\n") && sums.lines().count() == 1, "{sums}");
+        crate::util::unstick(&root);
     }
 }

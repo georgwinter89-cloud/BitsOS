@@ -193,7 +193,7 @@ impl OpenFile {
     pub fn inode(&self) -> Option<&Arc<Inode>> {
         self.path.as_ref().map(|p| &p.dentry.inode)
     }
-    fn data_inode(&self) -> Option<&Arc<Inode>> {
+    pub(crate) fn data_inode(&self) -> Option<&Arc<Inode>> {
         self.inode().filter(|i| matches!(i.data, Data::Reg(_) | Data::External(_)))
     }
     pub fn is_dir(&self) -> bool {
@@ -810,7 +810,8 @@ impl FdTable {
         }
         i < limit
     }
-    pub fn install_min(&self, f: Arc<OpenFile>, min: usize) -> Result<usize, Errno> {
+    #[cfg(test)]
+    pub(crate) fn install_min(&self, f: Arc<OpenFile>, min: usize) -> Result<usize, Errno> {
         self.install_flags(f, min, false)
     }
     pub fn install(&self, f: Arc<OpenFile>) -> Result<usize, Errno> {
@@ -866,6 +867,12 @@ impl FdTable {
     fn get_lockless(&self, fd: usize) -> Option<Arc<OpenFile>> {
         let s = grace::enter()?;
         self.view.get(&s, fd as u64)?.file.upgrade()
+    }
+    /// Whether `fd` still names `f`, under the table lock (`files_lookup_fd_locked`): F_SETLK's close race check.
+    /// The lock orders it against a close, which takes the file out under it and then drops the POSIX locks.
+    pub fn names(&self, fd: usize, f: &Arc<OpenFile>) -> bool {
+        let fds = self.fds.lock();
+        fds.get(fd).and_then(|s| s.as_ref()).and_then(|s| s.file.as_ref()).is_some_and(|g| Arc::ptr_eq(g, f))
     }
     pub(crate) fn users(&self) -> &Users {
         &self.users

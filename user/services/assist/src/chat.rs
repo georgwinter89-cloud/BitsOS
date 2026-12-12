@@ -34,7 +34,13 @@ struct Screen<'t> {
     leaving: bool,
     drawn: Instant,
     log: Option<std::fs::File>,
+    /// The history file could not be written at the last line (said once until it can again).
+    log_failing: bool,
+    /// What the code below said (`report`), shown as technical lines: stderr is this screen.
+    reports: Option<Reports>,
 }
+
+type Reports = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 impl<'t> Screen<'t> {
     fn new(term: &'t mut dyn Term, log: Option<std::fs::File>) -> Screen<'t> {
@@ -51,6 +57,32 @@ impl<'t> Screen<'t> {
             leaving: false,
             drawn: Instant::now(),
             log,
+            log_failing: false,
+            reports: None,
+        }
+    }
+
+    /// A line into the history file; one that cannot be written is said once (decision for Georg,
+    /// cleanup-survey.md: the chat goes on without its history and only this technical line tells).
+    fn keep(&mut self, line: &str) {
+        let Some(f) = &mut self.log else { return };
+        match writeln!(f, "{}", wrap::clean(line)) {
+            Ok(()) => self.log_failing = false,
+            Err(e) if !self.log_failing => {
+                self.log_failing = true;
+                self.transcript.push(Who::Tech, &format!("Der Verlauf wird nicht gespeichert: {e}"));
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The reports that came since the last look, as technical lines.
+    fn show_reports(&mut self) {
+        // Poisoned only by a panic, which its message reported.
+        let lines: Vec<String> = self.reports.as_ref().and_then(|r| r.lock().ok().map(|mut v| std::mem::take(&mut *v))).unwrap_or_default();
+        for l in lines {
+            self.transcript.push(Who::Tech, &l);
+            self.keep(&l);
         }
     }
 
@@ -93,9 +125,13 @@ impl<'t> Screen<'t> {
 
     fn status(&mut self, settings: &dyn Settings) {
         self.status = match config::load(settings) {
-            Err(_) => "Einstellungen nicht erreichbar".into(),
+            Err(e) => {
+                crate::report::failed("chat.settings_unreachable", "status line", e);
+                "Einstellungen nicht erreichbar".into()
+            }
             Ok(cfg) => {
                 self.name = cfg.name.clone();
+                // No provider is what the status line says; the reason is in the note of `candidates`.
                 let who = match cfg.provider(&cfg.chat) {
                     Ok(p) => format!("{} · {} · {}", p.id, if p.model.is_empty() { "Hilfsprogramm" } else { &p.model }, if p.place == Place::Local { "lokal" } else { "Cloud" }),
                     Err(_) => "kein Anbieter".into(),
@@ -104,6 +140,7 @@ impl<'t> Screen<'t> {
                 format!("{who}{local}   Esc beendet · Bild↑/Bild↓ blättert")
             }
         };
+        self.show_reports();
     }
 }
 
@@ -122,9 +159,7 @@ impl Ui for Screen<'_> {
 
     fn log(&mut self, line: &str) {
         self.transcript.push(Who::Tech, line);
-        if let Some(f) = &mut self.log {
-            let _ = writeln!(f, "{}", wrap::clean(line));
-        }
+        self.keep(line);
         self.draw();
     }
 
@@ -159,6 +194,7 @@ impl Ui for Screen<'_> {
             return self.stop;
         }
         let mut changed = false;
+        // None: stdin ended, no keys.
         for k in self.keys(0).unwrap_or_default() {
             match k {
                 Key::Esc | Key::Ctrl('c') => self.stop = true,
@@ -182,18 +218,21 @@ pub fn run(settings: &dyn Settings, tools: &dyn ToolSource, budget: usize, log: 
         eprintln!("assist: Das Gespräch braucht eine Konsole. Für Skripte: assist --once \"TEXT\"");
         return 2;
     }
+    let (ev, reports) = crate::serve::events::Events::capture("assist");
+    crate::report::set(ev);
     let _restore = sys::raw();
     let mut console = sys::Console;
     console.write(b"\x1b[?1049h\x1b[2J");
-    talk(&mut console, settings, tools, budget, log);
+    talk(&mut console, settings, tools, budget, log, Some(reports));
     console.write(b"\x1b[?1049l");
     0
 }
 
-/// The chat on `term` until Georg leaves it.
-fn talk(term: &mut dyn Term, settings: &dyn Settings, tools: &dyn ToolSource, budget: usize, log: Option<std::fs::File>) {
+/// The chat on `term` until Georg leaves it; `reports`: where the code below says what failed.
+fn talk(term: &mut dyn Term, settings: &dyn Settings, tools: &dyn ToolSource, budget: usize, log: Option<std::fs::File>, reports: Option<Reports>) {
     let mut session = Session::new(settings, tools, budget);
     let mut s = Screen::new(term, log);
+    s.reports = reports;
     s.status(settings);
     let (note, log) = tools.greeting();
     if let Some(n) = note {
@@ -201,9 +240,7 @@ fn talk(term: &mut dyn Term, settings: &dyn Settings, tools: &dyn ToolSource, bu
     }
     if let Some(l) = log {
         s.transcript.push(Who::Tech, &l);
-        if let Some(f) = &mut s.log {
-            let _ = writeln!(f, "{}", wrap::clean(&l));
-        }
+        s.keep(&l);
     }
     if let Ok(cfg) = config::load(settings)
         && let Err(how) = cfg.candidates()

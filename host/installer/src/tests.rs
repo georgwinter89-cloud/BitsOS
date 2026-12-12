@@ -49,7 +49,7 @@ pub fn system(dir: &Path, rel: &str) -> (PathBuf, u64, u64) {
     ])
 }
 
-fn plan(dir: &Path, rel: &str, mesa_files: &[(&str, Vec<u8>)], vendor: Vec<VendorFile>) -> Plan {
+pub fn plan(dir: &Path, rel: &str, mesa_files: &[(&str, Vec<u8>)], vendor: Vec<VendorFile>) -> Plan {
     let (sys, sb, sf) = system(dir, rel);
     let (mesa, mb, mf) = asset(dir, &format!("bitsos-mesa-{rel}.tar.zst"), mesa_files);
     let vb: u64 = vendor.iter().map(|v| v.size).sum();
@@ -63,11 +63,11 @@ fn plan(dir: &Path, rel: &str, mesa_files: &[(&str, Vec<u8>)], vendor: Vec<Vendo
     Plan { system: sys, system_asset: format!("bitsos-system-{rel}.tar.zst"), trees, bytes: sb + mb + vb + extra, files: sf + mf }
 }
 
-fn image(dir: &Path, mib: u64) -> devices::ImageFile {
+pub fn image(dir: &Path, mib: u64) -> devices::ImageFile {
     devices::open_image(&dir.join("stick.img"), Some(mib << 20)).unwrap()
 }
 
-fn partition(img: &mut devices::ImageFile) -> crate::mbr::Part {
+pub fn partition(img: &mut devices::ImageFile) -> crate::mbr::Part {
     let mut s0 = [0u8; 512];
     img.seek(SeekFrom::Start(0)).unwrap();
     img.read_exact(&mut s0).unwrap();
@@ -81,7 +81,7 @@ pub fn kernel_view(img: &mut devices::ImageFile) -> Arc<fs_fat::Volume> {
     img.seek(SeekFrom::Start(p.start * 512)).unwrap();
     img.read_exact(&mut bytes).unwrap();
     let dev = Arc::new(fs_fat::MemDev::new(bytes, 512));
-    fs_fat::Volume::mount(dev, fs_fat::Options { writable: true, stick: true }, fs_fat::Clock::UTC_EPOCH).unwrap()
+    fs_fat::Volume::mount(dev, fs_fat::Options { writable: true, stick: true, owner: (0, 0) }, fs_fat::Clock::UTC_EPOCH).unwrap()
 }
 
 pub fn kernel_read(v: &fs_fat::Volume, path: &[&[u8]]) -> Option<Vec<u8>> {
@@ -100,7 +100,7 @@ fn fsck(dir: &Path, img: &mut devices::ImageFile) {
     assert!(o.status.success(), "fsck.fat: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
-fn with_fs<R>(img: &mut devices::ImageFile, f: impl FnOnce(&fatfs::Dir<&mut crate::blockio::Window>) -> R) -> R {
+pub fn with_fs<R>(img: &mut devices::ImageFile, f: impl FnOnce(&fatfs::Dir<&mut crate::blockio::Window>) -> R) -> R {
     let p = partition(img);
     let mut w = crate::blockio::Window::new(img, p.start * 512, p.sectors * 512);
     let fs = fat::mount(&mut w).unwrap();
@@ -111,7 +111,7 @@ fn with_fs<R>(img: &mut devices::ImageFile, f: impl FnOnce(&fatfs::Dir<&mut crat
     r
 }
 
-const ID: &str = "0123456789abcdef0123456789abcdef";
+pub const ID: &str = "0123456789abcdef0123456789abcdef";
 
 #[test]
 fn a_fresh_stick_is_mbr_fat32_bitsos_and_the_kernel_takes_it() {

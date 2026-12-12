@@ -9,7 +9,7 @@ use crate::commit;
 use crate::device::{Aperture, DeviceMap, DeviceOps, DevicePage};
 use crate::dma::DmaCache;
 use crate::dma_pages::{self, DmaPages, DmaPagesError, DmaPagesOptions, PinOwner};
-use crate::linux::{Errno, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED};
+use crate::linux::{MmapArgs, MAP_SHARED};
 use crate::{AddressSpace, Fill};
 use alloc::format;
 use alloc::string::String;
@@ -157,7 +157,7 @@ fn map() -> TestResult {
         let map = DeviceMap::new(Arc::new(ListDev { ap: 0 }), alloc::vec![Aperture::Pages(p.clone())]).map_err(e)?;
         let wmap = DeviceMap::new(Arc::new(ListDev { ap: 0 }), alloc::vec![Aperture::Pages(wc.clone())]).map_err(e)?;
         let a = AddressSpace::with_fill(Fill::OnFault).map_err(e)?;
-        let m = a.sys_mmap_device(0, (N + 2) * P, RW, MAP_SHARED, 0, &f, &map).map_err(e)?;
+        let m = a.sys_mmap_device(MmapArgs { addr: 0, len: (N + 2) * P, prot: RW, flags: MAP_SHARED, off: 0 }, &f, &map).map_err(e)?;
         kassert!(a.committed_pages() == 0, "the mapping itself is not charged (the pages are, once)");
         for i in 0..N {
             kassert!(p.write_u64(i * P + 16, 0x5000 + i));
@@ -173,9 +173,9 @@ fn map() -> TestResult {
         kassert!(leaf(&a, m + N * P).is_none());
         // A mapping whose offset starts past the page list: mmap succeeds (Linux checks the range at fault time
         // for a hook-backed mapping), its first touch is SIGBUS.
-        let past = a.sys_mmap_device(0, P, RW, MAP_SHARED, (N + 5) * P, &f, &map).map_err(e)?;
+        let past = a.sys_mmap_device(MmapArgs { addr: 0, len: P, prot: RW, flags: MAP_SHARED, off: (N + 5) * P }, &f, &map).map_err(e)?;
         kassert!(a.handle_user_fault(past, 4) == Err(crate::FaultReason::Bus) && leaf(&a, past).is_none(), "offset past the object");
-        let w = a.sys_mmap_device(0, 2 * P, RW, MAP_SHARED, 0, &f, &wmap).map_err(e)?;
+        let w = a.sys_mmap_device(MmapArgs { addr: 0, len: 2 * P, prot: RW, flags: MAP_SHARED, off: 0 }, &f, &wmap).map_err(e)?;
         a.write_u64(w + P, 9).map_err(e)?;
         kassert!(leaf(&a, w + P).is_some_and(|(pa, fl)| Some(pa) == wc.page_phys(1) && fl.cache() == Some(CacheType::WriteCombining)), "WC object mapped WC");
         // fork: the child faults in the same frames, and keeps them when the parent goes.
@@ -227,8 +227,9 @@ fn fail_halfway() -> TestResult {
 }
 ktest!("mm.dmapages.fail_halfway", Safe, fail_halfway);
 
-/// QemuOnly: it lowers the system's pin and commit limits for a moment (a GPU driver or program could be
-/// refused meanwhile).
+/// QemuOnly: it lowers the system's pin limit for a moment (a GPU driver could be refused meanwhile).
+/// Pinned pages are not counted in Committed_AS (Linux never charges TTM's pool pages), which needs the quiet of
+/// QEMU to see exactly.
 fn limits() -> TestResult {
     let (used, st, c0) = (held(), dma_pages::stats(), commit::committed());
     let r = (|| -> TestResult {
@@ -251,22 +252,15 @@ fn limits() -> TestResult {
         kassert!(w.pinned() == 8);
         drop(q);
         kassert!(w.pinned() == 0);
-        // The strict commit: pins take promised memory, so a program's private memory gets ENOMEM while they live.
-        let a = AddressSpace::with_fill(Fill::OnFault).map_err(e)?;
-        commit::set_test_limit(Some(commit::committed() + 64));
-        let x = DmaPages::alloc(65, DmaPagesOptions::default()).err();
-        kassert!(x == Some(DmaPagesError::Commit), "{x:?}");
-        kassert!(dma_pages::stats().pinned_pages == st.pinned_pages, "a refused commit left a pin charge");
+        // Not in Committed_AS: an allocation and its drop leave it as it was, also while the pages live.
+        let c = commit::committed();
         let p = get(64, DmaPagesOptions::default())?;
-        kassert!(a.sys_mmap(0, P, RW, MAP_ANONYMOUS | MAP_PRIVATE, 0) == Err(Errno::NoMem), "the pins hold the commit");
+        kassert!(commit::committed() == c, "64 pinned pages changed Committed_AS {c} -> {}", commit::committed());
         drop(p);
-        kassert!(a.sys_mmap(0, P, RW, MAP_ANONYMOUS | MAP_PRIVATE, 0).is_ok(), "free again after the drop");
-        commit::set_test_limit(None);
-        drop(a);
+        kassert!(commit::committed() == c, "the drop changed Committed_AS {c} -> {}", commit::committed());
         Ok(())
     })();
     dma_pages::set_test_limit(None);
-    commit::set_test_limit(None);
     r?;
     let now = dma_pages::stats();
     kassert!(now.pinned_pages == st.pinned_pages && now.objects == st.objects, "{now:?} vs {st:?}");
@@ -300,7 +294,7 @@ fn give_up_device() -> TestResult {
         let weak = Arc::downgrade(&p);
         let map = DeviceMap::new(Arc::new(ListDev { ap: 0 }), alloc::vec![Aperture::Pages(p)]).map_err(e)?;
         let a = AddressSpace::with_fill(Fill::OnFault).map_err(e)?;
-        let m = a.sys_mmap_device(0, 8 * P, RW, MAP_SHARED, 0, &f, &map).map_err(e)?;
+        let m = a.sys_mmap_device(MmapArgs { addr: 0, len: 8 * P, prot: RW, flags: MAP_SHARED, off: 0 }, &f, &map).map_err(e)?;
         for i in 0..8 {
             a.write_u64(m + i * P, i).map_err(e)?;
         }
@@ -339,7 +333,7 @@ fn leaked_space_keeps_device() -> TestResult {
     let frames: Vec<u64> = (0..4).filter_map(|i| p.page_phys(i)).collect();
     let map = DeviceMap::new(Arc::new(ListDev { ap: 0 }), alloc::vec![Aperture::Pages(p)]).map_err(e)?;
     let a = AddressSpace::with_fill(Fill::OnFault).map_err(e)?;
-    let m = a.sys_mmap_device(0, 4 * P, RW, MAP_SHARED, 0, &f, &map).map_err(e)?;
+    let m = a.sys_mmap_device(MmapArgs { addr: 0, len: 4 * P, prot: RW, flags: MAP_SHARED, off: 0 }, &f, &map).map_err(e)?;
     for i in 0..4 {
         a.write_u64(m + i * P, 0x100 + i).map_err(e)?;
     }

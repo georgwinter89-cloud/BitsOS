@@ -321,49 +321,8 @@ fn realtime_offset() -> i128 {
     time::wall::realtime_ns().map(|r| r as i128 - mono as i128).unwrap_or(0)
 }
 
-// ---- bits
-
-/// `bits_to_user`'s length for `maxbit`: BITS_TO_LONGS(maxbit) longs.
-pub fn bits_len(maxbit: u32) -> usize {
-    (maxbit as usize).div_ceil(64) * 8
-}
-
-/// A Linux bitmap of `maxbit` bits with `set` on, as the bytes `bits_to_user` copies (at most `size`).
-pub fn bitmap(set: impl IntoIterator<Item = u32>, maxbit: u32, size: usize) -> Vec<u8> {
-    let mut b = vec![0u8; bits_len(maxbit)];
-    for n in set {
-        // Codes up to the bitmap's end (Linux sizes the bitmaps *_CNT bits; the copy is BITS_TO_LONGS(*_MAX)).
-        if let Some(x) = b.get_mut(n as usize / 8) {
-            *x |= 1 << (n % 8);
-        }
-    }
-    b.truncate(size);
-    b
-}
-
-/// `evbit` as the input core sets it: EV_SYN always, then the kinds the device has.
-pub fn evbits(caps: &Caps) -> Vec<u32> {
-    let mut v = vec![EV_SYN as u32];
-    if !caps.keys.is_empty() {
-        v.push(EV_KEY as u32);
-    }
-    if !caps.rel.is_empty() {
-        v.push(EV_REL as u32);
-    }
-    if !caps.abs.is_empty() {
-        v.push(EV_ABS as u32);
-    }
-    if !caps.msc.is_empty() {
-        v.push(EV_MSC as u32);
-    }
-    if !caps.leds.is_empty() {
-        v.push(EV_LED as u32);
-    }
-    if caps.repeat {
-        v.push(EV_REP as u32);
-    }
-    v
-}
+mod bits;
+pub use bits::{bitmap, bits_len, evbits};
 
 // ---- open clients
 
@@ -467,6 +426,9 @@ impl Listener for Queue {
     fn lost(&self) -> u64 {
         self.ring.lock().losses().1
     }
+    fn hangup(&self) {
+        self.wq.wake_all();
+    }
 }
 
 impl Queue {
@@ -535,8 +497,8 @@ impl Handle {
         let subject = jobs::procs().current().map(|c| c.subject).unwrap_or(policy::Subject::KERNEL);
         let name = format!("/dev/input/event{}", dev.number);
         if let Err(d) = policy::check(&subject, &policy::Access::Device { class: policy::DeviceClass::Other, name: &name }) {
-            klog::event!(Warn, "input", "evdev.open_refused", node = name.as_str(), reason = d.reason);
-            return Err(EACCES);
+            klog::event!(Warn, "input", "evdev.open_refused", node = name.as_str(), reason = d.reason.as_str());
+            return Err(d.errno(EACCES));
         }
         if dev.is_gone() {
             return Err(ENODEV);
@@ -616,7 +578,8 @@ impl Handle {
             if abort() {
                 return Err(EINTR);
             }
-            self.q.wq.wait_until_timeout(|| self.q.ring.lock().readable() || !self.alive(), 50_000_000);
+            // A kill, a signal (`sched::kick_thread`) or the device's end (`Listener::hangup`, a revoke) wakes it.
+            self.q.wq.wait_until(|| self.q.ring.lock().readable() || !self.alive() || abort());
         }
     }
 
@@ -881,8 +844,8 @@ impl Handle {
             return Ok(());
         }
         if let Err(d) = policy::check(&self.subject, &policy::Access::Device { class: policy::DeviceClass::InputGrab, name: &node }) {
-            klog::event!(Warn, "input", "evdev.grab_refused", node = node.as_str(), reason = d.reason);
-            return Err(EACCES);
+            klog::event!(Warn, "input", "evdev.grab_refused", node = node.as_str(), reason = d.reason.as_str());
+            return Err(d.errno(EACCES));
         }
         sink.grab(self.dev.event_id(), self.id)?;
         klog::event!(Info, "input", "evdev.grab", node = node.as_str(), pid = self.subject.pid, name = self.dev.info.name.as_str();

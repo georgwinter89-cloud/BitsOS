@@ -64,7 +64,7 @@ impl Model {
             // What may never go and what nobody reviewed, whatever a driver's gate let through. A message the
             // model refuses never ran: the answer register reads as before it.
             let m = match u16::try_from(v) {
-                Ok(m) if matches!(refuse::smu_verdict(m), refuse::Verdict::Allowed(_) | refuse::Verdict::Start(_)) => m,
+                Ok(m) if matches!(refuse::smu_verdict(m), refuse::Verdict::Allowed(_) | refuse::Verdict::Start(_) | refuse::Verdict::Power(_)) => m,
                 _ => {
                     self.c90 = self.pmfw.held;
                     return self.refuse(format!("SMU message {v:#x}: {}", refuse::write_refused(reg, v).unwrap_or("not a message of this model")));

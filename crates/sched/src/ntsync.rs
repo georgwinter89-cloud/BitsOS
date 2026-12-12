@@ -28,8 +28,6 @@ use uapi::errno::*;
 pub use uapi::errno::EOWNERDEAD;
 /// `NTSYNC_MAX_WAIT_COUNT`: objects per wait (the ABI's own bound, not a V2 limit).
 pub const MAX_WAIT_COUNT: usize = 64;
-/// A sleeping wait looks at its end conditions at least this often (a missed kick costs at most this).
-const SLICE_NS: u64 = 50_000_000;
 
 klog::counter!(WAITS, "ntsync.waits");
 klog::counter!(SLEEPS, "ntsync.sleeps");
@@ -427,17 +425,18 @@ pub fn wait(dev: &Device, req: &Wait<'_>, intr: Interrupted<'_>) -> Result<(u32,
             break;
         }
         let left = match req.deadline {
-            None => SLICE_NS,
+            None => None,
             Some(d) => {
                 if expired(Some(d)) {
                     end = Err(ETIMEDOUT);
                     break;
                 }
-                mono_deadline(d).saturating_sub(time::now_ns()).clamp(1, SLICE_NS)
+                Some(mono_deadline(d).saturating_sub(time::now_ns()).max(1))
             }
         };
         SLEEPS.inc();
-        w.wq.wait_until_timeout(|| w.done() || intr().is_some(), left);
+        // A kill or signal kicks the sleeper (`kick_thread`) and `intr` is in its look: no slice.
+        w.wq.wait_until_for(|| w.done() || intr().is_some(), left);
     }
 
     {

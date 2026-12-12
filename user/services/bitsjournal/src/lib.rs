@@ -6,14 +6,13 @@
 //! with `since`/`until`. A Reload or reboot waits (bounded) until it has written the last records (`F`/`A`).
 #![forbid(unsafe_code)]
 
-pub mod fields;
+pub use fieldfilter as fields;
 pub mod line;
 pub mod query;
 pub mod serve;
 pub mod settings;
 pub mod store;
 
-use std::io::Write;
 
 /// The journal's folder (root only).
 pub const DIR: &str = "/data/system/journal";
@@ -22,20 +21,12 @@ pub const NODE: &str = "/dev/bitsos/events";
 
 /// One line to the kernel log (`/dev/kmsg`), else to stderr.
 pub fn log(msg: &str) {
-    kmsg("", msg);
+    svcevents::line("bitsjournal", None, msg);
 }
 
 /// `log` at level Warn (`<4>`, as Linux's devkmsg_emit reads it).
 pub fn log_warn(msg: &str) {
-    kmsg("<4>", msg);
-}
-
-fn kmsg(prio: &str, msg: &str) {
-    let line = format!("bitsjournal: {msg}\n");
-    let sent = std::fs::OpenOptions::new().write(true).open("/dev/kmsg").and_then(|mut f| f.write_all(format!("{prio}{line}").as_bytes())).is_ok();
-    if !sent {
-        eprint!("{line}");
-    }
+    svcevents::line("bitsjournal", Some(svcevents::Level::Warn), msg);
 }
 
 /// UTC milliseconds now (0 without a wall clock).
@@ -90,6 +81,16 @@ pub fn data_state(text: Option<&str>) -> DataState {
         DataState::Pending
     } else {
         DataState::Never(t.to_string())
+    }
+}
+
+/// The state file read now. Not there yet is `Pending` (the kernel has not written it); a file that is there but
+/// cannot be read is `Pending` as well, and the second value is the error, for the caller to say once.
+pub fn read_data_state() -> (DataState, Option<String>) {
+    match std::fs::read_to_string(DATA_STATE) {
+        Ok(t) => (data_state(Some(&t)), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (data_state(None), None),
+        Err(e) => (data_state(None), Some(format!("{DATA_STATE}: {e}"))),
     }
 }
 

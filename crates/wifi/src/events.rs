@@ -4,7 +4,7 @@
 //! an event (R8i): the types below have no field that could carry one.
 //!
 //! A caller that does not drain must not grow memory without end: past `cap` entries the oldest
-//! go and are counted (as rtw89-core's EventLog).
+//! go and are counted. rtw89-core re-exports this log.
 
 use alloc::vec::Vec;
 use core::fmt;

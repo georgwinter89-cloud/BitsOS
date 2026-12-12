@@ -20,7 +20,7 @@
 //! which would repair in the background what the set-up broke on purpose, is off until step 3.
 //!
 //! 2. `SETTLED` 5-page blocks out of the reserve under a spin lock that stay (long-lived takers: what a slab page or a driver's buffer
-//!    taken that way does). They leave the reserve below its low mark; within `WHOLE_MS` it must be whole again
+//!    taken that way does). They leave the reserve below its low mark; it must be whole again (no change for `WHOLE_MS` is red)
 //!    with the blocks still held: free pageblocks joined (made by compaction, nothing else is free), the
 //!    pageblocks the blocks settled in were handed over.
 //! 3. `LOAD_MS` of load: a reader fills the cache with a third file (reclaim keeps up), a thread that may wait
@@ -28,7 +28,7 @@
 //!    cache), another takes and drops GPU-like buffers (`DmaPages`), and the test takes 5-page blocks under a spin
 //!    lock: most dropped at once, some held to the end. No block under the spin lock may fail, and no object of
 //!    the thread that may wait.
-//! 4. Within `WHOLE_MS` after the load no zone's reserve is low, it has not grown past its size, and a 5-page
+//! 4. After the load (no change for `WHOLE_MS` is red) no zone's reserve is low, it has not grown past its size, and a 5-page
 //!    block under a spin lock succeeds at the end.
 //!
 //! QemuOnly: it fills the machine's memory (the 2 GiB gate boot; on a bigger machine it fails).
@@ -56,6 +56,29 @@ const LOAD_MS: u64 = 4000;
 /// Blocks of step 3 held to the end.
 const KEPT: usize = 100;
 const WHOLE_MS: u64 = 10_000;
+
+/// The reserve's stats once `done` holds for them, waited for as long as the refill moves: red only after
+/// `WHOLE_MS` in which the reserve's frames, pageblocks, refills and hand-overs and compaction's moves and
+/// clears all stayed as they were (C1: a loaded host slows the refill down, it does not stop it). Compaction's
+/// scanning is no progress: kcompactd scans in the background whether the reserve gains or not, so a wait on it
+/// would not end.
+fn settle(b: &mm_core::Buddy, done: impl Fn(&mm_core::buddy::ReserveStats) -> bool) -> mm_core::buddy::ReserveStats {
+    let seen = |s: &mm_core::buddy::ReserveStats| {
+        let c = b.compact_stats();
+        (s.free, s.pageblocks, s.refilled, s.handed, c.moved, c.cleared)
+    };
+    let mut s = b.reserve_stats();
+    let (mut last, mut since) = (seen(&s), time::now_ns());
+    while !done(&s) && time::now_ns() - since < WHOLE_MS * 1_000_000 {
+        sched::sleep_ms(20);
+        s = b.reserve_stats();
+        let now = seen(&s);
+        if now != last {
+            (last, since) = (now, time::now_ns());
+        }
+    }
+    s
+}
 
 /// A file of zero pages: a read brings one page in, nothing more.
 struct Zeros;
@@ -257,16 +280,12 @@ fn load() -> TestResult {
     kassert!(low || s3.refilled > s2.refilled, "{SETTLED} long-lived blocks ({} of them out of the reserve) did not bring it below its low mark: {s3:?}", s3.takes[3] - s2.takes[3]);
     let whole = |s: &mm_core::buddy::ReserveStats| (0..2).all(|z| s.pageblocks[z] == s.target[z] && s.free[z] * 16 >= s.target[z] * PAGEBLOCK_FRAMES * 15);
     let t0 = time::now_ns();
-    let mut s4 = b.reserve_stats();
     let after_settling = s3.free.iter().sum::<u64>();
-    while !(whole(&s4) && s4.refilled > s2.refilled) && time::now_ns() - t0 < WHOLE_MS * 1_000_000 {
-        sched::sleep_ms(20);
-        s4 = b.reserve_stats();
-    }
+    let s4 = settle(b, |s| whole(s) && s.refilled > s2.refilled);
     klog::event!(Info, "mm", "ktest.highatomic_whole", after_ms = (time::now_ns() - t0) / 1_000_000, settled = SETTLED, from_reserve = s3.takes[3] - s2.takes[3], foreign = foreign.len(),
         free_low = after_settling, free_now = s4.free.iter().sum::<u64>(), reserve_frames = target * PAGEBLOCK_FRAMES, pageblocks = s4.pageblocks.iter().sum::<u64>(),
         refilled = s4.refilled - s2.refilled, handed_over = s4.handed - s2.handed);
-    kassert!(whole(&s4), "the reserve is not whole {WHOLE_MS} ms after {SETTLED} blocks settled in it: {s4:?}");
+    kassert!(whole(&s4), "the reserve is not whole after {SETTLED} blocks settled in it, and nothing changed for {WHOLE_MS} ms: {s4:?}");
     kassert!(s4.refilled > s2.refilled && s4.handed > s2.handed, "whole without a refill and a hand-over: {s4:?}");
     kassert!(kept.len() == SETTLED, "the blocks are still held");
     // The load runs on the machine as it is.
@@ -349,13 +368,10 @@ fn load() -> TestResult {
 
     // 4. Not low, not grown, and the block of the crash.
     let t0 = time::now_ns();
-    while b.reserve_low() && time::now_ns() - t0 < WHOLE_MS * 1_000_000 {
-        sched::sleep_ms(20);
-    }
-    let s6 = b.reserve_stats();
+    let s6 = settle(b, |_| !b.reserve_low());
     klog::event!(Info, "mm", "ktest.highatomic_end", after_ms = (time::now_ns() - t0) / 1_000_000, reserve_free = s6.free.iter().sum::<u64>(),
         pageblocks = s6.pageblocks.iter().sum::<u64>(), refilled = s6.refilled - s0.refilled, handed_over = s6.handed - s0.handed, kept = kept.len());
-    kassert!(!b.reserve_low(), "the reserve is still low {WHOLE_MS} ms after the load: {s6:?}");
+    kassert!(!b.reserve_low(), "the reserve is still low after the load, and nothing changed for {WHOLE_MS} ms: {s6:?}");
     kassert!(s6.pageblocks.iter().zip(s6.target).all(|(p, t)| *p <= t), "the reserve grew past its size: {s6:?}");
     kassert!(atomic_block(&lock).is_some(), "the 5-page block under a spin lock failed at the end: {:?}", b.reserve_stats());
 

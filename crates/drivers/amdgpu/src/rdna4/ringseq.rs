@@ -13,9 +13,7 @@
 //!   under each compute pipe's selection first, init.txt 9811-9816, which this stage does not, so the compute
 //!   pipes read 0x01800000 here, not late's 0x05000000) and Linux's change of each as the writes; only in the
 //!   first call of a boot;
-//! - the TLB flush after the IB page's bind and after its unbind, once MES runs (`linuxseq::bind_flush_mes`);
-//! - the HDP flush of `amdgpu_gfx_mes_enable_kcq` before comp_1.0.0's map again (section mes's HDP line) and
-//!   the ring test after it (gc-ring's first test: the poison and its wait).
+//! - the TLB flush after the IB page's bind and after its unbind, once MES runs (`linuxseq::bind_flush_mes`).
 
 use super::chainseq::{Said, Verdict};
 use super::linuxseq::compare::Compare;
@@ -49,23 +47,12 @@ pub fn eop_unit() -> Result<Vec<Line<'static>>, String> {
     Ok(out)
 }
 
-/// The HDP flush before a map and one ring test after it.
-fn remap_unit() -> Result<Vec<Line<'static>>, String> {
-    let mes = section("mes")?;
-    let hdp = mes.lines.iter().find(|l| matches!(l.what, What::Hdp { .. })).copied().ok_or("mes.txt holds no HDP flush")?;
-    let ring = section("gc-ring")?;
-    let at = ring.lines.iter().position(|l| matches!(l.what, What::Write { name: "SCRATCH_REG0", .. })).ok_or("gc-ring.txt holds no ring test")?;
-    let test = ring.lines.get(at..at + 2).filter(|t| matches!(t[1].what, What::Wait { .. })).ok_or("gc-ring.txt's ring test has no wait")?;
-    Ok([hdp].into_iter().chain(test.iter().copied()).collect())
-}
-
 /// What a whole call of `ringtest` makes, in order: the enables (`eop`: not yet on in this boot), the bind's
-/// flush, the remap's flush and test, the unbind's flush.
+/// flush, the unbind's flush.
 pub fn expected(eop: bool) -> Result<Vec<Line<'static>>, String> {
     let flush = bind_flush_mes()?;
     let mut v = if eop { eop_unit()? } else { Vec::new() };
     v.extend(flush.iter().copied());
-    v.extend(remap_unit()?);
     v.extend(flush);
     Ok(v)
 }
@@ -107,7 +94,7 @@ pub fn rungs_judge(pass: bool, trail: &[Access], lost: u64, regs: &Regs14, irq: 
         Ok(answers) => {
             let (scope, said) = if pass { ("equal", Said::Equal) } else { ("the same as Linux's as far as the stage came", Said::AsFar) };
             let card = if answers == 0 { String::new() } else { format!("; {answers} answers of the card are not the trace's") };
-            Verdict { section: "gc-ring", said, answers, line: format!("linuxseq gc-ring: {scope}: the call's register accesses are Linux's forms, line for line: {forms}the TLB flush through MES after the IB page's bind and after its unbind, the HDP flush and the ring test of comp_1.0.0 mapped again{card}{handled}; {NO_SECTION}") }
+            Verdict { section: "gc-ring", said, answers, line: format!("linuxseq gc-ring: {scope}: the call's register accesses are Linux's forms, line for line: {forms}the TLB flush through MES after the IB page's bind and after its unbind{card}{handled}; {NO_SECTION}") }
         }
         Err(e) => {
             klog::event!(Warn, "gx", "rdna4.linuxseq.differs", stage = "ringtest", section = "gc-ring", what = e.as_str(); "a stage's accesses are not Linux's");

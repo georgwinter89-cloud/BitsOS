@@ -28,6 +28,8 @@
 mod again;
 mod clean;
 pub mod disk;
+pub(crate) mod halt;
+mod keep;
 pub mod record;
 pub mod symbols;
 pub mod text;
@@ -72,6 +74,17 @@ pub enum Action {
     Halt { qemu_exit: bool },
     /// Reset the machine after this many seconds.
     Reboot { secs: u64 },
+}
+
+impl Action {
+    /// When the kernel resets the machine itself: `panic_delay` for a reboot, `None` for a halt (the watchdog chip's
+    /// grace is then the margin alone, `clean::watchdog`).
+    pub fn own_reset_s(self) -> Option<u64> {
+        match self {
+            Action::Reboot { secs } => Some(secs),
+            Action::Halt { .. } => None,
+        }
+    }
 }
 
 /// The CONFIG values: (mode, delay in s, the first problem found). Bad values keep the defaults.
@@ -314,7 +327,7 @@ fn init_reset() -> &'static str {
 /// Resets the machine in the MCP `reboot`'s order (`acpi::power::reboot_plan`): the FADT register, then hal's
 /// last resorts (0xCF9 hard, 0xCF9 full, 8042, triple fault). Each path is logged before it is tried (RB-13: the
 /// mirror's last line names the one that reset). Lock- and allocation-free.
-fn reset_machine() -> ! {
+pub(crate) fn reset_machine() -> ! {
     let io = RESET_IO.load(Ordering::Acquire);
     let mut n = 0;
     if io != NO_RESET {
@@ -1042,9 +1055,8 @@ pub fn report(info: &core::panic::PanicInfo<'_>) -> ! {
 
     // 2. The other CPUs (normally stopped already by the kernel's panic handler, see `stop_others`).
     stop_others();
-    let rd = |i: usize| STOP_ROUND[i].load(Ordering::Acquire);
-    let round = hal::nmi::Round { asked: rd(0) as usize, answered: rd(1) as usize, send_failed: rd(2) as usize, not_online: rd(5) as usize, ns: rd(3) };
-    match rd(4) {
+    let (round, stop_error) = keep::stop_round();
+    match stop_error {
         0 => {
             klog::try_event!(Error, "crash", "cpus.stopped", asked = round.asked, answered = round.answered, send_failed = round.send_failed, not_online = round.not_online, us = round.ns / 1000);
         }
@@ -1055,12 +1067,9 @@ pub fn report(info: &core::panic::PanicInfo<'_>) -> ! {
     }
     klog::flush_emergency();
     // RB-13: the watchdog waits for the panic's own reset (`clean`).
-    let reboot = match action() {
-        Action::Reboot { secs } => Some(secs),
-        Action::Halt { .. } => None,
-    };
-    if let Some(secs) = reboot {
-        clean::watchdog(secs, Some(&mut page));
+    let stop = action();
+    if stop.own_reset_s().is_some() {
+        clean::watchdog(stop, Some(&mut page));
     }
 
     // 3. This CPU (from the caller of `report`: the panic handler, then core's panic machinery, then the code).
@@ -1079,7 +1088,7 @@ pub fn report(info: &core::panic::PanicInfo<'_>) -> ! {
     }
     klog::flush_emergency();
     // RB-13: the xHCI controllers halted and reset before the reset, their lines early in the record (`clean`).
-    if reboot.is_some() {
+    if stop.own_reset_s().is_some() {
         clean::devices(Some(&mut page));
     }
 
@@ -1109,28 +1118,9 @@ pub fn report(info: &core::panic::PanicInfo<'_>) -> ! {
     page.ram_line(l.as_str());
 
     // 5. The record.
-    page.log_tail(seq0);
-    let (bi, _) = boot::boot_info().unzip();
-    let h = Header {
-        body_len: 0,
-        flags: if exception { flags::EXCEPTION } else { 0 } | if again::hang(me) { disk::format::flags::HANG } else { 0 },
-        boot_id: my_boot_id(),
-        time_ns: up,
-        reload: bi.and_then(|b| b.reload()).map_or(0, |r| r.counter),
-        generation: bi.and_then(|b| b.generation()).map_or(0, |g| g.number),
-        cpu: me as u32,
-        cpus_asked: round.asked.min(u16::MAX as usize) as u16,
-        cpus_answered: round.answered.min(u16::MAX as usize) as u16,
-    };
-    match hal::panic::crash_page() {
-        Some((phys, _)) if page.on => {
-            let bytes = page.commit(h);
-            klog::try_event!(Error, "crash", "record.written", phys = klog::Hex(phys), bytes = bytes, cut = page.cut; "kept for the next boot if RAM survives the reset");
-        }
-        _ => {
-            klog::try_event!(Warn, "crash", "record.none"; "no crash page: nothing kept for the next boot");
-        }
-    }
+    let record_flags = if exception { flags::EXCEPTION } else { 0 } | if again::hang(me) { disk::format::flags::HANG } else { 0 };
+    // The body's bytes are in the event `record.written`; the disk copy below needs only the header.
+    let (h, _bytes) = keep::keep(&mut page, seq0, record_flags, up, me, &round);
     // CRASHDISK: the disk copy, which survives a cold reset.
     let mut dflags = if exception { disk::format::flags::EXCEPTION } else { 0 };
     if again::hang(me) {
@@ -1186,7 +1176,7 @@ pub fn finish(a: Action) -> ! {
         }
         Action::Reboot { secs } => {
             // Done in `report` already, unless the report itself panicked (each step runs once).
-            clean::watchdog(secs, None);
+            clean::watchdog(a, None);
             clean::devices(None);
             klog::try_event!(Error, "crash", "reboot", in_s = secs; "restarting the machine in {secs} s");
             klog::flush_emergency();

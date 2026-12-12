@@ -356,3 +356,75 @@ fn a_full_disk_says_what_to_do() {
     assert!(super::image::full_disk("x: There is not enough space on the disk. (os error 112)".into(), d).contains("is full"));
     assert_eq!(super::image::full_disk("x: permission denied (os error 13)".into(), d), "x: permission denied (os error 13)");
 }
+
+/// Outcome 3: a /dev/kvm that is there but cannot be opened is NoAccess, as always; a missing right is what the note
+/// says, any other error is noted beside it.
+#[cfg(unix)]
+#[test]
+fn a_kvm_that_cannot_be_opened_says_why() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Scratch::new("qemu-kvm");
+    let r = &s.0;
+    put(r, "dev/kvm", "");
+    std::fs::set_permissions(r.join("dev/kvm"), std::fs::Permissions::from_mode(0)).unwrap();
+    assert!(std::fs::File::open(r.join("dev/kvm")).is_err(), "still readable at mode 0: the host tests do not run as root");
+    crate::ui::take_notes();
+    assert_eq!(host::kvm(r), Kvm::NoAccess);
+    assert!(crate::ui::take_notes().is_empty(), "no right: the note says it");
+    std::fs::remove_file(r.join("dev/kvm")).unwrap();
+    std::fs::create_dir_all(r.join("dev/kvm")).unwrap();
+    assert_eq!(host::kvm(r), Kvm::NoAccess);
+    assert!(crate::ui::take_notes().iter().any(|n| n.contains("cannot open") && n.contains("dev/kvm")));
+}
+
+/// QEMU's pid file: not there is no QEMU, a stale pid is no QEMU; a file that cannot be read or holds no number is an
+/// error (QEMU may run), as is a process whose command line cannot be read.
+#[test]
+fn an_unreadable_pid_file_means_qemu_may_run() {
+    use super::setup::running;
+    let s = Scratch::new("pidfile");
+    let (pid, img, proc) = (s.0.join("qemu.pid"), s.0.join("bitsos.img"), s.0.join("proc"));
+    assert_eq!(running(&pid, &img, &proc), Ok(false), "no pid file");
+    std::fs::create_dir(&pid).unwrap();
+    assert!(running(&pid, &img, &proc).unwrap_err().contains("qemu.pid cannot be read"));
+    std::fs::remove_dir(&pid).unwrap();
+    for text in ["abc\n", "", "12 34"] {
+        std::fs::write(&pid, text).unwrap();
+        assert!(running(&pid, &img, &proc).unwrap_err().contains("qemu.pid holds no process number"), "{text:?}");
+    }
+    std::fs::write(&pid, "4242\n").unwrap();
+    assert_eq!(running(&pid, &img, &proc), Ok(false), "a process that is gone");
+    put(&proc, "4242/cmdline", &format!("qemu-system-x86_64\0-drive\0file={},format=raw\0", img.display()));
+    assert_eq!(running(&pid, &img, &proc), Ok(true));
+    put(&proc, "4242/cmdline", "bash\0");
+    assert_eq!(running(&pid, &img, &proc), Ok(false), "the number went to another program");
+    std::fs::remove_file(proc.join("4242/cmdline")).unwrap();
+    std::fs::create_dir(proc.join("4242/cmdline")).unwrap();
+    assert!(running(&pid, &img, &proc).unwrap_err().contains("4242/cmdline cannot be read"));
+    // This host's own /proc: this test is no QEMU of that image.
+    std::fs::write(&pid, std::process::id().to_string()).unwrap();
+    assert_eq!(running(&pid, &img, Path::new("/proc")), Ok(false));
+}
+
+/// The QEMU mode refuses before anything changes when QEMU may still run from the image: a pid file that cannot be
+/// read or holds no number says what to do when no QEMU window is open; no pid file goes on.
+#[test]
+fn qemu_mode_refuses_while_qemu_may_run() {
+    let s = Scratch::new("pid-refuse");
+    let l = Layout { dir: s.0.clone(), os: Os::Linux };
+    let proc = s.0.join("proc");
+    std::fs::write(l.image(), b"BitsOS image").unwrap();
+    assert_eq!(super::not_running(&l, &proc), Ok(()), "no pid file");
+    std::fs::create_dir(l.pidfile()).unwrap();
+    let e = super::not_running(&l, &proc).unwrap_err();
+    assert!(e.starts_with("refused: ") && e.contains("cannot be read") && e.contains("QEMU may still run"), "{e}");
+    assert!(e.contains(&format!("if no QEMU window is open, delete {}", l.pidfile().display())) && e.ends_with("Nothing was changed."), "{e}");
+    std::fs::remove_dir(l.pidfile()).unwrap();
+    std::fs::write(l.pidfile(), "garbage").unwrap();
+    assert!(super::not_running(&l, &proc).unwrap_err().contains("holds no process number"));
+    std::fs::write(l.pidfile(), "77").unwrap();
+    put(&proc, "77/cmdline", &format!("qemu-system-x86_64\0-drive\0file={}\0", l.image().display()));
+    let e = super::not_running(&l, &proc).unwrap_err();
+    assert!(e.starts_with("BitsOS is running in QEMU") && !e.contains("delete"), "{e}");
+    assert_eq!(std::fs::read(l.image()).unwrap(), b"BitsOS image");
+}

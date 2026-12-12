@@ -9,7 +9,7 @@ pub mod wire;
 
 use super::{ToolAnswer, ToolSpec};
 use crate::json::{self, Json};
-use crate::net::Ctl;
+use httpc::Ctl;
 use crate::term::wrap;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -116,7 +116,7 @@ impl LocalTools {
     fn start(path: &Path, never: Option<&Path>, budget: usize, list_wait: Duration, call_wait: Duration) -> Result<LocalTools, Why> {
         let mut t = LocalTools { path: path.to_path_buf(), never: never.map(Path::to_path_buf), budget, specs: Vec::new(), left_out: 0, call_wait, next_id: Cell::new(1) };
         let (id, line) = t.request("tools/list", None);
-        let ctl = Ctl { deadline: Instant::now() + list_wait, budget, cancel: &|| false };
+        let ctl = Ctl { deadline: Some(Instant::now() + list_wait), idle: None, budget, cancel: &|| false };
         let answer = wire::exchange(t.to(), &line, &ctl).map_err(why)?;
         (t.specs, t.left_out) = list::specs(&result_of(&answer, id)?);
         Ok(t)
@@ -146,7 +146,7 @@ impl LocalTools {
         if line.len() >= LINE_MAX {
             return Err(format!("the arguments are larger than BitsOS takes for one local tool call ({} KiB); send less", LINE_MAX / 1024));
         }
-        let ctl = Ctl { deadline: Instant::now() + self.call_wait, budget: self.budget, cancel: stop };
+        let ctl = Ctl { deadline: Some(Instant::now() + self.call_wait), idle: None, budget: self.budget, cancel: stop };
         let answer = wire::exchange(self.to(), &line, &ctl).map_err(|f| match f {
             Fail::Cancelled => "stopped: Georg pressed Esc while the tool ran".to_string(),
             Fail::Hang => "the tool did not answer in time; the call was given up".to_string(),

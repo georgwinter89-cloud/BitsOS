@@ -5,19 +5,15 @@
 
 use super::pkgs::{Linker, List};
 use super::trigger::{self, Outcome, Result1};
+use super::trigout::Output;
 use crate::fsx::{self, err};
+use crate::kind::{Kind, KindOf, Refusal};
 use crate::manifest::{FILE_NAME, FORMAT_REPO, FileEntry, Launch, Manifest, Origin, Symlink, TriggerOut, Uses};
 use crate::perm::{Permission, Want};
 use crate::store::Store;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-
-/// A trigger's output file is bounded like a manifest's input (R1: one input's bound).
-const OUTPUT_MAX: u64 = 512 << 20;
-const O_NOFOLLOW: i32 = 0o400000;
-const O_NONBLOCK: i32 = 0o4000;
 
 pub struct Part {
     pub pkg: String,
@@ -100,8 +96,27 @@ fn parents(p: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Builds the version in `apps/<prog>/.new-<version>` and renames it into place. `parts` in install order.
-pub fn build(st: &Store, lk: &mut Linker, prog: &str, version: &str, parts: &[Part], de: &str, en: &str) -> Result<Built, String> {
-    // The merged tree, checked before anything is written.
+pub fn build(st: &Store, lk: &mut Linker, n: &Names, parts: &[Part]) -> Result<Built, Refusal> {
+    let (prog, version) = (n.prog, n.version);
+    let at = merged(parts).kind(Kind::Conflict)?;
+    let staging = prepare_staging(st, prog, version)?;
+    let r = fill(&staging, lk, n, parts, &at);
+    match r {
+        Ok(b) => {
+            crate::cut::step("rename version into place");
+            fsx::rename(&staging, &st.version_dir(prog, version))?;
+            Ok(b)
+        }
+        Err(e) => {
+            fsx::drop_tree(&staging, "pkg.tree.staging_left");
+            Err(e.into())
+        }
+    }
+}
+
+/// The merged tree of `parts`, checked before anything is written: a path two packages bring, or a file or link
+/// where another package puts something below, refuses the program (as pacman).
+fn merged(parts: &[Part]) -> Result<BTreeMap<String, (K, usize)>, String> {
     let mut at: BTreeMap<String, (K, usize)> = BTreeMap::new();
     for (pi, p) in parts.iter().enumerate() {
         let mut put = |path: &str, k: K| -> Result<(), String> {
@@ -135,136 +150,178 @@ pub fn build(st: &Store, lk: &mut Linker, prog: &str, version: &str, parts: &[Pa
             }
         }
     }
+    Ok(at)
+}
+
+/// A fresh, empty staging folder `apps/<prog>/.new-<version>` (a leftover of a cut run removed first).
+fn prepare_staging(st: &Store, prog: &str, version: &str) -> Result<std::path::PathBuf, String> {
     let pkg_dir = st.pkg(prog);
     fsx::mkdir(&pkg_dir, 0o755)?;
     let staging = pkg_dir.join(format!(".new-{version}"));
     fsx::remove_tree(&staging)?;
     crate::cut::step("create staging");
     fsx::mkdir(&staging, 0o755)?;
-    let r = (|| {
-        let root = staging.join("root");
-        fsx::mkdir(&root, 0o755)?;
-        let mut files: BTreeMap<String, FileEntry> = BTreeMap::new();
-        let mut links: BTreeMap<String, String> = BTreeMap::new();
-        let mut dirs: Vec<String> = Vec::new();
-        for (path, (k, pi)) in &at {
-            let dst = root.join(path);
-            match k {
-                K::Dir => {
-                    fsx::mkdir(&dst, 0o755)?;
-                    dirs.push(path.clone());
-                }
-                K::File(i) => {
-                    let f = &parts[*pi].list.files[*i];
-                    lk.link(f, &dst)?;
-                    files.insert(path.clone(), f.clone());
-                }
-                K::Link(i) => {
-                    let l = &parts[*pi].list.symlinks[*i];
-                    std::os::unix::fs::symlink(&l.target, &dst).map_err(|e| err(&dst, e))?;
-                    links.insert(path.clone(), l.target.clone());
-                }
+    Ok(staging)
+}
+
+/// The names the new version carries, and the Zusätze it was installed with.
+pub struct Names<'a> {
+    pub prog: &'a str,
+    pub version: &'a str,
+    pub with: &'a [String],
+    pub de: &'a str,
+    pub en: &'a str,
+}
+
+/// The version's `root/` as it is being built: its files, links and folders by path below `root/`.
+struct Tree {
+    files: BTreeMap<String, FileEntry>,
+    links: BTreeMap<String, String>,
+    dirs: Vec<String>,
+}
+
+/// The staging folder filled: the parts' tree, the hooks' outputs, then the manifest, written and sealed.
+fn fill(staging: &Path, lk: &mut Linker, n: &Names, parts: &[Part], at: &BTreeMap<String, (K, usize)>) -> Result<Built, String> {
+    let root = staging.join("root");
+    fsx::mkdir(&root, 0o755)?;
+    let mut t = place_parts(&root, lk, parts, at)?;
+    let (results, outs) = run_hooks(staging, &root, lk, parts, &mut t)?;
+    let launch = launchers(&root, &t.files);
+    let program = program_in(n.prog, &t, &launch);
+    let m = Manifest {
+        format: FORMAT_REPO,
+        name: n.prog.to_string(),
+        version: n.version.to_string(),
+        de: n.de.to_string(),
+        en: n.en.to_string(),
+        program: program.map(|p| format!("root/{p}")),
+        files: t.files.into_iter().map(|(p, mut f)| {
+            f.path = format!("root/{p}");
+            f
+        }).collect(),
+        symlinks: t.links.into_iter().map(|(p, t)| Symlink { path: format!("root/{p}"), target: t }).collect(),
+        dirs: std::iter::once("root".to_string()).chain(t.dirs.into_iter().map(|d| format!("root/{d}"))).collect(),
+        permissions: wanted(&launch),
+        actions: Vec::new(),
+        services: Vec::new(),
+        settings: Vec::new(),
+        origins: parts.iter().map(|p| p.origin.clone()).collect(),
+        uses: parts.iter().map(|p| Uses { pkg: p.pkg.clone(), version: p.folder.clone() }).collect(),
+        launch,
+        triggers: outs,
+        with: n.with.to_vec(),
+    };
+    // What the parser will read back is what is written (format 2's own checks run on it here).
+    let text = m.to_text();
+    Manifest::from_text(&text).map_err(|e| format!("Manifest der neuen Version: {e}"))?;
+    fsx::write_atomic(&staging.join(FILE_NAME), text.as_bytes(), 0o444)?;
+    fsx::seal_dirs(&staging)?;
+    Ok(Built { manifest: m, triggers: results })
+}
+
+/// Every path of the merged tree into `root`: folders made, files linked from the store, links created.
+fn place_parts(root: &Path, lk: &mut Linker, parts: &[Part], at: &BTreeMap<String, (K, usize)>) -> Result<Tree, String> {
+    let mut t = Tree { files: BTreeMap::new(), links: BTreeMap::new(), dirs: Vec::new() };
+    for (path, (k, pi)) in at {
+        let dst = root.join(path);
+        match k {
+            K::Dir => {
+                fsx::mkdir(&dst, 0o755)?;
+                t.dirs.push(path.clone());
             }
-        }
-        // The hooks, in the staging view (BTreeMap order is a parent before its children, so folders exist).
-        let work = staging.join(".trig");
-        fsx::mkdir(&work, 0o755)?;
-        let closure: Vec<(String, &List)> = parts.iter().map(|p| (p.pkg.clone(), &p.list)).collect();
-        let results = trigger::Runner::new(&root, &work).run_all(&closure);
-        let mut outs = Vec::new();
-        for r in &results {
-            match &r.outcome {
-                Outcome::Emulated(list) => {
-                    for (rel, src) in list {
-                        let fe = place_output(lk, &root, rel, src, &mut files, &mut links, &mut dirs)?;
-                        outs.push(TriggerOut { hook: r.hook.clone(), tool: r.tool.clone(), output: format!("root/{rel}"), sha256: fe.sha256.clone() });
-                    }
-                }
-                Outcome::Links(list) => {
-                    for (rel, target) in list {
-                        if files.contains_key(rel) || links.contains_key(rel) {
-                            continue;
-                        }
-                        ensure_dirs(&root, rel, &mut dirs)?;
-                        let dst = root.join(rel);
-                        std::os::unix::fs::symlink(target, &dst).map_err(|e| err(&dst, e))?;
-                        links.insert(rel.clone(), target.clone());
-                    }
-                }
-                _ => {}
+            K::File(i) => {
+                let f = &parts[*pi].list.files[*i];
+                lk.link(f, &dst)?;
+                t.files.insert(path.clone(), f.clone());
             }
-        }
-        fsx::remove_tree(&work)?;
-        crate::cut::step("after triggers");
-        // Launchers: every shown .desktop file of usr/share/applications.
-        let mut launch = Vec::new();
-        for (p, f) in &files {
-            if let Some(n) = p.strip_prefix("usr/share/applications/")
-                && n.ends_with(".desktop")
-                && !n.contains('/')
-                && f.size <= 1 << 20
-                && let Ok(t) = fs::read_to_string(root.join(p))
-                && let Some((name, exec, icon, cats)) = desktop(&t)
-            {
-                launch.push(Launch { desktop: format!("root/{p}"), name, exec, icon, categories: cats });
+            K::Link(i) => {
+                let l = &parts[*pi].list.symlinks[*i];
+                std::os::unix::fs::symlink(&l.target, &dst).map_err(|e| err(&dst, e))?;
+                t.links.insert(path.clone(), l.target.clone());
             }
-        }
-        let runnable = |rel: &str| files.get(rel).is_some_and(|f| f.exec) || links.contains_key(rel);
-        let mut program = None;
-        for l in &launch {
-            let w = exec_word(&l.exec);
-            let rel = if let Some(a) = w.strip_prefix('/') { a.to_string() } else { format!("usr/bin/{w}") };
-            if !w.is_empty() && runnable(&rel) {
-                program = Some(rel);
-                break;
-            }
-        }
-        if program.is_none() && runnable(&format!("usr/bin/{prog}")) {
-            program = Some(format!("usr/bin/{prog}"));
-        }
-        if program.is_none() {
-            program = files.iter().find(|(p, f)| f.exec && p.strip_prefix("usr/bin/").is_some_and(|b| !b.contains('/'))).map(|(p, _)| p.clone());
-        }
-        let m = Manifest {
-            format: FORMAT_REPO,
-            name: prog.to_string(),
-            version: version.to_string(),
-            de: de.to_string(),
-            en: en.to_string(),
-            program: program.map(|p| format!("root/{p}")),
-            files: files.into_iter().map(|(p, mut f)| {
-                f.path = format!("root/{p}");
-                f
-            }).collect(),
-            symlinks: links.into_iter().map(|(p, t)| Symlink { path: format!("root/{p}"), target: t }).collect(),
-            dirs: std::iter::once("root".to_string()).chain(dirs.into_iter().map(|d| format!("root/{d}"))).collect(),
-            permissions: wanted(&launch),
-            actions: Vec::new(),
-            services: Vec::new(),
-            settings: Vec::new(),
-            origins: parts.iter().map(|p| p.origin.clone()).collect(),
-            uses: parts.iter().map(|p| Uses { pkg: p.pkg.clone(), version: p.folder.clone() }).collect(),
-            launch,
-            triggers: outs,
-        };
-        // What the parser will read back is what is written (format 2's own checks run on it here).
-        let text = m.to_text();
-        Manifest::from_text(&text).map_err(|e| format!("Manifest der neuen Version: {e}"))?;
-        fsx::write_atomic(&staging.join(FILE_NAME), text.as_bytes(), 0o444)?;
-        fsx::seal_dirs(&staging)?;
-        Ok(Built { manifest: m, triggers: results })
-    })();
-    match r {
-        Ok(b) => {
-            crate::cut::step("rename version into place");
-            fsx::rename(&staging, &st.version_dir(prog, version))?;
-            Ok(b)
-        }
-        Err(e) => {
-            let _ = fsx::remove_tree(&staging);
-            Err(e)
         }
     }
+    Ok(t)
+}
+
+/// The hooks, in the staging view (BTreeMap order is a parent before its children, so folders exist): their
+/// outputs join the tree; their results and the outputs' records for the manifest. The work folder `.trig` is
+/// root's alone (RV-6): the runs' output folders inside it are reached only through the descriptors root holds.
+fn run_hooks(staging: &Path, root: &Path, lk: &mut Linker, parts: &[Part], t: &mut Tree) -> Result<(Vec<Result1>, Vec<TriggerOut>), String> {
+    let work = staging.join(".trig");
+    fsx::mkdir(&work, 0o700)?;
+    let r = hooks_in(&work, root, lk, parts, t);
+    // Also after a failure: the folder must not reach the version. A tool of a run may still be alive and change
+    // its output folder; std's remove_dir_all opens every folder below without following a link and removes
+    // names relative to it (unlinkat), so a link it puts there is removed, never followed.
+    let gone = fs::remove_dir_all(&work).map_err(|e| err(&work, e));
+    let r = r?;
+    gone?;
+    crate::cut::step("after triggers");
+    Ok(r)
+}
+
+fn hooks_in(work: &Path, root: &Path, lk: &mut Linker, parts: &[Part], t: &mut Tree) -> Result<(Vec<Result1>, Vec<TriggerOut>), String> {
+    let closure: Vec<(String, &List)> = parts.iter().map(|p| (p.pkg.clone(), &p.list)).collect();
+    let results = trigger::Runner::new(root, work)?.run_all(&closure);
+    let mut outs = Vec::new();
+    for r in &results {
+        match &r.outcome {
+            Outcome::Emulated(list) => {
+                for (rel, src) in list {
+                    let fe = place_output(lk, root, rel, src, t)?;
+                    outs.push(TriggerOut { hook: r.hook.clone(), tool: r.tool.clone(), output: format!("root/{rel}"), sha256: fe.sha256.clone() });
+                }
+            }
+            Outcome::Links(list) => {
+                for (rel, target) in list {
+                    if t.files.contains_key(rel) || t.links.contains_key(rel) {
+                        continue;
+                    }
+                    ensure_dirs(root, rel, &mut t.dirs)?;
+                    let dst = root.join(rel);
+                    std::os::unix::fs::symlink(target, &dst).map_err(|e| err(&dst, e))?;
+                    t.links.insert(rel.clone(), target.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((results, outs))
+}
+
+/// Launchers: every shown .desktop file of usr/share/applications.
+fn launchers(root: &Path, files: &BTreeMap<String, FileEntry>) -> Vec<Launch> {
+    let mut launch = Vec::new();
+    for (p, f) in files {
+        if let Some(n) = p.strip_prefix("usr/share/applications/")
+            && n.ends_with(".desktop")
+            && !n.contains('/')
+            && f.size <= 1 << 20
+            && let Ok(t) = fs::read_to_string(root.join(p))
+            && let Some((name, exec, icon, cats)) = desktop(&t)
+        {
+            launch.push(Launch { desktop: format!("root/{p}"), name, exec, icon, categories: cats });
+        }
+    }
+    launch
+}
+
+/// The program of the version: a launcher's command that the tree can run, else usr/bin/<prog>, else the first
+/// program in usr/bin.
+fn program_in(prog: &str, t: &Tree, launch: &[Launch]) -> Option<String> {
+    let runnable = |rel: &str| t.files.get(rel).is_some_and(|f| f.exec) || t.links.contains_key(rel);
+    for l in launch {
+        let w = exec_word(&l.exec);
+        let rel = if let Some(a) = w.strip_prefix('/') { a.to_string() } else { format!("usr/bin/{w}") };
+        if !w.is_empty() && runnable(&rel) {
+            return Some(rel);
+        }
+    }
+    if runnable(&format!("usr/bin/{prog}")) {
+        return Some(format!("usr/bin/{prog}"));
+    }
+    t.files.iter().find(|(p, f)| f.exec && p.strip_prefix("usr/bin/").is_some_and(|b| !b.contains('/'))).map(|(p, _)| p.clone())
 }
 
 fn ensure_dirs(root: &Path, rel: &str, dirs: &mut Vec<String>) -> Result<(), String> {
@@ -283,31 +340,18 @@ fn ensure_dirs(root: &Path, rel: &str, dirs: &mut Vec<String>) -> Result<(), Str
 }
 
 /// A trigger's output file into the store and the tree (over a file of the same name a package shipped).
-fn place_output(
-    lk: &mut Linker,
-    root: &Path,
-    rel: &str,
-    src: &Path,
-    files: &mut BTreeMap<String, FileEntry>,
-    links: &mut BTreeMap<String, String>,
-    dirs: &mut Vec<String>,
-) -> Result<FileEntry, String> {
+fn place_output(lk: &mut Linker, root: &Path, rel: &str, src: &Output, t: &mut Tree) -> Result<FileEntry, String> {
     crate::names::check_repo_path(rel)?;
-    let f = fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(src).map_err(|e| err(src, e))?;
-    let md = f.metadata().map_err(|e| err(src, e))?;
-    if !md.is_file() || md.len() > OUTPUT_MAX {
-        return Err(err(src, "keine gewöhnliche Datei oder größer als 512 MiB"));
-    }
-    let mut f = f;
-    let mut read = |b: &mut [u8]| std::io::Read::read(&mut f, b).map_err(|e| err(src, e));
+    let mut c = src.reader()?;
+    let mut read = |b: &mut [u8]| c.read(b);
     let fe = lk.store(&mut read, rel, false)?;
-    ensure_dirs(root, rel, dirs)?;
+    ensure_dirs(root, rel, &mut t.dirs)?;
     let dst = root.join(rel);
-    if files.remove(rel).is_some() || links.remove(rel).is_some() {
+    if t.files.remove(rel).is_some() || t.links.remove(rel).is_some() {
         fs::remove_file(&dst).map_err(|e| err(&dst, e))?;
     }
     lk.link(&fe, &dst)?;
-    files.insert(rel.to_string(), fe.clone());
+    t.files.insert(rel.to_string(), fe.clone());
     Ok(fe)
 }
 

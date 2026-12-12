@@ -3,9 +3,13 @@
 # CachyOS's e2fsprogs; not byte-reproducible, mkfs -d copies the source files' ctimes) is clean for this
 # machine's e2fsck, and its generator still makes a clean image. The ktests run in the gate's ktest step,
 # the host tests (cargo test -p fs-ext4) in its unit step.
+# proves: the ext4 image the fs.ext4 ktests mount is clean for this host's e2fsck, and its generator still makes a clean image
+# run: gate
+# vcpus: 0
+# mem: 0
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
-for t in mkfs.ext4 e2fsck python3; do command -v "$t" > /dev/null || { echo "SKIP: $t missing"; exit 0; }; done
+for t in mkfs.ext4 e2fsck python3; do command -v "$t" > /dev/null || { echo "RED: $t missing (install e2fsprogs, python)"; exit 1; }; done
 tmp=$(mktemp -d "${CARGO_TARGET_DIR:-target}/ext4-40.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 unz() { python3 -c "import zlib,sys; open(sys.argv[2],'wb').write(zlib.decompress(open(sys.argv[1],'rb').read()))" "$1" "$2"; }

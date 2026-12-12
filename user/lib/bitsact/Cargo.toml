@@ -6,4 +6,5 @@ description = "AC: actions of BitsOS programs as MCP tools (on mcpreg): typed ar
 publish = false
 
 [dependencies]
+svcevents = { path = "../svcevents" }
 mcpreg = { path = "../mcpreg" }

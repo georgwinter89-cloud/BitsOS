@@ -30,7 +30,10 @@ pub(crate) const DOMAIN: usize = 1;
 
 /// One name up to its first NUL.
 pub(crate) fn name(which: usize) -> alloc::vec::Vec<u8> {
-    let f = current_uts().names()[which & 1];
+    up_to_nul(&current_uts().names()[which & 1])
+}
+
+fn up_to_nul(f: &[u8; UTS_LEN + 1]) -> alloc::vec::Vec<u8> {
     let n = f.iter().position(|&b| b == 0).unwrap_or(UTS_LEN);
     f[..n].to_vec()
 }
@@ -41,6 +44,14 @@ pub(crate) fn set(which: usize, v: &[u8]) {
     let ns = current_uts();
     ns.set(which, &v[..n]);
     klog::event!(Info, "syscall", "uts.set", which = which, len = n, ns = ns.inum);
+    if which == HOST && alloc::sync::Arc::ptr_eq(&ns, proc::ns::misc::init_uts()) {
+        net::stack::dhcp::host_name_changed();
+    }
+}
+
+/// The initial namespace's host name, which the kernel's DHCP client sends (a container's own name stays inside).
+pub(crate) fn init_host_name() -> alloc::vec::Vec<u8> {
+    up_to_nul(&proc::ns::misc::init_uts().names()[HOST])
 }
 
 /// `struct new_utsname`: sysname, nodename, release, version, machine, domainname (65 bytes each).

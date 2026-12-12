@@ -7,6 +7,10 @@
 # it back: the address stays, DHCP asks again and gets the same address. ktests nw.lan.dhcp and nw.lan.link check
 # the guest side; this script checks the events and the router's log (repeated DISCOVER, renew, rebind, NAK,
 # pings answered both ways).
+# proves: DHCP on a second card goes through unanswered discovers, renew, rebind, NAK and a new address, and keeps its address over a cable pull
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nw-40-fake-lan}"

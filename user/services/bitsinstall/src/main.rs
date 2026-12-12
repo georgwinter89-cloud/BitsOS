@@ -1,4 +1,4 @@
-//! The `bitsinstall` command (MC-9a). `bitsinstall serve` is what init starts under CONFIG.TXT mcp=both|service.
+//! The `bitsinstall` command (MC-9a). `bitsinstall serve` is what init starts under CONFIG.TXT mcp=service.
 //!
 //! Setup, while the process has one thread: /dev/kmsg, `/proc/bitsos/mcp` (mode; `confirmer=test` from
 //! CONFIG.TXT `mcp_confirmer=test`), the gate session and its `claim` (the kernel says whether this is the
@@ -7,13 +7,12 @@
 //! confirmer connected the text console asks (MC-11, `tty`), except under mcp_confirmer=test.
 
 mod sys;
-mod tty;
 
 use bitsinstall::access::{self as full, Access};
 use bitsinstall::confirm::{self, Input};
 use bitsinstall::console::Fallback;
 use bitsinstall::decide::{Keep, State};
-use bitsinstall::hub::{Hub, PeerCheck, unix_now};
+use bitsinstall::hub::{Hub, unix_now};
 use bitsinstall::gate_loop;
 use bitsinstall::link::{self, DevLink};
 use bitsinstall::store::{self, FileKeep};
@@ -29,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage: bitsinstall serve [--node PATH] [--socket PATH] [--grants DIR] [--dialog-ms N]
-  serve           the installer (init starts it under CONFIG.TXT mcp=both or mcp=service)
+  serve           the installer (init starts it under CONFIG.TXT mcp=service)
   --node          the gate (default /dev/bitsos/mcp)
   --socket        where the confirmer (bitscomp) connects (default /run/bitsos/install.sock)
   --grants        where standing grants are kept (default /boot/BITSOS2/mcp, the stick's \\BITSOS2\\mcp\\)
@@ -70,25 +69,15 @@ fn flags(args: &[String], known: &[&str]) -> std::collections::HashMap<String, S
     m
 }
 
-/// What `/proc/bitsos/mcp` says: (mode, test confirmer).
-fn mode() -> (String, bool) {
-    let t = std::fs::read_to_string(gate::PROC_FILE).unwrap_or_default();
+/// What `/proc/bitsos/mcp` says: (the gate is armed, test confirmer). A file that cannot be read (a kernel
+/// without MCP's gate, the host) is said and counts as not armed: no remote access, so no installer.
+fn mode() -> (bool, bool) {
+    let t = std::fs::read_to_string(gate::PROC_FILE).unwrap_or_else(|e| {
+        log::warn(&format!("{}: {e}; taken as no remote access", gate::PROC_FILE));
+        String::new()
+    });
     let word = |k: &str| t.split_whitespace().find_map(|w| w.strip_prefix(k)).map(String::from);
-    (word("mode=").unwrap_or_else(|| String::from("kernel")), word("confirmer=").as_deref() == Some("test"))
-}
-
-/// The real check: SO_PEERCRED, a confirmer's uid, its executable, the compositor grant (`bitsinstall::judge_peer`).
-fn peer_check(exes: &'static [&'static str]) -> PeerCheck {
-    Box::new(move |s: &UnixStream| {
-        let (pid, uid, _) = sys::peer_cred(s)?;
-        let got = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| format!("pid {pid}: /proc/{pid}/exe: {e}"))?;
-        let holder = match std::fs::read_to_string(bitsinstall::COMPOSITOR_HOLDER) {
-            Ok(t) => Some(t),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("{}: {e}", bitsinstall::COMPOSITOR_HOLDER)),
-        };
-        bitsinstall::judge_peer(exes, pid, uid, &got, holder.as_deref())
-    })
+    (t.split_whitespace().any(|w| w == gate::ARMED_WORD), word("confirmer=").as_deref() == Some("test"))
 }
 
 fn serve(args: &[String]) -> ! {
@@ -97,9 +86,9 @@ fn serve(args: &[String]) -> ! {
     let sock = f.get("--socket").cloned().unwrap_or_else(|| String::from(confirm::SOCKET));
     let grants = f.get("--grants").cloned().unwrap_or_else(|| String::from(store::DIR));
     log::open();
-    let (m, test) = mode();
-    if m == "kernel" {
-        log::info("mcp=kernel: the kernel serves MCP itself; no installer needed");
+    let (armed, test) = mode();
+    if !armed {
+        log::info("no mcp=service in CONFIG.TXT: no remote access this boot, so no installer is needed");
         exit(0);
     }
     let dialog_ms = match f.get("--dialog-ms") {
@@ -107,24 +96,9 @@ fn serve(args: &[String]) -> ! {
         None if test => TEST_DIALOG_MS,
         None => DIALOG_DEFAULT_MS,
     };
-    let mut gate_link = DevLink::open(&node).unwrap_or_else(|e| fail(&format!("{node}: {e}")));
-    match link::claim(&mut gate_link) {
-        Ok(pid) => log::info(&format!("the kernel gave pid {pid} the installer's role")),
-        Err(link::EBUSY) => fail("another installer holds the role (EBUSY)"),
-        Err(e) => fail(&format!("the kernel refused the installer's role (errno {e}): not the boot's /bin/bitsinstall, or not root")),
-    }
-    if let Err(e) = sys::not_dumpable() {
-        log::warn(&e);
-    }
-    let _ = std::fs::remove_file(&sock);
-    if let Some(dir) = Path::new(&sock).parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let listener = UnixListener::bind(&sock).unwrap_or_else(|e| fail(&format!("{sock}: {e}")));
-    // Anyone may connect; who is taken is `peer_check`'s question (bitscomp runs as the desktop user).
-    if let Err(e) = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o666)) {
-        log::warn(&format!("{sock}: chmod: {e}"));
-    }
+    let mut gate_link = claim_role(&node);
+    let listener = listen(&sock);
+    // After the bind and before the grants are read: what comes later must pass the filter.
     sys::seccomp(&filter::program()).unwrap_or_else(|e| fail(&e));
     const TEST: [&str; 1] = [bitsinstall::TEST_CONFIRMER];
     let exe: &'static [&'static str] = if test { &TEST } else { &bitsinstall::CONFIRMERS };
@@ -136,43 +110,10 @@ fn serve(args: &[String]) -> ! {
         log::warn(&format!("no grants read ({e}); starting with none"));
         Default::default()
     });
-    // MC-10: full access, kept on the data volume (root's own, checked), judged from now; the kernel gets the
-    // table first. A revoke the volume did not take is noted on the stick (`tomb`); the wall clock's high-water
-    // mark in the file ends every grant when the clock was set back across the start.
-    let akeep = FileKeep::on_volume(Path::new(full::DIR), Path::new(full::MOUNT)).owned_by(0);
-    let tomb = FileKeep::on_stick(Path::new(&grants), Path::new(store::MOUNT)).named(full::TOMB_NAME);
-    let revoked = tomb.load_text(Duration::ZERO).ok().flatten().as_deref().and_then(full::revoked_at);
-    let alist = match akeep.load_text(DATA_WAIT) {
-        Ok(Some(t)) => {
-            let (v, bad) = full::from_text(&t);
-            if bad > 0 {
-                log::warn(&format!("{}/grants: {bad} line(s) not taken", full::DIR));
-            }
-            full::restore(v, full::high_water(&t), revoked, unix_now())
-        }
-        Ok(None) => Vec::new(),
-        Err(e) => {
-            log::warn(&format!("no full-access grants read ({e}); starting with none"));
-            Vec::new()
-        }
-    };
-    let rescan = || {
-        let ok = full::confirmed_in(&confirmed_keep().load_text(Duration::ZERO).ok().flatten().unwrap_or_default());
-        full::clients_in(Path::new(full::PAIRED)).into_iter().filter(|c| ok.contains(&c.fp)).collect()
-    };
-    let record = |fp: &str| {
-        let k = confirmed_keep();
-        let t = k.load_text(Duration::ZERO)?.unwrap_or_default();
-        k.save(&full::with_confirmed(&t, fp))
-    };
-    let access = Arc::new(
-        Access::new(alist, Some(Box::new(akeep) as Box<dyn Keep>), Box::new(clock), Box::new(rescan))
-            .with_tombstone(Box::new(tomb), revoked.is_some())
-            .with_pairing_record(Box::new(record)),
-    );
+    let access = full_access(&grants);
     let state = Arc::new(State::new(kept, Some(Box::new(keep) as Box<dyn Keep>), Duration::from_millis(dialog_ms)).with_access(access.clone()));
     state.sweep(unix_now());
-    let hub = Hub::new(state.clone(), peer_check(exe), unix_now);
+    let hub = Hub::new(state.clone(), bitsinstall::peer_check(exe), unix_now, bitsinstall::auth::on_stick());
     hub.serve(listener).unwrap_or_else(|e| fail(&format!("confirmer thread: {e}")));
     log::info(&format!(
         "serving installer requests; confirmer {} on {sock}; dialogs wait {} s; {} grant(s), {} full-access grant(s), {} paired client(s)",
@@ -184,9 +125,9 @@ fn serve(args: &[String]) -> ! {
     ));
     // MC-11: with no confirmer connected the text console asks (real keyboard only); not under
     // mcp_confirmer=test, whose scenarios script every answer and type into the root console themselves.
-    let console = (!test).then(|| Box::new(tty::TextConsole::new()) as Box<dyn bitsinstall::console::Console>);
+    let console = (!test).then(|| Box::new(bitsinstall::console_tty::TextConsole::new()) as Box<dyn bitsinstall::console::Console>);
     let base = Instant::now();
-    let confirmer = Arc::new(Fallback::new(hub, console, Box::new(move || base.elapsed())));
+    let confirmer = Arc::new(Fallback::new(hub, console, Box::new(move || base.elapsed()), Box::new(std::thread::sleep), Box::new(bitsinstall::console::random)));
     if test && let Some(d) = test_grants_delay() {
         // Fixer (MC-11 review): QEMU only (mcp_confirmer=test): holds the kernel's first table back, so a scenario
         // sees the "grants not loaded yet" window end to end; fewer grants for a while, never more.
@@ -200,6 +141,76 @@ fn serve(args: &[String]) -> ! {
     }
 }
 
+/// The installer's role at the kernel's gate node; anything but the role ends the start.
+fn claim_role(node: &str) -> DevLink {
+    let mut gate_link = DevLink::open(node).unwrap_or_else(|e| fail(&format!("{node}: {e}")));
+    match link::claim(&mut gate_link) {
+        Ok(pid) => log::info(&format!("the kernel gave pid {pid} the installer's role")),
+        Err(link::EBUSY) => fail("another installer holds the role (EBUSY)"),
+        Err(e) => fail(&format!("the kernel refused the installer's role (errno {e}): not the boot's /bin/bitsinstall, or not root")),
+    }
+    if let Err(e) = sys::not_dumpable() {
+        log::warn(&e);
+    }
+    gate_link
+}
+
+/// The confirmers' socket, open to everyone (who is taken is `peer_check`'s question: bitscomp runs as the
+/// desktop user); one that cannot be bound ends the start.
+fn listen(sock: &str) -> UnixListener {
+    // Either failure makes the bind below fail, which ends the start with its reason; the cause is said first.
+    if let Err(e) = std::fs::remove_file(sock)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn(&format!("{sock}: the old socket stays: {e}"));
+    }
+    if let Some(dir) = Path::new(sock).parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        log::warn(&format!("{}: {e}", dir.display()));
+    }
+    let listener = UnixListener::bind(sock).unwrap_or_else(|e| fail(&format!("{sock}: {e}")));
+    if let Err(e) = std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o666)) {
+        log::warn(&format!("{sock}: chmod: {e}"));
+    }
+    listener
+}
+
+/// MC-10: full access, kept on the data volume (root's own, checked), judged from now; the kernel gets the table
+/// first. A revoke the volume did not take is noted on the stick (`tomb`); the wall clock's high-water mark in the
+/// file ends every grant when the clock was set back across the start.
+fn full_access(grants: &str) -> Arc<Access> {
+    let akeep = FileKeep::on_volume(Path::new(full::DIR), Path::new(full::MOUNT)).owned_by(0);
+    let tomb = FileKeep::on_stick(Path::new(grants), Path::new(store::MOUNT)).named(full::TOMB_NAME);
+    let note = |wanted: bool| tomb.load_text(if wanted { STICK_WAIT } else { Duration::ZERO });
+    let kept = bitsinstall::datawait::wait().and_then(|()| akeep.load_text(Duration::ZERO));
+    let (alist, tomb_set) = full::start_grants(kept, note, unix_now());
+    // The rescan runs per request with a key not known yet: a problem is said when it first shows.
+    static PAIRING: log::Repeats = log::Repeats::new();
+    let rescan = || {
+        let mut problems = Vec::new();
+        // Not readable: nobody counts as paired (the safe side), and it is said.
+        let confirmed = confirmed_keep().load_text(Duration::ZERO).unwrap_or_else(|e| {
+            problems.push(format!("paired keys not read ({e}); none counts as paired"));
+            None
+        });
+        let ok = full::confirmed_in(&confirmed.unwrap_or_default());
+        let v = full::clients_in(Path::new(full::PAIRED), &mut problems).into_iter().filter(|c| ok.contains(&c.fp)).collect();
+        PAIRING.warn(problems);
+        v
+    };
+    let record = |fp: &str| {
+        let k = confirmed_keep();
+        let t = k.load_text(Duration::ZERO)?.unwrap_or_default();
+        k.save(&full::with_confirmed(&t, fp))
+    };
+    Arc::new(
+        Access::new(alist, Some(Box::new(akeep) as Box<dyn Keep>), Box::new(clock), Box::new(rescan))
+            .with_tombstone(Box::new(tomb), tomb_set)
+            .with_pairing_record(Box::new(record)),
+    )
+}
+
 /// MC-10: the keys Georg paired at the keyboard (the stick, next to bitsmcp's pairings).
 fn confirmed_keep() -> FileKeep {
     FileKeep::on_stick(Path::new(full::CONFIRMED_DIR), Path::new(store::MOUNT)).named(full::CONFIRMED_NAME)
@@ -207,14 +218,21 @@ fn confirmed_keep() -> FileKeep {
 
 /// MC-11 fixer, QEMU only: CONFIG.TXT `mcp_test_grants_delay_s=N` (at most 30) under mcp_confirmer=test.
 fn test_grants_delay() -> Option<Duration> {
-    let t = std::fs::read_to_string(Path::new(store::MOUNT).join("BITSOS2/CONFIG.TXT")).ok()?;
+    let path = Path::new(store::MOUNT).join("BITSOS2/CONFIG.TXT");
+    let t = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn(&format!("{}: {e}; no test delay", path.display()));
+            }
+            return None;
+        }
+    };
     let v = t.lines().find_map(|l| l.trim().strip_prefix("mcp_test_grants_delay_s="))?;
     let s: u64 = v.trim().parse().ok()?;
     (s > 0).then(|| Duration::from_secs(s.min(30)))
 }
 
-/// How long the service waits for the data volume before it reads the full-access grants.
-const DATA_WAIT: Duration = Duration::from_secs(20);
 
 /// MC-10: (Unix seconds, monotonic seconds since the start).
 fn clock() -> (i64, i64) {
@@ -257,11 +275,13 @@ fn test_confirmer(args: &[String]) -> ! {
             Err(_) => std::thread::sleep(Duration::from_millis(200)),
         }
     };
-    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+    // Every write and setting of this test confirmer must take: an answer that never arrives would let a scenario
+    // that waits for a refusal pass for the wrong reason.
+    s.set_read_timeout(Some(Duration::from_millis(500))).unwrap_or_else(|e| fail(&format!("test-confirmer: read timeout: {e}")));
     let mut r = BufReader::new(s.try_clone().unwrap_or_else(|e| fail(&format!("test-confirmer: {e}"))));
     if let Some(g) = f.get("--grant") {
         let (kind, secs) = g.split_once(':').and_then(|(k, s)| Some((k, s.parse::<i64>().ok()?))).unwrap_or_else(|| fail("--grant KIND:SECONDS"));
-        let _ = s.write_all(confirm::grant(kind, unix_now() + secs, Input::Physical).as_bytes());
+        s.write_all(confirm::grant(kind, unix_now() + secs, Input::Physical).as_bytes()).unwrap_or_else(|e| fail(&format!("test-confirmer: grant: {e}")));
         say(&format!("grant {kind} for {secs} s sent"));
     }
     let end = Instant::now() + hold;
@@ -289,7 +309,7 @@ fn test_confirmer(args: &[String]) -> ! {
                 // MC-10: access:H[:nvme] chooses H hours in the access dialog; access-injected the same from
                 // injected input; revoke ends full access at the keyboard and says no to the question.
                 "revoke" => {
-                    let _ = s.write_all(confirm::revoke("access").as_bytes());
+                    s.write_all(confirm::revoke("access").as_bytes()).unwrap_or_else(|e| fail(&format!("test-confirmer: revoke: {e}")));
                     Some(confirm::answer(id, false, Input::Physical))
                 }
                 w if w.starts_with("access") => {
@@ -302,7 +322,7 @@ fn test_confirmer(args: &[String]) -> ! {
                 _ => None,
             };
             if let Some(reply) = reply {
-                let _ = s.write_all(reply.as_bytes());
+                s.write_all(reply.as_bytes()).unwrap_or_else(|e| fail(&format!("test-confirmer: answer {id}: {e}")));
             }
         } else {
             say(&format!("got {}", t.chars().take(160).collect::<String>()));
@@ -310,6 +330,13 @@ fn test_confirmer(args: &[String]) -> ! {
     }
     say("hold time over");
     exit(0)
+}
+
+/// The probe's lines are what its scenario reads: a flush that fails is said (the scenario then misses lines).
+fn flush_stdout() {
+    if let Err(e) = std::io::stdout().flush() {
+        log::warn(&format!("stdout: {e}"));
+    }
 }
 
 fn filter_probe(what: &str) -> ! {
@@ -321,7 +348,7 @@ fn filter_probe(what: &str) -> ! {
     }
     let t = std::thread::spawn(|| 7).join();
     println!("thread: {}", if matches!(t, Ok(7)) { "ok" } else { "failed" });
-    let _ = std::io::stdout().flush();
+    flush_stdout();
     match what {
         "console" => {
             // Fixer (MC-11 review): the text console's calls pass the filter (the deny list must not grow
@@ -335,12 +362,13 @@ fn filter_probe(what: &str) -> ! {
                     if let Err(e) = f.write_all(b"x") {
                         bad.push(format!("write: {e}"));
                     }
-                    let mut b = [0u8; 96];
+                    use bitsinstall::console_tty::{self as tty, EVIOC_BITSOS_PHYSICAL, EVIOCGRAB, KDGETMODE, KEY_BYTES};
+                    let mut b = [0u8; KEY_BYTES as usize];
                     for (what, r) in [
-                        ("ioctl_read", sys::ioctl_read(&f, 0x4B3B, &mut b[..4]).map(|_| ())),
-                        ("ioctl_read EVIOCGKEY", sys::ioctl_read(&f, (2 << 30) | (96 << 16) | (0x45 << 8) | 0x18, &mut b).map(|_| ())),
-                        ("ioctl_int", sys::ioctl_int(&f, (1 << 30) | (4 << 16) | (0x45 << 8) | 0xb0, 1)),
-                        ("ioctl_val", sys::ioctl_val(&f, (1 << 30) | (4 << 16) | (0x45 << 8) | 0x90, 1)),
+                        ("KDGETMODE", tty::ioctl_buf(&f, KDGETMODE, &mut b[..4]).map(drop)),
+                        ("EVIOCGKEY", tty::ioctl_buf(&f, tty::eviocgkey(KEY_BYTES), &mut b).map(drop)),
+                        ("EVIOC_BITSOS_PHYSICAL", tty::ioctl_buf(&f, EVIOC_BITSOS_PHYSICAL, &mut 1i32.to_ne_bytes()).map(drop)),
+                        ("EVIOCGRAB", tty::ioctl_val(&f, EVIOCGRAB, 1)),
                     ] {
                         if let Err(e) = r
                             && (e == libc::EPERM || e == libc::EACCES)
@@ -348,7 +376,7 @@ fn filter_probe(what: &str) -> ! {
                             bad.push(format!("{what}: errno {e}"));
                         }
                     }
-                    if sys::poll_in(&[std::os::fd::AsRawFd::as_raw_fd(&f)], 10) != [true] {
+                    if tty::poll_in(&[std::os::fd::AsRawFd::as_raw_fd(&f)], 10) != [true] {
                         bad.push(String::from("poll: /dev/null not readable"));
                     }
                 }
@@ -361,7 +389,7 @@ fn filter_probe(what: &str) -> ! {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
             println!("console: {}", if bad.is_empty() { String::from("ok") } else { bad.join("; ") });
-            let _ = std::io::stdout().flush();
+            flush_stdout();
             exit(0)
         }
         "exec" => {

@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 const P: u64 = 4096;
 
 /// Every page holds its number at offset 0; counts the pages read.
-struct Pat {
+pub(crate) struct Pat {
     reads: AtomicU64,
 }
 
@@ -32,7 +32,7 @@ impl Backend for Pat {
     }
 }
 
-fn file(pages: u64) -> (PageCache, Arc<Pat>) {
+pub(crate) fn file(pages: u64) -> (PageCache, Arc<Pat>) {
     let b = Arc::new(Pat { reads: AtomicU64::new(0) });
     (PageCache::with_backend(b.clone(), pages * P), b)
 }

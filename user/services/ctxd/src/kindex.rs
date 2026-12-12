@@ -39,14 +39,13 @@ pub struct Entry<'a> {
     pub body: &'a str,
 }
 
-pub fn build<'a>(dir: &Path, entries: impl Iterator<Item = Entry<'a>>, threads: usize) -> tantivy::Result<()> {
+pub fn build<'a>(dir: &Path, entries: impl Iterator<Item = Entry<'a>>) -> tantivy::Result<()> {
     std::fs::create_dir_all(dir)?;
     let (schema, chunk, [title, name, body]) = schema();
     let index = Index::create_in_dir(dir, schema)?;
     register(&index);
     // One writer thread: the segment layout and so the scores do not depend on thread timing (a rebuild
     // gives the same index); the keyword index is a small part of the indexing time.
-    let _ = threads;
     let mut w = index.writer_with_num_threads::<TantivyDocument>(1, 64_000_000)?;
     for e in entries {
         w.add_document(doc!(chunk => e.chunk as u64, title => e.title, name => e.name, body => e.body))?;
@@ -117,7 +116,7 @@ mod tests {
             (1, "Einkaufsliste", "liste.txt", "Milch, Brot, Strom-Adapter."),
             (2, "Urlaub", "rom.md", "Rom im März, Kolosseum."),
         ];
-        build(&d, docs.iter().map(|(c, t, n, b)| Entry { chunk: *c, title: t, name: n, body: b }), 1).unwrap();
+        build(&d, docs.iter().map(|(c, t, n, b)| Entry { chunk: *c, title: t, name: n, body: b })).unwrap();
         let k = KIndex::open(&d).unwrap();
         assert_eq!(k.num_docs(), 3);
         let r = k.search("Stromvertrag", 10).unwrap();

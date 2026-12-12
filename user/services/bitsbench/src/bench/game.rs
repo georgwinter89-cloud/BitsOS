@@ -35,6 +35,7 @@ fn one(ctx: &Ctx, i: usize) -> Result<f64, Fail> {
         let Some(out) = out else { return };
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Some(v) = timedemo(&line) {
+                // No receiver: the run gave up waiting and said why.
                 let _ = tx.send(v);
                 return;
             }

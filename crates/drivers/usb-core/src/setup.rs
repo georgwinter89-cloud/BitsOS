@@ -23,7 +23,8 @@ pub mod dt {
     pub const SS_ENDPOINT_COMPANION: u8 = 0x30;
 }
 
-/// Hub and port feature selectors (USB 2.0 Table 11-17, USB 3.2 Table 10-9).
+/// Hub and port feature selectors (USB 2.0 Table 11-17, USB 3.2 Table 10-9), named as the tables do; the change
+/// selectors stay listed beside the ones the core clears today.
 pub mod feature {
     pub const C_HUB_LOCAL_POWER: u16 = 0;
     pub const C_HUB_OVER_CURRENT: u16 = 1;

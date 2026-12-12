@@ -1,11 +1,33 @@
-//! The service's only unsafe code: giving root up, no_new_privs, the seccomp filter and the attempt at a private
-//! mount view (libc wrappers; each block names what it touches). Called while bitsmcp has one thread.
+//! The service's only unsafe code: the listening socket with the kernel's reserve (usys's calls, handed to std),
+//! giving root up, no_new_privs, the seccomp filter and the attempt at a private mount view (libc wrappers; each
+//! block names what it touches).
+//! Called while bitsmcp has one thread.
 
 use bitsmcp::filter::Insn;
 
 fn err(what: &str) -> String {
     let e = std::io::Error::last_os_error();
     format!("{what}: errno {}", e.raw_os_error().unwrap_or(0))
+}
+
+/// The listening socket on 0.0.0.0:`port` with the kernel's reserve (`uapi::mc::TCP_BITSOS_RESERVE`, W67 MR): its
+/// listening sockets, their spares and their table slots come from the net stack's kept pool, so the remote access
+/// still accepts 3 connections side by side when programs took every free page. Set before `listen` and while
+/// root (CAP_NET_ADMIN); std's `TcpListener::bind` cannot, so the socket is made through usys and handed to std.
+pub fn listen_reserved(port: u16) -> Result<std::net::TcpListener, String> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    fn errno(what: &'static str) -> impl Fn(usys::Errno) -> String {
+        move |e| format!("{what}: errno {}", e.0)
+    }
+    let fd = usys::socket(usys::AF_INET, usys::SOCK_STREAM | usys::SOCK_CLOEXEC, 0).map_err(errno("socket"))?;
+    // SAFETY: `fd` is the socket just made and owned by nobody else; the OwnedFd closes it on every way out.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+    usys::setsockopt_int(fd, usys::SOL_SOCKET, usys::SO_REUSEADDR, 1).map_err(errno("setsockopt(SO_REUSEADDR)"))?;
+    usys::setsockopt_int(fd, usys::IPPROTO_TCP, uapi::mc::TCP_BITSOS_RESERVE as usize, 1).map_err(errno("setsockopt(TCP_BITSOS_RESERVE)"))?;
+    usys::bind_inet(fd, [0; 4], port).map_err(errno("bind"))?;
+    // 128: std's backlog for `TcpListener::bind`.
+    usys::listen(fd, 128).map_err(errno("listen"))?;
+    Ok(std::net::TcpListener::from(owned))
 }
 
 /// A mount view of its own (Linux `unshare(CLONE_NEWNS)`, then everything private below /). Err while V2 has no

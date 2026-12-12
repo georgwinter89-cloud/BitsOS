@@ -24,7 +24,7 @@ fn json_of(e: &Entry) -> Value {
 fn liste() -> R {
     let es = trash::entries()?;
     let total: u64 = es.iter().map(|e| e.bytes).sum();
-    let mut text = es.iter().map(|e| format!("{}  {}  {}", e.id, e.original, trash::size_text(e.bytes))).collect::<Vec<_>>().join("\n");
+    let mut text = es.iter().map(|e| format!("{}  {}  {}  entfernt von {}", e.id, e.original, trash::size_text(e.bytes), e.who())).collect::<Vec<_>>().join("\n");
     text.push_str(&format!("{}{} Einträge, {}", if es.is_empty() { "" } else { "\n" }, es.len(), trash::size_text(total)));
     Ok(Done::new(text).with("entries", es.iter().map(json_of).collect::<Vec<_>>()).with("bytes", total))
 }

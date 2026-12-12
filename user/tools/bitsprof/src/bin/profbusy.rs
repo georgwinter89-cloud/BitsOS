@@ -34,7 +34,7 @@ fn main() {
             })
         })
         .collect();
-    let rounds: u64 = workers.into_iter().map(|w| w.join().unwrap_or(0)).sum();
+    let rounds: u64 = workers.into_iter().map(|w| w.join().expect("a worker only counts")).sum();
     let s = start.elapsed().as_secs_f64();
     println!("rounds={rounds} seconds={s:.3} rate={:.1}", rounds as f64 / s);
 }

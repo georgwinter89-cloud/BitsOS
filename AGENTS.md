@@ -56,23 +56,39 @@ These protect the person's machine and data. Do not bend them, not even when ask
 
 ## Commands and how long they take
 
-All from the repository root. Long runs belong in the background; run one full gate at a time.
+All from the repository root. Long runs belong in the background; run one full gate at a time. Wave agents run
+every cargo, xtask ktest and xtask scenario command under `nice -n 19` (Georg 26.11.: the gate has priority).
 
 | Command | What it does | Time (rough) |
 |---|---|---|
-| `V2_PKG_OPTIONAL=1 cargo xtask image --name N [--config-extra "k=v;k2=v2"] [--release]` | kernel, bitsboot, user programs, initramfs, FAT32 image `target/xtask/N.img` and its folder `target/xtask/esp-N/` | first build 10 to 30 min, then 1 to 3 min |
+| `V2_PKG_OPTIONAL=1 cargo xtask image --name N [--config-extra "k=v;k2=v2"] [--release]` | kernel, bitsboot, user programs, initramfs, FAT32 image `target/xtask/N.img` and its folder `target/xtask/esp-N/` | first build about 10 min, then 15 to 40 s (the initramfs is kept in `target/xtask/initrd-cache/` by the content of its inputs; the line `initrd key: <hex> (hit\|miss ...)` says which) |
 | `cargo xtask qemu --name N [--display gtk] [--timeout S] [--net user] [-- extra QEMU args]` | boots image N as a USB stick; serial log to the terminal and `target/xtask/N.log` | under a minute to the console with KVM; stops after `--timeout` (default 60 s) |
-| `cargo xtask ktest [FILTER] [--split f1,f2]` | builds a ktest kernel and boots one QEMU per filter | a few minutes per boot |
-| `cargo xtask scenario <lane>/<script>` | one script of `host/tests/` (default limit 1200 s) | seconds to 20 min |
+| `cargo xtask ktest [FILTER \| --split f1,f2 \| --areas]` | builds a ktest kernel and boots one QEMU per filter (`--areas`: the gate's four area boots), side by side under the host's budget | a few minutes per boot |
+| `cargo xtask scenario <folder>/<script>` | one script of `host/tests/` alone (default limit 1200 s), the way to rerun a red alone (rule C1); a folder or several scripts run through the gate's scheduler and need their `# vcpus:` and `# mem:` marks | seconds to 20 min |
 | `cargo test -p <crate>` | one crate's host tests | seconds to minutes |
-| `cargo xtask test` | the gate: host tests, user crates, warnings, in-kernel tests, scenarios | 10 to 40 min on a 20-thread machine |
+| `cargo xtask affected <base>` | the tests a change since `<base>` can affect, in the register's form (`ktest:`, `scenario:`, `host:<package>::`); adds to a lane's own picks, the gate still runs everything | about 5 s |
+| `cargo xtask lane-range <lane>` | the lane's ports as `lo-hi` (a lane without a range is an error) | instant |
+| `cargo xtask precheck [--base REV]` | the gate's source checks (forbid-unsafe, drop-bounds, home paths, build rules: the lints of `host/xtask/src/buildlint` on the code new against REV, default the merge base with main), the measure build, the test register's lints (every test has a proves line and a fixed run; this lists the host test binaries, build rule 12) and the warnings of every build the gate makes, the host tools' programs included; runs no test; last line `GREEN:` or `RED:` | 15 to 20 min cold in a fresh worktree, then minutes; the register adds about 25 s once the host test binaries are built, about 10 min the first time |
+| `cargo xtask test-host` | part A of the gate, no QEMU: the source checks, every host test binary side by side (the measure build beside their builds), the host scripts, the test register, the warnings; the integrator runs it once after the merge | 21 min in a worktree whose host tests were built (W59 at host load 1 to 4: builds 166 s, the 272 test binaries 335 s, the warnings 696 s, which build part B's kernels and programs first); no total from before exists to compare (plan/notes/tests-schneller.md) |
+| `cargo xtask test-qemu [--interim]` | part B of the gate: the sysroot, every ktest boot (plain and release kernel split by area, the filtered boots) and the scenarios side by side under the host's vCPU and memory budget, the open load rows' tests alone at the end, the ledger; the desk runs it on a quiet host | measured by the desk after wave 59 |
+| `cargo xtask test [--interim]` | the whole gate, part A then part B | part A plus part B (before the split, waves 50 to 58: 85 to 140 min) |
 | `cargo xtask fullrun [--quick]` | the gate plus every other scenario | an hour or more |
+| `cargo xtask tests list` / `lint` / `baseline` / `slow` / `boots` / `alone` | the test register (a table, and `target/xtask/register.jsonl`), its two lints with the shrinking baseline, views of the result records (`--results DIR`, repeatable) | list and lint: about 25 s once the host test binaries are built, about 10 min the first time; views: seconds |
+| `cargo xtask reds <gate run> --wave N` | the gate's reds as a table (known row or new, follows from another red), each red alone 3 times (rule C1), the rows of `plan/KNOWN-REDS.md` counted; `--overdue --json --wave N` lists the overdue rows | minutes per red alone, plus a build per lane when a new red is red alone 3 of 3 |
 | `cargo xtask stick --target <mount point>` | shows the stick and the plan; `--write` writes after a typed `J` | seconds plus the build |
+| `bash host/desk/gate.sh <worktree> [A\|B\|both]` | the desk's gate run (A `test-host`, B `test-qemu`, both `test`) through `gate.lock`, in its own scope at high weight; the desk's alone (host/desk/README.md) | as the command it runs |
 | `cargo xtask --help`, `cargo xtask stick --help` | every option | |
 
 `V2_PKG_OPTIONAL=1` is needed on any machine that lacks the developer's program stages (README section 2). The gate
 needs those stages and the musl sysroot; on a machine without them, those steps are red. That is expected; say so
 instead of "fixing" the tests.
+
+The host tests of `fs-ext4` and `bitspkg` keep their images in `/dev/shm`, which is memory: one `fs-ext4` run holds
+up to about 2.5 GB at once and removes it when it ends. Count that with QEMU's memory before starting several runs.
+
+On a running BitsOS the program library is `bitspkg` (plan/PACKAGES.md 6.7 to 6.9): `bitspkg install NAME [--with
+DEP]`, `bitspkg info NAME`, `bitspkg clean [NAME] [--dry-run]`; bitspkgd's socket and Claude's tools answer the
+same, every error with a stable `kind` word (6.9).
 
 ## Reading results
 
@@ -98,7 +114,7 @@ instead of "fixing" the tests.
 - **No skipped tests.** A test that cannot do its work fails (`ktest::fail(...)`, a non-zero exit), it never skips
   or returns early as a pass. Do not mark a test ignored to make a run green.
 - **Big programs are tested on the real machine only.** A scenario that would boot a program tree carries
-  `# minipc: <where its checks run>` in its first five lines and no QEMU run starts it.
+  `# minipc: <where its checks run>` among its marks (host/tests/README.md) and no QEMU run starts it.
 - **Scenarios never touch a stick, a block device or a real machine**, use only their lane's ports and unique image
   names (`host/tests/README.md`).
 - The gate also checks `#![forbid(unsafe_code)]` where it is required, `Drop` bounds, and that no absolute home
@@ -112,10 +128,13 @@ instead of "fixing" the tests.
 The remote control is an MCP server on the BitsOS machine; the client tools are in `host/mcp/` (Node.js). README
 section 9 has every command.
 
-- Try it in QEMU first: an image with a throwaway `token=`, `cargo xtask qemu --net user --hostfwd 20001:8765`, then
-  `node host/mcp/mcp-call.mjs 127.0.0.1:20001 version --token-file token.txt`. Host ports must lie in 20000 to 20499.
-- On a real machine the default (`mcp=kernel`) is plain HTTP where the token opens everything. Tell the person, and
-  recommend `mcp=service`, which they set by hand.
+- Try it in QEMU first: an image made with `cargo xtask image --test-pairing --config-extra "token=..."` (a
+  throwaway token; the flag adds `mcp=service` and pairs this build tree's test key, QEMU images only),
+  `cargo xtask qemu --net user --hostfwd 20001:8765`, then with `BITSOS_MCP_STORE=target/xtask/mcp-test`
+  `node host/mcp/mcp-call.mjs 127.0.0.1:20001 version --token-file token.txt --tls auto`. Host ports must lie in
+  20000 to 20499.
+- On a real machine nothing listens until the person writes `mcp=service` by hand (a guarded key); then the remote
+  control is bitsmcp with mutual TLS, and plain HTTP carries only the pairing, which they confirm at the keyboard.
 - Pairing (`host/mcp/pair.mjs <host>:8765 --expect <hex> --token-file <file>`) is the person's step: they read the
   `bitsmcp: TLS server key sha256 <hex>` line on the machine's screen, give you the hex, and answer the dialog at
   the machine. Never use `--trust-first-use` outside QEMU.
@@ -238,7 +257,8 @@ image file and a start script in the person's data folder and never a disk; it r
    them its first line, and only on their yes run it with `--write`; they type the `J`. Copy firmware, `bin` and the
    trees with them, then unmount.
 5. **Configuration.** Wi-Fi keys, `panic=reboot`, `mirror=` to their computer if they want logs live. If they want
-   remote control, explain `mcp=kernel` versus `mcp=service` and that the guarded keys are theirs to write.
+   remote control, explain that `mcp=service` switches it on (TLS, pairing confirmed at the keyboard) and that the
+   guarded keys are theirs to write.
 6. **Boot.** Secure Boot off, the firmware's boot menu, the USB stick's UEFI entry. Ask what they see: bitsboot's
    error screen, the boot screen and its rows, the desktop, or the text console.
 7. **Collect logs when it breaks.** A photo of the screen; the `mirror=` lines; `bitsjournal query ... >

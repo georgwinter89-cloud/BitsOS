@@ -331,7 +331,7 @@ fn the_check_says_what_the_full_walk_says() {
         let lo = next((len + (1 << 30)) / step) * step;
         let n = (next((len + (1 << 30)) / step) + 1) * step;
         let c = UnmapSlices::new(K + lo, n).unwrap();
-        let full = check_partial(&a, root, 4, 0, (K + lo) & 0xFFFF_FFFF_FFFF, (K + lo + n) & 0xFFFF_FFFF_FFFF);
+        let full = check_partial(&a, root, 4, 0, Bounds { lo: (K + lo) & 0xFFFF_FFFF_FFFF, hi: (K + lo + n) & 0xFFFF_FFFF_FFFF, high: 0 });
         assert_eq!(c.check(&a, root), full, "[{lo:#x}, +{n:#x})");
         if full.is_ok() { ok += 1 } else { refused += 1 }
     }

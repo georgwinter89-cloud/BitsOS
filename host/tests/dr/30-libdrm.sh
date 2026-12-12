@@ -8,9 +8,17 @@
 # export/import, wait_for_idle, free) prints device-neutral lines that must equal fixtures/libdrm-bo.txt (CachyOS's
 # transcript) on both sides. DR-8: libdrm/cs.c (contexts, reset query, fence status, WAIT_FENCES, submit_raw2's
 # chunk checks; no job ever reaches a GPU; DR-9: BO lists by handle and FENCE_TO_HANDLE) must equal
-# fixtures/libdrm-cs.txt on both sides.
+# fixtures/libdrm-cs.txt on both sides. On a host with the RX 9070 XT (the Gaming-PC) the host half never runs (Georg
+# 27.11.2026: the card stays untouched from CachyOS): the V2 half is checked against the fixtures, then the test ends
+# RED with that reason (plan/KNOWN-REDS.md, class environment).
+# proves: real libdrm_amdgpu against the fake GPU gives the 780M's exact INFO answers, context priorities, BO and CS transcripts, the same on V2 as on CachyOS
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/dr-30-libdrm}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -20,18 +28,23 @@ TOKEN="dr4-scenario-token-3b9d"
 LOG="$RUN_DIR/serial.log"
 NAME=dr-libdrm
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target}
+. host/tests/dr/lib-card.bash
+CARD=$(host_9070xt)
 
 set +e
 bash host/tests/dr/libdrm/build.sh "$RUN_DIR/libdrm" > "$RUN_DIR/build.log" 2>&1
 rc=$?
 set -e
-if [ $rc = 2 ]; then tail -1 "$RUN_DIR/build.log"; echo "GREEN (skipped: no libdrm source offline)"; exit 0; fi
+# A test that cannot run is a failure with its reason, never a green skip (no test is skipped).
+if [ $rc = 2 ]; then tail -1 "$RUN_DIR/build.log"; echo "RED: the test cannot run: libdrm's source is not downloaded and V2_OFFLINE=1"; exit 1; fi
 [ $rc = 0 ] || { tail -20 "$RUN_DIR/build.log"; echo "RED: libdrm did not build"; exit 1; }
 PROBE=$RUN_DIR/libdrm/libdrm-info
 PROBE_BO=$RUN_DIR/libdrm/libdrm-bo
 PROBE_CS=$RUN_DIR/libdrm/libdrm-cs
 
-if [ -e /dev/dri/renderD128 ]; then
+if [ -n "$CARD" ]; then
+    echo "== CachyOS: not run, /dev/dri/$CARD is the RX 9070 XT"
+elif [ -e /dev/dri/renderD128 ]; then
     echo "== CachyOS: the static program against the host's amdgpu"
     "$PROBE" > "$RUN_DIR/host.txt" 2>&1 || true
     head -3 "$RUN_DIR/host.txt"
@@ -44,7 +57,7 @@ if [ -e /dev/dri/renderD128 ]; then
         diff host/tests/dr/fixtures/libdrm-cs.txt "$RUN_DIR/host-cs.txt" | head -20; echo "RED: libdrm-cs on CachyOS differs from its fixture"; exit 1; }
 fi
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=warn;drm=fake"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=warn;drm=fake"
 ESP=$CARGO_TARGET_DIR/xtask/esp-$NAME
 IMG=$CARGO_TARGET_DIR/xtask/$NAME.img
 rm -rf "$ESP/BITSOS2/drtest"
@@ -74,4 +87,5 @@ stop() {
 trap stop EXIT
 python3 -I host/tests/dr/v2_libdrm.py "$FWD" "$TOKEN" none "$RUN_DIR" host/tests/dr/fixtures
 if grep -aq "PANIC" "$LOG"; then echo "RED: the kernel panicked"; tail -20 "$LOG"; exit 1; fi
+[ -z "$CARD" ] || { red_9070xt "$CARD"; exit 1; }
 echo "GREEN: static libdrm on V2 gets the 780M's answers from the fake, byte for byte; its buffer calls answer as on CachyOS"

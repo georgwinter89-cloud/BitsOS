@@ -3,6 +3,10 @@
 # versions, every package by the manifest's size and sha2, no link (FAT has none), every library the client's ELF files name
 # found where they run (scripts/verify-tree.py), and the launcher's tools take Valve's real files (BusyBox tar and unzip, as on V2).
 # RED without a stage: a test that cannot run is not green (CONTRACTS section 4). 1.5 GB of scratch in the run directory, removed.
+# proves: the staged Steam tree has the pinned versions and sizes, no link, every library its ELF files name, and the launcher's tools take Valve's real files
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 wt=${BITSOS_ROOT:-$(cd "$here/../../.." && pwd)}

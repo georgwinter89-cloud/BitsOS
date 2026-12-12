@@ -3,14 +3,18 @@
 //! indexed, then renamed into place: `<sync>/<repo>.db.part`, fsync, rename (be_sync.c:139 sync_db_update with
 //! dload.c's `.part` files). A mirror's database is refused when it is older than the newest one accepted before
 //! for that repository (its largest %BUILDDATE%, and the mirror's `lastupdate` where it has one): a replay or a
-//! stale mirror, which pacman would take. Nothing outside `<sync>` is written (B2).
+//! stale mirror, which pacman would take. With the database come its file lists from the same mirror (pacman's
+//! `<repo>.files`, files.rs), checked as pacman checks them and required as the database is: the plan reads from
+//! them which packages are system packages before anything is downloaded. Nothing outside `<sync>` is written (B2).
 
 use super::dbsig::DbVerifier;
-use super::download::{Fetcher, Got, read_small};
+use super::download::{Fetcher, Got};
+use super::files;
 use super::index;
 use super::sources::{self, Config, Level, Sig, Source};
 use super::syncdb::{self, DB_MAX};
 use crate::fsx;
+use crate::kind::{Kind, KindOf, Refusal};
 use crate::toml::{self, Value};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -40,7 +44,13 @@ pub const MIRROR_DATA: &str = "data/bitspkg/mirrorlist";
 
 pub fn event(name: &str, kv: &[(&str, &str)]) {
     crate::progress::event(name, kv);
-    let mut l = format!("bitspkg: event={name}");
+    eprintln!("{}", event_line("bitspkg", name, kv));
+}
+
+/// The package tools' event line `<prog>: event=<name> k=v ...` (bitspkg, bitspkgd, bitsrun): a value that is empty
+/// or holds a space, `"` or `=` is quoted, its `"` turned into `'`.
+pub fn event_line(prog: &str, name: &str, kv: &[(&str, &str)]) -> String {
+    let mut l = format!("{prog}: event={name}");
     for (k, v) in kv {
         if v.is_empty() || v.contains([' ', '"', '=']) {
             l.push_str(&format!(" {k}=\"{}\"", v.replace('"', "'")));
@@ -48,7 +58,7 @@ pub fn event(name: &str, kv: &[(&str, &str)]) {
             l.push_str(&format!(" {k}={v}"));
         }
     }
-    eprintln!("{l}");
+    l
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -61,6 +71,9 @@ pub struct Fresh {
     pub db_sha256: String,
     /// Who signed it (the verifier's answer), empty for an unsigned database.
     pub signer: String,
+    /// The `.files` accepted with that database (files.rs): its lists are fetched again only when another hash
+    /// stands here or the `.fidx` belongs to another one.
+    pub files_sha256: String,
 }
 
 pub fn fresh_path(sync: &Path, repo: &str) -> PathBuf {
@@ -72,18 +85,27 @@ pub fn read_fresh(sync: &Path, repo: &str) -> Fresh {
     let Ok(d) = toml::parse(&t) else { return Fresh::default() };
     let int = |k: &str| if let Some(Value::Int(n)) = d.root.get(k) { *n } else { 0 };
     let text = |k: &str| if let Some(Value::Str(s)) = d.root.get(k) { s.clone() } else { String::new() };
-    Fresh { builddate: int("builddate"), lastupdate: int("lastupdate"), mirror: text("mirror"), accepted: int("accepted"), db_sha256: text("db_sha256"), signer: text("signer") }
+    Fresh {
+        builddate: int("builddate"),
+        lastupdate: int("lastupdate"),
+        mirror: text("mirror"),
+        accepted: int("accepted"),
+        db_sha256: text("db_sha256"),
+        signer: text("signer"),
+        files_sha256: text("files_sha256"),
+    }
 }
 
 fn write_fresh(sync: &Path, repo: &str, f: &Fresh) -> Result<(), String> {
     let t = format!(
-        "# bitspkg: the newest database accepted for {repo} (freshness, plan 1.3)\nbuilddate = {}\nlastupdate = {}\nmirror = {}\naccepted = {}\ndb_sha256 = {}\nsigner = {}\n",
+        "# bitspkg: the newest database accepted for {repo} (freshness, plan 1.3)\nbuilddate = {}\nlastupdate = {}\nmirror = {}\naccepted = {}\ndb_sha256 = {}\nsigner = {}\nfiles_sha256 = {}\n",
         f.builddate,
         f.lastupdate,
         toml::quote(&f.mirror),
         f.accepted,
         toml::quote(&f.db_sha256),
-        toml::quote(&f.signer)
+        toml::quote(&f.signer),
+        toml::quote(&f.files_sha256)
     );
     fsx::write_atomic(&fresh_path(sync, repo), t.as_bytes(), 0o644)
 }
@@ -92,8 +114,9 @@ fn write_fresh(sync: &Path, repo: &str, f: &Fresh) -> Result<(), String> {
 pub enum Outcome {
     Updated { pkgs: usize, newest: i64, mirror: String },
     Unchanged { pkgs: usize, newest: i64, mirror: String },
-    /// Not taken, with the reasons per mirror; the database from before (if any) stays.
-    Refused(String),
+    /// Not taken, with the reasons per mirror (the kind of the last one); the database from before (if any)
+    /// stays.
+    Refused(Refusal),
 }
 
 #[derive(Debug, Clone)]
@@ -111,7 +134,21 @@ pub struct Refresh<'a> {
     pub now: i64,
 }
 
-struct SyncLock(#[allow(dead_code)] File);
+/// One mirror of a source being tried: the sync folder, the source, the mirror's URL, what was accepted last and
+/// the index of the database in place.
+#[derive(Clone, Copy)]
+struct Mirror<'a> {
+    sync: &'a Path,
+    src: &'a Source,
+    url: &'a str,
+    known: &'a Fresh,
+    cur: Option<&'a index::Index>,
+}
+
+/// The sources' lock: held while its open file lives.
+struct SyncLock {
+    _held: File,
+}
 
 fn lock(sync: &Path) -> Result<SyncLock, String> {
     let p = sync.join(".lock");
@@ -119,7 +156,7 @@ fn lock(sync: &Path) -> Result<SyncLock, String> {
     let start = Instant::now();
     loop {
         match f.try_lock() {
-            Ok(()) => return Ok(SyncLock(f)),
+            Ok(()) => return Ok(SyncLock { _held: f }),
             Err(fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => std::thread::sleep(Duration::from_millis(100)),
             Err(fs::TryLockError::WouldBlock) => return Err("ein anderes bitspkg aktualisiert die Quellen gerade".into()),
             Err(fs::TryLockError::Error(e)) => return Err(fsx::err(&p, e)),
@@ -143,12 +180,14 @@ pub fn ensure_sync(root: &Path) -> Result<PathBuf, String> {
 }
 
 fn sweep(sync: &Path) {
-    if let Ok(rd) = fs::read_dir(sync) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if n.ends_with(".part") || n.ends_with(".new") || n.starts_with("download-") {
-                let _ = fsx::remove_tree(&e.path());
-            }
+    let rd = match fs::read_dir(sync) {
+        Ok(rd) => rd,
+        Err(e) => return fsx::io_event("pkg.refresh.sweep_failed", sync, &e),
+    };
+    for e in fsx::entries(rd, sync, "pkg.refresh.sweep_failed") {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.ends_with(".part") || n.ends_with(".new") || n.starts_with("download-") {
+            fsx::drop_tree(&e.path(), "pkg.refresh.left");
         }
     }
 }
@@ -171,6 +210,8 @@ fn mirrors(src: &Source, mirror_dir: &Path) -> (Vec<(String, Option<String>)>, V
         let (urls, p) = sources::servers(&one, mirror_dir);
         problems.extend(p);
         let templates: Vec<String> = match s.strip_prefix("include:") {
+            // An include that cannot be read is named in `problems` by sources::servers above; here it only
+            // means no lastupdate address for its mirrors.
             Some(f) => fs::read_to_string(mirror_dir.join(f)).map(|t| sources::mirrorlist(&t)).unwrap_or_default(),
             None => vec![s.clone()],
         };
@@ -198,21 +239,25 @@ impl Refresh<'_> {
                     event("pkg.refresh.done", &[("repo", &src.name), ("pkgs", &pkgs.to_string()), ("newest", &newest.to_string()), ("mirror", mirror)])
                 }
                 Outcome::Unchanged { mirror, .. } => event("pkg.refresh.unchanged", &[("repo", &src.name), ("mirror", mirror)]),
-                Outcome::Refused(why) => event("pkg.refresh.failed", &[("repo", &src.name), ("reason", why)]),
+                Outcome::Refused(why) => event("pkg.refresh.failed", &[("repo", &src.name), ("kind", why.kind.word()), ("reason", &why.text)]),
             }
             out.push(r);
         }
-        let _ = fsx::write_atomic(&sync.join("last-refresh.txt"), render(&out, self.now).as_bytes(), 0o644);
+        // The page's "last refresh" text; the refresh itself is done, a text that cannot be written is said.
+        let last = sync.join("last-refresh.txt");
+        if let Err(e) = fsx::write_atomic(&last, render(&out, self.now).as_bytes(), 0o644) {
+            fsx::io_event("pkg.refresh.text_failed", &last, &e);
+        }
         Ok(out)
     }
 
     fn repo(&self, sync: &Path, src: &Source) -> RepoReport {
         let mut notes = Vec::new();
-        let refused = |why: String, notes: Vec<String>| RepoReport { repo: src.name.clone(), outcome: Outcome::Refused(why), notes };
+        let refused = |why: Refusal, notes: Vec<String>| RepoReport { repo: src.name.clone(), outcome: Outcome::Refused(why), notes };
         let level = Level::of_repo(&src.name);
         if !sources::cpu_can(level) {
             event("pkg.cpu.refused", &[("repo", &src.name), ("level", level.name())]);
-            return refused(format!("{} ist für {} gebaut; dieser Prozessor kann diese Programme nicht ausführen", src.name, level.name()), notes);
+            return refused(Refusal::new(Kind::Policy, format!("{} ist für {} gebaut; dieser Prozessor kann diese Programme nicht ausführen", src.name, level.name())), notes);
         }
         let (list, problems) = mirrors(src, &mirror_dir(&self.root));
         for p in problems {
@@ -220,150 +265,132 @@ impl Refresh<'_> {
             notes.push(p);
         }
         if list.is_empty() {
-            return refused("keine Server eingetragen oder keine Spiegelliste da".into(), notes);
+            return refused(Refusal::new(Kind::Policy, "keine Server eingetragen oder keine Spiegelliste da"), notes);
         }
         let wd = match self.fetcher.workdir(sync) {
             Ok(w) => w,
-            Err(e) => return refused(e, notes),
+            Err(e) => return refused(e.into(), notes),
         };
         let mut known = read_fresh(sync, &src.name);
+        // No database yet, or one that cannot be loaded: the refresh fetches one as a first one (the page names
+        // the second case, pkg.op.sync_unreadable).
         let cur = load(sync, &src.name).ok();
         if let Some(i) = &cur {
             known.builddate = known.builddate.max(i.newest);
         }
         let mut reasons = Vec::new();
         for (url, lu) in &list {
-            match self.try_mirror(sync, &wd, src, url, lu.as_deref(), &known, cur.as_ref(), &mut notes) {
+            let m = Mirror { sync, src, url, known: &known, cur: cur.as_ref() };
+            match self.try_mirror(&m, &wd, lu.as_deref(), &mut notes) {
                 Ok(o) => return RepoReport { repo: src.name.clone(), outcome: o, notes },
                 Err(why) => {
-                    event("pkg.mirror.next", &[("repo", &src.name), ("mirror", url), ("reason", &why)]);
+                    event("pkg.mirror.next", &[("repo", &src.name), ("mirror", url), ("kind", why.kind.word()), ("reason", &why.text)]);
                     notes.push(format!("{url}: {why}"));
                     reasons.push(why);
                 }
             }
         }
-        let why = if list.len() == 1 { reasons.pop().unwrap_or_default() } else { format!("kein Spiegel gab eine gute Datenbank ({} versucht; zuletzt: {})", list.len(), reasons.pop().unwrap_or_default()) };
+        // `list` is not empty (checked above), so every mirror left a reason.
+        let last = reasons.pop().unwrap_or_else(|| Refusal::new(Kind::Mirror, "kein Spiegel versucht"));
+        let why = if list.len() == 1 { last } else { Refusal::new(last.kind, format!("kein Spiegel gab eine gute Datenbank ({} versucht; zuletzt: {last})", list.len())) };
         refused(why, notes)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_mirror(
-        &self,
-        sync: &Path,
-        wd: &super::download::WorkDir,
-        src: &Source,
-        url: &str,
-        lu: Option<&str>,
-        known: &Fresh,
-        cur: Option<&index::Index>,
-        notes: &mut Vec<String>,
-    ) -> Result<Outcome, String> {
+    fn try_mirror(&self, m: &Mirror, wd: &super::download::WorkDir, lu: Option<&str>, notes: &mut Vec<String>) -> Result<Outcome, Refusal> {
+        let Mirror { sync, src, url, .. } = *m;
         let base = url.trim_end_matches('/');
         let dbname = format!("{}.db", src.name);
-        // Every download first (database, .sig, lastupdate): no fetch runs once a file was checked, so the
-        // download user never touches what root verified (pacman 7's DownloadUser model, dload.c:917).
+        // Every download first (database, .sig, lastupdate, then the file lists): no fetch runs once a file was
+        // checked, so the download user never touches what root verified (pacman 7's DownloadUser model,
+        // dload.c:917).
         let db = match self.fetcher.get(wd, &format!("{base}/{dbname}"), &dbname, DB_MAX) {
-            Got::File(p) => p,
-            Got::Missing(m) => return Err(format!("Datenbank fehlt ({m})")),
-            Got::Failed(m) => return Err(format!("Download: {m}")),
+            Got::File(t) => t,
+            Got::Missing(m) => return Err(Refusal::new(Kind::Mirror, format!("Datenbank fehlt ({m})"))),
+            Got::Failed(m) => return Err(Refusal::new(Kind::Mirror, format!("Download: {m}"))),
         };
         let sig = match self.fetcher.get(wd, &format!("{base}/{dbname}.sig"), &format!("{dbname}.sig"), SIG_MAX) {
-            Got::File(p) => Some(read_small(&p, SIG_MAX)?),
-            Got::Missing(m) if src.sig_db == Sig::Required => return Err(format!("Signatur der Datenbank fehlt ({m}), sie ist Pflicht")),
+            Got::File(t) => Some(t.read_all().kind(Kind::Signature)?),
+            Got::Missing(m) if src.sig_db == Sig::Required => return Err(Refusal::new(Kind::Signature, format!("Signatur der Datenbank fehlt ({m}), sie ist Pflicht"))),
             Got::Missing(_) => None,
-            Got::Failed(m) => return Err(format!("Signatur: {m}")),
+            Got::Failed(m) => return Err(Refusal::new(Kind::Mirror, format!("Signatur: {m}"))),
         };
         let lastupdate: Option<i64> = lu.and_then(|lu| match self.fetcher.get(wd, lu, "lastupdate", 64) {
-            Got::File(p) => read_small(&p, 64).ok().and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok()),
+            Got::File(t) => match t.read_all() {
+                Ok(b) => String::from_utf8_lossy(&b).trim().parse().ok(),
+                // Only the mirror's age is unknown then, as when it has no such file.
+                Err(e) => {
+                    event("pkg.mirror.lastupdate_unreadable", &[("mirror", url), ("reason", &e)]);
+                    None
+                }
+            },
             _ => None,
         });
-        // Out of the download user's folder into a copy root made in root's own folder: a process of the
-        // download user that is still alive (or holds the file open) cannot change what is checked below.
+        // Out of the download user's folder into a copy root made in root's own folder, through the descriptor root
+        // opened: a process of the download user that is still alive (or holds the file open) cannot change what is
+        // checked below.
         let part = sync.join(format!("{dbname}.part"));
-        let _ = fs::remove_file(&part);
-        let copied = fsx::copy_hashed(&db, &part, 0o644);
-        let _ = fs::remove_file(&db);
-        let (sha, _) = copied?;
-        let r = self.check_and_install(sync, src, url, &part, &sha, sig.as_deref(), lastupdate, known, cur, notes);
-        let _ = fs::remove_file(&part);
+        fsx::drop_file(&part, "pkg.refresh.left");
+        let (sha, _) = db.copy_to(&part, 0o644)?;
+        // The file lists from the same mirror, unless this very database's lists are in place already.
+        let files = if lists_in_place(m, &sha) {
+            None
+        } else {
+            match self.fetch_files(m, wd, base) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    fsx::drop_file(&part, "pkg.refresh.left");
+                    return Err(e);
+                }
+            }
+        };
+        let r = self.check_and_install(m, &part, &sha, sig.as_deref(), lastupdate, files.as_ref(), notes);
+        fsx::drop_file(&part, "pkg.refresh.left");
+        if let Some(f) = &files {
+            fsx::drop_file(&f.part, "pkg.refresh.left");
+        }
         r
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn check_and_install(
-        &self,
-        sync: &Path,
-        src: &Source,
-        url: &str,
-        part: &Path,
-        sha: &str,
-        sig: Option<&[u8]>,
-        lastupdate: Option<i64>,
-        known: &Fresh,
-        cur: Option<&index::Index>,
-        notes: &mut Vec<String>,
-    ) -> Result<Outcome, String> {
-        let dbname = format!("{}.db", src.name);
-        let mut signer = String::new();
-        match sig {
-            Some(s) => match self.verifier.verify(&src.keyring, part, s) {
-                Ok(who) => {
-                    notes.push(format!("{url}: Signatur gut ({who})"));
-                    signer = who;
-                }
-                Err(why) => {
-                    event("pkg.db.bad", &[("repo", &src.name), ("mirror", url), ("reason", &why)]);
-                    return Err(format!("Signatur der Datenbank abgelehnt: {why}"));
-                }
-            },
-            // Stricter than pacman (DatabaseOptional takes it): once a signed database was accepted for this
-            // repository, a mirror that strips the .sig could replay an older, once valid one. `reset` forgets it.
-            None if !known.signer.is_empty() => {
-                event("pkg.db.unsigned_after_signed", &[("repo", &src.name), ("mirror", url), ("signer", &known.signer)]);
-                return Err(format!("Datenbank ohne Signatur, die zuletzt angenommene war signiert ({}): abgelehnt", known.signer));
-            }
-            None => notes.push(format!("{url}: Datenbank ohne Signatur (für {} erlaubt)", src.name)),
+    /// `<repo>.files` and its `.sig` (pacman's own signature of the file lists, under the database's SigLevel),
+    /// downloaded and copied into root's `<repo>.files.part` like the database.
+    fn fetch_files(&self, m: &Mirror, wd: &super::download::WorkDir, base: &str) -> Result<FilesDl, Refusal> {
+        let src = m.src;
+        let name = format!("{}.files", src.name);
+        let got = match self.fetcher.sized(files::FILES_MAX).get(wd, &format!("{base}/{name}"), &name, files::FILES_MAX) {
+            Got::File(t) => t,
+            Got::Missing(m) => return Err(Refusal::new(Kind::Mirror, format!("Dateilisten fehlen ({m})"))),
+            Got::Failed(m) => return Err(Refusal::new(Kind::Mirror, format!("Dateilisten: {m}"))),
+        };
+        let sig = match self.fetcher.get(wd, &format!("{base}/{name}.sig"), &format!("{name}.sig"), SIG_MAX) {
+            Got::File(t) => Some(t.read_all().kind(Kind::Signature)?),
+            Got::Missing(m) if src.sig_db == Sig::Required => return Err(Refusal::new(Kind::Signature, format!("Signatur der Dateilisten fehlt ({m}), sie ist Pflicht"))),
+            Got::Missing(_) => None,
+            Got::Failed(m) => return Err(Refusal::new(Kind::Mirror, format!("Signatur der Dateilisten: {m}"))),
+        };
+        let part = m.sync.join(format!("{name}.part"));
+        fsx::drop_file(&part, "pkg.refresh.left");
+        let (sha, bytes) = got.copy_to(&part, 0o644)?;
+        Ok(FilesDl { part, sha, bytes, sig })
+    }
+
+    /// The downloaded database checked (its signature, its age against what was accepted before) and put into
+    /// place.
+    fn check_and_install(&self, m: &Mirror, part: &Path, sha: &str, sig: Option<&[u8]>, lastupdate: Option<i64>, files: Option<&FilesDl>, notes: &mut Vec<String>) -> Result<Outcome, Refusal> {
+        let Mirror { src, url, known, cur, .. } = *m;
+        let signer = self.signer_of(m, part, sig, notes).kind(Kind::Signature)?;
+        if let Some(f) = files {
+            self.files_signed(m, f, notes).kind(Kind::Signature)?;
         }
         if let Some(n) = lastupdate
             && n < known.lastupdate
         {
             event("pkg.db.older", &[("repo", &src.name), ("mirror", url), ("lastupdate", &n.to_string()), ("known", &known.lastupdate.to_string())]);
-            return Err(format!("Spiegel ist älter als der zuletzt benutzte (lastupdate {n} < {})", known.lastupdate));
+            return Err(Refusal::new(Kind::Mirror, format!("Spiegel ist älter als der zuletzt benutzte (lastupdate {n} < {})", known.lastupdate)));
         }
-        let unchanged = cur.filter(|i| i.db_sha256 == sha);
-        let (pkgs, newest, parsed) = match unchanged {
-            // The very database accepted before: no replay question, nothing to parse again.
-            Some(i) => (i.pkgs.len(), i.newest, None),
-            None => {
-                let parsed = match File::open(part).map_err(|e| fsx::err(part, e)).and_then(|f| syncdb::parse(f, &src.name)) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        event("pkg.db.bad", &[("repo", &src.name), ("mirror", url), ("reason", &e)]);
-                        return Err(e);
-                    }
-                };
-                for w in parsed.warnings.iter().take(20) {
-                    notes.push(format!("{url}: {w}"));
-                }
-                let newest = parsed.newest();
-                if newest < known.builddate {
-                    // A mirror that synced later than the last one used may have dropped the newest package (a
-                    // revert): taken when the drop is small. Otherwise a replay or a stale mirror: refused.
-                    let later = lastupdate.is_some_and(|n| n > known.lastupdate);
-                    let drop = known.builddate - newest;
-                    if later && drop <= NEWEST_DROP_MAX {
-                        event("pkg.db.newest_dropped", &[("repo", &src.name), ("mirror", url), ("newest", &newest.to_string()), ("known", &known.builddate.to_string())]);
-                        notes.push(format!("{url}: das neueste Paket von vorher fehlt (Spiegel jünger, {} Stunden Abstand): angenommen", drop / 3600));
-                    } else {
-                        event("pkg.db.older", &[("repo", &src.name), ("mirror", url), ("newest", &newest.to_string()), ("known", &known.builddate.to_string())]);
-                        return Err(format!(
-                            "Datenbank älter als die zuletzt angenommene (neuestes Paket {newest} < {}): abgelehnt (bitspkg refresh --reset {} setzt die Quelle zurück)",
-                            known.builddate, src.name
-                        ));
-                    }
-                }
-                (parsed.pkgs.len(), newest, Some(parsed))
-            }
+        let (pkgs, newest, parsed) = parse_or_reuse(m, part, sha, lastupdate, notes)?;
+        let lists = match (files, parsed.as_ref().map(|d| &d.pkgs).or(cur.map(|i| &i.pkgs))) {
+            (Some(f), Some(by_name)) => Some((f, read_lists(m, f, by_name, sha, pkgs, notes)?)),
+            _ => None,
         };
         let fresh = Fresh {
             builddate: newest.max(known.builddate),
@@ -372,51 +399,197 @@ impl Refresh<'_> {
             accepted: self.now,
             db_sha256: sha.to_string(),
             signer,
+            files_sha256: files.map_or_else(|| known.files_sha256.clone(), |f| f.sha.clone()),
         };
-        // Into place: the database (`<repo>.db.part` → `<repo>.db`), then its .sig, the index, the freshness
-        // naming the database's hash (a cut between them shows as a `.fresh` for another database: refresh
-        // again). Once the database is in place nothing below is a refusal: the mirror loop must not go on
-        // against a database it already replaced; a failure is a note, and the next load rebuilds the index.
-        if parsed.is_some() {
-            fsx::rename(part, &sync.join(&dbname))?;
+        place_database(m, part, sha, sig, parsed.as_ref(), notes)?;
+        if let Some((f, l)) = &lists {
+            place_files(m, f, l, notes);
         }
-        let repo = src.name.as_str();
-        let incomplete = |notes: &mut Vec<String>, what: &str, e: String| {
-            event("pkg.refresh.incomplete", &[("repo", repo), ("step", what), ("reason", &e)]);
-            notes.push(format!("{what}: {e} (die nächste Aktualisierung holt es nach)"));
-        };
-        let sig_dst = sync.join(format!("{dbname}.sig"));
-        let r = match sig {
-            Some(s) => fsx::write_atomic(&sig_dst, s, 0o644),
-            None if fs::symlink_metadata(&sig_dst).is_ok() => fs::remove_file(&sig_dst).map_err(|e| fsx::err(&sig_dst, e)),
-            None => Ok(()),
-        };
-        if let Err(e) = r {
-            incomplete(notes, "Signatur", e);
-        }
-        if let Some(p) = &parsed
-            && let Err(e) = index::write(&sync.join(format!("{}.idx", src.name)), p, sha)
-        {
-            event("pkg.idx.unsaved", &[("repo", &src.name), ("reason", &e)]);
-            notes.push(format!("Index: {e} (wird beim nächsten Lesen neu gebaut)"));
-        }
-        if let Err(e) = write_fresh(sync, &src.name, &fresh) {
-            incomplete(notes, "Frische", e);
+        if let Err(e) = write_fresh(m.sync, &src.name, &fresh) {
+            incomplete(&src.name, "Frische", &e, notes);
         }
         Ok(match parsed {
             Some(_) => Outcome::Updated { pkgs, newest, mirror: url.to_string() },
             None => Outcome::Unchanged { pkgs, newest, mirror: url.to_string() },
         })
     }
+
+    /// Who signed the database (empty without a signature, where that is allowed).
+    fn signer_of(&self, m: &Mirror, part: &Path, sig: Option<&[u8]>, notes: &mut Vec<String>) -> Result<String, String> {
+        let Mirror { src, url, known, .. } = *m;
+        match sig {
+            Some(s) => match self.verifier.verify(&src.keyring, part, s) {
+                Ok(who) => {
+                    notes.push(format!("{url}: Signatur gut ({who})"));
+                    Ok(who)
+                }
+                Err(why) => {
+                    event("pkg.db.bad", &[("repo", &src.name), ("mirror", url), ("reason", &why)]);
+                    Err(format!("Signatur der Datenbank abgelehnt: {why}"))
+                }
+            },
+            // Stricter than pacman (DatabaseOptional takes it): once a signed database was accepted for this
+            // repository, a mirror that strips the .sig could replay an older, once valid one. `reset` forgets it.
+            None if !known.signer.is_empty() => {
+                event("pkg.db.unsigned_after_signed", &[("repo", &src.name), ("mirror", url), ("signer", &known.signer)]);
+                Err(format!("Datenbank ohne Signatur, die zuletzt angenommene war signiert ({}): abgelehnt", known.signer))
+            }
+            None => {
+                notes.push(format!("{url}: Datenbank ohne Signatur (für {} erlaubt)", src.name));
+                Ok(String::new())
+            }
+        }
+    }
+
+    /// The file lists' own signature, as pacman checks `<repo>.files.sig` (a missing one where it is Pflicht
+    /// was refused at the download).
+    fn files_signed(&self, m: &Mirror, f: &FilesDl, notes: &mut Vec<String>) -> Result<(), String> {
+        let Mirror { src, url, .. } = *m;
+        let Some(s) = &f.sig else { return Ok(()) };
+        match self.verifier.verify(&src.keyring, &f.part, s) {
+            Ok(who) => {
+                notes.push(format!("{url}: Signatur der Dateilisten gut ({who})"));
+                Ok(())
+            }
+            Err(why) => {
+                event("pkg.files.bad", &[("repo", &src.name), ("mirror", url), ("reason", &why)]);
+                Err(format!("Signatur der Dateilisten abgelehnt: {why}"))
+            }
+        }
+    }
 }
 
-/// `bitspkg refresh --reset REPO` ("Quelle zurücksetzen"): forgets REPO's database, signature, index and
-/// freshness, so the next refresh takes any good database again (after a mirror legitimately went back).
+/// A `.sig` beside its file: written, or an old one removed when this file came without one.
+fn put_sig(dst: &Path, sig: Option<&[u8]>) -> Result<(), String> {
+    match sig {
+        Some(s) => fsx::write_atomic(dst, s, 0o644),
+        None if fs::symlink_metadata(dst).is_ok() => fs::remove_file(dst).map_err(|e| fsx::err(dst, e)),
+        None => Ok(()),
+    }
+}
+
+/// A step after the database's rename that failed: a note, not a refusal (the next refresh or load repairs it).
+fn incomplete(repo: &str, what: &str, e: &str, notes: &mut Vec<String>) {
+    event("pkg.refresh.incomplete", &[("repo", repo), ("step", what), ("reason", e)]);
+    notes.push(format!("{what}: {e} (die nächste Aktualisierung holt es nach)"));
+}
+
+/// A downloaded `.files` in root's copy.
+struct FilesDl {
+    part: PathBuf,
+    sha: String,
+    bytes: u64,
+    sig: Option<Vec<u8>>,
+}
+
+/// This database's file lists were accepted before and their `.fidx` is the one loaded: nothing to fetch.
+fn lists_in_place(m: &Mirror, sha: &str) -> bool {
+    let k = m.known;
+    k.db_sha256 == sha && !k.files_sha256.is_empty() && m.cur.is_some_and(|i| i.db_sha256 == sha && i.files.as_ref().is_ok_and(|f| f.files_sha256 == k.files_sha256))
+}
+
+/// The downloaded `.files` read against the database's packages; a list that cannot be read refuses this mirror.
+fn read_lists(m: &Mirror, f: &FilesDl, by_name: &std::collections::BTreeMap<String, syncdb::Pkg>, sha: &str, pkgs: usize, notes: &mut Vec<String>) -> Result<files::FileLists, Refusal> {
+    let Mirror { src, url, .. } = *m;
+    let r = File::open(&f.part).map_err(|e| fsx::err(&f.part, e)).and_then(|h| files::read(h, &src.name, by_name, sha, &f.sha));
+    let (lists, warnings) = match r {
+        Ok(x) => x,
+        Err(e) => {
+            event("pkg.files.bad", &[("repo", &src.name), ("mirror", url), ("reason", &e)]);
+            return Err(Refusal::new(Kind::Package, e));
+        }
+    };
+    notes.push(format!("{url}: Dateilisten für {} von {pkgs} Paketen ({})", lists.count(), crate::space::human(f.bytes)));
+    notes.extend(warnings.into_iter().map(|w| format!("{url}: {w}")));
+    Ok(lists)
+}
+
+/// The file lists into place after the database (`.files.part` → `.files`, its `.sig`, the `.fidx`); as for the
+/// database's own files, a failure here is a note: the next load rebuilds the `.fidx`, the next refresh fetches
+/// what is missing.
+fn place_files(m: &Mirror, f: &FilesDl, lists: &files::FileLists, notes: &mut Vec<String>) {
+    let Mirror { sync, src, .. } = *m;
+    let name = format!("{}.files", src.name);
+    let steps = [
+        ("Dateilisten", fsx::rename(&f.part, &sync.join(&name))),
+        ("Signatur der Dateilisten", put_sig(&sync.join(format!("{name}.sig")), f.sig.as_deref())),
+        ("Dateilisten-Index", fsx::write_atomic(&files::fidx_path(sync, &src.name), files::render(lists).as_bytes(), 0o644)),
+    ];
+    for (what, r) in steps {
+        if let Err(e) = r {
+            incomplete(&src.name, what, &e, notes);
+        }
+    }
+}
+
+/// (packages, newest build date, the parsed database): the database accepted before is taken as it is (no replay
+/// question, nothing to parse again); a new one is parsed and must not be older than the one accepted before.
+fn parse_or_reuse(m: &Mirror, part: &Path, sha: &str, lastupdate: Option<i64>, notes: &mut Vec<String>) -> Result<(usize, i64, Option<syncdb::Db>), Refusal> {
+    let Mirror { src, url, known, cur, .. } = *m;
+    if let Some(i) = cur.filter(|i| i.db_sha256 == sha) {
+        return Ok((i.pkgs.len(), i.newest, None));
+    }
+    let parsed = match File::open(part).map_err(|e| fsx::err(part, e)).and_then(|f| syncdb::parse(f, &src.name)) {
+        Ok(p) => p,
+        Err(e) => {
+            event("pkg.db.bad", &[("repo", &src.name), ("mirror", url), ("reason", &e)]);
+            return Err(Refusal::new(Kind::Package, e));
+        }
+    };
+    for w in parsed.warnings.iter().take(20) {
+        notes.push(format!("{url}: {w}"));
+    }
+    let newest = parsed.newest();
+    if newest < known.builddate {
+        // A mirror that synced later than the last one used may have dropped the newest package (a
+        // revert): taken when the drop is small. Otherwise a replay or a stale mirror: refused.
+        let later = lastupdate.is_some_and(|n| n > known.lastupdate);
+        let drop = known.builddate - newest;
+        if later && drop <= NEWEST_DROP_MAX {
+            event("pkg.db.newest_dropped", &[("repo", &src.name), ("mirror", url), ("newest", &newest.to_string()), ("known", &known.builddate.to_string())]);
+            notes.push(format!("{url}: das neueste Paket von vorher fehlt (Spiegel jünger, {} Stunden Abstand): angenommen", drop / 3600));
+        } else {
+            event("pkg.db.older", &[("repo", &src.name), ("mirror", url), ("newest", &newest.to_string()), ("known", &known.builddate.to_string())]);
+            return Err(Refusal::new(
+                Kind::Mirror,
+                format!("Datenbank älter als die zuletzt angenommene (neuestes Paket {newest} < {}): abgelehnt (bitspkg refresh --reset {} setzt die Quelle zurück)", known.builddate, src.name),
+            ));
+        }
+    }
+    Ok((parsed.pkgs.len(), newest, Some(parsed)))
+}
+
+/// Into place: the database (`<repo>.db.part` → `<repo>.db`), then its .sig and the index; the caller then places
+/// the file lists and last the freshness naming the database's hash (a cut between them shows as a `.fresh` for
+/// another database: refresh again). Once the
+/// database is in place nothing below is a refusal: the mirror loop must not go on against a database it already
+/// replaced; a failure is a note, and the next load rebuilds the index.
+fn place_database(m: &Mirror, part: &Path, sha: &str, sig: Option<&[u8]>, parsed: Option<&syncdb::Db>, notes: &mut Vec<String>) -> Result<(), String> {
+    let Mirror { sync, src, .. } = *m;
+    let dbname = format!("{}.db", src.name);
+    if parsed.is_some() {
+        fsx::rename(part, &sync.join(&dbname))?;
+    }
+    let repo = src.name.as_str();
+    if let Err(e) = put_sig(&sync.join(format!("{dbname}.sig")), sig) {
+        incomplete(repo, "Signatur", &e, notes);
+    }
+    if let Some(p) = parsed
+        && let Err(e) = index::write(&sync.join(format!("{}.idx", src.name)), p, sha)
+    {
+        event("pkg.idx.unsaved", &[("repo", &src.name), ("reason", &e)]);
+        notes.push(format!("Index: {e} (wird beim nächsten Lesen neu gebaut)"));
+    }
+    Ok(())
+}
+
+/// `bitspkg refresh --reset REPO` ("Quelle zurücksetzen"): forgets REPO's database, signature, index, file lists
+/// and freshness, so the next refresh takes any good database again (after a mirror legitimately went back).
 pub fn reset(root: &Path, repo: &str) -> Result<(), String> {
     sources::check_repo_name(repo)?;
     let sync = ensure_sync(root)?;
     let _l = lock(&sync)?;
-    for ext in ["db", "db.sig", "idx", "fresh"] {
+    for ext in ["db", "db.sig", "idx", "fresh", "files", "files.sig", "fidx"] {
         let p = sync.join(format!("{repo}.{ext}"));
         if fs::symlink_metadata(&p).is_ok() {
             fs::remove_file(&p).map_err(|e| fsx::err(&p, e))?;
@@ -431,6 +604,11 @@ pub fn reset(root: &Path, repo: &str) -> Result<(), String> {
 /// database changed by hand); when the sync folder is not ours to write (a user's search), the rebuilt index is
 /// used without being saved.
 pub fn load(sync: &Path, repo: &str) -> Result<index::Index, String> {
+    load_bare(sync, repo).map(|i| with_lists(sync, repo, i))
+}
+
+/// `load` without the source's file lists (what only needs the package names and versions).
+pub fn load_bare(sync: &Path, repo: &str) -> Result<index::Index, String> {
     let dbp = sync.join(format!("{repo}.db"));
     if !dbp.is_file() {
         return Err(format!("{repo}: noch nicht geladen (bitspkg refresh)"));
@@ -450,6 +628,12 @@ pub fn load(sync: &Path, repo: &str) -> Result<index::Index, String> {
         event("pkg.idx.unsaved", &[("repo", repo), ("reason", &e)]);
     }
     index::parse(&text)
+}
+
+/// The index with its source's file lists (or why there are none: the plan names it).
+fn with_lists(sync: &Path, repo: &str, mut i: index::Index) -> index::Index {
+    i.files = files::load(sync, repo, &i);
+    i
 }
 
 pub fn age_days(newest: i64, now: i64) -> i64 {

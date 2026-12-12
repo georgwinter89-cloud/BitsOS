@@ -7,6 +7,10 @@
 # once, its pipe stopped, the slot disabled, controller fine) and says `ktest.unplug_done`; QMP device_add plugs
 # it back; the ktest sees it enumerated again (`ktest.replug_seen`). No PS/2 keyboard (i8042=off), like the
 # Mini-PC, so QEMU sends the key to the USB keyboard.
+# proves: a keyboard pulled while a key is held detaches cleanly and is found again when plugged back, on a root port and behind a hub
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/us-30-unplug}"

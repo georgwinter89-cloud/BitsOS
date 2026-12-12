@@ -26,7 +26,6 @@ pub const DEC_PATH: &str = "/org/a11y/atspi/registry/deviceeventcontroller";
 pub const REGISTRY_NAME: &str = "org.a11y.atspi.Registry";
 
 pub mod role {
-    pub const ACCELERATOR_LABEL: u32 = 1;
     pub const ALERT: u32 = 2;
     pub const ARROW: u32 = 4;
     pub const CANVAS: u32 = 6;
@@ -68,7 +67,6 @@ pub mod role {
     pub const TOOL_TIP: u32 = 64;
     pub const TREE: u32 = 65;
     pub const TREE_TABLE: u32 = 66;
-    pub const WINDOW: u32 = 69;
     pub const PARAGRAPH: u32 = 73;
     pub const APPLICATION: u32 = 75;
     pub const AUTOCOMPLETE: u32 = 76;
@@ -139,11 +137,36 @@ pub fn has(states: u64, s: u32) -> bool {
 pub struct Bus {
     pub conn: Connection,
     gate: Arc<Semaphore>,
+    /// Where the bridge says what a program's calls could not do.
+    pub ev: svcevents::Events,
+}
+
+/// An error a program's answer gives when the thing is simply not there: it left the bus, has no such object,
+/// or does not offer that interface, method or property (AT-SPI leaves each one optional). Everything else
+/// (no reply in time, a broken answer) is a real error.
+pub fn absent(e: &zbus::Error) -> bool {
+    use zbus::fdo::Error as F;
+    matches!(e, zbus::Error::FDO(f) if matches!(**f, F::UnknownMethod(_) | F::UnknownInterface(_) | F::UnknownObject(_) | F::UnknownProperty(_) | F::ServiceUnknown(_) | F::NameHasNoOwner(_)))
 }
 
 impl Bus {
-    pub fn new(conn: Connection) -> Self {
-        Bus { conn, gate: Arc::new(Semaphore::new(48)) }
+    pub fn new(conn: Connection, ev: svcevents::Events) -> Self {
+        Bus { conn, gate: Arc::new(Semaphore::new(48)), ev }
+    }
+
+    /// The value of a call made once (an action, a lookup), `or` when it gave none: an absent thing quietly, a
+    /// real error said as `call.failed` with the program and method.
+    pub fn or<T>(&self, r: zbus::Result<T>, app: &str, method: &str, or: T) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => {
+                if !absent(&e) {
+                    let f = format!("app={} method={method} error={}", svcevents::q(app), svcevents::q(&e.to_string()));
+                    self.ev.emit(svcevents::Level::Warn, "call.failed", &f);
+                }
+                or
+            }
+        }
     }
 
     pub async fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> zbus::Result<R>

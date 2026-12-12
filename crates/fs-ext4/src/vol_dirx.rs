@@ -254,7 +254,8 @@ impl Dirs {
         before.saturating_sub(held(self))
     }
     /// Bytes charged for the fstat numbers.
-    pub fn stat_charged(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn stat_charged(&self) -> u64 {
         self.stat_charge.bytes()
     }
 }

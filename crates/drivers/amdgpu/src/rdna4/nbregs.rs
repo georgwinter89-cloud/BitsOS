@@ -12,7 +12,7 @@ use rdna4_core::{hub41, ih7, nbreg};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NbRegs {
     /// (hardware id, base index, the base as a dword) of every base a register of this wave lies on.
-    bases: [(u16, u8, u32); 6],
+    bases: [(u16, u8, u32); 9],
     pub index: u32,
     pub data: u32,
     pub memsize: u32,
@@ -25,12 +25,17 @@ pub struct NbRegs {
 }
 
 impl NbRegs {
+    /// The card's table's registers (`Regs14`'s, then these); `None` as `from`.
+    pub fn of(d: &Discovery) -> Option<NbRegs> {
+        Regs14::from(d).and_then(|r| NbRegs::from(d, &r))
+    }
+
     /// `None` when the table lacks a base or a register would lie past BAR5.
     pub fn from(d: &Discovery, r: &Regs14) -> Option<NbRegs> {
         let base = |hw_id: u16, i: u8| d.reg(hw_id, 0, usize::from(i), 0).map(|dw| (hw_id, i, dw));
         let far = |reg: Reg| d.reg(reg.hw_id, 0, usize::from(reg.base_index), reg.offset).filter(|dw| *dw >= BAR5_BYTES / 4).and_then(|dw| dw.checked_mul(4));
         let n = NbRegs {
-            bases: [base(hw::NBIF, 1)?, base(hw::NBIF, 2)?, base(hw::MMHUB, 0)?, base(hw::OSSSYS, 0)?, base(hw::GC, 0)?, base(hw::GC, 1)?],
+            bases: [base(hw::NBIF, 1)?, base(hw::NBIF, 2)?, base(hw::MMHUB, 0)?, base(hw::OSSSYS, 0)?, base(hw::GC, 0)?, base(hw::GC, 1)?, base(hw::HDP, 0)?, base(hw::ATHUB, 0)?, base(hw::LSDMA, 0)?],
             index: r.rsmu_index,
             data: r.rsmu_data,
             memsize: r.memsize,

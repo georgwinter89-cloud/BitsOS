@@ -31,7 +31,7 @@ pub(crate) use group::{count_steal, count_sweep, count_whole_block, pageblocks, 
 pub use group::{MigrateType, MIGRATE_TYPES, PAGEBLOCK_FRAMES, PAGEBLOCK_ORDER, PCP_TYPES};
 pub(crate) use highatomic::flush_takers;
 pub use highatomic::{reserve_pageblocks, Refill, ReserveStats};
-pub use compact::{extfrag_for_order, fragmentation_index, CompactStats, Control, How, Status, FREE_SCAN};
+pub use compact::{extfrag_for_order, fragmentation_index, CompactStats, Control, How, Status, FREE_SCAN, MAX_DEFER_SHIFT};
 #[cfg(test)]
 pub(crate) use exact::pieces;
 pub use handle::{boot_buddy, BuddyFrames};
@@ -56,7 +56,7 @@ pub(crate) fn zone_index(z: Zone) -> usize {
 /// Where the metadata words live.
 enum Blob {
     /// Carved from the pool at boot, reached through the direct map; never freed.
-    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+    #[cfg(target_os = "none")]
     Static(&'static [AtomicU64]),
     /// On the heap (host tests, staged allocators in ktests).
     Owned(Vec<AtomicU64>),
@@ -65,6 +65,7 @@ enum Blob {
 impl Blob {
     fn words(&self) -> &[AtomicU64] {
         match self {
+            #[cfg(target_os = "none")]
             Blob::Static(s) => s,
             Blob::Owned(v) => v,
         }
@@ -320,6 +321,7 @@ impl Buddy {
     }
 
     /// Number of regions (contiguous runs of pool memory).
+    /// Ktest seam: used by mm's ktests.
     pub fn region_count(&self) -> usize {
         self.regions.len()
     }
@@ -620,6 +622,7 @@ impl Buddy {
     }
 
     /// The byte ranges given back by `release_module` (start, end), oldest first.
+    /// Ktest seam: used by mm's ktests.
     pub fn released_module_ranges(&self) -> Vec<(u64, u64)> {
         self.released_ranges.lock().clone()
     }
@@ -635,6 +638,7 @@ impl Buddy {
     }
 
     /// W35 MM-1: the migrate type of the pageblock holding `phys` (None outside every region).
+    /// Ktest seam: used by mm's ktests.
     pub fn pageblock_type(&self, phys: u64) -> Option<MigrateType> {
         let pfn = phys / PAGE;
         self.region_of(pfn).map(|r| self.pb_type(r, pfn))

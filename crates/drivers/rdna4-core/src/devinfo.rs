@@ -4,6 +4,11 @@
 pub const DEVICE_ID: u32 = 0x7550;
 pub const CHIP_REV: u32 = 0x1;
 pub const EXTERNAL_REV: u32 = 0x51;
+/// `adev->external_rev_id = adev->rev_id + 0x50` on GC 12.0.1 (`soc24_common_early_init`, soc24.c:387): DC's
+/// `hw_internal_rev` too.
+pub const fn external_rev(rev_id: u32) -> u32 {
+    rev_id + 0x50
+}
 pub const PCI_REV: u32 = 0xC0;
 /// `AMDGPU_FAMILY_GC_12_0_0`.
 pub const FAMILY: u32 = 152;

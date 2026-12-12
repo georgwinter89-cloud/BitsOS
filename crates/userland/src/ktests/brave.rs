@@ -13,7 +13,7 @@
 //! - `ul.pkg.brave_sha`: the SHA-256 of the big files too (the brave binary alone is 328 MB: seconds in QEMU, longer
 //!   from a USB stick, hence its own test).
 
-use super::pkg::{Line, Sha256, TEST_STICK_ID, list, program_tree, tree_list};
+use super::pkg::{Line, TEST_STICK_ID, list, program_tree, tree_file_ok, tree_list};
 use super::{SEC, finish, need, read, scratch, start, start_as, text};
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -44,32 +44,6 @@ const DLOPENED: &[&str] = &[
 /// Files up to this size are hashed in `ul.pkg.brave`, bigger ones in `ul.pkg.brave_sha` (a test cost, not a limit:
 /// the tree's 8 bigger files hold 5/6 of its bytes).
 const HASH_IN_MAIN: u64 = 8 << 20;
-const PIECE: usize = 1 << 20;
-
-/// A regular file of the size of `l`; with `hash` also its SHA-256, read in pieces.
-fn file_ok(l: &Line, hash: bool) -> TestResult {
-    let ns = vfs::root_ns();
-    let a = ns.lookup(l.path).map_err(|e| format!("{}: {e:?}", l.path))?.attr();
-    kassert!(a.mode & uapi::S_IFMT == uapi::S_IFREG, "{}: mode {:o}", l.path, a.mode);
-    kassert!(a.size == l.size, "{}: {} bytes, the list says {}", l.path, a.size, l.size);
-    if !hash {
-        return Ok(());
-    }
-    let f = ns.open(l.path).map_err(|e| format!("open {}: {e:?}", l.path))?;
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve_exact(PIECE).map_err(|_| String::from("no memory for the read buffer"))?;
-    buf.resize(PIECE, 0);
-    let (mut h, mut at) = (Sha256::new(), 0u64);
-    while at < l.size {
-        let n = f.read_at(at, &mut buf).map_err(|e| format!("read {} at {at}: {e:?}", l.path))?;
-        kassert!(n > 0, "{}: end of file at {at} of {}", l.path, l.size);
-        h.update(&buf[..n]);
-        at += n as u64;
-    }
-    let got = h.finish();
-    kassert!(got == l.sha, "{}: SHA-256 {got}, the list says {}", l.path, l.sha);
-    Ok(())
-}
 
 /// The tree's list lines and the launcher's path (pkg::program_tree: a missing tree or launcher is a failure).
 fn tree_lines<'a>(l: &str, own: &'a str) -> Result<(Vec<Line<'a>>, String), String> {
@@ -95,7 +69,7 @@ fn brave() -> TestResult {
     let (mut hashed, mut sized) = (0u64, 0u64);
     for e in &tree {
         let hash = e.size <= HASH_IN_MAIN;
-        if let Err(err) = file_ok(e, hash) {
+        if let Err(err) = tree_file_ok(e, hash) {
             return Err(if id == TEST_STICK_ID { err } else { format!("{err} (copy \\BITSOS2\\brave\\ to this stick again)") });
         }
         if hash { hashed += e.size } else { sized += e.size }
@@ -104,9 +78,9 @@ fn brave() -> TestResult {
     if let Some(small) = tree.iter().min_by_key(|e| e.size) {
         let wrong: String = small.sha.chars().rev().collect();
         let bad = Line { sha: &wrong, ..*small };
-        kassert!(wrong != small.sha && file_ok(&bad, true).is_err_and(|e| e.contains("SHA-256")), "a wrong SHA-256 for {} was not reported", small.path);
+        kassert!(wrong != small.sha && tree_file_ok(&bad, true).is_err_and(|e| e.contains("SHA-256")), "a wrong SHA-256 for {} was not reported", small.path);
         let bad = Line { size: small.size + 1, ..*small };
-        kassert!(file_ok(&bad, false).is_err_and(|e| e.contains("bytes")), "a wrong size for {} was not reported", small.path);
+        kassert!(tree_file_ok(&bad, false).is_err_and(|e| e.contains("bytes")), "a wrong size for {} was not reported", small.path);
     }
 
     // The loader as the kernel starts brave (LD_LIBRARY_PATH: Brave has no RPATH), and as dlopen finds GTK 3, NSS's
@@ -211,7 +185,7 @@ fn brave_sha() -> TestResult {
     let t0 = time::now_ns();
     let mut bytes = 0;
     for e in tree.iter().filter(|e| e.size > HASH_IN_MAIN) {
-        file_ok(e, true)?;
+        tree_file_ok(e, true)?;
         bytes += e.size;
     }
     klog::event!(Info, "ul", "pkg.brave_sha", bytes = bytes, read_ms = (time::now_ns() - t0) / 1_000_000);

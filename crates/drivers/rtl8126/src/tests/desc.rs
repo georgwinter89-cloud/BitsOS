@@ -1,5 +1,8 @@
 use crate::desc::*;
 
+/// The receive buffers' memory in all.
+pub(super) const RX_MEMORY: usize = NUM_RX as usize * (RX_BUF_SIZE as usize + 1);
+
 #[test]
 fn sizes() {
     assert_eq!(DESC_BYTES, 16);
@@ -33,14 +36,6 @@ fn every_rx_descriptor_promises_exactly_the_buffer() {
     for entry in 0..NUM_RX {
         assert_eq!(rx_init(entry, 0).opts1 & 0x3fff, RX_BUF_SIZE);
     }
-}
-
-#[test]
-fn rearm_keeps_only_the_ring_end_bit() {
-    let done = FIRST_FRAG | LAST_FRAG | 64;
-    assert_eq!(rx_rearm_opts1(done), DESC_OWN | RX_BUF_SIZE);
-    assert_eq!(rx_rearm_opts1(done | RING_END), DESC_OWN | RING_END | RX_BUF_SIZE);
-    assert_eq!(rx_rearm_opts1(u32::MAX), DESC_OWN | RING_END | RX_BUF_SIZE);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use ctxd::config::{Config, RootCfg};
-use ctxd::engine::{Caller, Engine, EngineOpts};
+use ctxd::engine::{Caller, Engine, EngineOpts, Worker};
 use ctxd::{api, eval, mcp, sock};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -25,10 +25,13 @@ commands:
   eval [--topics FILE] [--json] [--fusion linear|rrf]   recall@10 etc. on host/cx-eval
   replay FILE                   recorded sessions against the index, ranks before and after (CX-3)
   extract FILE                  what the extractor sees
+  extract-worker MEM_MB CPU_SECONDS_PER_FILE   the service's extractor (MEM_MB 0: no memory limit)
   verify                        check the data folder (CURRENT points to a complete generation)
 
 Without a configured root nothing is indexed (eval names host/cx-eval/docs itself). The config lives in
 $XDG_CONFIG_HOME/ctxd/config.toml (keys under [context], see DESIGN.md).";
+
+const WORKER_USAGE: &str = "ctxd extract-worker MEM_MB CPU_SECONDS_PER_FILE";
 
 struct Args {
     /// `--system` before the command: the V2 service's folder and socket (`ctxd --system status`).
@@ -93,12 +96,19 @@ fn positional(rest: &[String]) -> Vec<String> {
 }
 
 fn print(v: &Value) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+    println!("{}", ctxd::util::pretty(v));
 }
 
 fn open_engine(cfg: &Config, data: &Path) -> Result<Engine, String> {
-    let exe = std::env::current_exe().ok();
-    Engine::open(cfg.context.clone(), data, EngineOpts { worker_exe: exe })
+    // Without its own path no limited extract worker can start: then nothing is extracted (pool.rs).
+    let worker = match std::env::current_exe() {
+        Ok(exe) => Worker::Exe(exe),
+        Err(e) => {
+            ctxd::event!("warn", "engine.no_worker_exe", error = e.to_string());
+            Worker::Unknown(e.to_string())
+        }
+    };
+    Engine::open(cfg.context.clone(), data, EngineOpts { worker })
 }
 
 /// CLI against the V2 service: only through its socket (an engine here would index beside it).
@@ -155,6 +165,7 @@ fn serve(cfg: &Config, data: &Path, mcp: Option<u16>, watch_settings: Option<(ct
     std::thread::Builder::new().name("ctxd-indexer".into()).spawn(move || e3.indexer_loop()).map_err(|x| x.to_string())?;
     if cfg.context.index.watch {
         let (roots, _) = ctxd::roots::resolve(&cfg.context.roots, &cfg.context.forbidden_roots);
+        // No handle is kept: the watcher lives as long as the service; why there is none, it said itself.
         let _ = ctxd::watch::start(Arc::clone(&e), roots, data.to_path_buf());
     }
     if let Some((base, sock)) = watch_settings {
@@ -201,25 +212,9 @@ fn serve_system() -> Result<i32, String> {
 /// What `--system` may do: talk to the running service through its socket (`serve` is the service itself).
 const SOCKET_COMMANDS: [&str; 8] = ["serve", "status", "search", "ws-list", "ws-open", "explain", "forget", "call"];
 
-fn run() -> Result<i32, String> {
-    let a = match parse_args() {
-        Ok(a) => a,
-        Err(e) if e.is_empty() => {
-            println!("{USAGE}");
-            return Ok(0);
-        }
-        Err(e) => return Err(e),
-    };
-    let Some(cmd) = a.rest.first().cloned() else {
-        println!("{USAGE}");
-        return Ok(2);
-    };
-    let rest = &a.rest[1..];
-    if cmd == "extract-worker" {
-        let mem = rest.first().and_then(|m| m.parse().ok()).unwrap_or(0);
-        let cpu = rest.get(1).and_then(|m| m.parse().ok()).unwrap_or(0);
-        return Ok(ctxd::extract::pool::worker_main(mem, cpu));
-    }
+/// The configuration a command runs with: the file, the options of the command line, and with `--system` the
+/// V2 service's own folder (only for the commands that reach the running service).
+fn configured(a: &Args, cmd: &str, rest: &[String]) -> Result<(Config, PathBuf), String> {
     let mut cfg = Config::load(a.config.as_deref())?;
     if !a.roots.is_empty() {
         cfg.context.roots = a.roots.clone();
@@ -235,7 +230,7 @@ fn run() -> Result<i32, String> {
         // Root's files in uid 1000's 0700 folder would lock the service out of its own index; and a command
         // that opens the index itself would write beside the running service (eval: the test set into it).
         ctxd::system::refuse_root()?;
-        if !SOCKET_COMMANDS.contains(&cmd.as_str()) {
+        if !SOCKET_COMMANDS.contains(&cmd) {
             return Err(format!(
                 "„{cmd}“ geht nicht mit --system: den laufenden Dienst erreichen nur {}.",
                 SOCKET_COMMANDS.join(", ")
@@ -245,10 +240,44 @@ fn run() -> Result<i32, String> {
         cfg.context = ctxd::system::base(&data);
         SYSTEM.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    Ok((cfg, data))
+}
+
+/// `ctxd extract-worker MEM_MB CPU_SECS`, the pool's sandboxed extractor. The pool always passes both
+/// (`Worker::spawn`); a worker started without them would run without its limits, so it does not start.
+fn extract_worker(rest: &[String]) -> i32 {
+    if let [m, c] = rest
+        && let (Ok(mem), Ok(cpu)) = (m.parse::<u64>(), c.parse::<u64>())
+    {
+        return ctxd::extract::pool::worker_main(mem, cpu);
+    }
+    eprintln!("usage: {WORKER_USAGE}");
+    2
+}
+
+fn run() -> Result<i32, String> {
+    let a = match parse_args() {
+        Ok(a) => a,
+        Err(e) if e.is_empty() => {
+            println!("{USAGE}");
+            return Ok(0);
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(cmd) = a.rest.first().cloned() else {
+        println!("{USAGE}");
+        return Ok(2);
+    };
+    let rest = &a.rest[1..];
+    if cmd == "extract-worker" {
+        return Ok(extract_worker(rest));
+    }
+    let (cfg, data) = configured(&a, &cmd, rest)?;
     let pos = positional(rest);
     match cmd.as_str() {
         "serve" if flag(rest, "--system") => serve_system(),
         "serve" => {
+            // decision for Georg, cleanup-survey.md: a --port that is not a number is the configured one.
             let port = opt(rest, "--port").and_then(|p| p.parse().ok()).unwrap_or(cfg.context.mcp.port);
             let mcp = (cfg.context.mcp.enabled && !flag(rest, "--no-mcp")).then_some(port);
             serve(&cfg, &data, mcp, None)
@@ -265,37 +294,10 @@ fn run() -> Result<i32, String> {
         "index" => {
             let e = open_engine(&cfg, &data)?;
             let o = e.index_now()?;
-            print(&serde_json::to_value(&o).unwrap_or_default());
+            print(&ctxd::util::json_of(&o));
             Ok(0)
         }
-        "search" => {
-            let q = pos.first().ok_or("search needs a query")?;
-            let limit: usize = opt(rest, "--limit").and_then(|l| l.parse().ok()).unwrap_or(10);
-            let caller = if flag(rest, "--mcp") { Caller::Mcp } else { Caller::Desktop };
-            let v = op_call(&cfg, &data, "context_search", json!({"query": q, "limit": limit}), caller)?;
-            if flag(rest, "--json") {
-                print(&v);
-            } else {
-                if v["partial"] == json!(true) {
-                    println!("(nur Stichwortsuche: {})", v["partial_reason"].as_str().unwrap_or(""));
-                }
-                for (i, it) in v["items"].as_array().into_iter().flatten().enumerate() {
-                    println!(
-                        "{:2}. {:.3}  {}  [{}]  {}",
-                        i + 1,
-                        it["score"].as_f64().unwrap_or(0.0),
-                        it["title"].as_str().unwrap_or(""),
-                        it["kind"].as_str().unwrap_or(""),
-                        it["path"].as_str().unwrap_or("")
-                    );
-                    if let Some(s) = it["snippet"].as_str() {
-                        println!("      {s}");
-                    }
-                }
-                println!("({} ms, {})", v["took_ms"], v["embedder"].as_str().unwrap_or("keyword only"));
-            }
-            Ok(0)
-        }
+        "search" => cmd_search(&cfg, &data, rest, &pos),
         "status" => {
             print(&op_call(&cfg, &data, "context_status", json!({}), Caller::Desktop)?);
             Ok(0)
@@ -333,27 +335,7 @@ fn run() -> Result<i32, String> {
             print(&op_call(&cfg, &data, op, args, caller)?);
             Ok(0)
         }
-        "eval" => {
-            let topics = opt(rest, "--topics").map(PathBuf::from).unwrap_or_else(ctxd::config::eval_topics_file);
-            let topics = eval::load_topics(&topics)?;
-            if cfg.context.roots.is_empty() {
-                cfg.context.roots = vec![RootCfg { path: ctxd::config::eval_docs_dir(), private: false }];
-            }
-            let e = open_engine(&cfg, &data)?;
-            let o = e.index_now()?;
-            let mut rep = eval::evaluate(&e, &topics);
-            rep["index"] = serde_json::to_value(&o).unwrap_or_default();
-            if flag(rest, "--json") {
-                print(&rep);
-            } else {
-                print!("{}", eval::table(&rep));
-                println!(
-                    "index: {} docs, {} chunks, {:.1} s; search p50 {} ms; partial {}",
-                    rep["docs"], rep["chunks"], o.seconds, rep["search_ms"]["p50"], rep["partial_queries"]
-                );
-            }
-            Ok(0)
-        }
+        "eval" => cmd_eval(cfg, &data, rest),
         "replay" => {
             let f = pos.first().ok_or("replay FILE")?;
             let e = open_engine(&cfg, &data)?;
@@ -364,34 +346,91 @@ fn run() -> Result<i32, String> {
         "extract" => {
             let f = pos.first().ok_or("extract FILE")?;
             let ex = ctxd::extract::pool::extract_path(std::path::Path::new(f), ctxd::extract::Limits::default())?;
-            print(&serde_json::to_value(&ex).unwrap_or_default());
+            print(&ctxd::util::json_of(&ex));
             Ok(0)
         }
-        "verify" => {
-            let st = ctxd::store::Store::open(&data, false)?;
-            match ctxd::engine::Generation::load(&st, usize::MAX) {
-                Ok(Some(g)) => {
-                    let mut docs: Vec<(String, String, u32)> =
-                        g.cat.docs.iter().map(|d| (d.paths[0].path.clone(), d.hash.clone(), d.chunk_count)).collect();
-                    docs.sort();
-                    let content =
-                        ctxd::store::Store::bytes_sum(serde_json::to_string(&docs).unwrap_or_default().as_bytes());
-                    print(&json!({"ok": true, "generation": g.n, "docs": g.cat.docs.len(), "chunks": g.cat.n_chunks,
-                        "content_sum": content, "chunks_sum": g.cat.chunks_sum, "vectors_sum": g.cat.vectors_sum,
-                        "keyword_docs": g.kidx.num_docs()}));
-                    Ok(0)
-                }
-                Ok(None) => {
-                    print(&json!({"ok": true, "generation": null}));
-                    Ok(0)
-                }
-                Err(e) => {
-                    print(&json!({"ok": false, "error": e}));
-                    Ok(1)
-                }
+        "verify" => cmd_verify(&data),
+        other => Err(format!("unknown command {other:?} (ctxd --help)")),
+    }
+}
+
+/// `search QUERY`: through the service's socket when it runs, the hits as lines.
+fn cmd_search(cfg: &Config, data: &Path, rest: &[String], pos: &[String]) -> Result<i32, String> {
+    let q = pos.first().ok_or("search needs a query")?;
+    // decision for Georg, cleanup-survey.md: a --limit that is not a number is 10.
+    let limit: usize = opt(rest, "--limit").and_then(|l| l.parse().ok()).unwrap_or(10);
+    let caller = if flag(rest, "--mcp") { Caller::Mcp } else { Caller::Desktop };
+    let v = op_call(&cfg, &data, "context_search", json!({"query": q, "limit": limit}), caller)?;
+    if flag(rest, "--json") {
+        print(&v);
+    } else {
+        if v["partial"] == json!(true) {
+            println!("(nur Stichwortsuche: {})", v["partial_reason"].as_str().unwrap_or(""));
+        }
+        for (i, it) in v["items"].as_array().into_iter().flatten().enumerate() {
+            println!(
+                "{:2}. {:.3}  {}  [{}]  {}",
+                i + 1,
+                it["score"].as_f64().unwrap_or(0.0),
+                it["title"].as_str().unwrap_or(""),
+                it["kind"].as_str().unwrap_or(""),
+                it["path"].as_str().unwrap_or("")
+            );
+            if let Some(s) = it["snippet"].as_str() {
+                println!("      {s}");
             }
         }
-        other => Err(format!("unknown command {other:?} (ctxd --help)")),
+        println!("({} ms, {})", v["took_ms"], v["embedder"].as_str().unwrap_or("keyword only"));
+    }
+    Ok(0)
+}
+
+/// `eval`: the test set indexed and searched, the report as text or JSON.
+fn cmd_eval(mut cfg: Config, data: &Path, rest: &[String]) -> Result<i32, String> {
+    let topics = opt(rest, "--topics").map(PathBuf::from).unwrap_or_else(ctxd::config::eval_topics_file);
+    let topics = eval::load_topics(&topics)?;
+    if cfg.context.roots.is_empty() {
+        cfg.context.roots = vec![RootCfg { path: ctxd::config::eval_docs_dir(), private: false }];
+    }
+    let e = open_engine(&cfg, &data)?;
+    let o = e.index_now()?;
+    let mut rep = eval::evaluate(&e, &topics);
+    rep["index"] = ctxd::util::json_of(&o);
+    if flag(rest, "--json") {
+        print(&rep);
+    } else {
+        print!("{}", eval::table(&rep));
+        println!(
+            "index: {} docs, {} chunks, {:.1} s; search p50 {} ms; partial {}",
+            rep["docs"], rep["chunks"], o.seconds, rep["search_ms"]["p50"], rep["partial_queries"]
+        );
+    }
+    Ok(0)
+}
+
+/// `verify`: the live generation's sums, checked as `crash.rs` reads them.
+fn cmd_verify(data: &Path) -> Result<i32, String> {
+    let st = ctxd::store::Store::open(&data, false)?;
+    match ctxd::engine::Generation::load(&st, usize::MAX) {
+        Ok(Some(g)) => {
+            let mut docs: Vec<(String, String, u32)> =
+                g.cat.docs.iter().map(|d| (d.paths[0].path.clone(), d.hash.clone(), d.chunk_count)).collect();
+            docs.sort();
+            let content =
+                ctxd::store::Store::bytes_sum(ctxd::util::json_line(&docs).as_bytes());
+            print(&json!({"ok": true, "generation": g.n, "docs": g.cat.docs.len(), "chunks": g.cat.n_chunks,
+                "content_sum": content, "chunks_sum": g.cat.chunks_sum, "vectors_sum": g.cat.vectors_sum,
+                "keyword_docs": g.kidx.num_docs()}));
+            Ok(0)
+        }
+        Ok(None) => {
+            print(&json!({"ok": true, "generation": null}));
+            Ok(0)
+        }
+        Err(e) => {
+            print(&json!({"ok": false, "error": e}));
+            Ok(1)
+        }
     }
 }
 

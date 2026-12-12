@@ -425,5 +425,40 @@ impl Font {
     }
 }
 
+/// `text` in lines of at most `max` pixels, as byte ranges: line ends stay, a line breaks after a space where it
+/// can and inside a word that is longer than a line (an address, code).
+pub fn wrap(f: &Font, text: &str, max: i32) -> Vec<(usize, usize)> {
+    let boxes = f.boxes(text);
+    let mut out = Vec::new();
+    let (mut start, mut start_x, mut brk) = (0usize, 0i32, None::<(usize, usize)>);
+    for (k, (i, c)) in text.char_indices().enumerate() {
+        let (x, w) = boxes.get(k).copied().unwrap_or((0, 0));
+        if c == '\n' {
+            out.push((start, i));
+            (start, start_x, brk) = (i + 1, x + w, None);
+            continue;
+        }
+        if c != ' ' && x + w - start_x > max && i > start {
+            // After the last space of this line, else right here.
+            let (at, at_x) = match brk {
+                Some((b, bk)) if b > start => (b, boxes.get(bk).map_or(x, |p| p.0)),
+                _ => (i, x),
+            };
+            out.push((start, at));
+            (start, start_x, brk) = (at, at_x, None);
+        }
+        if c == ' ' {
+            brk = Some((i + 1, k + 1));
+        }
+    }
+    out.push((start, text.len()));
+    out
+}
+
+/// `text` in lines of at most `max` pixels (`wrap`), each without its trailing spaces.
+pub fn lines(f: &Font, text: &str, max: i32) -> Vec<String> {
+    wrap(f, text, max).into_iter().map(|(a, b)| text[a..b].trim_end().to_string()).collect()
+}
+
 #[cfg(test)]
 mod tests;

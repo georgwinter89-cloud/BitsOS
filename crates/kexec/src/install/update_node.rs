@@ -127,8 +127,8 @@ pub fn parse(line: &str) -> Result<Command, String> {
             let (Some(kernel), Some(initrd)) = (num(k).filter(|&n| n > 0), num(i).filter(|&n| n > 0)) else {
                 return Err(String::from("begin: the sizes are byte counts above 0"));
             };
-            if kernel > check::KERNEL_FILE_MAX || initrd > check::INITRD_FILE_MAX {
-                return Err(format!("begin: at most {} MiB of KERNEL and {} MiB of INITRD", check::KERNEL_FILE_MAX >> 20, check::INITRD_FILE_MAX >> 20));
+            if kernel > crate::fetch::KERNEL_FILE_MAX || initrd > check::INITRD_FILE_MAX {
+                return Err(format!("begin: at most {} MiB of KERNEL and {} MiB of INITRD", crate::fetch::KERNEL_FILE_MAX >> 20, check::INITRD_FILE_MAX >> 20));
             }
             Ok(Command::Begin { version: version as u32, kernel, initrd })
         }
@@ -210,6 +210,8 @@ fn status() -> Json {
         ("pending", Json::Bool(confirm::pending().is_some())),
         ("state", Json::str(confirm_ask::state_word(&c))),
         ("asks", Json::Bool(question.is_some())),
+        // A medium still read-only only for now: the question may come once it is writable.
+        ("medium_deciding", Json::Bool(fs_fat::stick::volume().is_some() && !fs_fat::stick::write_decided())),
         ("answered", Json::Bool(confirm_ask::answered() != 0)),
         ("by", Json::str(confirm_ask::by())),
         ("text", Json::str(&confirm::describe(&c))),
@@ -437,7 +439,7 @@ impl Session {
             Command::Status => status(),
             Command::Begin { version, kernel, initrd } => {
                 // Both files and the page cache's copy while they are written: a quarter of what can be spared.
-                if kernel + initrd > crate::stage::budget() / 4 {
+                if kernel + initrd > crate::frames::budget() / 4 {
                     return no("refused", &format!("{} MiB do not fit in memory now", (kernel + initrd) >> 20));
                 }
                 let (mut k, mut i) = (Vec::new(), Vec::new());
@@ -648,14 +650,13 @@ impl File for Node {
         rdev_number()
     }
     fn open_node(&self, _flags: u64, who: Cred) -> Option<Result<Arc<dyn File>, Errno>> {
-        // 0600 root:root; refused here too, whatever its mode was changed to. Never a process MCP's run started
-        // (inherited over fork and exec), as /dev/bitsos/disksetup: over MCP the desk installs with install_kernel
-        // and install_system, whose own checks and log stay the one remote way into SYS.
-        let mcp = proc::current().is_some_and(|p| p.program == proc::MCP_PROGRAM);
-        if who.uid != 0 || mcp {
+        // 0600 root:root; refused here too, whatever its mode was changed to. Never a process MCP's run started,
+        // as /dev/bitsos/disksetup: over MCP the desk installs with install_kernel and install_system, whose own
+        // checks and log stay the one remote way into SYS.
+        if let Err(r) = proc::root_at_machine(who.uid) {
             OPEN_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            klog::event!(Warn, "kexec", "update.open_refused", uid = who.uid, mcp = mcp; "the update node is for root at the machine (bitspkgd, bitsupdate), never over MCP");
-            return Some(Err(if mcp { EPERM } else { EACCES }));
+            klog::event!(Warn, "kexec", "update.open_refused", uid = who.uid, mcp = r.mcp; "the update node is for root at the machine (bitspkgd, bitsupdate), never over MCP");
+            return Some(Err(r.errno));
         }
         let st = State { id: parts::session_id(), ..State::default() };
         Some(Ok(Arc::new(Session { st: ksync::Mutex::named("kexec.update", st) })))
@@ -697,7 +698,7 @@ mod tests {
         for bad in ["confirm", "confirm 0", "confirm x", "confirm 1 2", "confirm -3", "begin 0 1 1", "begin 165 0 1", "begin 165 1", "begin +5 1 1", "begin 100000000 1 1", "install now", "rm -rf", "slot", "slot x", "slot 1 2"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-        assert!(parse(&format!("begin 1 {} 1", check::KERNEL_FILE_MAX + 1)).is_err());
+        assert!(parse(&format!("begin 1 {} 1", crate::fetch::KERNEL_FILE_MAX + 1)).is_err());
     }
 
     #[test]

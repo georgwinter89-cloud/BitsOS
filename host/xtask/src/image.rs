@@ -3,6 +3,10 @@ use crate::cpio;
 use crate::util::*;
 #[path = "package.rs"]
 pub mod package;
+#[path = "image_cache.rs"]
+pub mod cache;
+#[path = "image_stamp.rs"]
+pub mod stamp;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -31,9 +35,9 @@ pub struct Artefacts {
     /// (name under /bin, file); a library of the set (a name with `.so`) goes to its Linux path instead
     /// (`package::lib_dest`: /usr/lib, the loader too; /lib64 links there).
     pub programs: Vec<(String, PathBuf)>,
-    /// UL-5: files for the stick (path below its root, file), from `user/packaging/manifest.txt`: programs in
-    /// `BITSOS2/bin`, YT-2's trees in `BITSOS2/<dir>` (V2: `/boot/...`).
-    pub stick: Vec<(String, PathBuf)>,
+    /// UL-5: files for the stick, from `user/packaging/manifest.txt`: programs in `BITSOS2/bin`, YT-2's trees in
+    /// `BITSOS2/<dir>` (V2: `/boot/...`). The initramfs's package.txt lists exactly these.
+    pub stick: Vec<package::StickFile>,
 }
 
 pub fn build(root: &Path, o: BuildOpts) -> Result<Artefacts, String> {
@@ -74,7 +78,7 @@ pub fn build_with(root: &Path, o: BuildOpts, lean: bool) -> Result<Artefacts, St
 }
 
 /// The user programs plus the package (UL-5): the manifest's programs and the glibc library set, sorted.
-fn build_packaged(root: &Path, lean: bool) -> Result<(Vec<(String, PathBuf)>, Vec<(String, PathBuf)>), String> {
+fn build_packaged(root: &Path, lean: bool) -> Result<(Vec<(String, PathBuf)>, Vec<package::StickFile>), String> {
     let mut programs = build_user(root, lean)?;
     let pkg = package::build(root, &programs)?;
     programs.extend(pkg.initrd);
@@ -91,8 +95,7 @@ fn build_kernel(root: &Path, o: BuildOpts) -> Result<PathBuf, String> {
     let x = xdir(root);
     std::fs::create_dir_all(&x).map_err(|e| format!("{}: {e}", x.display()))?;
     let lock_path = x.join("kernel-build.lock");
-    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
-    lock.lock().map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+    let lock = lock_file(&lock_path)?;
     let mut k = cargo(root);
     k.args(["build", "-p", "kernel", "--target", "x86_64-unknown-none"]);
     if o.release {
@@ -104,6 +107,10 @@ fn build_kernel(root: &Path, o: BuildOpts) -> Result<PathBuf, String> {
     run_status(&mut k, "building kernel")?;
     let built = root.join("target/x86_64-unknown-none").join(o.profile()).join("kernel");
     let out = x.join(format!("kernel-{}-{}", o.profile(), if o.ktest { "ktest" } else { "plain" }));
+    // A debug kernel is 535 MB: comparing costs a read, copying a write of it per image (2 to 4 s).
+    if out.exists() && package::same_bytes(&built, &out)? {
+        return Ok(out);
+    }
     let tmp = x.join(format!("kernel-{}-{}.tmp{}", o.profile(), if o.ktest { "ktest" } else { "plain" }, std::process::id()));
     std::fs::copy(&built, &tmp).map_err(|e| format!("copy {} -> {}: {e}", built.display(), tmp.display()))?;
     std::fs::rename(&tmp, &out).map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), out.display()))?;
@@ -111,12 +118,13 @@ fn build_kernel(root: &Path, o: BuildOpts) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn is_elf(p: &Path) -> bool {
-    std::fs::read(p).map(|b| b.starts_with(b"\x7fELF")).unwrap_or(false)
+/// A program cargo just built that cannot be read is an error: it would be missing from the image without a word.
+fn is_elf(p: &Path) -> Result<bool, String> {
+    std::fs::read(p).map(|b| b.starts_with(b"\x7fELF")).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// Test-only programs a V2_LEAN image leaves out (the ABI-diff set is skipped as a whole).
-const LEAN_DROP: &[&str] = &["hello", "hello-rs", "abi-a", "abi-b", "abi-c", "evtest", "fbtest", "mcp-fakesvc", "memstress", "stress", "atspid-fake"];
+const LEAN_DROP: &[&str] = &["hello", "hello-rs", "abi-a", "abi-b", "abi-c", "evtest", "fbtest", "mcp-fakesvc", "memstress", "stress", "atspid-fake", "portald-fake", "portald-client"];
 
 /// The `executable` paths of cargo's `compiler-artifact` messages (`--message-format=json`); cargo writes paths
 /// as JSON strings, so a backslash or quote in a path is escaped and such a path is skipped (none in the tree).
@@ -136,13 +144,10 @@ fn built_executables(json_lines: &str) -> Vec<PathBuf> {
 /// PK-6b CR: the clock floor for bitspkg's key validity (pgp/trust.rs `clock_floor`): the time of the commit the
 /// generation is built from, in Unix seconds. A commit time, not the build time, so a rebuild of the same commit
 /// gives the same programs; it is never later than the build. Empty when git cannot say (bitspkg then keeps its
-/// hand floor).
+/// hand floor: no git, or not a git checkout; git that cannot start for another reason is reported).
 pub fn build_epoch(root: &Path) -> String {
-    Command::new("git")
-        .current_dir(root)
-        .args(["log", "-1", "--format=%ct"])
-        .output()
-        .ok()
+    let git = Command::new("git").current_dir(root).args(["log", "-1", "--format=%ct"]).output();
+    report_absent(git, || "build epoch: cannot start git".into())
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
@@ -174,7 +179,7 @@ fn build_user(root: &Path, lean: bool) -> Result<Vec<(String, PathBuf)>, String>
         // deleted since (alsa-test), and a folder listing put them into every image.
         for p in built_executables(&String::from_utf8_lossy(&o.stdout)) {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if p.is_file() && !name.is_empty() && is_elf(&p) && !out.iter().any(|(n, _)| *n == name) {
+            if p.is_file() && !name.is_empty() && is_elf(&p)? && !out.iter().any(|(n, _)| *n == name) {
                 out.push((name, p));
             }
         }
@@ -182,7 +187,7 @@ fn build_user(root: &Path, lean: bool) -> Result<Vec<(String, PathBuf)>, String>
     } else {
         eprintln!("xtask: no user/Cargo.toml yet, skipping Rust user programs");
     }
-    out.extend(build_c(root));
+    out.extend(build_c(root)?);
     // AB-3 change request 3 (INT-A1): AB's ABI-diff programs (user/abi-tests/{c,rust}) in every image, so the
     // Mini-PC can `run abi-time` and `abi-diff --remote` diffs real hardware. They need UL-1's musl sysroot; only
     // when it is already built (`cargo xtask abi-diff` builds it once) or V2_SYSROOT names one, so a plain build
@@ -218,8 +223,9 @@ fn build_user(root: &Path, lean: bool) -> Result<Vec<(String, PathBuf)>, String>
         }
     }
     bwrap_beside_bitsrun(&out, lean, package::optional())?;
-    // DB5a: the accessibility bus and Durchblick's bridge (and its test program, not in the lean image).
-    out.retain(|(n, _)| !crate::image_atspid::PROGRAMS.contains(&n.as_str()));
+    // DB5a: the accessibility bus and Durchblick's bridge; wave 62: the session bus and the file dialog's portal
+    // (their test programs not in the lean image).
+    out.retain(|(n, _)| !crate::image_atspid::programs().any(|p| p == n));
     out.extend(crate::image_atspid::build(root)?.into_iter().filter(|(n, _)| !lean || !LEAN_DROP.contains(&n.as_str())));
     // CX-5: the context service and its model runner (static musl both); the model file is data, never here.
     out.retain(|(n, _)| n != "ctxd" && n != "ctxd-llama");
@@ -310,58 +316,96 @@ fn build_port(root: &Path, port: &str, bin: &str) -> Option<PathBuf> {
 /// Every user/c/*.c (the smoke programs) and host/tests/fs/progs/*.c (FS's syscall case runner, ktest
 /// fs.calls.linux_cases; FS-1 change request 3) as a static musl program using the self-contained musl pieces of
 /// the Rust sysroot. A program that does not link is skipped with a warning; the full sysroot is item UL-1.
-fn build_c(root: &Path) -> Vec<(String, PathBuf)> {
+fn build_c(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut srcs: Vec<PathBuf> = Vec::new();
     for cdir in [root.join("user/c"), root.join("host/tests/fs/progs")] {
-        if let Ok(rd) = std::fs::read_dir(&cdir) {
-            srcs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "c").unwrap_or(false)));
-        }
+        // A folder that is not there has no programs; one that cannot be read would leave them out without a word.
+        srcs.extend(list_dir_if_there(&cdir)?.unwrap_or_default().into_iter().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c")));
     }
     srcs.sort();
     if srcs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let sysroot = Command::new("rustc").current_dir(root).args(["--print", "sysroot"]).output().ok();
-    let Some(sysroot) = sysroot.filter(|o| o.status.success()) else {
-        eprintln!("xtask: warning: rustc --print sysroot failed, skipping C programs");
-        return Vec::new();
+    let sysroot = Command::new("rustc").current_dir(root).args(["--print", "sysroot"]).output();
+    let sysroot = match sysroot {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            eprintln!("xtask: warning: rustc --print sysroot failed ({}), skipping C programs", o.status);
+            return Ok(Vec::new());
+        }
+        Err(e) => {
+            eprintln!("xtask: warning: rustc --print sysroot failed ({e}), skipping C programs");
+            return Ok(Vec::new());
+        }
     };
     let sc = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim())
         .join("lib/rustlib/x86_64-unknown-linux-musl/lib/self-contained");
     let odir = crate::util::xdir(root).join("cbin");
-    let _ = std::fs::create_dir_all(&odir);
+    // Without it every program below fails to link and is skipped with its warning, as always.
+    report(std::fs::create_dir_all(&odir), || format!("cannot create {}", odir.display()));
     let mut out = Vec::new();
     for s in srcs {
         let name = s.file_stem().unwrap().to_string_lossy().to_string();
         let exe = odir.join(&name);
-        let st = Command::new("clang")
-            .args(["--target=x86_64-linux-gnu", "-static", "-nostdlib", "-O2", "-fno-stack-protector", "-fno-pie"])
+        let mut c = Command::new("clang");
+        c.args(["--target=x86_64-linux-gnu", "-static", "-nostdlib", "-O2", "-fno-stack-protector", "-fno-pie"])
             .arg(sc.join("crt1.o"))
             .arg(sc.join("crti.o"))
             .arg(&s)
             .arg(sc.join("libc.a"))
-            .arg(sc.join("crtn.o"))
-            .arg("-o")
-            .arg(&exe)
-            .status();
-        match st {
-            Ok(x) if x.success() => out.push((name, exe)),
-            _ => eprintln!("xtask: warning: C program {} did not build/link with the self-contained musl; skipped (full sysroot is UL-1)", s.display()),
+            .arg(sc.join("crtn.o"));
+        match stamp::compile(&mut c, &exe, &format!("building {name} (C, self-contained musl)")) {
+            Ok(_) => out.push((name, exe)),
+            Err(e) => warn(&format!("C program {}", s.display()), &format!("did not build/link with the self-contained musl ({e}); skipped (full sysroot is UL-1)")),
         }
     }
-    out
+    Ok(out)
 }
 
-fn initrd_entries(root: &Path, programs: &[(String, PathBuf)]) -> Result<Vec<cpio::Entry>, String> {
+/// AS-4: the animation sets' still start pictures, before their folder goes into the initramfs (and its key).
+fn stills(root: &Path) -> Result<(), String> {
+    for l in crate::animset_stills::ensure(root)? {
+        println!("stills:   {l}");
+    }
+    Ok(())
+}
+
+/// Every entry of the initramfs but the kernel's symbols, in their order; `stick` is the image's stick files.
+fn initrd_entries(root: &Path, programs: &[(String, PathBuf)], stick: &[package::StickFile]) -> Result<Vec<cpio::Entry>, String> {
+    stills(root)?;
+    let extra = package::initrd_extra(root, programs, stick, package::installed().as_deref())?;
+    Ok(in_order(head_entries(root, programs)?, extra, tail_entries(root)?))
+}
+
+/// The order of the initramfs's parts (a release's bytes depend on it): the programs and their links, the
+/// package's part, the rest.
+fn in_order(mut head: Vec<cpio::Entry>, extra: Vec<cpio::Entry>, tail: Vec<cpio::Entry>) -> Vec<cpio::Entry> {
+    head.extend(extra);
+    head.extend(tail);
+    head
+}
+
+/// STB: the set-uid root programs (the initramfs is root's; the stick's FAT keeps no set-uid bit, so they live here).
+pub const SETUID: [&str; 2] = ["sudo", "passwd"];
+
+/// A program's mode in the initramfs: 04755 for `SETUID`, else 0755.
+fn program_perm(name: &str) -> u32 {
+    if SETUID.contains(&name) { 0o4755 } else { 0o755 }
+}
+
+/// The programs and their links, which come before the package's part.
+fn head_entries(root: &Path, programs: &[(String, PathBuf)]) -> Result<Vec<cpio::Entry>, String> {
     let mut v = Vec::new();
     for (n, p) in programs {
         let data = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
         let dest = package::lib_dest(n).unwrap_or_else(|| format!("bin/{n}"));
-        v.push(cpio::file(&dest, 0o755, data));
+        v.push(cpio::file(&dest, program_perm(n), data));
     }
     // BusyBox's applets as links next to it (out/applets beside the binary); a real program of the same name wins.
     if let Some((_, bb)) = programs.iter().find(|(n, _)| n == "busybox") {
-        let list = std::fs::read_to_string(bb.with_file_name("applets")).unwrap_or_default();
+        // build.sh writes the list beside the binary: without it the image would lack /bin/ls and the rest.
+        let file = bb.with_file_name("applets");
+        let list = std::fs::read_to_string(&file).map_err(|e| format!("busybox applets {}: {e}", file.display()))?;
         for a in list.lines().map(str::trim).filter(|a| !a.is_empty() && !a.contains('/')) {
             if !programs.iter().any(|(n, _)| n == a) {
                 v.push(cpio::symlink(&format!("bin/{a}"), "busybox"));
@@ -370,17 +414,22 @@ fn initrd_entries(root: &Path, programs: &[(String, PathBuf)]) -> Result<Vec<cpi
     }
     // EINS-D: the scripting set's commands (python3, git, ...) start through bits (user/tools/bits/skripte.txt).
     if programs.iter().any(|(n, _)| n == "bits") {
-        let set = std::fs::read_to_string(root.join("user/tools/bits/skripte.txt")).unwrap_or_default();
-        for c in set.lines().map(|l| l.split('#').next().unwrap_or("")).flat_map(|l| l.split_whitespace().skip(1).map(str::to_string).collect::<Vec<_>>()) {
+        let file = root.join("user/tools/bits/skripte.txt");
+        let set = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        for c in set.lines().map(|l| before(l, "#")).flat_map(|l| l.split_whitespace().skip(1).map(str::to_string).collect::<Vec<_>>()) {
             let link = format!("bin/{c}");
             if !programs.iter().any(|(n, _)| *n == c) && !v.iter().any(|e| e.name == link) {
                 v.push(cpio::symlink(&link, "bits"));
             }
         }
     }
-    // UL-5: merged-/usr links, the UL-4a CA bundle (/etc/ssl/certs/ca-certificates.crt, where musl programs and
-    // fetch look first), licence texts, /usr/share/bitsos/package.txt.
-    v.extend(package::initrd_extra(root, programs)?);
+    Ok(v)
+}
+
+/// What comes after the package's part (UL-5: merged-/usr links, the UL-4a CA bundle, licence texts,
+/// /usr/share/bitsos/package.txt; `package::initrd_extra`).
+fn tail_entries(root: &Path) -> Result<Vec<cpio::Entry>, String> {
+    let mut v = Vec::new();
     let extra = root.join("host/xtask/initrd-extra");
     if extra.is_dir() {
         add_dir(&extra, &extra, &mut v)?;
@@ -397,7 +446,7 @@ fn initrd_entries(root: &Path, programs: &[(String, PathBuf)]) -> Result<Vec<cpi
 
 /// `BITSOS_VERSION` as crates/bitsver/build.rs takes it (unset or empty: a development build).
 pub fn version_env() -> Result<Option<u32>, String> {
-    let Ok(v) = std::env::var("BITSOS_VERSION") else { return Ok(None) };
+    let Some(v) = env_var("BITSOS_VERSION") else { return Ok(None) };
     let v = v.trim();
     if v.is_empty() {
         return Ok(None);
@@ -410,7 +459,7 @@ pub fn version_env() -> Result<Option<u32>, String> {
 
 fn add_dir(base: &Path, d: &Path, v: &mut Vec<cpio::Entry>) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    let mut es: Vec<_> = std::fs::read_dir(d).map_err(|e| e.to_string())?.flatten().collect();
+    let mut es = list_dir(d)?;
     es.sort_by_key(|e| e.file_name());
     for e in es {
         let p = e.path();
@@ -427,9 +476,29 @@ fn add_dir(base: &Path, d: &Path, v: &mut Vec<cpio::Entry>) -> Result<(), String
 
 /// RB-2: the initramfs with `boot/kernel.syms`, the code symbols of exactly this kernel file (`nm -n -C
 /// --defined-only`, lines of type t/T/w/W), so backtraces name functions after every boot and every Reload.
-/// Without `nm` the initramfs is made without it (backtraces show addresses) and xtask says so.
-pub fn initrd_bytes_for(root: &Path, programs: &[(String, PathBuf)], kernel: &Path) -> Result<Vec<u8>, String> {
-    let mut v = initrd_entries(root, programs)?;
+/// Without `nm` the initramfs is made without it (backtraces show addresses) and xtask says so. Wave 59: kept by
+/// the content of its inputs (`cache`); the part around the package is cheap and keyed as it is, the package's
+/// part by what it reads.
+pub fn initrd_bytes_for(root: &Path, programs: &[(String, PathBuf)], stick: &[package::StickFile], kernel: &Path) -> Result<Vec<u8>, String> {
+    stills(root)?;
+    let head = head_entries(root, programs)?;
+    let mut tail = tail_entries(root)?;
+    tail.extend(kernel_syms(kernel));
+    let installed = package::installed();
+    let mut k = cache::Inputs::default();
+    let exe = std::env::current_exe().map_err(|e| format!("the xtask binary: {e}"))?;
+    k.content("xtask binary", &exe);
+    k.entries("head", &head);
+    k.entries("tail", &tail);
+    package::key_inputs(root, programs, stick, installed.as_deref(), &mut k)?;
+    cache::get_or_build(root, &k.key(), || {
+        let extra = package::initrd_extra(root, programs, stick, installed.as_deref())?;
+        Ok(cpio::write(&in_order(head, extra, tail)))
+    })
+}
+
+fn kernel_syms(kernel: &Path) -> Option<cpio::Entry> {
+    let warn_nm = |e: &dyn std::fmt::Display| warn(&format!("nm failed on {}", kernel.display()), &format!("{e}: no boot/kernel.syms (backtraces show addresses only)"));
     match Command::new("nm").args(["-n", "-C", "--defined-only"]).arg(kernel).output() {
         Ok(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout);
@@ -441,23 +510,29 @@ pub fn initrd_bytes_for(root: &Path, programs: &[(String, PathBuf)], kernel: &Pa
                     syms.push('\n');
                 }
             }
-            v.push(cpio::file("boot/kernel.syms", 0o644, syms.into_bytes()));
+            Some(cpio::file("boot/kernel.syms", 0o644, syms.into_bytes()))
         }
-        _ => eprintln!("xtask: warning: nm failed on {}: no boot/kernel.syms (backtraces show addresses only)", kernel.display()),
+        Ok(o) => {
+            warn_nm(&o.status);
+            None
+        }
+        Err(e) => {
+            warn_nm(&e);
+            None
+        }
     }
-    Ok(cpio::write(&v))
 }
 
 pub fn cmd_initrd(root: &Path, mut a: Args) -> Result<(), String> {
     let out = a.value("--out")?.map(PathBuf::from).unwrap_or_else(|| xdir(root).join("initrd.cpio"));
     let lock = a.flag("--lock");
-    let o = BuildOpts::parse(&mut a);
+    // Takes the build flags out of the arguments; the initramfs is the same for every kernel build.
+    BuildOpts::parse(&mut a);
     a.positionals()?;
     let (programs, stick) = build_packaged(root, lean_env())?;
-    let _ = o;
     std::fs::create_dir_all(out.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
-    let entries = initrd_entries(root, &programs)?;
-    let list = entries.iter().find(|e| e.name == package::LIST).map(|e| String::from_utf8_lossy(&e.data).into_owned()).unwrap_or_default();
+    let entries = initrd_entries(root, &programs, &stick)?;
+    let list = entries.iter().find(|e| e.name == package::LIST).map(|e| String::from_utf8_lossy(&e.data).into_owned()).expect("initrd_extra always adds the package list");
     let bytes = cpio::write(&entries);
     std::fs::write(&out, &bytes).map_err(|e| e.to_string())?;
     println!("initrd: {} ({} bytes, {} programs, {} for the stick)", out.display(), bytes.len(), programs.len(), stick.len());
@@ -473,6 +548,8 @@ pub struct ImageOpts {
     pub generation: u32,
     pub config_extra: Vec<String>,
     pub build: BuildOpts,
+    /// QEMU test images only: the prepared pairing and full-access grant (`test_pairing`).
+    pub test_pairing: bool,
 }
 
 impl ImageOpts {
@@ -484,7 +561,8 @@ impl ImageOpts {
         }
         let extra = a.value("--config-extra")?.unwrap_or_default();
         let config_extra = extra.split(';').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
-        Ok(ImageOpts { name, generation, config_extra, build: BuildOpts::parse(a) })
+        let test_pairing = a.flag("--test-pairing");
+        Ok(ImageOpts { name, generation, config_extra, build: BuildOpts::parse(a), test_pairing })
     }
 }
 
@@ -518,7 +596,7 @@ pub fn make_image(root: &Path, o: &ImageOpts) -> Result<PathBuf, String> {
 /// one itself. The runner sets BITSOS_KTEST_RUN to `<folder>/<script>`; a script may name a run it shares with another.
 fn with_run(extra: &[String]) -> Vec<String> {
     let mut v = extra.to_vec();
-    if let Ok(run) = std::env::var("BITSOS_KTEST_RUN")
+    if let Some(run) = env_var("BITSOS_KTEST_RUN")
         && !run.is_empty()
         && !v.iter().any(|l| l.starts_with("ktest_run="))
     {
@@ -558,7 +636,8 @@ pub fn make_image_from(root: &Path, o: &ImageOpts, art: &Artefacts) -> Result<Pa
     safe_name(&o.name)?;
     let x = xdir(root);
     let esp = x.join(format!("esp-{}", o.name));
-    let _ = std::fs::remove_dir_all(&esp);
+    // mcopy copies the whole tree: an old file left in it would go into this image.
+    clear_dir(&esp)?;
     let sys = esp.join(format!("BITSOS2/SYS/{}", o.generation));
     let boot = esp.join("EFI/BOOT");
     for d in [&sys, &boot] {
@@ -567,34 +646,39 @@ pub fn make_image_from(root: &Path, o: &ImageOpts, art: &Artefacts) -> Result<Pa
     let cp = |from: &Path, to: PathBuf| std::fs::copy(from, &to).map(|_| ()).map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()));
     cp(&art.bitsboot, boot.join("BOOTX64.EFI"))?;
     cp(&art.kernel, sys.join("KERNEL"))?;
-    std::fs::write(sys.join("INITRD"), initrd_bytes_for(root, &art.programs, &art.kernel)?).map_err(|e| e.to_string())?;
-    std::fs::write(esp.join("BITSOS2/CONFIG.TXT"), config_text(&with_run(&o.config_extra))).map_err(|e| e.to_string())?;
+    std::fs::write(sys.join("INITRD"), initrd_bytes_for(root, &art.programs, &art.stick, &art.kernel)?).map_err(|e| e.to_string())?;
+    let (extra, prepared) = if o.test_pairing { crate::test_pairing::config(&o.config_extra).map(|(v, mb)| (v, Some(mb)))? } else { (o.config_extra.clone(), None) };
+    std::fs::write(esp.join("BITSOS2/CONFIG.TXT"), config_text(&with_run(&extra))).map_err(|e| e.to_string())?;
     std::fs::write(esp.join("BITSOS2/STICK.ID"), TEST_STICK_ID).map_err(|e| e.to_string())?;
     // UL-5: the manifest's stick programs in \BITSOS2\bin (V2: /boot/BITSOS2/bin); YT-2's trees only when
     // `tree_wanted` says so (V2_STICK_TREES: Georg 30.10., programs are tested on the Mini-PC only).
-    let env = std::env::var("V2_STICK_TREES").ok();
-    for (rel, p) in art.stick.iter().filter(|(rel, _)| !package::is_tree_file(rel) || tree_wanted(rel, env.as_deref())) {
+    let env = env_var("V2_STICK_TREES");
+    for package::StickFile { rel, file: p, .. } in art.stick.iter().filter(|s| !package::is_tree_file(&s.rel) || tree_wanted(&s.rel, env.as_deref())) {
         let to = esp.join(rel);
         if let Some(d) = to.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         cp(p, to)?;
     }
-    tree_lists(&esp, art.stick.iter().map(|(rel, _)| rel.as_str()).filter(|rel| package::is_tree_file(rel) && tree_wanted(rel, env.as_deref())))?;
+    tree_lists(&esp, art.stick.iter().map(|s| s.rel.as_str()).filter(|rel| package::is_tree_file(rel) && tree_wanted(rel, env.as_deref())))?;
     // UPD-4: every stick file (trees too, whether this image carries them or not) for `update-release`.
     if let Some(list) = std::env::var_os("V2_STICK_LIST") {
-        let text: String = art.stick.iter().map(|(rel, p)| format!("{rel}\t{}\n", p.display())).collect();
+        let text: String = art.stick.iter().map(|s| format!("{}\t{}\n", s.rel, s.file.display())).collect();
         std::fs::write(&list, text).map_err(|e| format!("V2_STICK_LIST {}: {e}", std::path::Path::new(&list).display()))?;
     }
     // GX-7a: the GPU firmware the amdgpu modules need, decompressed from the host's linux-firmware-amdgpu, with
     // its licence (crate::firmware; never in git).
     crate::firmware::copy(root, &esp)?;
+    if let Some(mb) = prepared {
+        crate::test_pairing::place(root, &esp, mb)?;
+    }
 
     let img = x.join(format!("{}.img", o.name));
-    let _ = std::fs::remove_file(&img);
+    clear_file(&img)?;
     // At least 65536 KiB: the smallest size where mkfs.fat -F 32 gives a valid FAT32 (>= 65525 clusters at
     // 512 B x 1); larger when the files need it (a debug kernel with full debug info passed 64 MiB in wave 3).
-    let kib = image_kib(dir_bytes(&esp));
+    // A prepared data.img is in the tree already: no room for the kernel to make one.
+    let kib = image_kib(dir_bytes(&esp)) + if prepared.is_some() { 0 } else { data_room_kib(&o.config_extra)? };
     run_status(Command::new("mkfs.fat").args(["-F", "32", "-n", "BITSOS", "-C"]).arg(&img).arg(kib.to_string()), "mkfs.fat (image file only)")?;
     let mut mc = Command::new("mcopy");
     mc.args(["-s", "-i"]).arg(&img);
@@ -621,14 +705,15 @@ fn tree_wanted(rel: &str, env: Option<&str>) -> bool {
     }
 }
 
-/// Bytes of every file below `dir`.
+/// Bytes of every file below `dir`. What cannot be read counts 0, as always (the image may then be too small and
+/// mcopy fails); the error is reported.
 fn dir_bytes(dir: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
-    rd.flatten()
-        .map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
-            Ok(m) => m.len(),
-            Err(_) => 0,
+    entries_reported(dir)
+        .into_iter()
+        .map(|e| match report(e.metadata(), || format!("cannot stat {}", e.path().display())) {
+            Some(m) if m.is_dir() => dir_bytes(&e.path()),
+            Some(m) => m.len(),
+            None => 0,
         })
         .sum()
 }
@@ -638,6 +723,15 @@ fn dir_bytes(dir: &Path) -> u64 {
 fn image_kib(content: u64) -> u64 {
     let want = content + content / 4 + (16 << 20);
     (want.div_ceil(1 << 20) * 1024).max(65536)
+}
+
+/// A CONFIG line `data_img_mb=N` (N > 0) asks for the data.img V2 makes at its first boot: the stick gets room for it
+/// and for the 512 MiB V2 keeps free beside it (fs-ext4 data.rs `KEEP_FREE`), so that /data really comes. Without the
+/// line V2's default image (2048 MiB) does not fit and /data is skipped, as always.
+fn data_room_kib(config_extra: &[String]) -> Result<u64, String> {
+    let Some(v) = config_extra.iter().rev().find_map(|l| l.strip_prefix("data_img_mb=")) else { return Ok(0) };
+    let mb: u64 = v.trim().parse().map_err(|_| format!("data_img_mb={v} is no number of MiB"))?;
+    Ok(if mb == 0 { 0 } else { (mb + 512 + 64) * 1024 })
 }
 
 pub fn cmd_image(root: &Path, mut a: Args) -> Result<(), String> {
@@ -653,160 +747,5 @@ pub fn cmd_build(root: &Path, mut a: Args) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_lean_image_with_bitsrun_needs_bwrap() {
-        let p = |names: &[&str]| names.iter().map(|n| (n.to_string(), PathBuf::from(n))).collect::<Vec<_>>();
-        assert!(bwrap_beside_bitsrun(&p(&["bitsrun", "bwrap"]), true, false).is_ok());
-        assert!(bwrap_beside_bitsrun(&p(&["init"]), true, false).is_ok(), "no bitsrun, nothing to ask");
-        assert!(bwrap_beside_bitsrun(&p(&["bitsrun"]), true, false).unwrap_err().contains("bwrap"));
-        assert!(bwrap_beside_bitsrun(&p(&["bitsrun"]), true, true).is_ok(), "V2_PKG_OPTIONAL: a note");
-        assert!(bwrap_beside_bitsrun(&p(&["bitsrun"]), false, false).is_ok(), "a test image: a note");
-    }
-
-    #[test]
-    fn only_built_executables_go_into_the_image() {
-        let j = concat!(
-            r#"{"reason":"compiler-artifact","target":{"name":"usys"},"executable":null}"#, "\n",
-            r#"{"reason":"compiler-artifact","target":{"name":"init"},"executable":"/t/release/init","fresh":true}"#, "\n",
-            r#"{"reason":"build-script-executed","package_id":"x"}"#, "\n",
-            r#"{"reason":"compiler-artifact","executable":"/t/release/odd\\"name"}"#, "\n",
-            r#"{"reason":"build-finished","success":true}"#,
-        );
-        assert_eq!(built_executables(j), [PathBuf::from("/t/release/init")]);
-    }
-
-    #[test]
-    fn config_has_defaults_then_extras() {
-        let c = config_text(&["ktest=mm".into(), "x=1".into()]);
-        assert!(c.contains("loglevel=info") && c.contains("panic=halt"));
-        assert!(c.trim_end().ends_with("ktest=mm\nx=1"));
-    }
-
-    #[test]
-    fn image_grows_with_its_files() {
-        assert_eq!(image_kib(0), 65536);
-        assert_eq!(image_kib(10 << 20), 65536);
-        let k = image_kib(80 << 20);
-        assert!(k >= 116 * 1024 && k % 1024 == 0, "{k}");
-    }
-
-    #[test]
-    fn names_are_checked() {
-        assert!(safe_name("ktest-1_a").is_ok());
-        assert!(safe_name("../x").is_err());
-        assert!(safe_name("").is_err());
-    }
-
-    #[test]
-    fn stick_id_is_32_hex() {
-        assert_eq!(TEST_STICK_ID.len(), 32);
-        assert!(TEST_STICK_ID.chars().all(|c| c.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn image_has_the_stick_layout() {
-        crate::util::need_tools("image_has_the_stick_layout", &[("mkfs.fat", "dosfstools"), ("mcopy", "mtools"), ("mdir", "mtools")]);
-        let root = std::env::temp_dir().join(format!("xt-image-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("k"), b"KERNEL-BYTES").unwrap();
-        std::fs::write(root.join("b.efi"), b"MZ").unwrap();
-        std::fs::write(root.join("prog"), b"\x7fELFxx").unwrap();
-        let art = Artefacts { kernel: root.join("k"), bitsboot: root.join("b.efi"), programs: vec![("prog".into(), root.join("prog"))], stick: vec![("BITSOS2/bin/big".into(), root.join("prog")), ("BITSOS2/tree/app/x".into(), root.join("prog"))] };
-        let o = ImageOpts { name: "t1".into(), generation: 3, config_extra: vec!["ktest=mm".into()], build: BuildOpts::default() };
-        let img = make_image_from(&root, &o, &art).unwrap();
-        let ls = |dir: &str| {
-            let out = Command::new("mdir").args(["-b", "-i"]).arg(&img).arg(dir).output().unwrap();
-            String::from_utf8_lossy(&out.stdout).to_string()
-        };
-        let sys = ls("::/BITSOS2/SYS/3");
-        assert!(sys.contains("KERNEL") && sys.contains("INITRD"), "{sys}");
-        assert!(ls("::/EFI/BOOT").contains("BOOTX64.EFI"));
-        assert!(ls("::/BITSOS2/bin").contains("big"));
-        let top = ls("::/BITSOS2");
-        assert!(top.contains("CONFIG.TXT") && top.contains("STICK.ID"), "{top}");
-        let cfg = Command::new("mtype").arg("-i").arg(&img).arg("::/BITSOS2/CONFIG.TXT").output().unwrap();
-        assert!(String::from_utf8_lossy(&cfg.stdout).contains("ktest=mm"));
-        // Georg 30.10.: no tree without V2_STICK_TREES, a ktest image included.
-        assert!(!top.contains("tree"), "{top}");
-        let o = ImageOpts { name: "t2".into(), generation: 1, config_extra: vec![], build: BuildOpts { release: false, ktest: true } };
-        let img = make_image_from(&root, &o, &art).unwrap();
-        let out = Command::new("mdir").args(["-b", "-i"]).arg(&img).arg("::/BITSOS2").output().unwrap();
-        assert!(!String::from_utf8_lossy(&out.stdout).to_lowercase().contains("tree"), "{}", String::from_utf8_lossy(&out.stdout));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Georg 30.10.: a tree goes only into an image V2_STICK_TREES names, never by a ktest filter.
-    #[test]
-    fn trees_only_with_v2_stick_trees() {
-        let f = "BITSOS2/brave/lib/libgtk-3.so.0";
-        assert!(!tree_wanted(f, None), "no ktest or scenario image carries a tree by itself");
-        let d = std::env::temp_dir().join(format!("xt-treelist-{}", std::process::id()));
-        std::fs::create_dir_all(d.join("BITSOS2/brave/lib")).unwrap();
-        std::fs::write(d.join("BITSOS2/brave/lib/a.so"), b"abc").unwrap();
-        tree_lists(&d, ["BITSOS2/brave/lib/a.so"].into_iter()).unwrap();
-        let l = std::fs::read_to_string(d.join("BITSOS2/brave/PKGLIST.TXT")).unwrap();
-        assert_eq!(l, "stick /boot/BITSOS2/brave/lib/a.so 3 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n");
-        let _ = std::fs::remove_dir_all(&d);
-        assert!(tree_wanted(f, Some("1")) && tree_wanted(f, Some("cobalt, Brave")));
-        assert!(!tree_wanted(f, Some("cobalt")) && !tree_wanted(f, Some("")));
-        assert!(tree_wanted("BITSOS2/libreoffice/program/soffice.bin", Some("libreoffice")));
-    }
-
-    /// EINS-D: with bits in the image every command of the scripting set is a link to it, unless a program of
-    /// that name is there itself.
-    #[test]
-    fn the_scripting_commands_link_to_bits() {
-        let root = std::env::temp_dir().join(format!("xt-bits-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("user/tools/bits")).unwrap();
-        std::fs::write(root.join("user/tools/bits/skripte.txt"), "# set\npython python3 python\njq jq # json\n").unwrap();
-        let mut programs = Vec::new();
-        for n in ["bits", "jq"] {
-            std::fs::write(root.join(n), b"\x7fELF").unwrap();
-            programs.push((n.to_string(), root.join(n)));
-        }
-        let e = initrd_entries(&root, &programs).unwrap();
-        let link = |n: &str| e.iter().find(|x| x.name == n).map(|x| (x.mode & 0o170000 == 0o120000, x.data.clone()));
-        assert_eq!(link("bin/python3"), Some((true, b"bits".to_vec())));
-        assert_eq!(link("bin/python"), Some((true, b"bits".to_vec())));
-        assert_eq!(link("bin/jq").map(|l| l.0), Some(false), "a real jq wins");
-        assert!(link("bin/set").is_none() && link("bin/json").is_none(), "comments are no commands");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// UL-5: the same inputs give the same initramfs bytes, the package list is sorted by path and complete
-    /// (every program and library with its SHA-256), and the libraries sit in usr/lib behind CachyOS's links.
-    #[test]
-    fn package_is_reproducible() {
-        let root = std::env::temp_dir().join(format!("xt-repro-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let mut programs = Vec::new();
-        for (n, body) in [("hello", &b"\x7fELF hello"[..]), ("ld-linux-x86-64.so.2", b"loader"), ("libc.so.6", b"libc")] {
-            std::fs::write(root.join(n), body).unwrap();
-            programs.push((n.to_string(), root.join(n)));
-        }
-        let one = crate::cpio::write(&initrd_entries(&root, &programs).unwrap());
-        let two = crate::cpio::write(&initrd_entries(&root, &programs).unwrap());
-        assert!(one == two, "two builds of the same inputs differ");
-        let e = crate::cpio::read(&one).unwrap();
-        let get = |n: &str| e.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("no {n}"));
-        assert_eq!(get("lib64").data, b"usr/lib");
-        assert_eq!(get("lib").data, b"usr/lib");
-        assert_eq!(get("usr/lib64").data, b"lib");
-        assert_eq!(get("usr/lib/ld-linux-x86-64.so.2").data, b"loader");
-        assert!(!e.iter().any(|x| x.name.starts_with("lib64/")));
-        let list = String::from_utf8(get(package::LIST).data.clone()).unwrap();
-        let paths: Vec<&str> = list.lines().filter(|l| !l.starts_with('#') && !l.starts_with("mode")).filter_map(|l| l.split_whitespace().nth(1)).collect();
-        let mut sorted = paths.clone();
-        sorted.sort();
-        assert_eq!(paths, sorted);
-        for (p, body) in [("/bin/hello", &b"\x7fELF hello"[..]), ("/usr/lib/libc.so.6", b"libc"), ("/usr/lib/ld-linux-x86-64.so.2", b"loader")] {
-            let want = format!(" {p} {} {}", body.len(), package::sha256(body));
-            assert!(list.lines().any(|l| l.contains(&want)), "{p} not listed with its hash:\n{list}");
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
+#[path = "image_tests.rs"]
+mod tests;

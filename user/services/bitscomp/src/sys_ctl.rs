@@ -41,6 +41,7 @@ fn ppm(c: &crate::canvas::Canvas, path: &str) -> std::io::Result<()> {
     std::fs::write(path, buf)
 }
 
+/// `ctl system ...`: one match over the command words, each arm one command (long because the commands are many).
 pub fn ctl(app: &mut App, words: &[&str]) -> Option<Result<String, String>> {
     if words.first().copied()? != "system" {
         return None;

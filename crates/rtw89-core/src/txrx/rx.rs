@@ -159,10 +159,6 @@ impl RxState {
         self.seg = None;
         self.desc.ready = false;
     }
-    /// A packet is half received (a first segment came, the last not yet)
-    pub fn in_packet(&self) -> bool {
-        self.seg.is_some()
-    }
 }
 
 fn dropped(t: &mut Txrx, reason: &'static str) -> RxResult {

@@ -19,6 +19,7 @@
 extern crate alloc;
 
 pub mod bitsos;
+mod sys_label_ktests;
 mod access;
 mod tree;
 mod tree_ktests;
@@ -26,13 +27,17 @@ mod access_ktests;
 mod fs2_ktests;
 mod ioac;
 mod fs3_ktests;
+// RV-15: it reads the lock statistics (PF's epoll check), which only the test kernel keeps.
+#[cfg(feature = "lockstat")]
 mod fs4_ktests;
 mod fs5_ktests;
 mod fs10_ktests;
+mod linux_txt;
 mod fs13_ktests;
 mod fs14_inotify_ktests;
 mod fs14_ktests;
 mod fs17_ktests;
+mod setid_ktests;
 mod kmsg;
 mod mount_sys;
 mod pf3_ktests;
@@ -40,6 +45,8 @@ mod pf4_ktests;
 mod fpos_ktests;
 mod pf5_ktests;
 mod pf6_ktests;
+// RV-15: it reads the lock statistics, which only the test kernel keeps.
+#[cfg(feature = "lockstat")]
 mod pf7_ktests;
 mod mnt_ktests;
 pub mod preload;
@@ -60,8 +67,9 @@ use vfs::sys::{Args, Sys, SysFn, UserMem};
 /// A hole's bytes for the no-fault copy (tmpfs).
 static ZEROS: [u8; vfs::frame::PAGE] = [0; vfs::frame::PAGE];
 
-/// A process's memory as `vfs::sys` sees it (MM-5a's checked copies; lazily filled pages are filled).
-pub(crate) struct ProcMem<'a>(pub(crate) &'a Process);
+/// A process's memory as `vfs::sys` sees it (MM-5a's checked copies; lazily filled pages are filled), and the
+/// thread whose call it is (RV-8: the signal of an exceeded RLIMIT_FSIZE is that thread's).
+pub(crate) struct ProcMem<'a>(pub(crate) &'a Process, pub(crate) &'a proc::Thread);
 
 impl UserMem for ProcMem<'_> {
     fn read(&self, addr: u64, buf: &mut [u8]) -> bool {
@@ -120,6 +128,14 @@ impl UserMem for ProcMem<'_> {
     fn restore_sigmask(&self, old: u64, temp: u64, interrupted: bool) {
         self.0.group().sigmask_after_wait(old, temp, interrupted);
     }
+    /// RV-8: the program's RLIMIT_FSIZE (the soft value, as Linux's `rlimit()`).
+    fn fsize_limit(&self) -> u64 {
+        self.0.limits.get(uapi::ab::rlimit::RLIMIT_FSIZE).map_or(uapi::ab::rlimit::RLIM_INFINITY, |r| r.cur)
+    }
+    /// RV-8: SIGXFSZ to the calling thread (`send_sig(SIGXFSZ, current, 0)`).
+    fn fsize_exceeded(&self) {
+        self.1.send_signal(uapi::ab::signal::SIGXFSZ);
+    }
     fn read_cstr(&self, addr: u64, max: usize) -> Result<Vec<u8>, Errno> {
         let mut v = Vec::new();
         match hal::usercopy::strncpy_from_user(self.0.mm.root(), addr, &mut v, max) {
@@ -132,7 +148,7 @@ impl UserMem for ProcMem<'_> {
 
 /// Whether the calling thread's program was told to end (kill, exit of another thread, fault).
 fn killed() -> bool {
-    proc::current().is_some_and(|p| p.has_exited())
+    proc::current_killed()
 }
 
 /// FS-4 (AB-6): whether the calling thread has a signal to handle (an unblocked pending one, or the end).
@@ -171,12 +187,15 @@ fn run(c: &mut SysCtx<'_>, f: SysFn) -> i64 {
     // (AB-6) with a handled signal, which the syscall exit then restarts per SA_RESTART.
     vfs::dentry::set_interrupt_check(killed);
     vfs::dentry::set_signal_check(signal_pending);
+    // PM-3: a program waiting for Georg's answer to an ask ends its wait only when it is killed, as fanotify's
+    // permission events wait TASK_KILLABLE: a handled signal leaves the question (and its answer) in place.
+    policy::set_interrupt_check(killed);
     vfs::pipe::set_sigpipe(sigpipe);
     vfs::inode::set_group_check(proc::cred::current_in_group);
     vfs::inode::set_current_cred(current_fs_cred);
     vfs::inode::set_id_view(id_view);
     let p = c.proc;
-    let mem = ProcMem(p);
+    let mem = ProcMem(p, c.thread);
     // FS-16: the calling thread's cwd/root/umask, apart from the fd table; PF-7: looked up when a call asks.
     let fs = proc::ThreadFs::new(c.thread, p);
     // PF-7: no write to a line the program's threads share: `proc.fs`, `proc.cred` and the `Arc` counts of the fs

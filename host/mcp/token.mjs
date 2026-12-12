@@ -33,3 +33,19 @@ export function tokenFileFor(given, gamingPc = false, env = process.env) {
   const f = defaultTokenFile(env);
   return existsSync(f) ? f : undefined;
 }
+
+// Wave 65 (F4): the token file a call's key store sits beside (mcp-keys.mjs defaultStore, --tls auto): the one
+// given; for the Gaming-PC (--gaming-pc, the remote desk's tools) else its default token file's place, also when
+// BITSOS_TOKEN carries the token, so pair.mjs and every later call find one store
+// (%USERPROFILE%\.config\bitsos-gaming-pc\bitsos-mcp\). Without either: none (~/.config/bitsos-mcp).
+export function storeBase(given, gamingPc = false, env = process.env) {
+  if (given) return given;
+  return gamingPc ? defaultTokenFile(env) : undefined;
+}
+
+// A tool's two places from its command line (--token-file, --gaming-pc), one rule for every tool: the file its
+// token is read from (tokenFileFor) and the file its key store sits beside (storeBase). The remote desk's tools
+// pass gamingPc true.
+export function deskFiles(opts, gamingPc = opts['gaming-pc'] === true, env = process.env) {
+  return { token: tokenFileFor(opts['token-file'], gamingPc, env), store: storeBase(opts['token-file'], gamingPc, env) };
+}

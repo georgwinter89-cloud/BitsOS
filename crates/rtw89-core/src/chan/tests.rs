@@ -11,12 +11,23 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::fw::{TxpwrConf, load_regd_map_from, load_rfe_data_from};
-use super::txpwr::{cal_txpwr_ref, channel_to_idx, mac_txpwr_w32, read_txpwr_limit};
+use super::txpwr::{cal_txpwr_ref, channel_to_idx, mac_txpwr_w32, read_txpwr_limit, LimitKey};
 use super::*;
-use crate::bus::{BusResult, MemWidth, Width, prep};
+use crate::bus::{BusResult, Width, prep};
 use crate::phy::efuse::Efuse;
 use crate::phy::io::BB;
 use crate::rfk1::fake::{Key, RfFake};
+
+impl RtwChan {
+    /// The channel as phy and the RF calibrations take it (`None` while it is still zero)
+    fn phy_chan(&self) -> Option<Chan> {
+        (self.channel != 0).then_some(Chan {
+            band: self.band,
+            ch: self.channel,
+            bw: 20,
+        })
+    }
+}
 
 fn conf(key: &'static str, ent_sz: u8, ents: &[&[u8]]) -> TxpwrConf {
     let mut data = Vec::new();
@@ -365,7 +376,7 @@ fn limits_read_as_phy_c() {
     let st = ready();
     let t = st.tables.as_ref().unwrap();
     let de = st.regd.unwrap();
-    let ofdm = |r: &Regd, band, ch| read_txpwr_limit(t, r, band, 0, 0, 1, 0, ch);
+    let ofdm = |r: &Regd, band, ch| read_txpwr_limit(t, r, LimitKey { band, bw: 0, ntx: 0, rs: 1, bf: 0, ch });
     assert_eq!(
         ofdm(&de, RTW89_BAND_2G, 1),
         29,
@@ -387,7 +398,7 @@ fn limits_read_as_phy_c() {
     let tv = regd(b"TV", [RTW89_ETSI, RTW89_NA, RTW89_NA]);
     assert_eq!(ofdm(&tv, RTW89_BAND_5G, 36), 0, "NA: WW has nothing here");
     // a bandwidth past the table and a wild regulation read 0 (or the WW value)
-    assert_eq!(read_txpwr_limit(t, &de, RTW89_BAND_2G, 2, 0, 1, 0, 1), 0);
+    assert_eq!(read_txpwr_limit(t, &de, LimitKey { band: RTW89_BAND_2G, bw: 2, ntx: 0, rs: 1, bf: 0, ch: 1 }), 0);
     let wild = regd(b"ZZ", [200, 200, 200]);
     assert_eq!(ofdm(&wild, RTW89_BAND_2G, 2), 20);
     assert_eq!(
@@ -669,33 +680,7 @@ impl Bus for Faulty {
         self.hit(u32::MAX)?;
         self.b.delay_us(us)
     }
-    fn cfg_read(&mut self, off: u16) -> BusResult<u32> {
-        self.b.cfg_read(off)
-    }
-    fn cfg_write(&mut self, off: u16, val: u32) -> BusResult<()> {
-        self.b.cfg_write(off, val)
-    }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.b.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.b.dma_free(addr, size)
-    }
-    fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
-        self.b.mem_write(w, addr, val)
-    }
-    fn mem_read32(&mut self, addr: u32) -> BusResult<u32> {
-        self.b.mem_read32(addr)
-    }
-    fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> BusResult<()> {
-        self.b.mem_write_bytes(addr, data)
-    }
-    fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> BusResult<()> {
-        self.b.mem_read_bytes(addr, out)
-    }
-    fn now_ms(&mut self) -> u64 {
-        self.b.now_ms()
-    }
+    crate::forward_bus!(b: cfg_read, cfg_write, dma_alloc, dma_free, mem_write, mem_read32, mem_write_bytes, mem_read_bytes, now_ms);
 }
 
 fn injected(addr: u32) -> BusError {
@@ -995,13 +980,13 @@ fn the_event_log_is_bounded() {
     let mut b = chip();
     let mut st = ready();
     let mut p = phy();
-    st.set_event_cap(2);
+    st.events.set_cap(2);
     for ch in [1, 6, 11, 1, 6] {
         let mut h = Calls::default();
         set_channel(&mut b, &mut p, &mut st, req(Band::B2g, ch), &mut h, false).unwrap();
     }
     assert_eq!(st.events().len(), 2);
-    assert_eq!(st.events_dropped(), 3);
+    assert_eq!(st.events.dropped(), 3);
 }
 
 #[test]
@@ -1053,9 +1038,6 @@ impl Bus for DeadOnce {
         }
         self.b.read(w, addr)
     }
-    fn write(&mut self, w: Width, addr: u32, val: u32) -> BusResult<()> {
-        self.b.write(w, addr, val)
-    }
     fn rmw(&mut self, w: Width, addr: u32, clear: u32, set: u32) -> BusResult<()> {
         if self.take(addr) {
             return self
@@ -1064,39 +1046,7 @@ impl Bus for DeadOnce {
         }
         self.b.rmw(w, addr, clear, set)
     }
-    fn poll(&mut self, w: Width, addr: u32, mask: u32, want: u32, ms: u16) -> BusResult<()> {
-        self.b.poll(w, addr, mask, want, ms)
-    }
-    fn delay_us(&mut self, us: u32) -> BusResult<()> {
-        self.b.delay_us(us)
-    }
-    fn cfg_read(&mut self, off: u16) -> BusResult<u32> {
-        self.b.cfg_read(off)
-    }
-    fn cfg_write(&mut self, off: u16, val: u32) -> BusResult<()> {
-        self.b.cfg_write(off, val)
-    }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.b.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.b.dma_free(addr, size)
-    }
-    fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
-        self.b.mem_write(w, addr, val)
-    }
-    fn mem_read32(&mut self, addr: u32) -> BusResult<u32> {
-        self.b.mem_read32(addr)
-    }
-    fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> BusResult<()> {
-        self.b.mem_write_bytes(addr, data)
-    }
-    fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> BusResult<()> {
-        self.b.mem_read_bytes(addr, out)
-    }
-    fn now_ms(&mut self) -> u64 {
-        self.b.now_ms()
-    }
+    crate::forward_bus!(b: write, poll, delay_us, cfg_read, cfg_write, dma_alloc, dma_free, mem_write, mem_read32, mem_write_bytes, mem_read_bytes, now_ms);
 }
 
 // Linux reads every CMAC register through rtw89_pci_ops_read32_cmac, also inside

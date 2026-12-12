@@ -5,7 +5,7 @@
 mod common;
 use assist::conv::{Conversation, Message, Part, Stop, ToolResult, Turn};
 use assist::json::{Json, parse};
-use assist::net::sse::Sse;
+use httpc::sse::Sse;
 use assist::provider::{ApiError, ErrKind, Event, Kind, Place, Provider};
 use assist::secret::Secret;
 use assist::tools::{Class, ToolSpec};
@@ -166,7 +166,7 @@ fn conversation_after_a_tool_turn(kind: Kind, name: &str, provider_id: &str) -> 
         ToolResult { id: calls[0].id.clone(), name: calls[0].name.clone(), content: r#"{"ok":true,"value":125}"#.into(), is_error: false },
         ToolResult { id: calls[1].id.clone(), name: calls[1].name.clone(), content: "bad_value: too large".into(), is_error: true },
     ];
-    Conversation { system: "Sei kurz.".into(), messages: vec![Message::user("Mach die Schrift größer"), turn.message, Message::results(results)] }
+    Conversation { system: "Sei kurz.".into(), messages: vec![Message::user("Mach die Schrift größer"), turn.message, Message::results(results)], schema: None }
 }
 
 #[test]

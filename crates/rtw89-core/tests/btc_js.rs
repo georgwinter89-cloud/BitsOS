@@ -8,6 +8,8 @@
 //! tree; RTW89_SKIP_FAKE=1 skips (with a line on stderr), but never with BITSOS_GATE or CI set.
 
 mod common;
+#[path = "common/lines.rs"]
+mod lines;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -43,12 +45,6 @@ fn skip(test: &str) -> bool {
         return true;
     }
     false
-}
-
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"))
 }
 
 fn h(v: u32) -> String {
@@ -569,7 +565,7 @@ fn init_normal(d: &mut Dev, rec: &mut Rec) -> Result<(), Rtw89Error> {
 
 fn rust_side() -> Vec<String> {
     let mut out = Vec::new();
-    let file = std::fs::read(wlan_dir().join("firmware/rtw8852b_fw-2.bin")).expect("firmware file");
+    let file = std::fs::read(common::wlan_dir().join("firmware/rtw8852b_fw-2.bin")).expect("firmware file");
     let fw = Firmware::parse(file, 1, false).expect("rtw89_fw_recognize");
     let v = fw.suit.ver;
     let code = fw.suit.ver.code;
@@ -1113,7 +1109,7 @@ fn btc_equals_the_js_module() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake/btc-js.mjs");
     let res = Command::new("node")
         .arg(&script)
-        .env("WLAN_TOOLS", wlan_dir())
+        .env("WLAN_TOOLS", common::wlan_dir())
         .output()
         .expect("node (RTW89_SKIP_FAKE=1 skips this test)");
     assert!(
@@ -1128,20 +1124,7 @@ fn btc_equals_the_js_module() {
         .map(String::from)
         .collect();
     let ours = rust_side();
-    let mut scen = String::new();
-    for (i, (a, j)) in ours.iter().zip(&js).enumerate() {
-        if j.starts_with("## ") {
-            scen = j.clone();
-        }
-        assert_eq!(
-            a,
-            j,
-            "line {} ({scen}) differs: Rust {a:?}, JS {j:?}\n  Rust before: {:?}",
-            i + 1,
-            &ours[i.saturating_sub(4)..i]
-        );
-    }
-    assert_eq!(ours.len(), js.len(), "line count (Rust vs JS)");
+    lines::compare(&ours, &js);
     let scenarios = js.iter().filter(|l| l.starts_with("## ")).count();
     assert_eq!(scenarios, 147, "the JS side's scenarios");
     let errors = js.iter().filter(|l| *l == "! error").count();

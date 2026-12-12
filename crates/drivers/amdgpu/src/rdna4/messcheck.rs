@@ -56,7 +56,9 @@ fn stages_of(file: &str) -> (Stage, &'static [Stage]) {
         fwlist::TA => (Stage::Ta, &[]),
         "amdgpu/gc_12_0_1_pfp.bin" | "amdgpu/gc_12_0_1_me.bin" | "amdgpu/gc_12_0_1_mec.bin" => (Stage::Fw, &[Stage::GcBoot]),
         "amdgpu/sdma_7_0_1.bin" => (Stage::Fw, &[Stage::Sdma]),
-        "amdgpu/vcn_5_0_0.bin" | "amdgpu/dcn_4_0_1_dmcub.bin" => (Stage::Fw, &[Stage::FwRest]),
+        "amdgpu/vcn_5_0_0.bin" => (Stage::Fw, &[Stage::FwRest]),
+        // Wave 46: the DMUB's start reads its header and meta again (`dmubfw`).
+        "amdgpu/dcn_4_0_1_dmcub.bin" => (Stage::Fw, &[Stage::FwRest, Stage::Dmub]),
         _ => (Stage::Fw, &[]),
     }
 }

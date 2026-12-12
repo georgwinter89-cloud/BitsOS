@@ -52,6 +52,7 @@ fn every_fixed_set_key_is_a_choice_with_german_names() {
         "theme.mode",
         "theme.motion",
         "theme.layout.address_bar",
+        "desktop.animset",
     ] {
         let d = builtin::all().into_iter().find(|d| d.name == k).unwrap();
         assert_eq!(d.describe(None).get("schema").and_then(|s| s.str("type")), Some("choice"), "{k}");

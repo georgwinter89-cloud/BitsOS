@@ -102,7 +102,7 @@ impl Mem {
         let gtt = g.bo_memory(BoPlace::Gtt, 4, 1, false, &owner).map_err(e("data"))?;
         let vram = g.bo_memory(BoPlace::Vram, 4, 1, false, &owner).map_err(e("VRAM"))?;
         let vm = g.new_vm(1).map_err(e("VM"))?;
-        let m = |va, mem: &Arc<dyn Exporter>, place, flags| PtOp::Map { va, pages: mem.size() / P, mem: mem.clone(), first: 0, place: Some(place), uswc: false, flags };
+        let m = |va, mem: &Arc<dyn Exporter>, place, flags| PtOp::Map { va, pages: mem.size() / P, mem: mem.clone(), first: 0, place: Some(place), uswc: false, flags, bo_flags: 0 };
         let ops = [m(CODE, &code, BoPlace::Gtt, RWX), m(DATA, &gtt, BoPlace::Gtt, RW), m(VRAM, &vram, BoPlace::Vram, RW)];
         if let Some(x) = vm.update(&ops).error {
             return Err(format!("map: errno {x}"));
@@ -403,7 +403,7 @@ pub(crate) fn flush_rule() -> ktest::TestResult {
     kassert!(after == before.0, "a job with nothing to flush flushed: {after} after {}", before.0);
     // An update moves the VM's sequence: the next job flushes.
     let m2 = g.bo_memory(BoPlace::Gtt, 1, 1, false, &PinOwner::new(50)).map_err(|x| format!("{x}"))?;
-    let op = PtOp::Map { va: DATA + (8 << 20), pages: 1, mem: m2, first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW };
+    let op = PtOp::Map { va: DATA + (8 << 20), pages: 1, mem: m2, first: 0, place: Some(BoPlace::Gtt), uswc: false, flags: RW, bo_flags: 0 };
     kassert!(m.vm.update(core::slice::from_ref(&op)).error.is_none(), "map");
     kassert!(run_one(g, &m, &cx, RingType::Gfx, &write_ib(RingType::Gfx, DATA + (8 << 20), 4))? == 1, "job");
     kassert!(reqs(RingType::Gfx.q().engine()) == after + 1, "a job after an update did not flush");

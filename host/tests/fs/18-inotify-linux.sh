@@ -3,6 +3,10 @@
 # this machine, runs the modes checks, dir, self and wait on CachyOS (as a normal user) and compares the ends and
 # the output with the file. On V2 ktest fs.inotify.programs runs every mode and compares it with its block;
 # `cargo xtask abi-diff abi-inotify` compares them too (user/abi-tests/c/inotify.c is the same file).
+# proves: Linux itself gives exactly the inotify answers of host/tests/fs/inotify-linux.txt, which V2's fs.inotify.programs is checked against
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "$BITSOS_ROOT"
 RUN="${BITSOS_RUN_DIR:-$(mktemp -d)}"

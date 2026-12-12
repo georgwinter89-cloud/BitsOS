@@ -78,9 +78,7 @@ pub const SETTINGS_STORE: &str = "settings";
 /// Why the file tools do not reach `canon` (an absolute canonical path), if it is settingsd's folder on the
 /// stick or below it (FAT: any case, trailing dots and spaces ignored).
 pub fn settings_refusal(canon: &str) -> Option<String> {
-    let comps: Vec<&str> = canon.split('/').filter(|c| !c.is_empty()).collect();
-    let inside = comps.len() >= 3 && comps[0] == STICK_MOUNT && fat_fold(comps[1].as_bytes()) == "bitsos2" && fat_fold(comps[2].as_bytes()) == SETTINGS_STORE;
-    inside.then(|| format!("{canon} is settingsd's own folder (it holds the AI providers' keys in clear): no file tool reads or writes there; use settings_list, settings_get and settings_set"))
+    in_stick_folder(canon, SETTINGS_STORE).then(|| format!("{canon} is settingsd's own folder (it holds the AI providers' keys in clear): no file tool reads or writes there; use settings_list, settings_get and settings_set"))
 }
 
 /// UPDATE: the update service's folder on the boot medium (`\BITSOS2\UPDATE\`): where it looks for versions
@@ -91,15 +89,28 @@ pub const UPDATE_STORE: &str = "update";
 
 /// Why the file tools do not reach `canon`, if it is the update service's folder on the boot medium or below it.
 pub fn update_refusal(canon: &str) -> Option<String> {
-    let comps: Vec<&str> = canon.split('/').filter(|c| !c.is_empty()).collect();
-    let inside = comps.len() >= 3 && comps[0] == STICK_MOUNT && fat_fold(comps[1].as_bytes()) == "bitsos2" && fat_fold(comps[2].as_bytes()) == UPDATE_STORE;
-    inside.then(|| format!("{canon} is the update service's own folder (where it looks for versions): no file tool reads or writes there"))
+    in_stick_folder(canon, UPDATE_STORE).then(|| format!("{canon} is the update service's own folder (where it looks for versions): no file tool reads or writes there"))
 }
 
-/// Why no file tool reads, lists or hashes `canon`: the installer's grants (MC-10), settingsd's folder or the
-/// update service's.
+/// Whether `canon` is the boot medium's `\BITSOS2\<folder>\` or below it (FAT: any case, trailing dots and spaces
+/// ignored); `folder` in lower case.
+fn in_stick_folder(canon: &str, folder: &str) -> bool {
+    let comps: Vec<&str> = canon.split('/').filter(|c| !c.is_empty()).collect();
+    comps.len() >= 3 && comps[0] == STICK_MOUNT && fat_fold(comps[1].as_bytes()) == "bitsos2" && fat_fold(comps[2].as_bytes()) == folder
+}
+
+/// STB: the sudo password's folder on the boot medium (`\BITSOS2\auth\`, bitsinstall `auth`). Root may read it,
+/// so the desk's full access (MC-10, root over these tools) would see the hash without this refusal.
+pub const AUTH_STORE: &str = "auth";
+
+pub fn auth_refusal(canon: &str) -> Option<String> {
+    in_stick_folder(canon, AUTH_STORE).then(|| format!("{canon} holds the sudo password's hash: no file tool reads or writes there"))
+}
+
+/// Why no file tool reads, lists or hashes `canon`: the installer's grants (MC-10), settingsd's folder, the update
+/// service's or the sudo password's.
 pub fn kept_refusal(canon: &str) -> Option<String> {
-    access_store_refusal(canon).or_else(|| settings_refusal(canon)).or_else(|| update_refusal(canon))
+    access_store_refusal(canon).or_else(|| settings_refusal(canon)).or_else(|| update_refusal(canon)).or_else(|| auth_refusal(canon))
 }
 
 /// A path argument: absolute, at most PATH_MAX bytes, no NUL.

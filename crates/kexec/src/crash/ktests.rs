@@ -290,6 +290,48 @@ fn record_page() -> TestResult {
 }
 ktest!("rb.crash.record_page", QemuOnly, record_page);
 
+/// R-8: R-5's halt record through its real writer (`halt::Record`: open, the halt's lines, commit) into the live
+/// crash page and back: the first line names the Reload, the copy line follows, the header carries this boot's
+/// id and Reload counter, the newest log lines close it. Then the page as it was (QEMU only, as `record_page`).
+/// The watchdog step is not taken here: it runs once per boot (a later panic of this boot needs it).
+fn halt_record() -> TestResult {
+    let Some((_, len)) = hal::panic::crash_page() else {
+        return ktest::fail("no crash page in BootInfo");
+    };
+    if previous().is_some_and(|p| !p.reported_before) {
+        return ktest::fail("the page holds the crash record the boot before left (kept as it is)");
+    }
+    let len = len as usize;
+    let mut saved = alloc::vec![0u8; len];
+    kassert!(hal::panic::crash_page_read(0, &mut saved));
+    let id = time::now_ns();
+    klog::event!(Error, "crash", "ktest.halt_record", id = id);
+    let differs = Some(crate::copycheck::Verdict::Differs { want_bytes: 4096, want_fnv: 7, got_bytes: 4096, got_fnv: 8 });
+    let lines = halt::lines(7, &[("image", differs), ("initrd", None)]);
+    let mut rec = halt::Record::open();
+    for l in &lines {
+        rec.line(l);
+    }
+    let written = rec.commit();
+    let mut back = alloc::vec![0u8; len];
+    let read = hal::panic::crash_page_read(0, &mut back);
+    // A halt record left behind would read as a real one at the next start: the restore is checked.
+    let restored = hal::panic::crash_page_write(0, &saved);
+    kassert!(read, "the halt record could not be read back");
+    kassert!(restored, "the crash page was not restored");
+    let my_reload = boot::boot_info().and_then(|(bi, _)| bi.reload()).map_or(0, |r| r.counter);
+    let (h, body) = record::decode(&back).map_err(|e| format!("read back: {e:?}"))?;
+    let text = core::str::from_utf8(body).map_err(|_| "not UTF-8")?;
+    kassert!(written == Some(h.body_len), "commit said {written:?}, the header {}", h.body_len);
+    kassert!(text.lines().next() == Some(lines[0].as_str()), "first line: {:?}", text.lines().next());
+    kassert!(text.contains(&lines[1]), "{text}");
+    let tail = text.split_once("log:\n").map(|x| x.1).ok_or("no log part in the record")?;
+    kassert!(tail.lines().next() == Some(LOG_BUSY) || tail.contains(&format!("crash ktest.halt_record id={id}")), "the log tail: {tail}");
+    kassert!(h.boot_id == my_boot_id() && h.reload == my_reload && h.flags & flags::REPORTED == 0, "{h:?}");
+    Ok(())
+}
+ktest!("rb.crash.halt_record", QemuOnly, halt_record);
+
 fn log_tail() -> TestResult {
     if klog::Level::Info > klog::level_for("crash") {
         return ktest::fail("crash Info records are not kept at this loglevel");

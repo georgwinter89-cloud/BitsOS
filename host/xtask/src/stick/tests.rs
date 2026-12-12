@@ -7,6 +7,8 @@ use super::*;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
+mod unread;
+
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const OTHER_ID: &str = "fedcba9876543210fedcba9876543210";
 
@@ -230,6 +232,13 @@ fn refusal_matrix() {
     // Identity: wrong recorded ID, no record, garbage, none, V1 and V2 differ.
     refused(&e, e.run(&[&w[..], &["--id", OTHER_ID]].concat(), "J"), &s0, "is not the recorded ID");
     refused(&e, e.run(&[&w[..], &["--id-file", "/nonexistent/stick.id"]].concat(), "J"), &s0, &format!("no recorded stick ID to compare with (this stick says {ID})"));
+    // Outcome 3: a record that cannot be read is no record, as a missing one, and says why.
+    let shut = e.dir.join("shut.id");
+    std::fs::write(&shut, ID).unwrap();
+    crate::util::unreadable(&shut);
+    crate::util::take_warnings();
+    refused(&e, e.run(&[&w[..], &["--id-file", &shut.display().to_string()]].concat(), "J"), &s0, "no recorded stick ID to compare with");
+    assert!(crate::util::take_warnings().iter().any(|l| l.contains("shut.id")));
     e.put("BITSOS2/STICK.ID", b"not an id");
     let sg = e.snap();
     refused(&e, e.run(&w, "J"), &sg, "holds no stick ID");

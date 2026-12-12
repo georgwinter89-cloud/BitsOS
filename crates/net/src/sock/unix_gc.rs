@@ -74,7 +74,8 @@ pub fn runs() -> u64 {
 pub fn freed() -> u64 {
     FREED.load(Ordering::Relaxed)
 }
-pub fn send_runs() -> u64 {
+#[cfg(test)]
+pub(crate) fn send_runs() -> u64 {
     SEND_RUNS.load(Ordering::Relaxed)
 }
 
@@ -261,7 +262,8 @@ fn maybe_cyclic() {
 }
 
 /// Whether the collector would run at all now (`unix_graph_state` is not NOT_CYCLIC).
-pub fn may_be_cyclic() -> bool {
+#[cfg(test)]
+pub(crate) fn may_be_cyclic() -> bool {
     GRAPH.load(Ordering::Acquire) & STATE != NOT_CYCLIC
 }
 
@@ -269,6 +271,10 @@ pub fn may_be_cyclic() -> bool {
 pub fn maybe_collect() {
     schedule(false);
 }
+
+/// How often a sender waiting for another CPU's pass looks at `RUNNING` again (a pass that ends without moving
+/// `DONE` wakes nobody).
+const RUNNING_LOOK_NS: u64 = 50_000_000;
 
 /// `unix_schedule_gc`: nothing while no cycle can exist (false); else a collection, which a sending user waits
 /// for while a cycle is known.
@@ -282,7 +288,7 @@ fn schedule(sender: bool) -> bool {
     if sender && w & STATE == CYCLIC {
         // Another CPU's pass was running: wait until it (and the pass it owes us) is over.
         while DONE.load(Ordering::Acquire) == done && RUNNING.load(Ordering::Acquire) {
-            DONE_WQ.wait_until_timeout(|| DONE.load(Ordering::Acquire) != done, super::SLICE_NS);
+            DONE_WQ.wait_until_timeout(|| DONE.load(Ordering::Acquire) != done, RUNNING_LOOK_NS);
         }
     }
     true

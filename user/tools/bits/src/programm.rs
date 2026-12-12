@@ -75,7 +75,7 @@ fn satz(a: &[String]) -> R {
         let mut row = json!({"program": prog, "commands": cmds, "installed": null, "installable": plan["installable"], "download": bytes, "summary": plan["summary"]});
         lines.push(format!("{prog}: {}", plan["summary"].as_str().unwrap_or("?")));
         if install {
-            let id = plan["plan_id"].as_str().ok_or_else(|| Fail::refused(format!("{}: {}", prog, plan["note"].as_str().unwrap_or("Installieren dürfen root an der Konsole und die Oberfläche."))))?;
+            let id = plan["plan_id"].as_str().ok_or_else(|| Fail::refused(format!("{}: {}", prog, plan["note"].as_str().unwrap_or("Installieren dürfen root an der Konsole (sudo) und die Oberfläche."))))?;
             let done = pkg(json!({"op": "do", "plan_id": id}), Duration::from_secs(3600), |p| {
                 if !crate::out::json_mode() {
                     eprintln!("{prog}: {}", p["progress"].as_str().or(p["step"].as_str()).unwrap_or("…"));

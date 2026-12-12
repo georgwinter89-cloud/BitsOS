@@ -20,8 +20,6 @@ use crate::pkg_client::{Job, Msg};
 use crate::state::App;
 use crate::update_page::{self as up, Data};
 
-pub const REAL_INPUT: &str = crate::ki_ask::REAL_INPUT;
-
 #[derive(Clone, Debug, PartialEq)]
 enum Cmd {
     Op(&'static str, String),
@@ -88,7 +86,7 @@ impl App {
             while let Ok(c) = arx.recv() {
                 let b = match c {
                     Cmd::Op(op, req) => run(&sock, op, &req, &mut |b| {
-                        let _ = tx.send(b);
+                        crate::report::receiver_may_be_gone(tx.send(b));
                     }),
                     Cmd::Reboot => {
                         let (t, down) = crate::sofa_io::power_request(std::path::Path::new(crate::sofa_io::POWER_SOCKET), "reboot", true);
@@ -167,22 +165,13 @@ impl App {
         self.upd.open.store(any, Ordering::Relaxed);
     }
 
-    fn upd_real(&mut self, pid: u32, what: &str) -> bool {
-        if self.pages.real {
-            return true;
-        }
-        eprintln!("bitscomp: aktualisieren: {what} by injected input refused");
-        self.page_say(pid, REAL_INPUT, true);
-        false
-    }
-
     pub fn upd_act(&mut self, pid: u32, part: Part) {
         let rows = &self.upd.built.model.rows;
         match part {
             Part::DialogCancel => self.page_dialog_close(pid, false),
             Part::DialogOk => self.page_dialog_close(pid, true),
             Part::Field(r) if rows.get(r).is_some_and(|row| matches!(row.kind, Kind::Secret { .. })) => {
-                if self.upd_real(pid, "typing the token") {
+                if self.page_real(pid, "aktualisieren", "typing the token") {
                     self.page_edit_begin(pid, part, String::new());
                 }
             }
@@ -194,7 +183,7 @@ impl App {
                     _ => None,
                 };
                 let Some(name) = name else { return };
-                if !self.upd_real(pid, &name) {
+                if !self.page_real(pid, "aktualisieren", &name) {
                     return;
                 }
                 let d = &mut self.upd.data;
@@ -220,7 +209,8 @@ impl App {
                     "loeschen" => self.upd_send("update_token", vec![("clear", Json::Bool(true))]),
                     "neustart" => {
                         if let Some(a) = &self.upd.ask {
-                            let _ = a.send(Cmd::Reboot);
+                            // The worker ends only when the desktop's receiver is gone.
+                            crate::report::receiver_may_be_gone(a.send(Cmd::Reboot));
                         }
                     }
                     "spaeter" => {
@@ -235,21 +225,10 @@ impl App {
         }
     }
 
-    /// A key for the token's field: an injected one ends the edit, nothing is stored.
-    pub(crate) fn upd_key_guard(&mut self, pid: u32) -> bool {
-        if self.pages.real {
-            return false;
-        }
-        eprintln!("bitscomp: aktualisieren: an injected key reached the token's field: edit ended, nothing stored");
-        self.page_edit_end();
-        self.page_say(pid, REAL_INPUT, true);
-        true
-    }
-
     /// Enter in the token's field.
     pub(crate) fn upd_commit(&mut self, pid: u32, r: usize, text: String) {
         let secret = self.upd.built.model.rows.get(r).is_some_and(|row| row.key == up::TOKEN_KEY);
-        if secret && self.upd_real(pid, "storing the token") && !text.trim().is_empty() {
+        if secret && self.page_real(pid, "aktualisieren", "storing the token") && !text.trim().is_empty() {
             self.upd_send("update_token", vec![("token", Json::str(text.trim()))]);
         }
         crate::settings_write::wipe(text);

@@ -30,7 +30,7 @@ fn base36(mut v: u32) -> String {
         }
     }
     out.reverse();
-    String::from_utf8(out).unwrap_or_default()
+    out.into_iter().map(char::from).collect()
 }
 
 impl Ids {

@@ -12,7 +12,7 @@
 //!   bus in this. The JS driver does not have the rule, so the trace tests run
 //!   without it (on a good run it changes nothing: no CMAC read is 0xDEADBEEF).
 
-use crate::bus::{Bus, BusResult, MemWidth, Width, poll_loop};
+use crate::bus::{Bus, BusResult, Width, poll_loop};
 use crate::error::Rtw89Error;
 use crate::tables::regs::*;
 
@@ -124,9 +124,6 @@ impl<B: Bus> Bus for CmacRead<B> {
         let v = self.read32_cmac(addr & !3)?;
         Ok((v >> ((addr & 3) * 8)) & w.mask())
     }
-    fn write(&mut self, w: Width, addr: u32, val: u32) -> BusResult<()> {
-        self.inner.write(w, addr, val)
-    }
     // Linux: rtw89_write32_mask and friends read with rtw89_read32 (core.h:8224)
     fn rmw(&mut self, w: Width, addr: u32, clear: u32, set: u32) -> BusResult<()> {
         if !access_cmac(addr) {
@@ -142,42 +139,7 @@ impl<B: Bus> Bus for CmacRead<B> {
         // read_poll_timeout's step in the CMAC polls of mac.c (1 us .. 10 us): 10 us
         poll_loop(self, w, addr, mask, want, ms, 10)
     }
-    fn delay_us(&mut self, us: u32) -> BusResult<()> {
-        self.inner.delay_us(us)
-    }
-    fn cfg_read(&mut self, off: u16) -> BusResult<u32> {
-        self.inner.cfg_read(off)
-    }
-    fn cfg_write(&mut self, off: u16, val: u32) -> BusResult<()> {
-        self.inner.cfg_write(off, val)
-    }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.inner.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.inner.dma_free(addr, size)
-    }
-    fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
-        self.inner.mem_write(w, addr, val)
-    }
-    fn mem_read32(&mut self, addr: u32) -> BusResult<u32> {
-        self.inner.mem_read32(addr)
-    }
-    fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> BusResult<()> {
-        self.inner.mem_write_bytes(addr, data)
-    }
-    fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> BusResult<()> {
-        self.inner.mem_read_bytes(addr, out)
-    }
-    fn now_ms(&mut self) -> u64 {
-        self.inner.now_ms()
-    }
-    fn note(&mut self, text: &str) -> BusResult<()> {
-        self.inner.note(text)
-    }
-    fn flush(&mut self) -> BusResult<()> {
-        self.inner.flush()
-    }
+    crate::forward_bus!(inner: write, delay_us, cfg_read, cfg_write, dma_alloc, dma_free, mem_write, mem_read32, mem_write_bytes, mem_read_bytes, now_ms, note, flush);
 }
 
 #[cfg(test)]

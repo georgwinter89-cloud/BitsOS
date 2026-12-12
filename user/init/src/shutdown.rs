@@ -13,7 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::{Duration, Instant};
 
-const POLLIN: i16 = 1;
+use usys::POLLIN;
 /// How long one socket client that may ask (root, bitscomp) may take to send its line; others are not read.
 const CLIENT_MS: i32 = 250;
 const STEP: Duration = Duration::from_millis(50);
@@ -33,7 +33,9 @@ impl Waker {
         {
             Ok(fd) => Some(fd),
             Err(e) => {
-                let _ = usys::rt_sigprocmask(usys::SIG_UNBLOCK, Some(mask), false, 0, 8);
+                if let Err(u) = usys::rt_sigprocmask(usys::SIG_UNBLOCK, Some(mask), false, 0, 8) {
+                    init.log(&format!("cannot unblock the power signals again ({u}): they stay blocked"));
+                }
                 init.log(&format!("no signalfd ({e}): halt, poweroff and reboot reach init only as default signals"));
                 None
             }
@@ -63,7 +65,7 @@ impl Waker {
                 Ok(_) | Err(usys::EINTR) => {}
                 Err(e) => {
                     init.log_repeat("powerpoll", &format!("poll failed ({e}); sleeping instead"));
-                    let _ = super::pause(left);
+                    init.pause_logged(left);
                 }
             }
             if let Some(r) = self.take_signal(init) {
@@ -89,6 +91,15 @@ impl Waker {
                     return None;
                 }
             };
+            if s.signo == power::SIGWINCH {
+                if power::is_switch_key(s.signo, s.code) {
+                    // STB: Alt+Up; the round that follows switches the console.
+                    init.switch = true;
+                    return None;
+                }
+                init.log(&format!("SIGWINCH from pid {} (uid {}) ignored: only the console's key switches", s.pid, s.uid));
+                continue;
+            }
             let Some(action) = power::action_of(s.signo) else { continue };
             let from = format!("signal {} from pid {} (uid {})", s.signo, s.pid, s.uid);
             if let Some(why) = power::signal_refusal(action, s.code, s.pid) {
@@ -96,7 +107,7 @@ impl Waker {
                 continue;
             }
             if action == Action::PowerOff
-                && let Err(why) = judged(s.pid)
+                && let Err(why) = judged(&format!("pid {}", s.pid), |t| Some(power::mcp_run_pids(t).contains(&s.pid)))
             {
                 init.log(&format!("power off refused: {why} ({from})"));
                 continue;
@@ -115,7 +126,7 @@ impl Waker {
             Err(e) => {
                 init.log_repeat("poweraccept", &format!("power socket accept failed ({e})"));
                 // Not a busy loop while it keeps failing (no descriptors left, say).
-                let _ = super::pause(STEP);
+                init.pause_logged(STEP);
                 return None;
             }
         };
@@ -123,22 +134,43 @@ impl Waker {
     }
 }
 
-/// The kernel's judgement of a power-off `pid` asks for now (R8f: not from MCP's run, only after real input).
-fn judged(pid: u32) -> Result<(), String> {
+/// The kernel's judgement of a power-off `who` asks for now (R8f: not from MCP's run, only after real input);
+/// `mcp_run` tells from the kernel's file whether MCP's `run` started it.
+fn judged(who: &str, mcp_run: impl FnOnce(&str) -> Option<bool>) -> Result<(), String> {
     match std::fs::read_to_string(power::POWER_FILE) {
-        Ok(t) => power::verdict_for(&t, pid),
+        Ok(t) => power::verdict(who, mcp_run(&t), &t),
         Err(e) => Err(format!("cannot read {} ({e})", power::POWER_FILE)),
     }
 }
 
+/// The socket's peer as the kernel recorded it at connect: its label (None: a kernel without labels, as Linux)
+/// and its program, the label's path (init serves alone, so the file is not walked to; the kernel named the
+/// path of the very file it ran) or `/proc/<pid>/exe` on a kernel without the label. Err: the label could not
+/// be asked.
+fn recorded(fd: usize, pid: u32) -> Result<(Option<Vec<u8>>, Option<String>), String> {
+    let label = usys::peer_label(fd).map_err(|e| format!("SO_PEERSEC failed ({e})"))?;
+    let exe = match label.as_deref().and_then(usys::label::recorded) {
+        Some(told) => told.map(|r| r.path),
+        None => std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned()),
+    };
+    Ok((label, exe))
+}
+
 fn listen(init: &mut Init) -> Option<UnixListener> {
     let path = power::POWER_SOCKET;
-    let _ = std::fs::create_dir_all("/run/bitsos");
-    let _ = std::fs::remove_file(path);
+    // Either failure makes the bind below fail, which is said there; the cause is said first.
+    if let Err(e) = std::fs::create_dir_all("/run/bitsos") {
+        init.log(&format!("cannot make /run/bitsos ({e})"));
+    }
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        init.log(&format!("cannot remove the old {path} ({e})"));
+    }
     // Mode 0777 so bitscomp (user 1000) can connect; who may ask is the peer check's business.
-    let old = usys::umask(0).unwrap_or(0o022);
+    let old = super::set_umask(0);
     let l = UnixListener::bind(path);
-    let _ = usys::umask(old);
+    super::set_umask(old);
     match l.and_then(|l| l.set_nonblocking(true).map(|_| l)) {
         Ok(l) => Some(l),
         Err(e) => {
@@ -153,68 +185,97 @@ fn listen(init: &mut Init) -> Option<UnixListener> {
 /// statement) and for a power-off the kernel's R8f judgement. Some(action) when it is to happen now.
 fn serve(init: &mut Init, s: &mut UnixStream) -> Option<(Action, String)> {
     let fd = s.as_raw_fd();
-    let (pid, uid, _) = match usys::power::peer_cred(fd as usize) {
+    let (pid, uid, _) = match usys::peer_cred(fd as usize) {
         Ok(c) => c,
         Err(e) => {
             init.log(&format!("power socket: no peer credentials ({e}); refused"));
             return None;
         }
     };
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned());
-    let from = format!("power socket, pid {pid} uid {uid} {}", exe.as_deref().unwrap_or("?"));
-    let send = |s: &mut UnixStream, text: String| {
-        // Non-blocking: a peer that does not read its answer cannot hold init up.
-        let _ = s.set_nonblocking(true);
-        let _ = s.write_all(text.as_bytes());
+    let (label, exe) = match recorded(fd as usize, pid) {
+        Ok(r) => r,
+        Err(why) => {
+            init.log(&format!("power socket: {why}; refused (pid {pid} uid {uid})"));
+            return None;
+        }
     };
+    let from = format!("power socket, pid {pid} uid {uid} {}", exe.as_deref().unwrap_or("?"));
     if let Err(why) = power::peer_allowed(uid, exe.as_deref()) {
         init.log_repeat("powerpeer", &format!("power socket refused: {why} ({from})"));
-        send(s, answer(false, &Answer::Refused(&why)));
+        send(init, s, answer(false, &Answer::Refused(&why)));
         return None;
     }
-    let line = match read_line(fd, s).as_deref().map(power_req::parse_line) {
+    let line = match read_line(init, fd, s).as_deref().map(power_req::parse_line) {
         Some(Ok(l)) => l,
         Some(Err(why)) => {
             init.log_repeat("powerline", &format!("power socket refused: {why} ({from})"));
-            send(s, answer(false, &Answer::Refused(&why)));
+            send(init, s, answer(false, &Answer::Refused(&why)));
             return None;
         }
         None => {
             init.log_repeat("powerline", &format!("power socket refused: no request line within {CLIENT_MS} ms ({from})"));
-            send(s, answer(false, &Answer::Refused("no request line in time")));
+            send(init, s, answer(false, &Answer::Refused("no request line in time")));
             return None;
         }
     };
     let a = match line.request {
         Request::Status => {
-            let t = std::fs::read_to_string(power::POWER_FILE).unwrap_or_default();
-            send(s, answer(line.json, &Answer::Status(t.lines().next().unwrap_or("poweroff=unknown"))));
+            let t = kernel_text(init, power::POWER_FILE).unwrap_or_default();
+            send(init, s, answer(line.json, &Answer::Status(t.lines().next().unwrap_or("poweroff=unknown"))));
             return None;
         }
         Request::Do(a) => a,
     };
     // GM-6w: only the compositor the kernel names, and only with its statement that real input asked.
-    let holder = std::fs::read_to_string(power_req::COMPOSITOR_HOLDER).ok();
+    let holder = kernel_text(init, power_req::COMPOSITOR_HOLDER);
     let who = match power_req::do_allowed(pid, holder.as_deref(), &line) {
         Ok(w) => w,
         Err(power_req::Refusal { kind, why }) => {
             init.log_repeat(kind, &format!("power socket refused {}: {why} ({from})", a.word()));
-            send(s, answer(line.json, &Answer::Refused(&why)));
+            send(init, s, answer(line.json, &Answer::Refused(&why)));
             return None;
         }
     };
     if a == Action::PowerOff
-        && let Err(why) = judged(pid)
+        && let Err(why) = judged(&format!("pid {pid}"), |_| usys::label::mcp_run(label.as_deref()))
     {
         init.log(&format!("power off refused: {why} ({from})"));
-        send(s, answer(line.json, &Answer::Refused(&why)));
+        send(init, s, answer(line.json, &Answer::Refused(&why)));
         return None;
     }
-    send(s, answer(line.json, &Answer::Ok(a)));
+    send(init, s, answer(line.json, &Answer::Ok(a)));
     Some((a, format!("{from}, {who}")))
 }
 
-fn read_line(fd: i32, s: &mut UnixStream) -> Option<String> {
+/// The answer to a power socket client. Non-blocking: a peer that does not read its answer (WouldBlock) or has
+/// gone (BrokenPipe, ConnectionReset) cannot hold init up and needs nothing more; another failure is said. The
+/// answer is written even when the socket could not be made non-blocking, as before.
+fn send(init: &mut Init, s: &mut UnixStream, text: String) {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, WouldBlock};
+    if let Err(e) = s.set_nonblocking(true) {
+        init.log_repeat("powernonblock", &format!("power socket: cannot make the answer non-blocking ({e})"));
+    }
+    if let Err(e) = s.write_all(text.as_bytes())
+        && !matches!(e.kind(), WouldBlock | BrokenPipe | ConnectionReset)
+    {
+        init.log_repeat("powersend", &format!("power socket: the answer could not be sent ({e})"));
+    }
+}
+
+/// A kernel file of the power path: not there (an older kernel, no compositor) is `None`; another failed read is
+/// said and counts as not there, which the checks refuse.
+fn kernel_text(init: &mut Init, path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            init.log_repeat(path, &format!("cannot read {path} ({e})"));
+            None
+        }
+    }
+}
+
+fn read_line(init: &mut Init, fd: i32, s: &mut UnixStream) -> Option<String> {
     let mut buf = Vec::new();
     let end = Instant::now() + Duration::from_millis(CLIENT_MS as u64);
     while buf.len() < power::REQUEST_MAX && !buf.contains(&b'\n') {
@@ -225,7 +286,12 @@ fn read_line(fd: i32, s: &mut UnixStream) -> Option<String> {
         }
         let mut b = [0u8; 64];
         match s.read(&mut b) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            // The line stays incomplete, and the refusal names it; the cause is said here.
+            Err(e) => {
+                init.log_repeat("powerread", &format!("power socket: reading the request failed ({e})"));
+                break;
+            }
             Ok(n) => buf.extend_from_slice(&b[..n.min(power::REQUEST_MAX - buf.len())]),
         }
     }
@@ -237,8 +303,11 @@ fn read_line(fd: i32, s: &mut UnixStream) -> Option<String> {
 pub fn shut_down(init: &mut Init, action: Action, from: &str) -> ! {
     init.log(&format!("the system is going down for {} ({from})", action.word()));
     // An interactive shell ignores SIGTERM: the console shell gets the hangup a closing terminal sends.
-    if let Some(sh) = &init.shell {
-        let _ = usys::kill(sh.pid as isize, power::SIGHUP as usize);
+    if let Some(pid) = init.shell.as_ref().map(|sh| sh.pid)
+        && let Err(e) = usys::kill(pid as isize, power::SIGHUP as usize)
+        && e != usys::ESRCH
+    {
+        init.log(&format!("cannot hang up the console shell ({e})"));
     }
     end_all(init, power::SIGTERM, power::TERM_WAIT_MS);
     end_all(init, power::SIGKILL, power::KILL_WAIT_MS);
@@ -260,8 +329,8 @@ pub fn shut_down(init: &mut Init, action: Action, from: &str) -> ! {
         init.log(&format!("{} did not happen ({why}): hold the power button", action.word()));
     }
     loop {
-        quiet_reap();
-        let _ = super::pause(Duration::from_secs(60));
+        quiet_reap(init);
+        init.pause_logged(Duration::from_secs(60));
     }
 }
 
@@ -275,13 +344,17 @@ fn end_all(init: &mut Init, sig: u32, wait_ms: u64) {
     }
     if sig == power::SIGTERM {
         // A stopped program acts on SIGTERM only once it runs again (systemd sends SIGCONT after it, too).
-        let _ = usys::kill(-1, power::SIGCONT as usize);
+        if let Err(e) = usys::kill(-1, power::SIGCONT as usize)
+            && e != usys::ESRCH
+        {
+            init.log(&format!("kill(-1, SIGCONT) failed ({e})"));
+        }
     }
     let t0 = Instant::now();
     let end = t0 + Duration::from_millis(wait_ms);
     loop {
-        quiet_reap();
-        let left = others_running();
+        quiet_reap(init);
+        let left = others_running(init);
         if left == 0 {
             init.log(&format!("sent {name} to all processes: all ended after {} ms", t0.elapsed().as_millis()));
             return;
@@ -290,23 +363,26 @@ fn end_all(init: &mut Init, sig: u32, wait_ms: u64) {
             init.log(&format!("sent {name} to all processes: {left} still running after {wait_ms} ms"));
             return;
         }
-        let _ = super::pause(STEP);
+        init.pause_logged(STEP);
     }
 }
 
-fn quiet_reap() {
-    while let Ok((pid, _)) = usys::wait4(-1, usys::WNOHANG) {
-        if pid == 0 {
-            break;
-        }
+/// Collects what has ended without naming each child (they were all asked to end); a wait error is still said.
+fn quiet_reap(init: &mut Init) {
+    if let (_, Some(f)) = initlib::harvest::collect_ended() {
+        init.log_repeat("wait4", &f.to_string());
     }
 }
 
 /// Processes other than init that still run (zombies do not count); kill(-1, 0) when /proc cannot be read.
-fn others_running() -> usize {
+fn others_running(init: &mut Init) -> usize {
     let me = std::process::id().to_string();
-    let Ok(rd) = std::fs::read_dir("/proc") else {
-        return usize::from(usys::kill(-1, 0).is_ok());
+    let rd = match std::fs::read_dir("/proc") {
+        Ok(rd) => rd,
+        Err(e) => {
+            init.log_repeat("shutdownproc", &format!("cannot list /proc ({e}); asking kill(-1, 0) instead"));
+            return usize::from(usys::kill(-1, 0).is_ok());
+        }
     };
     rd.flatten()
         .filter_map(|e| e.file_name().into_string().ok())
@@ -364,13 +440,18 @@ fn ask(line: &str) -> i32 {
             return 1;
         }
     };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    if let Err(e) = s.set_read_timeout(Some(Duration::from_secs(5))) {
+        eprintln!("init: no read timeout on the power socket ({e}); waiting for the answer without one");
+    }
     if let Err(e) = s.write_all(line.as_bytes()) {
         eprintln!("init: cannot send the request ({e})");
         return 1;
     }
     let mut reply = String::new();
-    let _ = s.take(power::REQUEST_MAX as u64 * 8).read_to_string(&mut reply);
+    // Whatever came before a failed read is still the answer (an incomplete one counts as not ok).
+    if let Err(e) = s.take(power::REQUEST_MAX as u64 * 8).read_to_string(&mut reply) {
+        eprintln!("init: reading the answer failed ({e})");
+    }
     print!("{reply}");
     let ok = reply.starts_with("ok ") || reply.starts_with("status ") || reply.starts_with("{\"ok\":true");
     i32::from(!ok)

@@ -462,6 +462,7 @@ pub fn finish_recheck() -> Option<recheck::Recheck> {
 /// A re-check over `window_ns` now (ktests): `sleep` waits, `as_hardware` judges as on bare metal even under a
 /// hypervisor (a ktest that fakes a wrong rate wants the correction). It corrects and logs like the boot's, but
 /// `Calibration::recheck` keeps the boot's result. `None` without a running HPET.
+/// Ktest seam: used by platform's ktests.
 pub fn recheck_over(window_ns: u64, sleep: &dyn Fn(u64), as_hardware: bool) -> Option<recheck::Recheck> {
     let h = HPET.get().filter(|h| h.runs())?;
     let start = hpet_sample(h);
@@ -524,6 +525,7 @@ fn apply_rate(tsc: u64, hz: u64, source: Source) {
 
 /// ktests only: runs `f` with the boot's re-check marked pending (the vDSO page must say MODE_NONE meanwhile),
 /// then marks it done again; each change publishes. `None` when a real re-check is pending (left alone).
+/// Ktest seam: used by proc's ktests.
 pub fn hold_recheck_pending_for_test<R>(f: impl FnOnce() -> R) -> Option<R> {
     if RECHECK_PENDING.swap(true, Ordering::AcqRel) {
         return None;
@@ -537,6 +539,7 @@ pub fn hold_recheck_pending_for_test<R>(f: impl FnOnce() -> R) -> Option<R> {
 
 /// ktests only: runs the clock at `hz` from now on (rebased, never back) with `source` in the report, e.g. a
 /// wrong handed-on rate for `recheck_over`, and the right one put back after it.
+/// Ktest seam: used by the ktests of platform and proc.
 pub fn set_rate_for_test(hz: u64, source: Source) {
     if (clock::MIN_HZ..=clock::MAX_HZ).contains(&hz) {
         apply_rate(hal::cpu::rdtsc(), hz, source);
@@ -609,6 +612,7 @@ pub fn calibration() -> Option<Calibration> {
 
 /// The started HPET's low 32 counter bits and its period in fs (`None` without an HPET). For checks of the
 /// clock against it (ktests).
+/// Ktest seam: used by platform's ktests.
 pub fn hpet_read() -> Option<(u64, u64)> {
     HPET.get().map(|h| (h.read(), h.info.fs_per_count as u64))
 }

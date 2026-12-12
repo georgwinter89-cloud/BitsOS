@@ -8,6 +8,7 @@ use super::super::aligned::{Aligned, Raw};
 use super::super::Disk;
 use super::super::winparse::{self, Volume};
 use super::ffi::{self, Handle};
+use crate::ui;
 use std::io;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GENERIC_READ, GENERIC_WRITE};
@@ -26,7 +27,8 @@ struct Locked(Handle);
 
 impl Drop for Locked {
     fn drop(&mut self) {
-        let _ = ffi::ioctl(&self.0, FSCTL_UNLOCK_VOLUME, &[], 0);
+        // Windows unlocks it when the handle closes right after; a failure is noted.
+        ui::report(ffi::ioctl(&self.0, FSCTL_UNLOCK_VOLUME, &[], 0), || "cannot unlock the stick's volume".into());
     }
 }
 
@@ -74,9 +76,10 @@ impl Raw for RawDisk {
 
 impl Drop for RawDisk {
     fn drop(&mut self) {
-        let _ = ffi::flush(&self.h);
+        // Everything was flushed and read back before; a failure here is noted.
+        ui::report(ffi::flush(&self.h), || "cannot flush the stick".into());
         // Still locked: Windows reads the new table and mounts the new BITSOS volume once the locks go.
-        let _ = ffi::ioctl(&self.h, IOCTL_DISK_UPDATE_PROPERTIES, &[], 0);
+        ui::report(ffi::ioctl(&self.h, IOCTL_DISK_UPDATE_PROPERTIES, &[], 0), || "cannot make Windows read the stick's new partition table".into());
     }
 }
 

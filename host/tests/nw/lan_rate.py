@@ -23,11 +23,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 # MC-11: under mcp=service (the Mini-PC since 27.10.) plain HTTP carries only the pairing: --tls DIR|auto calls
-# over mutual TLS with the key store host/mcp/pair.mjs made (host/tests/mcp/mcp_tls.py, as mcp-call.mjs does).
-sys.path.insert(0, os.path.join(HERE, "..", "mcp"))
+# over mutual TLS with the key store host/mcp/pair.mjs made (host/tests/lib/mcp_tls.py, as mcp-call.mjs does).
+sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 import mcp_tls  # noqa: E402
 
-TLS = {"tls": None, "token_file": None}
+TLS = {"tls": "auto", "token_file": None}
 
 
 def call(hostport, token, name, args=None, timeout=330):
@@ -89,7 +89,7 @@ def main():
     p.add_argument("--mcp", required=True)
     p.add_argument("--token-file", required=True)
     p.add_argument("--bind", required=True)
-    p.add_argument("--tls", default=None, help="mutual TLS with this key store (or auto), needed under mcp=service")
+    p.add_argument("--tls", default="auto", help="the key store for mutual TLS (default auto: BITSOS_MCP_STORE, next to the token, ~/.config/bitsos-mcp)")
     p.add_argument("--mib", type=int, default=100)
     p.add_argument("--node-port", type=int, default=24530)
     p.add_argument("--py-port", type=int, default=24531)

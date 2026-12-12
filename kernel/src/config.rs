@@ -231,8 +231,9 @@ fn secret_never_plain() -> ktest::TestResult {
     let blank = parse(&kexec::secret::blanked(fake));
     ktest::kassert!(blank.get("token").is_some_and(String::is_empty) && blank.get("wlan_psk").is_some_and(String::is_empty), "a blanked value parses as empty");
     ktest::kassert!(blank.get("a").is_some_and(|v| v == "1"), "other lines stay");
-    // rb/18-config-secret.sh boots with made-up secrets: they arrived before the record lost them. A boot with none
-    // has nothing to show here; the line makes that run say what it expects, so it cannot pass with nothing to do.
+    // The gate's boot "ktest config-secret" (suite/host_steps.rs) has made-up secrets: they arrived before the record
+    // lost them. A boot with none has nothing to show here; the line makes that run say what it expects, so it cannot
+    // pass with nothing to do.
     if let Some(want) = get("rb18_expect_blanked") {
         let n = kexec::boot::secrets_blanked();
         ktest::kassert!(want.parse::<u32>().ok() == Some(n), "{} values blanked, the run expects {}", n, want);

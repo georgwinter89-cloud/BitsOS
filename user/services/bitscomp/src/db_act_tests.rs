@@ -106,7 +106,7 @@ fn secret_fields_payment_data_and_confirm_settings_are_refused() {
 
 fn decide(t: &mut Task, w: &Window, name: &str, a: Action, flag: Option<bool>, level: Level) -> (Next, Risk) {
     let e = el(w, name);
-    t.decide(t.started, Some(w), Some(e), false, false, &step(e, a, flag), level)
+    t.decide(t.started, Target { window: Some(w), element: Some(e), own: false, hidden: false }, &step(e, a, flag), level)
 }
 
 /// A task of a question by Georg's own hand (`by_georg`) or from outside.
@@ -142,15 +142,15 @@ fn budget_time_and_an_unexpected_screen_stop_the_task() {
     let mut t = task(true);
     let e = el(&w, "Favoritenleiste");
     let late = t.started + TIME_LIMIT + Duration::from_secs(1);
-    assert!(matches!(t.decide(late, Some(&w), Some(e), false, false, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Stop(s) if s.contains("Minuten")));
+    assert!(matches!(t.decide(late, Target { window: Some(&w), element: Some(e), own: false, hidden: false }, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Stop(s) if s.contains("Minuten")));
     let mut t = task(true);
     let mut renamed = step(e, Action::Toggle, Some(false));
     renamed.name = "Statusleiste".into();
-    assert!(matches!(t.decide(t.started, Some(&w), Some(e), false, false, &renamed, Level::Auto).0, Next::Stop(s) if s.contains("anders")));
-    assert!(matches!(t.decide(t.started, Some(&w), None, false, false, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Stop(_)), "the element is gone");
-    assert!(matches!(t.decide(t.started, None, None, false, false, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Stop(_)), "the window is gone");
+    assert!(matches!(t.decide(t.started, Target { window: Some(&w), element: Some(e), own: false, hidden: false }, &renamed, Level::Auto).0, Next::Stop(s) if s.contains("anders")));
+    assert!(matches!(t.decide(t.started, Target { window: Some(&w), element: None, own: false, hidden: false }, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Stop(_)), "the element is gone");
+    assert!(matches!(t.decide(t.started, Target { window: None, element: None, own: false, hidden: false }, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Stop(_)), "the window is gone");
     t.stopped = Some("Esc".into());
-    assert_eq!(t.decide(t.started, Some(&w), Some(e), false, false, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Stop("Esc".into()), "after a stop nothing runs");
+    assert_eq!(t.decide(t.started, Target { window: Some(&w), element: Some(e), own: false, hidden: false }, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Stop("Esc".into()), "after a stop nothing runs");
 }
 
 #[test]
@@ -158,12 +158,12 @@ fn any_programs_window_but_never_the_assistants_own_buttons_or_a_never_see_progr
     let w = page();
     let mut t = task(true);
     let e = el(&w, "Favoritenleiste");
-    assert!(matches!(t.decide(t.started, Some(&w), Some(e), true, false, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Refuse(s) if s.contains("nur Georg")));
+    assert!(matches!(t.decide(t.started, Target { window: Some(&w), element: Some(e), own: true, hidden: false }, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Refuse(s) if s.contains("nur Georg")));
     let mut other = page();
     other.window = "w9".into();
     other.app = "brave".into();
-    assert_eq!(t.decide(t.started, Some(&other), Some(e), false, false, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Run, "another program's window too (EINS)");
-    assert!(matches!(t.decide(t.started, Some(&other), Some(e), false, true, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Refuse(s) if s.contains(crate::assist_level::NOT_SEEN)));
+    assert_eq!(t.decide(t.started, Target { window: Some(&other), element: Some(e), own: false, hidden: false }, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Run, "another program's window too (EINS)");
+    assert!(matches!(t.decide(t.started, Target { window: Some(&other), element: Some(e), own: false, hidden: true }, &step(e, Action::Toggle, Some(false)), Level::Auto).0, Next::Refuse(s) if s.contains(crate::assist_level::NOT_SEEN)));
 }
 
 #[test]
@@ -284,11 +284,11 @@ fn typing_into_a_short_line_of_a_foreign_program_runs_in_the_automodus() {
     let mut task = task(true);
     let mut s = step(el(&w, "Adress- und Suchleiste"), Action::Type, None);
     s.text = Some("https://www.google.com".into());
-    let (next, _) = task.decide(Instant::now(), Some(&w), Some(el(&w, "Adress- und Suchleiste")), false, false, &s, Level::Auto);
+    let (next, _) = task.decide(Instant::now(), Target { window: Some(&w), element: Some(el(&w, "Adress- und Suchleiste")), own: false, hidden: false }, &s, Level::Auto);
     assert_eq!(next, Next::Run, "the Automodus: an address bar's URL runs unasked");
     let mut s = step(el(&w, "Kommentar"), Action::Type, None);
     s.text = Some("Georg".into());
-    assert_eq!(task.decide(Instant::now(), Some(&w), Some(el(&w, "Kommentar")), false, false, &s, Level::Auto).0, Next::Ask, "still asked");
+    assert_eq!(task.decide(Instant::now(), Target { window: Some(&w), element: Some(el(&w, "Kommentar")), own: false, hidden: false }, &s, Level::Auto).0, Next::Ask, "still asked");
 }
 
 #[test]
@@ -345,7 +345,7 @@ fn abschicken_runs_in_the_automodus_only_in_an_address_bar_or_a_search_box() {
     assert_eq!(risk(&w, "Vorname"), Risk::Final(SENDS));
     assert_eq!(risk(&w, "Adresse"), Risk::Final(SENDS), "a form's address is no address bar");
     let mut task = task(true);
-    let go = |task: &mut Task, n: &str| task.decide(Instant::now(), Some(&w), Some(el(&w, n)), false, false, &step(el(&w, n), Action::Submit, None), Level::Auto).0;
+    let go = |task: &mut Task, n: &str| task.decide(Instant::now(), Target { window: Some(&w), element: Some(el(&w, n)), own: false, hidden: false }, &step(el(&w, n), Action::Submit, None), Level::Auto).0;
     assert_eq!(go(&mut task, "Adress- und Suchleiste"), Next::Run, "the Automodus runs it");
     assert_eq!(go(&mut task, "Kommentar"), Next::Ask, "asked although the Automodus is on");
     assert!(matches!(go(&mut task, "E-Mail-Adresse"), Next::Refuse(_)), "never in a log-in's field");

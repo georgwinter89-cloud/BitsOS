@@ -490,8 +490,6 @@ pub mod handover_flags {
     pub const CET_TURNED_OFF: u64 = 1;
     /// bitsboot set EFER.NXE.
     pub const NXE_SET: u64 = 2;
-    /// The direct map uses 1 GB pages.
-    pub const GB_PAGES: u64 = 4;
 }
 impl Handover {
     pub(crate) fn parse(p: &[u8]) -> Option<Self> {

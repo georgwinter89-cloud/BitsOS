@@ -1,0 +1,29 @@
+# W63 WB: the parts Wine's tree gets beside the wine package (plan/spec/programs.md 7.5). Every file below was
+# downloaded on 1.12.2026 into its own new empty folder <name>-<version>/ and compared with the digest its source
+# publishes; scripts/stage-parts.sh --fetch repeats the downloads into $WINE_PARTS, --verify checks them, and the
+# stage (scripts/stage-v2.sh) takes nothing whose SHA-256 and size are not the ones here. The files are not kept in
+# git: this list is what lets the desk repeat them.
+# Columns: name version check sha256 size licence source
+#   check  arch       an Arch package of the repository `extra`: its SHA-256 the one extra.db names (%SHA256SUM%),
+#                     and its .sig, downloaded beside it, must be "gut" by bitspkg's own signature check
+#                     (`bitspkg pgp verify`) against the Arch keyring BitsOS ships (/usr/share/pacman/keyrings,
+#                     host/xtask/src/package/trust.rs); source is the file name below one of the host's Arch mirrors
+#                     (`pacman-conf --repo extra Server`, tried in order as pacman does; these files came from
+#                     https://gluttony.sin.cvut.cz/arch/extra/os/x86_64/)
+#          asset      a release asset on the project's own GitHub release page: its SHA-256 the `digest` the GitHub
+#                     API publishes for that asset
+#          blob:SHA1  a licence text of the project's own repository at the release's tag (the release archive
+#                     carries none): its git blob SHA-1 the one the GitHub contents API names at that tag; no
+#                     SHA-256 is published for it, the one here is what the download gave
+# Versions: DXVK 3.2 and vkd3d-proton 3.1 are the newest releases (26.11. and 28.10.2026); both need Vulkan 1.3
+# (RADV of Mesa 26.3.1 has it) and work with any Wine since 7.x, so Wine 11.22 (the staged one; the brief said 11.0).
+# wine-mono 11.3.0 and wine-gecko 2.47.4 are the versions Wine 11.22's mscoree.dll and appwiz.cpl name.
+wine-mono 11.3.0-1 arch 830ddb0e7bb57dcaff20cbf42f0f9ec76e6608a0afae43242079ea07d98af370 46305155 GPL-2.0-or-later+LGPL-2.1-only+MPL-1.1 wine-mono-11.3.0-1-x86_64.pkg.tar.zst
+wine-gecko 2.47.4-2 arch f0555b584bbecb07cd8a258c56eec6e710c5f8a15352b8f987934a6fe7d9122e 85988781 MPL-2.0 wine-gecko-2.47.4-2-x86_64.pkg.tar.zst
+ttf-carlito 20230509-2 arch abf93ae8b3697adcca0529e6252ea0cff4e013302bee86fbe2a3dcb7585fddf0 810251 LicenseRef-OFL ttf-carlito-20230509-2-any.pkg.tar.zst
+ttf-caladea 20200113-4 arch c164fa0eaedc601ef8867576a4ca6a3a14ec723c818bd1860143ef9c0fd67685 126672 OFL-1.1 ttf-caladea-20200113-4-any.pkg.tar.zst
+dxvk 3.2 asset 17449ed21602377971289eb2984750699825ac1bac3bbfa2426b2bba0f355692 18662088 Zlib https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz
+dxvk-license 3.2 blob:35d56c0baa980b10aa25e494a3c944a1e8dd04b7 a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64 1074 Zlib https://raw.githubusercontent.com/doitsujin/dxvk/v3.2/LICENSE
+vkd3d-proton 3.1 asset b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b 5665978 LGPL-2.1-or-later https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.1/vkd3d-proton-3.1.tar.zst
+vkd3d-proton-license 3.1 blob:4362b49151d7b34ef83b3067a8f9c9f877d72a0e dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551 26530 LGPL-2.1-or-later https://raw.githubusercontent.com/HansKristian-Work/vkd3d-proton/v3.1/LICENSE
+vkd3d-proton-copying 3.1 blob:071ec28e4bf4a3c79cf08c9979345177d08b7360 f51ad4bf5a3bd2b5f383fe28150b23d01e6f5d7b620b194150e7c6a620c43c1f 800 LGPL-2.1-or-later https://raw.githubusercontent.com/HansKristian-Work/vkd3d-proton/v3.1/COPYING

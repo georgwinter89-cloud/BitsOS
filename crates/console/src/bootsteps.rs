@@ -181,8 +181,9 @@ macro_rules! d {
     };
 }
 
-/// The MCP row when the server did not start: with why, if the line says (`reason=`, or `error=` as the kernel's own
-/// `mcp.not_started` writes it), and without empty parentheses if it does not. klog quotes a value with spaces, so it is
+/// The MCP row when remote access could not start (`mcp=service` with a bad token or port): with why, if the line
+/// says (`reason=`, or `error=` as the kernel's own `mcp.not_started` writes it), and without empty parentheses if it
+/// does not. klog quotes a value with spaces, so it is
 /// read whole (`klog::fields::value_of`); a value with nothing the boot screen can draw counts as none (`Detail` drops
 /// control characters, the atlas what it lacks).
 fn not_started(l: &Line<'_>) -> Detail {
@@ -295,13 +296,34 @@ impl Steps {
                     (Key::Gpu, Update::Fail(d!("gestoppt bei {}, textkonsole", f("stage"))))
                 }
             }
+            // Wave 47: the Gaming-PC's RX 9070 XT at every boot (`amdgpu::rdna4::cardboot`), settled by its node.
+            ("gx", "rdna4.boot.start") => {
+                self.gpu_boot = true;
+                (Key::Gpu, Update::Run(Detail::from("karte startet")))
+            }
+            ("gx", "rdna4.boot.up") => {
+                self.gpu_boot = false;
+                (Key::Gpu, Update::Done(d!("karte bereit, renderD{}", f("minor"))))
+            }
+            ("gx", "rdna4.boot.failed") => {
+                self.gpu_boot = false;
+                match f("stage") {
+                    "warm" => (Key::Gpu, Update::Fail(Detail::from("karte lief schon: erst ganz ausschalten"))),
+                    s => (Key::Gpu, Update::Fail(d!("karte gestoppt bei {s}, textkonsole"))),
+                }
+            }
+            ("gx", "rdna4.lost") => (Key::Gpu, Update::Fail(Detail::from("karte hängt: pc neu starten"))),
             ("gx", "gfx.booted") if self.gpu_boot => (Key::Gpu, Update::Run(Detail::from("gpu gestartet"))),
             ("gx", "gfx.booted") => (Key::Gpu, Update::Done(Detail::from("gpu gestartet"))),
             ("gx", n) | ("dcn", n) if err => (Key::Gpu, Update::Fail(Detail::from(n))),
-            ("mcp", "server.start") => (Key::Mcp, Update::Done(d!("port {}", f("port")))),
-            // CONFIG mcp=service: the kernel keeps the gate, the user-space service bitsmcp (started by init) serves.
-            ("mcp", "server.not_started") => (Key::Mcp, Update::Done(Detail::from("über den dienst bitsmcp"))),
-            ("mcp", "server.start_failed") | ("kernel", "mcp.not_started") => (Key::Mcp, Update::Fail(not_started(l))),
+            // CONFIG mcp=service: the kernel arms the gate, the user-space service bitsmcp (started by init) serves.
+            ("mcp", "gate.armed") => (Key::Mcp, Update::Done(d!("über den dienst bitsmcp, port {}", f("port")))),
+            // W65-8: without the line nothing listens (Georg's choice); another value is said plainly.
+            ("mcp", "remote.off") => match f("reason") {
+                "no_line" => (Key::Mcp, Update::Skip(Detail::from("aus: kein mcp=service auf dem stick"))),
+                _ => (Key::Mcp, Update::Fail(d!("aus: mcp={} gilt nicht mehr, nur mcp=service", f("value")))),
+            },
+            ("kernel", "mcp.not_started") => (Key::Mcp, Update::Fail(not_started(l))),
             ("ul", "init.start") => {
                 self.init = Init::Running;
                 (Key::Services, Update::Done(d!("init läuft (pid {})", f("pid"))))
@@ -315,10 +337,6 @@ impl Steps {
                 self.init = Init::GivenUp;
                 (Key::Services, Update::Fail(Detail::from("init aufgegeben")))
             }
-            ("console", "desktop.off") => (Key::Desktop, Update::Skip(Detail::from(match f("why") {
-                "gaming_pc" => "gaming-pc: textkonsole",
-                other => other,
-            }))),
             // GX-8c: no GPU came up (none on this machine, a failed bring-up, or its bound passed): no desktop.
             ("console", "desktop.no_gpu") => (Key::Desktop, Update::Skip(Detail::from(match f("reason") {
                 "late" => "gpu zu spät: textkonsole",
@@ -354,12 +372,16 @@ impl Steps {
             "wlan" => name == "netdev.registered",
             "snd" => matches!(name, "hda.probe" | "hda.output"),
             "dcn" => name == "attached",
-            "gx" => matches!(name, "state.classified" | "gfx.booted" | "boot.start" | "boot.no_chip" | "boot.read_only" | "boot.up" | "boot.failed" | "boot.engines_up"),
-            "mcp" => matches!(name, "server.start" | "server.not_started" | "server.start_failed"),
+            "gx" => matches!(
+                name,
+                "state.classified" | "gfx.booted" | "boot.start" | "boot.no_chip" | "boot.read_only" | "boot.up" | "boot.failed" | "boot.engines_up"
+                    | "rdna4.boot.start" | "rdna4.boot.up" | "rdna4.boot.failed" | "rdna4.lost"
+            ),
+            "mcp" => matches!(name, "gate.armed" | "remote.off"),
             "ul" => matches!(name, "init.start" | "init.off" | "init.died" | "init.given_up"),
             "console" => matches!(
                 name,
-                "desktop.off" | "desktop.wait" | "desktop.held" | "desktop.start" | "desktop.failed" | "desktop.up" | "desktop.given_up"
+                "desktop.wait" | "desktop.held" | "desktop.start" | "desktop.failed" | "desktop.up" | "desktop.given_up"
                     | "desktop.ended" | "desktop.slow" | "desktop.no_init" | "desktop.no_gpu"
             ),
             // The ktest `in.boot.watch` checks the path without touching the live list (`map` ignores it).
@@ -440,7 +462,7 @@ impl Steps {
     }
 
     /// The model back from `proc_text` (host tests draw the picture QEMU should show; DS-5 reads the same text).
-    pub fn from_proc(text: &str) -> Option<Steps> {
+    pub(crate) fn from_proc(text: &str) -> Option<Steps> {
         let mut st = Steps::new();
         for line in text.lines() {
             let mut w = line.splitn(5, ' ');

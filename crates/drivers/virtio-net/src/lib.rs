@@ -48,7 +48,7 @@ static DEVICES: SpinLock<Vec<Arc<VirtioNet>>> = SpinLock::named("virtio-net.devi
 static POLLER: ksync::Once<()> = ksync::Once::new();
 
 /// True for a function this driver drives (used by tests to know whether a card should be there).
-pub fn is_virtio_net(f: &pci::PciFunction) -> bool {
+pub(crate) fn is_virtio_net(f: &pci::PciFunction) -> bool {
     f.vendor == VENDOR && (f.device == DEV_TRANSITIONAL || f.device == DEV_MODERN)
 }
 

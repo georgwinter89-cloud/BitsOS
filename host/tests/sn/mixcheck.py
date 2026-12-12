@@ -11,11 +11,9 @@ silence; each check finds its own segment by content.
                   48000 +- 100 frames, a least-squares fit at 1 kHz: amplitude within 0.5 %, THD+N < -80 dB
   alsa-gen DIR    SN-4: writes the WAVs aplay plays on V2 (s48.wav S16 48 kHz, f48.wav FLOAT_LE 48 kHz,
                   s441.wav S16 44.1 kHz)
-  cobalt W0 S     SN-7: alsa-hw cobalt's S seconds of sawtooth unbroken (sample-exact) in W0
   alsa W0         SN-4: alsa-hw selftest's 1 s (raw ioctls), s48 and f48 (aplay -D hw:0,0) each sample-exactly
                   somewhere in W0, s441 (aplay -D default: plug -> hw, the mixer resamples) as a clean 1 kHz sine
 """
-import array
 import math
 import struct
 import sys
@@ -244,39 +242,9 @@ def check_alsa(path):
     return "aplay default 44.1 kHz: no segment of about 48000 frames with L == R"
 
 
-def check_cobalt(path, seconds):
-    """SN-7: alsa-hw cobalt's sawtooth (alsa_hw) runs through the WAV without a break: no XRUN gap, no
-    underrun, no frame lost or repeated. Bytes are compared (the WAV holds millions of frames)."""
-    data = open(path, "rb").read()
-    at = data.find(b"data")
-    if data[0:4] != b"RIFF" or at < 0:
-        return f"{path}: not a RIFF/WAVE file"
-    pcm = data[at + 8:]
-    n = int(seconds) * 48000
-    want = array.array("h", [v for i in range(n) for v in alsa_hw(i)]).tobytes()
-    start = pcm.find(want[:256])
-    while start >= 0 and start % 4:
-        start = pcm.find(want[:256], start + 1)
-    if start < 0:
-        return "cobalt: the sawtooth's start is not in the WAV"
-    got = pcm[start:start + len(want)]
-    if got == want:
-        print(f"ok   cobalt: all {n} frames ({seconds} s) sample-exact without a break at frame {start // 4}")
-        return None
-    lo, hi = 0, min(len(got), len(want)) // 4
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if got[:4 * (mid + 1)] == want[:4 * (mid + 1)]:
-            lo = mid + 1
-        else:
-            hi = mid
-    return f"cobalt: the sawtooth breaks at frame {lo} of {n} ({lo / 48000:.3f} s; WAV has {len(got) // 4} frames from its start)"
-
-
 def main():
     mode, files = sys.argv[1], sys.argv[2:]
-    err = {"two": check_two, "switch": check_switch, "resample": check_resample, "alsa": check_alsa, "alsa-gen": alsa_gen,
-           "cobalt": check_cobalt}[mode](*files)
+    err = {"two": check_two, "switch": check_switch, "resample": check_resample, "alsa": check_alsa, "alsa-gen": alsa_gen}[mode](*files)
     if err:
         print(f"FAIL {err}")
         sys.exit(1)

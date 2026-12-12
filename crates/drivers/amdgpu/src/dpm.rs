@@ -34,14 +34,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use drm::fence::{FenceCb, Waiter};
 use ksync::{Mutex, SpinLock};
 
 /// One word to turn GFXOFF off for a build, should the chip disagree: clocks and `gpu` stay.
 pub const GFXOFF_ON: bool = true;
-/// GFX_OFF_DELAY_ENABLE (amdgpu_gfx.c:34).
-pub const GFX_OFF_DELAY_US: u64 = 100_000;
+/// GFX_OFF_DELAY_ENABLE, the count's own (`gfxoff`, shared with the RX 9070 XT).
+pub const GFX_OFF_DELAY_US: u64 = crate::gfxoff::DELAY_US;
 /// RLC_PG_DELAY_3_DEFAULT_GC_11_0_1 (gfx_v11_0.c:57).
 pub const PG_DELAY_3: u32 = 0x1388;
 const RLC_ENABLE_F32: u32 = 1;
@@ -52,8 +52,7 @@ const GFX_POWER_GATING_ENABLE: u32 = 1;
 const SAFE_MODE_US: u64 = 100_000;
 /// How long GC may take to read again after DisallowGfxOff was answered.
 const WAKE_US: u64 = 50_000;
-/// `last_use` when no clock was at hand: the thread starts the delay at its next look.
-const NO_STAMP: u64 = u64::MAX;
+use crate::gfxoff::NO_STAMP;
 /// The chain's lock is held one short step at a time (`LiveChain` gives up after 100 ms): a few tries find it.
 const TRIES: u32 = 5;
 #[cfg(not(test))]
@@ -118,10 +117,8 @@ pub struct Dpm {
     dead: AtomicBool,
     /// PMFW refused Allow, or the RLC's part failed: GFXOFF stays off.
     no_allow: AtomicBool,
-    /// amdgpu_gfx.h:418 gfx_off_req_count.
-    requests: AtomicU32,
-    /// The clock of the chain's owner at the last release.
-    last_use: AtomicU64,
+    /// amdgpu_gfx.h:418 gfx_off_req_count with the clock of the chain's owner at the last release.
+    count: crate::gfxoff::Count,
     /// An Allow is due once the delay has passed.
     armed: AtomicBool,
     closing: AtomicBool,
@@ -184,8 +181,7 @@ impl Dpm {
             ready: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             no_allow: AtomicBool::new(false),
-            requests: AtomicU32::new(1),
-            last_use: AtomicU64::new(NO_STAMP),
+            count: crate::gfxoff::Count::new(),
             armed: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             told_asleep: AtomicBool::new(false),
@@ -274,8 +270,7 @@ impl Dpm {
 
     /// The count down; at 0 the delay runs (`stamp`: the chain's clock now).
     fn release(&self, stamp: u64) {
-        self.last_use.store(stamp, Ordering::Release);
-        let last = self.requests.fetch_sub(1, Ordering::AcqRel) == 1;
+        let last = self.count.release(stamp);
         if last && !self.no_allow.load(Ordering::Acquire) && !self.dead.load(Ordering::Acquire) && !self.armed.swap(true, Ordering::AcqRel) {
             self.wake.call();
         }
@@ -288,7 +283,7 @@ impl Dpm {
         }
         // SeqCst against `tick`'s pair: this read of `asleep` skips the chain's lock, so either it sees the store of an
         // Allow on its way, or that Allow's second look at the count sees this request.
-        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.count.hold();
         for _ in 0..TRIES {
             if !self.flags.asleep.load(Ordering::SeqCst) || self.inner.with(&mut |o| self.wake_gc(o.io())) {
                 break;
@@ -435,31 +430,25 @@ impl Dpm {
             return Next::Idle;
         }
         // A long holder (a gx_bringup) keeps the chain's lock: no look at it until the count is down.
-        if self.requests.load(Ordering::Acquire) > 0 {
+        if self.count.held() {
             return Next::AfterUs(GFX_OFF_DELAY_US);
         }
         let Some(w) = self.wire() else { return Next::Idle };
         let mut next = Next::AfterUs(GFX_OFF_DELAY_US);
         self.inner.with(&mut |o| {
             let hw = o.io();
-            if self.requests.load(Ordering::Acquire) > 0 {
+            if self.count.held() {
                 return;
             }
-            let now = hw.now_us();
-            let mut last = self.last_use.load(Ordering::Acquire);
-            if last == NO_STAMP {
-                self.last_use.store(now, Ordering::Release);
-                last = now;
-            }
-            let passed = now.saturating_sub(last);
-            if passed < GFX_OFF_DELAY_US {
-                next = Next::AfterUs(GFX_OFF_DELAY_US - passed);
+            let left = self.count.left_us(hw.now_us());
+            if left > 0 {
+                next = Next::AfterUs(left);
                 return;
             }
             // Set first: the Quiesce hook may stop this CPU between the message and its answer. Then the count once more:
             // `awake` skips this lock when it reads `asleep` clear (SeqCst, see there).
             self.flags.asleep.store(true, Ordering::SeqCst);
-            if self.requests.load(Ordering::SeqCst) > 0 {
+            if !self.count.still_free() {
                 self.flags.asleep.store(false, Ordering::SeqCst);
                 return;
             }
@@ -577,7 +566,7 @@ impl Dpm {
             level: self.level.lock().clone(),
             metrics,
             smuio,
-            requests: self.requests.load(Ordering::Acquire),
+            requests: self.count.requests(),
             asleep: self.flags.asleep.load(Ordering::Acquire),
             pg_on: self.flags.pg_on.load(Ordering::Acquire),
             dead: self.dead.load(Ordering::Acquire),
@@ -595,7 +584,7 @@ impl Chain for Dpm {
             // A stop PMFW never answered leaves the block asleep.
             return self.inner.with(&mut |o| self.step(o, f));
         }
-        self.requests.fetch_add(1, Ordering::AcqRel);
+        self.count.hold();
         let mut stamp = NO_STAMP;
         // A few tries: a message holds the lock longer (up to 250 ms) than one wait for it lasts (100 ms).
         let ran = self.chain(&mut |o| {

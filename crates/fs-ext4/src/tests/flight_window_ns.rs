@@ -1,7 +1,8 @@
 //! FS-W: a file that loses its name, or is cut short, while one of its steps is in the window between claim and
 //! mapping; every device write of the sequence is a cut (`flight_window::every_cut`).
 
-use super::flight::{pattern, read_all, slow, step, wait_inside, Opener, MIB};
+use super::gate::{wait_inside, Opener};
+use super::flight::{pattern, read_all, slow, step, MIB};
 use super::flight_cut::leave_old_bytes;
 use super::flight_window::{every_cut, foreign_fsync, holds, Parts, LAYOUTS};
 use super::util::*;

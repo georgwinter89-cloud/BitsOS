@@ -4,17 +4,18 @@
 //! `linux-7.3.1/include/uapi/sound/asound.h`).
 //!
 //! Card 0 always exists once the mixer runs: without a controller it plays into the mixer's null output (SN-3
-//! decision 9), so programs that keep time by the sound clock (Cobalt) work on machines without sound. Every
+//! decision 9), so programs that keep time by the sound clock (video players) work on machines without sound. Every
 //! open is its own mixer client; there is one subdevice that any number of programs open (mixed).
 
 pub mod abi;
+mod common;
 mod cpcm;
 mod ctl;
 pub(crate) mod cxfer;
 pub mod params;
 mod pcm;
 mod procfs;
-pub mod testkit;
+pub(crate) mod testkit;
 pub mod umem;
 pub(crate) mod xfer;
 
@@ -56,7 +57,7 @@ pub(crate) fn allowed(node: &'static str) -> Result<(), Errno> {
 /// The microphone has its own class (SN-9: `DeviceClass::Microphone`).
 pub(crate) fn allowed_class(node: &'static str, class: policy::DeviceClass) -> Result<(), Errno> {
     match proc::current() {
-        Some(p) => policy::check(&p.subject(), &policy::Access::Device { class, name: node }).map_err(|_| EACCES),
+        Some(p) => policy::check(&p.subject(), &policy::Access::Device { class, name: node }).map_err(|d| d.errno(EACCES)),
         None => Ok(()),
     }
 }

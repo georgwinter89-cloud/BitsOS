@@ -191,8 +191,8 @@ impl Dog {
     }
 
     /// RB-17: no more kicks, the chip keeps counting from its last kick (a Reload's quiesce: the crumbs up to
-    /// the jump still land, each counting from now; [`Dog::stop`] follows right before the jump). True when
-    /// the chip runs. No lock, no log (Quiesce with interrupts off).
+    /// the jump still land, each counting from now; R-6: it runs on through the jump until the next kernel serves
+    /// it). True when the chip runs. No lock, no log (Quiesce with interrupts off).
     pub fn hold(&self) -> bool {
         self.armed.store(false, Ordering::Release);
         let _g = self.exclusive();

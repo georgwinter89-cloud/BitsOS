@@ -1,5 +1,6 @@
 //! ioctl (linux-7.3.1/fs/ioctl.c:583 `SYSCALL_DEFINE3(ioctl)` and :492 `do_vfs_ioctl`): the generic commands every file
-//! has (FIOCLEX, FIONCLEX, FIONBIO, FIONREAD on regular files), then the file's own ioctl. Terminals (the
+//! has (FIOCLEX, FIONCLEX, FIONBIO, FIONREAD on regular files, FS_IOC_GETFLAGS where the file system keeps inode
+//! flags: ext4, and tmpfs's none), then the file's own ioctl. Terminals (the
 //! console fds) answer TCGETS and TIOCGWINSZ through FS's tty nodes (IN's console behind them); every other
 //! file answers ENOTTY (`File::ioctl`'s default), as Linux does for files without the command.
 
@@ -9,6 +10,8 @@ use uapi::errno::*;
 
 /// O_NONBLOCK in the file status flags.
 const O_NONBLOCK: u64 = 0o4000;
+/// `_IOR('f', 1, long)` (include/uapi/linux/fs.h:325).
+pub(crate) const FS_IOC_GETFLAGS: u64 = 0x8008_6601;
 /// `_IO('T', 0x41)`: open the pty's slave (linux-7.3.1/include/uapi/asm-generic/ioctls.h:81).
 const TIOCGPTPEER: u64 = 0x5441;
 
@@ -43,6 +46,22 @@ fn ioctl(c: &mut SysCtx<'_>) -> i64 {
             // Regular files: bytes from the position to the end (an int; negative past the end, as Linux).
             let n = f.file.size() as i64 - f.pos() as i64;
             return c.proc.mm.copy_to_user(arg, &(n as i32).to_le_bytes()).map(|_| 0).unwrap_or(-EFAULT);
+        }
+        // FS_IOC_GETFLAGS (fs/ioctl.c:556 `ioctl_getflags`): the file system's inode flags, written as an `unsigned
+        // int` although the command's size says long. Without them the file's own ioctl answers (ENOIOCTLCMD).
+        FS_IOC_GETFLAGS => {
+            let flags = f.path.as_ref().and_then(|p| match p.dentry.sb.ops.as_ref() {
+                Some(o) => o.fileattr_flags(&p.dentry.inode),
+                // tmpfs (`shmem_fileattr_get`, mm/shmem.c): the flags it keeps, and V2's tmpfs keeps none (no
+                // FS_IOC_SETFLAGS), so every file shows 0.
+                None if p.dentry.sb.fstype == "tmpfs" => Some(Ok(0)),
+                None => None,
+            });
+            match flags {
+                Some(Ok(v)) => return c.proc.mm.copy_to_user(arg, &v.to_le_bytes()).map(|_| 0).unwrap_or(-EFAULT),
+                Some(Err(e)) => return -e,
+                None => {}
+            }
         }
         // VS-2 CR5: the generic freeze commands, before the file's own ioctl (fs/ioctl.c:804/807).
         crate::fsfreeze::FIFREEZE => return crate::fsfreeze::freeze(c, &f),

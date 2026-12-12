@@ -6,8 +6,8 @@
 //! tmpfs files are nothing but their cache: no backend, a missing page is a hole (reads as zeros). FS-14: a
 //! tmpfs file or memfd is charged to its pool page by page when a page is allocated (Linux VM_NORESERVE,
 //! `shmem_inode_acct_block` from `shmem_alloc_and_add_folio`), so a growing ftruncate costs nothing; only the
-//! kernel's nameless objects (shared anonymous memory, Linux `shmem_kernel_file_setup` without VM_NORESERVE
-//! under overcommit mode 2) are charged by size when it grows (`PageCache::tmpfs_accounted`). A block file system (FS-6..8) gives its
+//! kernel's nameless objects (shared anonymous memory and SysV segments, Linux `shmem_kernel_file_setup` without
+//! VM_NORESERVE, `shmem_acct_size`) are charged by size when it grows (`PageCache::tmpfs_accounted`). A block file system (FS-6..8) gives its
 //! files a `Backend`: missing pages are read from it, written pages are marked dirty and written back by
 //! `sync` (fsync, fdatasync, msync, the background flusher) as runs of consecutive pages, between the
 //! backend's `begin` and `commit` hooks, so FAT can keep "data, then FAT, then directory entry, then FSInfo"
@@ -188,7 +188,9 @@ impl Drop for DirtyLimitOverride {
 
 /// `PageCache::hold_data_for_test`'s guard.
 #[cfg(not(bitsos_no_ktests))]
-pub struct DataHold<'a>(#[allow(dead_code)] ksync::MutexGuard<'a, Inner>);
+pub struct DataHold<'a> {
+    _guard: ksync::MutexGuard<'a, Inner>,
+}
 
 /// ktests (MM2-NIGHT): the next `moved_to` finds no heap for its page, as an empty heap would (the kernel heap
 /// cannot be made to fail one object on purpose). Not in the lean kernel.
@@ -801,8 +803,8 @@ impl PageCache {
     pub fn tmpfs(pool: Arc<Pool>) -> PageCache {
         Self::build(Some(pool), None, 0, true)
     }
-    /// A kernel-made nameless tmpfs object (shared anonymous memory): charged to `pool` at size change, so a
-    /// fault inside the size never meets an empty pool (Linux `shmem_acct_size` under overcommit mode 2).
+    /// A kernel-made nameless tmpfs object (shared anonymous memory): charged to `pool` at size change (Linux
+    /// `shmem_acct_size`: the whole size goes through the overcommit check when it is made).
     pub fn tmpfs_accounted(pool: Arc<Pool>) -> PageCache {
         Self::build(Some(pool), None, 0, false)
     }
@@ -866,7 +868,7 @@ impl PageCache {
     /// thread sleeps for it). Not in the lean kernel.
     #[cfg(not(bitsos_no_ktests))]
     pub fn hold_data_for_test(&self) -> DataHold<'_> {
-        DataHold(self.inner.lock())
+        DataHold { _guard: self.inner.lock() }
     }
 
     /// The locked state, for a reclaim ring (`reclaim::Ring`).
@@ -1887,13 +1889,16 @@ impl PageCache {
         stayed
     }
 
-    /// fallocate on a tmpfs file after `vfs_fallocate`'s checks (`shmem_fallocate`, linux-7.3.1/mm/shmem.c:3626;
-    /// `offset + len` fits MAX_FILE_SIZE). Block file systems' files have no fallocate (EOPNOTSUPP; glibc's
+    /// `shmem_fallocate`'s first refusal (EOPNOTSUPP): block file systems' files have no fallocate (glibc's
     /// posix_fallocate then writes zeros itself), nor does any mode but KEEP_SIZE and PUNCH_HOLE.
-    ///
+    pub fn fallocate_takes(&self, mode: u32) -> bool {
+        self.sealable && mode & !(crate::abi::FALLOC_FL_KEEP_SIZE | crate::abi::FALLOC_FL_PUNCH_HOLE) == 0
+    }
+
+    /// fallocate on a tmpfs file after `vfs_fallocate`'s checks (`shmem_fallocate`, linux-7.3.1/mm/shmem.c:3626;
+    /// `offset + len` fits MAX_FILE_SIZE), refused first unless `fallocate_takes` the mode.
     /// - Allocation whose end rounded up to a page passes MAX_FILE_SIZE: EFBIG after the F_SEAL_GROW check, before
     ///   any size check (shmem.c:3691, the wraparound check).
-    ///
     /// - PUNCH_HOLE (always with KEEP_SIZE): EPERM under F_SEAL_WRITE or F_SEAL_FUTURE_WRITE (F_SEAL_SHRINK does
     ///   not stop it, as in Linux); the range reads as zeros afterwards (`punch_locked`).
     /// - Allocation (mode 0, KEEP_SIZE): EPERM under F_SEAL_GROW when the range reaches past the end; ENOSPC when
@@ -1907,10 +1912,7 @@ impl PageCache {
     ///   fit now (ENOSPC if not) without holding them (Linux holds them beyond i_size; V2 charges at growth).
     pub fn fallocate(&self, mode: u32, offset: u64, len: u64) -> Result<(), Errno> {
         use crate::abi::{FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE};
-        let Some(pool) = self.pool.as_ref().filter(|_| self.sealable) else { return Err(EOPNOTSUPP) };
-        if mode & !(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE) != 0 {
-            return Err(EOPNOTSUPP);
-        }
+        let Some(pool) = self.pool.as_ref().filter(|_| self.fallocate_takes(mode)) else { return Err(EOPNOTSUPP) };
         let end = offset.checked_add(len).ok_or(EFBIG)?;
         let mut g = self.inner.lock();
         if mode & FALLOC_FL_PUNCH_HOLE != 0 {

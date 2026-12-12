@@ -1,6 +1,7 @@
 //! Which mounted file system is Georg's stick. Every check runs before a plan is shown and again after the J,
 //! so a stick swapped while the question waited is refused. Nothing here writes; device facts come from the
 //! mount table and the udev database (`lsblk`), never from reading a block device.
+use crate::util::{absent, report_absent};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,8 +31,9 @@ fn unescape(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
-            let v = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 4]).unwrap_or("077"), 8).unwrap_or(b'?');
-            out.push(v);
+            let v = b[i + 1..i + 4].iter().fold(0u16, |v, c| v * 8 + u16::from(c - b'0'));
+            // Above \377 is no byte: the table is not the kernel's.
+            out.push(u8::try_from(v).unwrap_or(b'?'));
             i += 4;
         } else {
             out.push(b[i]);
@@ -107,7 +109,9 @@ pub fn parse_pairs(line: &str) -> Vec<(String, String)> {
             if b[i] == b'\\'
                 && i + 3 < b.len()
                 && b[i + 1] == b'x'
-                && let Ok(x) = u8::from_str_radix(std::str::from_utf8(&b[i + 2..i + 4]).unwrap_or("zz"), 16)
+                // Two bytes that are no UTF-8 are no escape: they stay as text, as the hex digits' parse refuses.
+                && let Ok(hex) = std::str::from_utf8(&b[i + 2..i + 4])
+                && let Ok(x) = u8::from_str_radix(hex, 16)
             {
                 v.push(x);
                 i += 4;
@@ -165,7 +169,8 @@ impl Probe for HostProbe {
         };
         if b.disk_kind == "loop" {
             let n = Path::new(&b.disk).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            b.backing = std::fs::read_to_string(format!("/sys/block/{n}/loop/backing_file")).unwrap_or_default().trim().into();
+            let file = PathBuf::from(format!("/sys/block/{n}/loop/backing_file"));
+            b.backing = report_absent(std::fs::read_to_string(&file), || format!("the loop device's backing file {}", file.display())).unwrap_or_default().trim().into();
         }
         Ok(b)
     }
@@ -182,27 +187,67 @@ impl Probe for HostProbe {
 }
 
 /// The entry of `dir` whose name equals `name` ignoring ASCII case (FAT is case-insensitive; this also works
-/// on the host test directories).
-pub fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    rd.flatten().find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name)).map(|e| e.path())
+/// on the host test directories). A folder that is not there has no entries; one that cannot be listed, or an entry
+/// of it that cannot be read, is an error: nothing is planned on a stick that is only half seen.
+pub fn find_ci(dir: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    let Some(rd) = absent(std::fs::read_dir(dir)).map_err(|e| unreadable(dir, &e))? else { return Ok(None) };
+    for e in rd {
+        let e = e.map_err(|e| unreadable(dir, &e))?;
+        if e.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+            return Ok(Some(e.path()));
+        }
+    }
+    Ok(None)
 }
 
 /// `rel` (`/`-separated) below `root`, every component matched ignoring case; `None` if a part is missing.
-pub fn resolve_ci(root: &Path, rel: &str) -> Option<PathBuf> {
-    rel.split('/').filter(|c| !c.is_empty()).try_fold(root.to_path_buf(), |p, c| find_ci(&p, c))
+pub fn resolve_ci(root: &Path, rel: &str) -> Result<Option<PathBuf>, String> {
+    let mut p = root.to_path_buf();
+    for c in rel.split('/').filter(|c| !c.is_empty()) {
+        match find_ci(&p, c)? {
+            Some(next) => p = next,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(p))
+}
+
+/// The words of a stop on a path of the stick that cannot be read.
+pub fn unreadable(p: &Path, e: &std::io::Error) -> String {
+    format!("{} cannot be read ({e})", p.display())
+}
+
+/// `p` is a folder; not there is none, a type that cannot be read is an error.
+pub fn is_dir(p: &Path) -> Result<bool, String> {
+    Ok(absent(std::fs::metadata(p)).map_err(|e| unreadable(p, &e))?.is_some_and(|m| m.is_dir()))
+}
+
+/// Why `read_bounded` gave no bytes: the file could not be read, or it is no file of the allowed size.
+#[derive(Debug)]
+pub enum Unread {
+    Io(String),
+    Shape(String),
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Unread::Io(s) | Unread::Shape(s) => f.write_str(s),
+        }
+    }
 }
 
 /// Reads a file of at most `max` bytes (a larger one is refused, never read into memory).
-pub fn read_bounded(p: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let m = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?;
+pub fn read_bounded(p: &Path, max: u64) -> Result<Vec<u8>, Unread> {
+    let io = |e: std::io::Error| Unread::Io(format!("{}: {e}", p.display()));
+    let m = std::fs::metadata(p).map_err(io)?;
     if !m.is_file() {
-        return Err(format!("{} is not a file", p.display()));
+        return Err(Unread::Shape(format!("{} is not a file", p.display())));
     }
     if m.len() > max {
-        return Err(format!("{} has {} bytes, more than the {max} allowed", p.display(), m.len()));
+        return Err(Unread::Shape(format!("{} has {} bytes, more than the {max} allowed", p.display(), m.len())));
     }
-    std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))
+    std::fs::read(p).map_err(io)
 }
 
 /// STICK.ID: 32 hex digits, white space around them allowed (bitsboot `volume::parse_stick_id`).
@@ -291,7 +336,8 @@ impl Ident {
     }
 }
 
-fn refuse(why: String) -> String {
+/// A refusal before anything on the stick changed.
+pub fn refuse(why: String) -> String {
     format!("refused: {why}. Nothing was written.")
 }
 
@@ -350,14 +396,20 @@ pub fn identify(p: &dyn Probe, target: &Path, recorded: Option<[u8; 16]>, force:
     if let Some((sp, _)) = system_disks(p, &ms)?.into_iter().find(|(_, d)| *d == blk.disk) {
         return Err(refuse(format!("{} is on {}, the disk that also holds {sp} of the running system", m.dev, blk.disk)));
     }
-    if find_ci(&point, "Windows").map(|w| w.is_dir()).unwrap_or(false) {
+    let dir_named = |n: &str| -> Result<bool, String> {
+        match find_ci(&point, n).map_err(refuse)? {
+            Some(p) => is_dir(&p).map_err(refuse),
+            None => Ok(false),
+        }
+    };
+    if dir_named("Windows")? {
         return Err(refuse(format!("{} has a Windows folder", point.display())));
     }
     let read_only = m.opts.split(',').any(|o| o == "ro");
 
     type Found = Option<(Vec<u8>, [u8; 16])>;
     let read_id = |rel: &str| -> Result<Found, String> {
-        let Some(f) = resolve_ci(&point, rel) else { return Ok(None) };
+        let Some(f) = resolve_ci(&point, rel).map_err(refuse)? else { return Ok(None) };
         let bytes = read_bounded(&f, MAX_SMALL).map_err(|e| refuse(format!("\\{}: {e}", rel.replace('/', "\\"))))?;
         let id = parse_id(&bytes).ok_or_else(|| refuse(format!("\\{} holds no stick ID (32 hex digits)", rel.replace('/', "\\"))))?;
         Ok(Some((bytes, id)))
@@ -377,9 +429,9 @@ pub fn identify(p: &dyn Probe, target: &Path, recorded: Option<[u8; 16]>, force:
         Some(_) => {}
     }
 
-    let v1_dir = find_ci(&point, "BITSOS").map(|d| d.is_dir()).unwrap_or(false);
-    let v1_kernel = resolve_ci(&point, "BITSOS/KERNEL.BIN").is_some();
-    let loader_bytes = match resolve_ci(&point, "EFI/BOOT/BOOTX64.EFI") {
+    let v1_dir = dir_named("BITSOS")?;
+    let v1_kernel = resolve_ci(&point, "BITSOS/KERNEL.BIN").map_err(refuse)?.is_some();
+    let loader_bytes = match resolve_ci(&point, "EFI/BOOT/BOOTX64.EFI").map_err(refuse)? {
         Some(f) => Some(read_bounded(&f, MAX_LOADER).map_err(|e| refuse(format!("\\EFI\\BOOT\\BOOTX64.EFI: {e}")))?),
         None => None,
     };
@@ -417,6 +469,9 @@ mod tests {
         assert_eq!(get(&p, "FSVER"), "FAT32");
         assert_eq!(get(&p, "MODEL"), "");
         assert!(parse_pairs("garbage").is_empty());
+        // As the hex parse always took them: a sign before a digit counts, a pair that is no hex stays text.
+        let q = parse_pairs(r#"A="\x+f" B="\xzz""#);
+        assert_eq!((get(&q, "A"), get(&q, "B")), ("\u{f}", "\\xzz"));
     }
 
     #[test]

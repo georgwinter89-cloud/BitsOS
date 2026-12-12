@@ -1,0 +1,7 @@
+# The real cases the build-rule lints (host/xtask/src/buildlint, the gate step "build rules") cannot tell from a
+# mistake. One line each: <lint> <path> [text]  because: <why>
+#   lint: size, swallow, ignore, skip or safety; path: a file, or a folder when it ends in /; text: what the line
+#   holds (every lint but size names it). The lints read only code that is new against the base, so this list holds
+#   no old code; a line goes when its case does.
+swallow crates/console/src/vt/input.rs let _ = crate::evrepeat::start();  because: moved unchanged out of vt.rs (STB split); evrepeat::start reports its own failure (event input evdev.repeat_spawn_failed) and the console keeps working without key repeat for evdev readers
+swallow user/lib/httpc/src/conn.rs let _ = tx.send(found);  because: moved unchanged out of assist/src/net/conn.rs (UL-H); the lookup thread's receiver is gone only when the caller stopped waiting, and the caller already returned its own error (Timeout, Cancelled) for that wait

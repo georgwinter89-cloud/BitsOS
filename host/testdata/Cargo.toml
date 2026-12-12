@@ -1,0 +1,20 @@
+[package]
+name = "testdata"
+version = "0.1.0"
+edition = "2024"
+description = "QEMU test images only (wave 65 MA): the data volume with a prepared MC-10 full-access grant, made on the host with the kernel's own pool and ext4 code (owner: MC)"
+publish = false
+
+[[bin]]
+name = "testdata"
+path = "src/main.rs"
+
+[dependencies]
+bitsvol = { path = "../../crates/bitsvol" }
+devmodel = { path = "../../crates/devmodel" }
+fs-ext4 = { path = "../../crates/fs-ext4" }
+mcp-wire = { path = "../../crates/mcp-wire" }
+vfs = { path = "../../crates/vfs" }
+
+[lints]
+workspace = true

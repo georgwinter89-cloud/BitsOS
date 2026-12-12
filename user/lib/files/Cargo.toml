@@ -1,0 +1,26 @@
+[package]
+name = "bitsfiles"
+version = "0.1.0"
+edition = "2024"
+description = "Wave 60: the file view's engine, one library for every look (plan/spec/windows-raeume.md step 54): listing, sorting, the drives, copy/move/rename/delete as jobs with the Papierkorb, open with, properties; no drawing, no Wayland"
+publish = false
+
+# laufwerke: the drive map (letters, Windows paths, hidden folders, the .exe/.msi check). desktopentry: the .desktop
+# reader the program library uses. usys: statfs, statx's birth time and renameat2 for any Linux name. inotify: the
+# watch of the open folder (the same pin as ctxd's, in the cargo cache; without its stream feature, no tokio).
+[dependencies]
+laufwerke = { path = "../laufwerke" }
+desktopentry = { path = "../desktopentry" }
+usys = { path = "../../tools/usys" }
+inotify = { version = "=0.11.0", default-features = false }
+# The kernel's Papierkorb from user space (the remover and its entry), shared with the assistant.
+papierkorb = { path = "../papierkorb" }
+
+[lib]
+path = "src/lib.rs"
+
+# The engine's own test program for the QEMU scenario host/tests/fv/10-engine.sh: a test tool of its own (build
+# rule 4), never started by the file view.
+[[bin]]
+name = "bitsfiles-check"
+path = "src/bin/check.rs"

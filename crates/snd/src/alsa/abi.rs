@@ -1,6 +1,8 @@
 //! The ALSA user ABI for x86-64 (`linux-7.3.1/include/uapi/sound/asound.h`): ioctl numbers, struct sizes
 //! and field offsets, little-endian accessors. Structs are handled as byte arrays (no unsafe, no layout assumptions);
 //! the offsets below are the 64-bit layout (`snd_pcm_uframes_t` = 8 bytes, 64-bit `time_t`), checked by host tests.
+//! The lists mirror asound.h's names and stay whole where a block is listed, also the entries BitsOS does not
+//! answer (PCM_LINK/UNLINK, the HWDEP and RAWMIDI device walks, INFO_RESUME, status fields it leaves 0).
 
 /// asound.h:145, 2.0.18. What the steps since 2.0.15 promise and BitsOS keeps: 2.0.16 the MSBITS subformats
 /// (the subformat rule and the fixup in `params`), 2.0.17 the sync ID in hw_params (bytes 544-559, returned as the

@@ -6,6 +6,7 @@
 use super::{configured, st};
 use crate::sock::devioctl::{self, Asker};
 use crate::sock::netlink::NetlinkSock;
+use crate::sock::unix::SendArgs;
 use crate::sock::nlmsg::*;
 use crate::sock::rtnl::{RTM_GETADDR, RTM_GETLINK, RTM_NEWADDR, RTM_NEWLINK};
 use uapi::errno::{EADDRNOTAVAIL, EAGAIN, EINVAL, ERANGE};
@@ -31,7 +32,7 @@ pub(super) fn dump_as(n: &Arc<NetlinkSock>, ty: u16, family: u8, want: u16, c: &
     let mut m = Msg::new(ty, NLM_F_REQUEST | NLM_F_DUMP, 7, 0, &[family]);
     m.set_flags(NLM_F_REQUEST | NLM_F_DUMP);
     let req = m.done();
-    n.send(&mut SliceSource { data: &req, at: 0 }, req.len(), 0, true, None, c, None).map_err(|e| format!("send: {e}"))?;
+    n.send(&mut SliceSource { data: &req, at: 0 }, req.len(), SendArgs { caller: c.clone(), ..SendArgs::plain(true) }).map_err(|e| format!("send: {e}"))?;
     let mut out = Vec::new();
     for _ in 0..64 {
         let mut d = Vec::new();
@@ -179,7 +180,7 @@ ktest!("nw.netlink.ioctls", Safe, ioctls);
 /// Every datagram queued for `n` now (non-blocking): the messages of each, as (header, payload).
 fn answers(n: &Arc<NetlinkSock>, req: &[u8]) -> Result<Vec<Vec<(Hdr, Vec<u8>)>>, String> {
     let c = caller();
-    let sent = n.send(&mut SliceSource { data: req, at: 0 }, req.len(), 0, true, None, &c, None).map_err(|e| format!("send: {e}"))?;
+    let sent = n.send(&mut SliceSource { data: req, at: 0 }, req.len(), SendArgs { caller: c, ..SendArgs::plain(true) }).map_err(|e| format!("send: {e}"))?;
     kassert!(sent == req.len(), "send took {sent} of {}", req.len());
     let mut out = Vec::new();
     loop {

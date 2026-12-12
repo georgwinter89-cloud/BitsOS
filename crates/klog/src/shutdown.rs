@@ -119,6 +119,11 @@ pub struct PauseReport {
     pub done: bool,
     /// The card could not say (no probe, not running).
     pub done_unknown: bool,
+    /// Bytes of the thread's datagrams the stack still held when its queue stopped shrinking (0: all on the card
+    /// before the raw path began).
+    pub stack_left: u64,
+    /// The raw round's budget (`STOP_NS`) ran out before everything waiting went out.
+    pub timed_out: bool,
 }
 
 /// The mirror's side of the shutdown (klogd's `Mirror`). Thread context; waits through `sleep`.
@@ -138,13 +143,8 @@ pub fn set_mirror(h: &'static dyn MirrorHook) -> bool {
     MIRROR.set(h)
 }
 
-/// Step 1 for `what`: the mirror's pause (None: no mirror), then the step mark. Feeds the deferred sinks first,
-/// so the lines logged so far are in the mirror's ring when it sends raw.
-pub fn pause_mirror(what: &'static str, sleep: &dyn Fn(u64)) -> Option<PauseReport> {
-    pause_marked(what, sleep).0
-}
-
-/// `pause_mirror`, and whether its mark came in order.
+/// Step 1 for `what`: the mirror's pause (None: no mirror), then the step mark, and whether the mark came in
+/// order. Feeds the deferred sinks first, so the lines logged so far are in the mirror's ring when it sends raw.
 fn pause_marked(what: &'static str, sleep: &dyn Fn(u64)) -> (Option<PauseReport>, bool) {
     let r = MIRROR.get().map(|m| {
         let _ = crate::drain_deferred(DRAIN_BUDGET);
@@ -153,7 +153,7 @@ fn pause_marked(what: &'static str, sleep: &dyn Fn(u64)) -> (Option<PauseReport>
     match r {
         Some(r) if r.was_live => {
             crate::event!(Info, "shutdown", "mirror_paused", what = what, frames = r.frames, dropped = r.dropped,
-                done = r.done, done_unknown = r.done_unknown, thread_busy = r.thread_busy);
+                done = r.done, done_unknown = r.done_unknown, thread_busy = r.thread_busy, stack_left = r.stack_left, timed_out = r.timed_out);
         }
         _ => crate::event!(Info, "shutdown", "mirror_paused", what = what, live = false),
     }

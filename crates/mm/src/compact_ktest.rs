@@ -293,19 +293,45 @@ fn restore() -> TestResult {
     };
     let w0 = why();
     let mut made = false;
-    for _ in 0..8 {
+    // Other threads (the ktest boot's own, kcompactd, kswapd) hold pages for a moment or take some of the holes:
+    // tries go on while compaction still moves or clears anything, and end after 8 in a row that changed nothing.
+    // A try the zone's deferral turned away ran nothing and counts toward neither: a failed run before this test
+    // (another test's, or kcompactd's) defers the zone for up to 1 << MAX_DEFER_SHIFT askers, which an order-9
+    // asker has to get through in Linux too (a costly order never reaches the deferral-free MIN_COMPACT_PRIORITY;
+    // defer.rs) (wave 62's gate: 8 tries, nothing scanned, the deferral left over). Turned away is this try's own
+    // answer: the deferral count grew and no direct run scanned anything meanwhile (kcompactd counts deferrals too,
+    // its scans are its own counters).
+    let (mut still, mut tries, mut seen) = (0, 0u32, (s0.moved, s0.cleared));
+    let (mut turned_away, mut away_in_row) = (0u64, 0u32);
+    while still < 8 {
+        tries += 1;
         take_huge(f, &mut held);
-        if b.has_free_block(mm_core::HUGE_ORDER) {
-            continue;
+        let before = b.compact_stats();
+        if !b.has_free_block(mm_core::HUGE_ORDER) {
+            made = b.compact_direct(mm_core::HUGE_ORDER) && b.has_free_block(mm_core::HUGE_ORDER);
+            if made {
+                break;
+            }
         }
-        made = b.compact_direct(mm_core::HUGE_ORDER) && b.has_free_block(mm_core::HUGE_ORDER);
-        if made {
-            break;
+        let s = b.compact_stats();
+        // Wrapping: the counters are read one by one while kcompactd adds to them (a torn read only says "scanned").
+        let direct = |s: &mm_core::CompactStats| (s.migrate_scanned + s.free_scanned).wrapping_sub(s.daemon_migrate_scanned + s.daemon_free_scanned);
+        let away = s.deferred > before.deferred && direct(&s) == direct(&before);
+        if (s.moved, s.cleared) != seen {
+            (seen, still, away_in_row) = ((s.moved, s.cleared), 0, 0);
+        } else if away && away_in_row < 1 << mm_core::buddy::MAX_DEFER_SHIFT {
+            turned_away += 1;
+            away_in_row += 1;
+        } else {
+            still += 1;
+            away_in_row = 0;
         }
         // A page another compactor (kcompactd, woken by the held blocks' orders) or kswapd held: shortly again.
         sched::sleep_ms(20);
     }
     let s1 = b.compact_stats();
+    // Read while the fragmentation still holds (a red names whether the zones were worth a run at all).
+    let suitable = [0, 1].map(|z| b.compaction_suitable(z, mm_core::HUGE_ORDER));
     let blocks = held.len();
     for (p, o) in held {
         f.free(p, o, Kind::Other);
@@ -313,10 +339,10 @@ fn restore() -> TestResult {
     for p in kept {
         f.free(p, 0, Kind::User);
     }
-    klog::event!(Info, "mm", "ktest.compact_restore", made = made, held_blocks = blocks, dropped = s1.dropped - s0.dropped, moved = s1.moved - s0.moved, cleared = s1.cleared - s0.cleared,
+    klog::event!(Info, "mm", "ktest.compact_restore", made = made, tries = tries, turned_away = turned_away, deferred_all = s1.deferred - s0.deferred, held_blocks = blocks, dropped = s1.dropped - s0.dropped, moved = s1.moved - s0.moved, cleared = s1.cleared - s0.cleared,
         scanned = s1.migrate_scanned - s0.migrate_scanned, anon = s1.skipped_anon - s0.skipped_anon, score = b.fragmentation_score(),
         cache = alloc::format!("{:?}", why().iter().zip(w0).map(|(a, b)| a - b).collect::<Vec<_>>()); "cache: moved/dirty/held/busy/stale/no_target");
-    kassert!(made, "no 2 MiB block came back: {:?}", mm_core::block_census(mm_core::HUGE_ORDER).map(|c| alloc::format!("{c}")));
+    kassert!(made, "no 2 MiB block came back in {tries} tries (the last 8 moved and cleared nothing, {turned_away} turned away by the deferral, zones suitable {suitable:?}): {:?}", mm_core::block_census(mm_core::HUGE_ORDER).map(|c| alloc::format!("{c}")));
     kassert!(s1.success > s0.success && s1.cleared > s0.cleared && s1.moved > s0.moved, "counts did not move: {s0:?} -> {s1:?}");
     kassert!(s1.dropped == s0.dropped, "compaction dropped {} cache pages instead of moving them", s1.dropped - s0.dropped);
     crate::reclaim_ktest::check_file(&cache, PAGES)

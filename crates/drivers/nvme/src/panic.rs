@@ -78,6 +78,18 @@ fn fail(stage: &'static str, status: u32) -> Fail {
     Fail { stage, status }
 }
 
+/// The time a wait may run to, read from the panic path's own clock.
+struct Deadline<'a> {
+    end: u64,
+    clock: &'a dyn Fn() -> u64,
+}
+
+impl Deadline<'_> {
+    fn passed(&self) -> bool {
+        (self.clock)() > self.end
+    }
+}
+
 impl<H: Hw> PanicWriter<H> {
     /// At boot, while /boot on the ESP is writable: memory for the queues and a `bytes` buffer. Err: no open boot
     /// window on namespace `nsid`, an unusable namespace, `bytes` not whole blocks, no DMA memory.
@@ -172,7 +184,7 @@ impl<H: Hw> PanicWriter<H> {
         self.ctrl.hw.wr32(off + 4, (v >> 32) as u32);
     }
 
-    fn wait_csts(&self, want_rdy: bool, end: u64, clock: &dyn Fn() -> u64) -> Result<(), Fail> {
+    fn wait_csts(&self, want_rdy: bool, by: &Deadline<'_>) -> Result<(), Fail> {
         loop {
             let c = self.ctrl.hw.rd32(regs::CSTS);
             if c == u32::MAX {
@@ -184,15 +196,14 @@ impl<H: Hw> PanicWriter<H> {
             if (c & regs::CSTS_RDY != 0) == want_rdy {
                 return Ok(());
             }
-            if clock() > end {
+            if by.passed() {
                 return Err(fail(if want_rdy { "not ready after the enable" } else { "not stopped after the disable" }, 0));
             }
             core::hint::spin_loop();
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run<C: Encode>(&self, q: &mut QueuePair<Lent<'_, H::Mem>, C>, cmd: &C, stage: &'static str, dbs: (usize, usize), end: u64, clock: &dyn Fn() -> u64) -> Result<Cqe, Fail> {
+    fn run<C: Encode>(&self, q: &mut QueuePair<Lent<'_, H::Mem>, C>, cmd: &C, stage: &'static str, dbs: (usize, usize), by: &Deadline<'_>) -> Result<Cqe, Fail> {
         let (cid, tail, _) = q.push(cmd).map_err(|_| fail(stage, 0))?;
         self.ctrl.hw.wr32(dbs.0, tail as u32);
         loop {
@@ -206,7 +217,7 @@ impl<H: Hw> PanicWriter<H> {
                 Ok(None) => {}
                 Err(_) => return Err(fail(stage, 0)),
             }
-            if clock() > end {
+            if by.passed() {
                 return Err(fail(stage, 0));
             }
             core::hint::spin_loop();
@@ -221,6 +232,7 @@ impl<H: Hw> PanicWriter<H> {
             return Err(fail("a panic write runs already", 0));
         }
         let end = clock().saturating_add(bound_ns);
+        let by = Deadline { end, clock };
         let hw = &self.ctrl.hw;
         let cap = regs::Cap { raw: self.rd64(regs::CAP) };
         let stride = cap.stride();
@@ -236,7 +248,7 @@ impl<H: Hw> PanicWriter<H> {
         if cc & regs::CC_EN != 0 {
             hw.wr32(regs::CC, cc & !(regs::CC_EN | regs::CC_SHN_MASK));
         }
-        self.wait_csts(false, ready_end, clock)?;
+        self.wait_csts(false, &Deadline { end: ready_end, clock })?;
         let mut admin: QueuePair<Lent<'_, H::Mem>, AdminCmd> =
             QueuePair::new(0, DEPTH, Lent(&self.asq), Lent(&self.acq)).ok_or(fail("admin queue memory", 0))?;
         let mut io: QueuePair<Lent<'_, H::Mem>, IoCmd> = QueuePair::new(1, DEPTH, Lent(&self.iosq), Lent(&self.iocq)).ok_or(fail("I/O queue memory", 0))?;
@@ -246,13 +258,13 @@ impl<H: Hw> PanicWriter<H> {
         hw.wr32(regs::CC, regs::cc_config());
         hw.wr32(regs::CC, regs::cc_config() | regs::CC_EN);
         let ready_end = end.min(clock().saturating_add(cap.ready_timeout_ns().min(READY_MAX_NS)));
-        self.wait_csts(true, ready_end, clock)?;
+        self.wait_csts(true, &Deadline { end: ready_end, clock })?;
         let adb = (regs::doorbell(0, false, stride), regs::doorbell(0, true, stride));
         // The count the controller granted before stays (NVMe 1.4 §5.21.1.7); asked again as Linux does at each
         // reset, its answer does not matter.
-        let _ = self.run(&mut admin, &AdminCmd::set_num_queues(1, 1), "set the queue count", adb, end, clock);
-        self.run(&mut admin, &AdminCmd::create_cq(1, DEPTH, self.iocq.dev_addr(), 0, false), "create the I/O completion queue", adb, end, clock)?;
-        self.run(&mut admin, &AdminCmd::create_sq(1, DEPTH, self.iosq.dev_addr(), 1), "create the I/O submission queue", adb, end, clock)?;
+        let _ = self.run(&mut admin, &AdminCmd::set_num_queues(1, 1), "set the queue count", adb, &by);
+        self.run(&mut admin, &AdminCmd::create_cq(1, DEPTH, self.iocq.dev_addr(), 0, false), "create the I/O completion queue", adb, &by)?;
+        self.run(&mut admin, &AdminCmd::create_sq(1, DEPTH, self.iosq.dev_addr(), 1), "create the I/O submission queue", adb, &by)?;
         let iodb = (regs::doorbell(1, false, stride), regs::doorbell(1, true, stride));
         let base = self.data.dev_addr();
         self.each(runs, &mut |lba, off, n| {
@@ -265,9 +277,9 @@ impl<H: Hw> PanicWriter<H> {
             }
             let cmd = IoCmd::write(&self.window, self.nsid, lba, (n / self.bs) as u32, p.prp1, p.prp2, true)
                 .ok_or(fail("outside the boot partition or the buffer", 0))?;
-            self.run(&mut io, &cmd, "write", iodb, end, clock).map(|_| ())
+            self.run(&mut io, &cmd, "write", iodb, &by).map(|_| ())
         })?;
-        self.run(&mut io, &IoCmd::flush(self.nsid), "flush", iodb, end, clock)?;
+        self.run(&mut io, &IoCmd::flush(self.nsid), "flush", iodb, &by)?;
         Ok(())
     }
 

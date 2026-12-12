@@ -1,12 +1,13 @@
 //! GP-GPU2: the kernel glue of the stages, and the MCP entry (`gx_bringup {"device":..,"stage":..}`). The only file of
-//! the card's driver whose `Hw` writes: BAR5 registers, and VRAM through a window of BAR0 mapped uncached around each
-//! access (the 16 GiB are never one mapping). Every write reaches this `Hw` only through the bring-up owner and the
-//! stage's guard (`stage::run`). Up to the `ih` stage no PCI configuration write: the function is not enabled and
-//! bus master is not touched (the PSP's buffers all lie in VRAM, `vram`; the firmware left the command register at
-//! 0x0006, memory and bus master on, the journal of 11.11.: "enabling device (0006 -> 0007)"). Wave 42: the `nbif`
-//! stage sets AtomicOp requester enable in the card's own Device Control 2, the `ih` stage has the PCI core enable
-//! the card's own function for sending and take its MSI vector, and the `gmc` and `ih` stages hand the card system
-//! pages (`host::Host`); no bridge is ever written.
+//! the card's driver whose stage `Hw` writes: BAR5 registers, and VRAM through BAR0. Since wave 45 (RT) both, and
+//! BAR2's kernel doorbells, are the card's kept owner's (`owner`, mapped once for the boot; VRAM write-combined, its
+//! accesses fenced as `vramio` says); the second card's look `state` maps BAR5 for the call and nothing else. Every
+//! write reaches this `Hw` only through the bring-up owner and the stage's guard (`stage::run`). Up to the `ih` stage
+//! no PCI configuration write: the function is not enabled and bus master is not touched (the PSP's buffers all lie in
+//! VRAM, `vram`; the firmware left the command register at 0x0006, memory and bus master on, the journal of 11.11.:
+//! "enabling device (0006 -> 0007)"). Wave 42: the `nbif` stage sets AtomicOp requester enable in the card's own Device
+//! Control 2, the `ih` stage has the PCI core enable the card's own function for sending and take its MSI vector, and
+//! the `gmc` and `ih` stages hand the card system pages (`host::Host`); no bridge is ever written.
 //!
 //! What needs configuration space happens BEFORE the stage, outside its guard and the session's lock
 //! (`hostprep::prepare` over `livepci`: there that chain is the gate), and the stage finds the answers in `Prep`.
@@ -16,14 +17,13 @@
 //! One stage call per card at a time (`Call`), so the stage's order check the chain was given still holds when
 //! the stage runs. What the chain changed stands in the answer whether the stage passes or stops.
 
-use super::attach::BarFact;
 use super::bootnote;
 use super::host::Host;
 use super::hostprep::{For, Prep};
 use super::stage::{self, Ctx, Opts, Stage};
+use super::owner::Owner;
 use super::{liveih, livepci};
 use crate::devs::{Device, Family, Key};
-use crate::gpucore::fwload::StickSource;
 use crate::gpucore::psp::{Hw, Timeouts};
 use alloc::format;
 use alloc::string::String;
@@ -31,13 +31,16 @@ use hal::mmio::IoMem;
 use hal::paging::CacheType;
 use rdna4_core::bootnote::BootNote;
 
+/// What a stage call reaches the card through.
+enum Bars {
+    /// The card that shows the picture: its kept owner's mappings (wave 45).
+    Kept(&'static Owner),
+    /// The second card, only looked at (`state`): BAR5 for the call, as before wave 45, and no VRAM or doorbell.
+    Look(IoMem),
+}
+
 struct StageHw {
-    bar5: IoMem,
-    bar0: BarFact,
-    /// BAR2, the doorbells, and its first page once a stage rang one (wave 43; mapped for the call, not per write:
-    /// a stage that reads the IH rings itself rings their doorbell at every look).
-    bar2: Option<BarFact>,
-    bells: Option<IoMem>,
+    bars: Bars,
     dev: &'static Device,
     /// The PCI side's answers, gathered before the session's lock (`hostprep::prepare`).
     prep: Prep,
@@ -90,79 +93,60 @@ impl StageHw {
         self.lowest = self.lowest.min(super::depth::stack_at());
     }
 
-    fn doorbells(&mut self, index_dw: u32, bytes: usize) -> Option<&IoMem> {
-        const PAGE: usize = 4096;
-        let bar2 = self.bar2.filter(|b| b.bytes >= PAGE as u64 && index_dw as usize * 4 + bytes <= PAGE)?;
-        if self.bells.is_none() {
-            self.bells = hal::mmio::map_device(bar2.phys, PAGE, CacheType::Uncached).ok();
+    fn bar5(&self) -> &IoMem {
+        match &self.bars {
+            Bars::Kept(o) => o.bar5(),
+            Bars::Look(io) => io,
         }
-        self.bells.as_ref()
     }
 
-    fn window(&self, at: u64, len: usize) -> Option<(IoMem, usize)> {
-        let end = at.checked_add(len as u64).filter(|e| *e <= self.bar0.bytes)?;
-        let first = at & !0xFFF;
-        let bytes = (end - first).next_multiple_of(0x1000) as usize;
-        match hal::mmio::map_device(self.bar0.phys + first, bytes, CacheType::Uncached) {
-            Ok(io) => Some((io, (at - first) as usize)),
-            Err(e) => {
-                klog::event!(Warn, "gx", "rdna4.window", phys = klog::Hex(self.bar0.phys + first), bytes = bytes, why = format!("{e:?}").as_str());
-                None
-            }
+    fn owner(&self) -> Option<&'static Owner> {
+        match self.bars {
+            Bars::Kept(o) => Some(o),
+            Bars::Look(_) => None,
         }
+    }
+
+    /// The kernel doorbells Linux maps (`owner::kernel_doorbell_bytes`): a doorbell beyond them is refused here.
+    fn doorbells(&self, index_dw: u32, bytes: usize) -> Option<&'static IoMem> {
+        let io = self.owner()?.doorbells();
+        super::owner::rings_within(io.size(), index_dw, bytes).then_some(io)
     }
 }
 
 impl Hw for StageHw {
     fn reg_read(&mut self, byte: u32) -> Option<u32> {
         self.deeper();
-        self.bar5.read32(byte as usize).ok()
+        self.bar5().read32(byte as usize).ok()
     }
     fn reg_write(&mut self, byte: u32, value: u32) -> bool {
         self.deeper();
-        self.bar5.write32(byte as usize, value).is_ok()
+        self.bar5().write32(byte as usize, value).is_ok()
     }
     fn mem_read(&mut self, at: u64, buf: &mut [u8]) -> bool {
         self.deeper();
-        let Some((io, skip)) = self.window(at, buf.len()) else { return false };
-        for (i, chunk) in buf.chunks_mut(4).enumerate() {
-            let Ok(v) = io.read32(skip + i * 4) else { return false };
-            chunk.copy_from_slice(&v.to_le_bytes()[..chunk.len()]);
-        }
-        true
+        self.owner().is_some_and(|o| super::vramio::read(o.vram(), at, buf))
     }
+    /// The PSP reads what the CPU wrote: `vramio::write` drains the write-combining buffers and reads the range
+    /// back, so the stores are posted before the next register write (a doorbell-like C2PMSG_67).
     fn mem_write(&mut self, at: u64, data: &[u8]) -> bool {
         self.deeper();
-        let Some((io, skip)) = self.window(at, data.len()) else { return false };
-        // Dword stores (BAR0 is uncached here); a tail shorter than a dword is padded with what lies there.
-        for (i, chunk) in data.chunks(4).enumerate() {
-            let mut w = [0u8; 4];
-            if chunk.len() < 4 {
-                let Ok(old) = io.read32(skip + i * 4) else { return false };
-                w = old.to_le_bytes();
-            }
-            w[..chunk.len()].copy_from_slice(chunk);
-            if io.write32(skip + i * 4, u32::from_le_bytes(w)).is_err() {
-                return false;
-            }
-        }
-        // The PSP reads what the CPU wrote: the stores are posted before the next register write (a doorbell-like
-        // C2PMSG_67) only after a read of the same window (PCIe ordering: a read flushes posted writes).
-        let _ = io.read32(skip);
-        true
+        self.owner().is_some_and(|o| super::vramio::write(o.vram(), at, data))
     }
-    /// The windows are uncached (ordered already); a full fence also drains write-combining buffers, should a
-    /// window ever be mapped WC, before the TLB flush's register write (as `psplive`'s `Hw`).
+    /// A full fence drains the write-combining buffers before the TLB flush's register write (as `psplive`'s `Hw`).
     fn store_barrier(&mut self) {
+        if let Some(o) = self.owner() {
+            o.vram().drain();
+        }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
     fn now_us(&mut self) -> u64 {
         time::now_ns() / 1000
     }
     /// Wave 43: Linux's `WDOORBELL64` and `WDOORBELL32` (amdgpu_doorbell_mgr.c:103-112, :65-74): one store at byte
-    /// `index * 4` of BAR2. Which dwords a stage may ring is its guard's list; here only BAR2's first page is
-    /// reached, which holds every doorbell the card's blocks were given so far (SDMA's 0x200 and 0x214, the IH's
-    /// 0x2f0 and 0x2f2, MES's 0x16 and 0x18).
+    /// `index * 4` of BAR2. Which dwords a stage may ring is its guard's list; here only the kernel doorbells are
+    /// reached, whose first page holds every doorbell the card's blocks were given so far (SDMA's 0x200 and 0x214,
+    /// the IH's 0x2f0 and 0x2f2, MES's 0x16 and 0x18).
     fn doorbell_write64(&mut self, index_dw: u32, value: u64) -> bool {
         self.deeper();
         self.doorbells(index_dw, 8).is_some_and(|io| io.write64(index_dw as usize * 4, value).is_ok())
@@ -267,19 +251,42 @@ pub fn tool(dev: &'static Device, args: &mcp::Json) -> Result<String, String> {
     Ok(answer(&dev.card_name(), o.stage, &ran))
 }
 
-/// One stage on the card, the one way any caller drives it (`gx_bringup`, the measurement run): the order
-/// check, the PCI side before the session's lock, the Reload hooks, then `stage::run` behind the owner and the
-/// stage's guard under the session's one lock. `claim` is the caller's hold on this card's stage calls.
+/// The looks a card keeps once its start at boot made the runtime (wave 47): they read only.
+const LOOKS: [Stage; 3] = [Stage::Alive, Stage::Bootloader, Stage::State];
+
+/// Once the boot's start made the card's runtime (the job half, the node and the flip stand on it, or a step after
+/// it stopped), a stage that writes would run under them: refused before anything (Georg's rules: nothing resets the
+/// card, nothing switches it off; it comes up again only after a full power-off).
+/// `made`: the card's owner holds its runtime, read under the caller's claim (`run_one`): the boot makes the
+/// runtime under its own, so no call can read "not made" and then take the claim after the runtime came.
+pub(crate) fn after_up(made: bool, stage: Stage, card: &str) -> Result<(), String> {
+    if made && !LOOKS.contains(&stage) {
+        return Err(format!("{card}: Die Karte läuft für die Arbeitsfläche; Stufe {} wird nicht ausgeführt (nur alive, bootloader und state lesen). Neu hochfahren erst nach vollständigem Ausschalten des PC.", stage.name()));
+    }
+    Ok(())
+}
+
+/// One stage on the card, the one way any caller drives it (`gx_bringup`, the measurement run): once the boot made
+/// the card's runtime only the looks (`after_up`), the order check, the PCI side before the session's lock, the
+/// Reload hooks, then `stage::run` behind the owner and the stage's guard under the session's one lock. `claim` is
+/// the caller's hold on this card's stage calls.
 pub fn run_one(dev: &'static Device, stage: Stage, claim: &Claim) -> Result<Ran, String> {
     if claim.key() != dev.key {
         return Err(format!("{}: the caller holds the stage calls of {}, not of this card", dev.card_name(), claim.key()));
     }
+    after_up(super::owner::get(dev.key).is_some_and(|o| o.runtime_if_made().is_some()), stage, &dev.card_name())?;
     let o = Opts { stage };
     let t0 = time::now_ns();
     let card = super::live::card(dev).ok_or_else(|| format!("{} has no PCI function", dev.card_name()))?;
     let att = card.state.as_ref().map_err(|s| format!("{}: the read-only attach stopped ({s}); no stage runs", dev.card_name()))?;
-    let (Some(bar0), Some(bar5)) = (card.facts.bar0, card.facts.bar5) else { return Err(String::from("BAR0 or BAR5 missing")) };
-    let io = hal::mmio::map_device(bar5.phys, bar5.bytes as usize, CacheType::Uncached).map_err(|e| format!("BAR5: {e:?}"))?;
+    // The owner is made at the card's first stage call, before any lock of the call (it may sleep for the kernel's
+    // vmap lock). The second card gets none.
+    let bars = if dev.display {
+        Bars::Kept(super::owner::of(dev).map_err(|e| format!("{}: the card's BARs could not be mapped for the boot ({e}); no stage runs", dev.card_name()))?)
+    } else {
+        let bar5 = card.facts.bar5.ok_or("BAR5 missing")?;
+        Bars::Look(hal::mmio::map_device(bar5.phys, bar5.bytes as usize, CacheType::Uncached).map_err(|e| format!("BAR5: {e:?}"))?)
+    };
     let notes = crate::psplive::note_io();
     let c = Ctx { index: dev.index, display: dev.display, facts: &card.facts, att, gop: crate::gpu::gop(), inherited: notes.and_then(|n| n.take_note_for(dev.key)), t: Timeouts::LINUX };
     // PCI's locks lie outside the session's: what `nbif` and `ih` need of configuration space comes first. No
@@ -358,6 +365,14 @@ pub fn run_one(dev: &'static Device, stage: Stage, claim: &Claim) -> Result<Ran,
         }
     }
     let mut s = dev.stages.0.lock();
+    // Wave 50: from the late stage on a Reload sends DisallowGfxOff first (`livepm`); registered last, so it runs
+    // before every hook that halts GC. Asked with the stage's own check, as above.
+    if o.stage == Stage::Late && dev.display && super::latestage::order(&s).is_ok() {
+        super::livepm::arm_quiesce(dev, &mut s.late).map_err(|e| format!("{}: the Reload hook for GFXOFF could not be registered ({e}); the stage does not run", dev.card_name()))?;
+    }
+    // GFXOFF off for the call (Linux's `amdgpu_gfx_off_ctrl(adev, false)` around a direct register access): every
+    // stage and look reads or writes GC's registers.
+    let held = super::livepm::hold_in(&mut s, dev).map_err(|e| format!("{}: {e}; the stage does not run", dev.card_name()))?;
     if let Some(hook) = ring_hook {
         s.rings.reload = Some(hook);
     }
@@ -378,10 +393,11 @@ pub fn run_one(dev: &'static Device, stage: Stage, claim: &Claim) -> Result<Ran,
     // middle of the loads has told the next one, and again with what really went out.
     let boot_io = notes.filter(|_| o.stage == Stage::Sos && dev.display);
     let told_before = boot_io.map(|io| bootnote::put(io, dev.key, &BootNote::IN_FLIGHT));
-    let (d, hw) = stage::run(&mut s, o, &c, StageHw { bar5: io, bar0, bar2: card.facts.bar2, bells: None, dev, prep, lowest: usize::MAX }, &mut StickSource);
+    let (d, hw) = stage::run(&mut s, o, &c, StageHw { bars, dev, prep, lowest: usize::MAX }, &mut super::livevbios::Source);
     let lowest = hw.lowest;
     drop(hw);
     let told_after = boot_io.map(|io| bootnote::put(io, dev.key, &bootnote::hand_on(&s)));
+    drop(held);
     drop(s);
     let mut reader = None;
     if d.pass && o.stage == Stage::Ih {

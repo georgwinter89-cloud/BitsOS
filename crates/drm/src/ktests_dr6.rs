@@ -3,7 +3,7 @@
 //! object's pages and reservation object, import of the own export, carve-outs of 512 MiB and 8 GiB, and the ABI
 //! program, whose output must be CachyOS's (host/tests/dr/fixtures/abi-drm-gem.txt, the transcript of
 //! `abi-drm-gem` on Linux 7.3 with a real amdgpu), the mapping view until CR-DR6-1, and (QemuOnly) creates past
-//! the pin limit and the strict commit. Every test checks that no frame, object or dma-buf is left.
+//! the pin limit (GTT pages are not in Committed_AS). Every test checks that no frame, object or dma-buf is left.
 
 use crate::dma_buf;
 use crate::fake::{FakeGpu, FakeMemory};
@@ -218,8 +218,9 @@ fn view() -> TestResult {
 }
 ktest!("dr.gem.view", QemuAll, view);
 
-/// QemuOnly (it lowers the system's pin and commit limits for a moment): GTT objects are pinned pages, so a
-/// create past the pin limit or the strict commit answers ENOMEM and leaves no frame, object or pin charge.
+/// QemuOnly (it lowers the system's pin limit for a moment): GTT objects are pinned pages, so a create past the
+/// pin limit answers ENOMEM and leaves no frame, object or pin charge; GTT pages are not in Committed_AS (Linux
+/// never charges TTM pages).
 fn pin_limit() -> TestResult {
     with_dev!(d, {
         if d.dev.driver().as_fake().is_none() {
@@ -244,15 +245,14 @@ fn pin_limit() -> TestResult {
             kassert!(create_raw(&f, &m, 16 * P, AMDGPU_GEM_DOMAIN_GTT, 0) == Err(ENOMEM));
             kassert!(mm_core::dma_pages::live_frames() == frames && gem::live() == objs, "a refusal left something");
             mm::dma_pages::set_test_limit(None);
-            mm::commit::set_test_limit(Some(mm::commit::committed() + 8));
-            kassert!(create_raw(&f, &m, 16 * P, AMDGPU_GEM_DOMAIN_GTT, 0) == Err(ENOMEM), "the strict commit");
-            mm::commit::set_test_limit(None);
+            // GTT pages are not counted in Committed_AS (Linux never charges TTM's pages).
+            let c = mm::commit::committed();
             kassert!(create_raw(&f, &m, 16 * P, AMDGPU_GEM_DOMAIN_GTT, 0).is_ok(), "room again");
+            kassert!(mm::commit::committed() == c, "a GTT object changed Committed_AS {c} -> {}", mm::commit::committed());
             drop(f);
             Ok(())
         })();
         mm::dma_pages::set_test_limit(None);
-        mm::commit::set_test_limit(None);
         r?;
         let now = mm::dma_pages::stats().pinned_pages;
         kassert!(now == pinned, "pin charge {pinned} -> {now}");

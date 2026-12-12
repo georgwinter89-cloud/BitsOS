@@ -40,14 +40,8 @@ fn skip(test: &str) -> bool {
     false
 }
 
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"))
-}
-
 fn file() -> Vec<u8> {
-    let p = wlan_dir().join("firmware/rtw8852b_fw-2.bin");
+    let p = common::wlan_dir().join("firmware/rtw8852b_fw-2.bin");
     std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
@@ -210,6 +204,8 @@ fn put(b: &mut [u8], at: usize, v: u32) {
 }
 
 /// test-fw.mjs `synth`
+/// The unit tests' `synth` (src/fw/tests.rs) builds the same container but fills a zero `part` and `mssc` with
+/// defaults; here the JS cases name every field.
 fn synth(o: Synth) -> Vec<u8> {
     let dyn_ = o.dyn_;
     let mut hdr = vec![0u8; 64 + dyn_];

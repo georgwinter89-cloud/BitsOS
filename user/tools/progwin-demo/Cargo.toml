@@ -1,0 +1,18 @@
+[package]
+name = "progwin-demo"
+version = "0.1.0"
+edition = "2024"
+description = "FP-1's neutral test program: a program window that shows every part once and echoes every event it gets"
+publish = false
+
+# progwin: the parts, the line and the client half (std, serde, serde_json, bitsact only).
+[dependencies]
+progwin = { path = "../../lib/progwin" }
+
+[lib]
+path = "src/lib.rs"
+
+# The program is an example, not a [[bin]]: every binary of the user workspace goes into the system's image, and
+# this one is installed from a program file instead (Georg 08.12.: never in a release). The program file holds
+# `cargo build --release --target x86_64-unknown-linux-musl -p progwin-demo --example progwin-demo` as
+# usr/bin/progwin-demo and bitsos/progwin-demo.desktop as usr/share/applications/progwin-demo.desktop.

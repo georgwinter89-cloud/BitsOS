@@ -66,7 +66,7 @@ fn run() -> ktest::TestResult {
     kassert!(room.offs == 1, "the power-off was asked for {} times", room.offs);
     let text = &disk.0;
     kassert!(text.lines().filter(|l| l.starts_with("WEITER ")).count() == RUN.len(), "not every stage went on");
-    kassert!(text.lines().last().is_some_and(|l| l.starts_with("ENDE nach=ringtest")), "the last line is not the end");
+    kassert!(text.lines().last().is_some_and(|l| l.starts_with("ENDE nach=late")), "the last line is not the end");
     for l in text.lines().filter(|l| l.starts_with("STAPEL ")) {
         let bytes: usize = l.rsplit('=').next().and_then(|b| b.parse().ok()).ok_or("a STAPEL line without bytes")?;
         kassert!(bytes <= STAGE_STACK, "{l}: over the stage budget of {STAGE_STACK} bytes below the run's entry");

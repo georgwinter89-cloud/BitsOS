@@ -1,4 +1,5 @@
-//! DS-4: the desktop starts by itself after boot, on every machine but the Gaming-PC (`console::bootscreen::resolve`).
+//! DS-4: the desktop starts by itself after boot, on every machine (the Gaming-PC's since wave 47, when its RX 9070 XT
+//! started at boot; `console::bootscreen::why_start`).
 //! The `desktop` thread waits for init (pid 1 alive and user 1000's runtime directory made; a boot without init, a
 //! test boot, has no desktop), then for the GPU's start (GX-8c, `console::bootscreen::desktop_gpu`, told before init
 //! starts, never past the hold's own bound). Without a GPU (the bring-up failed or passed its bound, or the machine has

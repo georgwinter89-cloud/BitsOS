@@ -155,3 +155,115 @@ fn mountinfo_escapes() {
     assert_eq!(m[0].point, "/run/media/me/MY STICK");
     assert_eq!(m[0].source, "/dev/sdb1");
 }
+
+/// Outcome 3 (build rule 6): an attribute that cannot be read is noted on stderr and the listing is what it always
+/// was (here: the stick's serial is empty); an attribute a device does not have is no note.
+#[test]
+fn an_unreadable_attribute_is_noted_and_the_list_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = machine();
+    let serial = f.root.join(format!("sys/devices/{USB_STICK}/serial"));
+    std::fs::set_permissions(&serial, std::fs::Permissions::from_mode(0)).unwrap();
+    assert!(std::fs::File::open(&serial).is_err(), "still readable at mode 0: the host tests do not run as root");
+    crate::ui::take_notes();
+    let all = f.list();
+    let notes = crate::ui::take_notes();
+    assert!(notes.iter().any(|n| n.starts_with("bitsos-install: note: cannot read") && n.contains("serial")), "{notes:?}");
+    assert!(notes.iter().all(|n| n.contains("serial")), "{notes:?}");
+    assert!(all.iter().any(|d| d.vendor == "SanDisk" && d.serial.is_empty()));
+    std::fs::set_permissions(&serial, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn sdb(f: &Fake) -> Disk {
+    f.list().into_iter().find(|d| d.id.starts_with("sdb")).expect("the stick is listed")
+}
+
+const SDB: &str = "sys/devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/target6:0:0/6:0:0:0/block/sdb";
+
+/// A /proc/swaps that cannot be read offers no disk (as on Windows); a kernel without one has no swap.
+#[test]
+fn unreadable_swaps_offer_no_disk() {
+    let f = machine();
+    std::fs::remove_file(f.root.join("proc/swaps")).unwrap();
+    assert!(sdb(&f).system.is_none(), "no /proc/swaps: no swap");
+    std::fs::create_dir(f.root.join("proc/swaps")).unwrap();
+    let e = Linux { root: f.root.clone() }.list().unwrap_err();
+    assert!(e.contains("proc/swaps") && e.ends_with("no disk is offered"), "{e}");
+    std::fs::remove_dir(f.root.join("proc/swaps")).unwrap();
+    std::fs::write(f.root.join("proc/swaps"), b"Filename\n/dev/\xff\xfe partition 1 0 -2\n").unwrap();
+    assert!(Linux { root: f.root.clone() }.list().unwrap_err().contains("proc/swaps"));
+}
+
+/// A disk whose partitions or what sits on them cannot be read is listed with the reason and not offered (nor
+/// opened); a partition without a holders folder or dev file is nothing stacked and no number.
+#[test]
+fn a_disk_whose_family_cannot_be_read_is_not_offered() {
+    let f = machine();
+    for p in ["sdb1/holders", "holders"] {
+        std::fs::remove_dir(f.root.join(SDB).join(p)).unwrap();
+    }
+    std::fs::remove_file(f.root.join(SDB).join("sdb1/dev")).unwrap();
+    let ok = sdb(&f);
+    assert!(ok.system.is_none(), "{:?}", ok.system);
+    assert_eq!(ok.mounted, ["/run/media/me/STICK"], "the mount is still found by its name");
+    let cases: [(&str, fn(&Path)); 3] = [
+        // Holders that are a file cannot be listed (ENOTDIR).
+        ("sdb1/holders", |p| std::fs::write(p, b"x").unwrap()),
+        // A dev attribute that is a folder cannot be read (EISDIR).
+        ("sdb1/dev", |p| std::fs::create_dir(p).unwrap()),
+        // A partition marker whose type cannot be read (a link to itself: ELOOP).
+        ("sdb1/partition", |p| {
+            std::fs::remove_file(p).unwrap();
+            std::os::unix::fs::symlink(p, p).unwrap();
+        }),
+    ];
+    for (rel, break_it) in cases {
+        let f = machine();
+        let p = f.root.join(SDB).join(rel);
+        if rel.ends_with("dev") {
+            std::fs::remove_file(&p).unwrap();
+        } else if rel.ends_with("holders") {
+            std::fs::remove_dir(&p).unwrap();
+        }
+        break_it(&p);
+        let d = sdb(&f);
+        let why = d.why_not().unwrap_or_default();
+        assert!(!d.offered() && why.contains("cannot be read") && why.contains(rel), "{rel}: {why}");
+        assert!(Linux { root: f.root.clone() }.open(&d).err().unwrap().contains("not offered"), "{rel}");
+    }
+}
+
+/// The partition walk's decisions on an entry: not a folder is no partition; a type that cannot be read (no file
+/// system here makes that happen, so the error is handed in) is an error.
+#[test]
+fn an_entry_whose_type_cannot_be_read_stops_the_walk() {
+    let f = machine();
+    let node = f.root.join(SDB);
+    let mut seen = 0;
+    for e in entries(&node).unwrap() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        assert_eq!(is_partition(e.file_type(), &e.path()).unwrap(), name == "sdb1", "{name}");
+        seen += 1;
+    }
+    assert!(seen > 3);
+    let e = is_partition(Err(io::Error::other("injected")), &node.join("sdb1")).unwrap_err();
+    assert!(e.contains("sdb1") && e.contains("injected"), "{e}");
+    assert!(entries(&node.join("size")).unwrap_err().contains("size"), "a file is no folder");
+    assert!(entries(&node.join("nothing")).unwrap().is_empty(), "not there: no entries");
+}
+
+/// A family too large to walk whole is not judged on a part of it: the disk is not offered, naming why. One at the
+/// bound is walked whole (here its holders are device mapper devices, which is the reason it is not offered).
+#[test]
+fn a_family_too_large_to_walk_is_not_offered() {
+    for (holders, too_many) in [(MAX_FAMILY - 2, false), (MAX_FAMILY - 1, true)] {
+        let f = machine();
+        // The disk and sdb1 are two of the family.
+        for i in 0..holders {
+            f.w(&format!("{SDB}/sdb1/holders/dm-{i}"), "");
+        }
+        let why = sdb(&f).why_not().unwrap_or_default();
+        assert_eq!(why.contains(&format!("more than {MAX_FAMILY} devices sit on sdb")), too_many, "{holders}: {why}");
+        assert_eq!(why.contains("device mapper"), !too_many, "{holders}: {why}");
+    }
+}

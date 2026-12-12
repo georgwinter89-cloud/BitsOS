@@ -5,6 +5,10 @@
 //! main loop writes its answers itself with a short send timeout (B4: a stalled installer is dropped, never waited
 //! for). On V2 the peer must be root (running `/bin/bitsinstall` where its exe link can be read): a socket anyone
 //! else made there is not taken.
+//!
+//! PM-3: permd asks its questions about programs the same way on its own socket (`PERM_SOCKET`, bitsinstall's
+//! confirm.rs protocol, `kind` "perm"); bitscomp keeps a second link of this kind there (`Peer::Permd`, its lines
+//! go to `perm_app`).
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -18,6 +22,25 @@ use crate::state::App;
 
 pub const SOCKET: &str = "/run/bitsos/install.sock";
 pub const INSTALLER: &str = "/bin/bitsinstall";
+/// PM-3: permd's confirmer socket and program.
+pub const PERM_SOCKET: &str = "/run/bitsos/permd-confirm.sock";
+pub const PERMD: &str = "/bin/permd";
+
+/// Who must be at the other end of a link (root running that program), and where its lines go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Peer {
+    Installer,
+    Permd,
+}
+
+impl Peer {
+    fn exe(self) -> &'static str {
+        match self {
+            Peer::Installer => INSTALLER,
+            Peer::Permd => PERMD,
+        }
+    }
+}
 /// INT-W17 (MC-9b CR 5): `holder=<pid>` or `holder=none`, the kernel's word on who holds the installer gate.
 const INSTALLER_HOLDER: &str = "/proc/bitsos/installer";
 
@@ -35,10 +58,10 @@ pub const LINE_MAX: usize = 64 * 1024;
 pub const TEXT_MAX: usize = 4000;
 const READ_WAIT: Duration = Duration::from_secs(1);
 const WRITE_WAIT: Duration = Duration::from_millis(200);
-const BACKOFF_MIN: Duration = Duration::from_millis(200);
-const BACKOFF_MAX: Duration = Duration::from_secs(5);
+pub(crate) const BACKOFF_MIN: Duration = Duration::from_millis(200);
+pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// A session this long counts as healthy even without a hello (the back-off starts over after it).
-const HEALTHY_AFTER: Duration = Duration::from_secs(5);
+pub(crate) const HEALTHY_AFTER: Duration = Duration::from_secs(5);
 /// The protocol version bitscomp speaks (confirm.rs `hello`).
 pub const VERSION: u64 = 1;
 /// What a dialog may last at most (mcp-wire installer DIALOG_MAX_MS); a longer ask is cut to it.
@@ -68,7 +91,10 @@ pub struct ClientShown {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FromInstaller {
-    Hello { version: u64, grants: Vec<Shown>, access: Vec<AccessShown>, clients: Vec<ClientShown> },
+    /// `password` (STB): whether a sudo password is set (None: an installer that keeps none).
+    Hello { version: u64, grants: Vec<Shown>, access: Vec<AccessShown>, clients: Vec<ClientShown>, password: Option<bool> },
+    /// STB: the first sudo password was set.
+    PasswordSet,
     /// MC-10: the question for full access (kind `access`).
     AskAccess { id: u64, title: String, text: String, timeout_ms: u64, client: String, name: String, hours: i64 },
     /// MC-10: full access now.
@@ -125,7 +151,9 @@ pub fn parse(line: &str) -> Option<FromInstaller> {
             grants: grants_of(j.get("grants")).unwrap_or_default(),
             access: access_of(j.get("access")),
             clients: clients_of(j.get("clients")),
+            password: j.get("password").and_then(Json::as_bool),
         },
+        "password" if j.get("set").and_then(Json::as_bool) == Some(true) => FromInstaller::PasswordSet,
         "access" => FromInstaller::Access { access: access_of(j.get("access")), clients: clients_of(j.get("clients")) },
         "ask" if j.get("kind").and_then(Json::as_str) == Some("access") => {
             let text = s("text")?;
@@ -181,6 +209,11 @@ pub fn access(id: Option<u64>, client: &str, hours: i64, nvme: bool, input: &str
     line(Json::obj(vec![("type", Json::str("access")), ("id", id), ("client", Json::str(client)), ("hours", Json::Num(hours as f64)), ("nvme", Json::Bool(nvme)), ("input", Json::str(input))]))
 }
 
+/// STB: the first sudo password from the first-start page (`input`: only "physical" is taken).
+pub fn password(secret: &str, input: &str) -> String {
+    line(Json::obj(vec![("type", Json::str("password")), ("password", Json::str(secret)), ("input", Json::str(input))]))
+}
+
 /// What the link thread hands the main loop; `u64` is the connection's number (a later one makes the older stale).
 pub enum Msg {
     /// A new connection, its writing half and how its peer was accepted.
@@ -191,29 +224,41 @@ pub enum Msg {
 
 /// Starts the link thread for `socket` (the peer must be root running the boot's bitsinstall).
 pub fn start(handle: &LoopHandle<'static, App>, socket: String) -> Result<(), String> {
+    start_link(handle, socket, Peer::Installer)
+}
+
+/// A link to `peer` at `socket`: the installer's lines go to `install_app`, permd's to `perm_app`.
+pub fn start_link(handle: &LoopHandle<'static, App>, socket: String, peer: Peer) -> Result<(), String> {
     let (tx, rx) = channel::channel::<Msg>();
     handle
-        .insert_source(rx, |ev, _, app| {
+        .insert_source(rx, move |ev, _, app| {
             if let channel::Event::Msg(m) = ev {
-                app.install_msg(m);
+                match peer {
+                    Peer::Installer => app.install_msg(m),
+                    Peer::Permd => app.perm_msg(m),
+                }
             }
         })
         .map_err(|e| e.to_string())?;
+    let name = match peer {
+        Peer::Installer => "bitscomp-install",
+        Peer::Permd => "bitscomp-permd",
+    };
     std::thread::Builder::new()
-        .name("bitscomp-install".into())
-        .spawn(move || run(&socket, &tx))
+        .name(name.into())
+        .spawn(move || run(&socket, peer, &tx))
         .map(|_| ())
-        .map_err(|e| format!("installer thread: {e}"))
+        .map_err(|e| format!("{name} thread: {e}"))
 }
 
 /// The wait before the next connect: back to the minimum only after a healthy session (a hello in our version, or
 /// one that lasted `HEALTHY_AFTER`), so an installer that takes the connection and drops it at once (refusing
 /// bitscomp, restarting in a loop) is retried ever more slowly instead of every 200 ms.
-fn next_backoff(cur: Duration, healthy: bool) -> Duration {
+pub(crate) fn next_backoff(cur: Duration, healthy: bool) -> Duration {
     if healthy { BACKOFF_MIN } else { (cur * 2).min(BACKOFF_MAX) }
 }
 
-fn run(socket: &str, tx: &Sender<Msg>) {
+fn run(socket: &str, peer: Peer, tx: &Sender<Msg>) {
     let mut backoff = BACKOFF_MIN;
     let mut last = String::new();
     let mut n = 0u64;
@@ -221,7 +266,7 @@ fn run(socket: &str, tx: &Sender<Msg>) {
         let mut healthy = false;
         let why = match UnixStream::connect(socket) {
             Err(e) => format!("not reachable at {socket}: {e}"),
-            Ok(s) => match peer_ok(&s) {
+            Ok(s) => match peer_ok(&s, peer) {
                 Err(e) => format!("peer refused: {e}"),
                 Ok(how) => {
                     n += 1;
@@ -243,7 +288,7 @@ fn run(socket: &str, tx: &Sender<Msg>) {
             last.clear();
         } else if why != last {
             // The same failure again is not written again (the journal keeps the first and every change).
-            eprintln!("bitscomp: installer {why} (retrying)");
+            eprintln!("bitscomp: {} {why} (retrying)", if peer == Peer::Installer { "installer" } else { "permd" });
             last = why;
         }
         backoff = next_backoff(backoff, healthy);
@@ -254,10 +299,13 @@ fn run(socket: &str, tx: &Sender<Msg>) {
 struct Stop;
 
 /// Ok(how the peer was accepted) or Err(why not).
-fn peer_ok(s: &UnixStream) -> Result<String, String> {
+fn peer_ok(s: &UnixStream, peer: Peer) -> Result<String, String> {
     let (pid, uid) = crate::clients::peer_cred(s).ok_or("no SO_PEERCRED")?;
     if uid != 0 {
         return Err(format!("pid {pid} runs as uid {uid}, not root"));
+    }
+    if peer == Peer::Permd {
+        return exe_ok(pid, PERMD);
     }
     // INT-W17 (MC-9b CR 5): the kernel names the process that holds its installer gate; when it does, that very
     // pid is the installer and no other root process. Without the file (Linux) the checks below
@@ -274,13 +322,16 @@ fn peer_ok(s: &UnixStream) -> Result<String, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{INSTALLER_HOLDER}: {e}")),
     }
-    // bitsinstall runs with PR_SET_DUMPABLE 0, so bitscomp as uid 1000 may not read its exe link (EACCES, as
-    // Linux's ptrace_may_access); root as the peer is what decides then (root is trusted with files anyway, MC-9a
-    // open point 1). A readable link must name the installer. Which root process it is cannot be told from here
-    // (a change request: the kernel names the installer gate's holder); the log says so.
+    exe_ok(pid, Peer::Installer.exe())
+}
+
+/// A root peer whose exe link is readable must run `want`. bitsinstall runs with PR_SET_DUMPABLE 0, and bitscomp as
+/// uid 1000 may not read a root process's exe link anyway (EACCES, as Linux's ptrace_may_access); root as the
+/// peer is what decides then (root is trusted with files anyway, MC-9a open point 1). The log says which.
+fn exe_ok(pid: i32, want: &str) -> Result<String, String> {
     match std::fs::read_link(format!("/proc/{pid}/exe")) {
-        Ok(exe) if exe != std::path::Path::new(INSTALLER) => Err(format!("pid {pid} runs {}, not {INSTALLER}", exe.display())),
-        Ok(_) => Ok(format!("peer pid {pid} runs {INSTALLER}")),
+        Ok(exe) if exe != std::path::Path::new(want) => Err(format!("pid {pid} runs {}, not {want}", exe.display())),
+        Ok(_) => Ok(format!("peer pid {pid} runs {want}")),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(format!("peer pid {pid} is root; its exe is not readable here, so root alone decided")),
         Err(e) => Err(format!("pid {pid}: {e}")),
     }
@@ -293,8 +344,8 @@ fn session(mut s: UnixStream, n: u64, how: String, tx: &Sender<Msg>) -> Result<(
         Ok(w) => w,
         Err(e) => return Ok((format!("connection: {e}"), false)),
     };
-    let _ = w.set_write_timeout(Some(WRITE_WAIT));
-    let _ = s.set_read_timeout(Some(READ_WAIT));
+    crate::report::socket_option("installer link", w.set_write_timeout(Some(WRITE_WAIT)));
+    crate::report::socket_option("installer link", s.set_read_timeout(Some(READ_WAIT)));
     tx.send(Msg::Up(n, w, how)).map_err(|_| Stop)?;
     let mut hello = false;
     let mut buf: Vec<u8> = Vec::new();
@@ -330,7 +381,7 @@ pub fn send(w: &mut UnixStream, line: &str) -> bool {
     if w.write_all(line.as_bytes()).is_ok() {
         return true;
     }
-    let _ = w.shutdown(std::net::Shutdown::Both);
+    crate::report::shut("installer link", w);
     false
 }
 
@@ -351,7 +402,7 @@ mod tests {
     fn the_installer_lines_are_read_as_confirm_rs_writes_them() {
         // Lines as bitsinstall's confirm.rs writes them (hello, ask, cancel, grants, refused).
         let hello = r#"{"type":"hello","version":1,"grants":[{"kind":"install","until":1800000000}]}"#;
-        assert_eq!(parse(hello), Some(FromInstaller::Hello { version: 1, grants: vec![Shown { kind: "install".into(), until: 1_800_000_000 }], access: vec![], clients: vec![] }));
+        assert_eq!(parse(hello), Some(FromInstaller::Hello { version: 1, grants: vec![Shown { kind: "install".into(), until: 1_800_000_000 }], access: vec![], clients: vec![], password: None }));
         // MC-10: full access in hello, the access question, the access lines.
         let c = "ab".repeat(32);
         let h2 = format!(r#"{{"type":"hello","version":1,"grants":[],"access":[{{"client":"{c}","name":"bitsos-desk","until":5,"nvme":true}},{{"client":"x","until":1}}],"clients":[{{"client":"{c}","name":"bitsos-desk"}}]}}"#);

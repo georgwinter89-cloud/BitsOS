@@ -723,8 +723,8 @@ fn late_cover_skips_allocator_classes() {
     let plain: &'static LockClass = std::boxed::Box::leak(std::boxed::Box::new(LockClass::fixed("t.late.plain", 0, false)));
     let cpu = crate::cpu::CpuSync::new();
     assert!(cpu.may_alloc());
-    class::late_cover(alloc, &cpu);
-    class::late_cover(plain, &cpu);
+    crate::lockstat::late_cover(alloc, &cpu);
+    crate::lockstat::late_cover(plain, &cpu);
     assert_eq!(alloc.stats.covered(), 0, "an allocator class never allocates on the lock path");
     assert!(plain.stats.covered() >= 1);
 }

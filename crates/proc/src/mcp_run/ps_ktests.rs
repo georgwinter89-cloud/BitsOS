@@ -1,5 +1,5 @@
-//! MC-5b ktests (prefix `mc.ps.`): `ps`, `kill` and `output`/`stop` by pid over a loopback MCP server of the
-//! test's own (port 25060 or the next free one), with `progs`' tiny programs. Safe and rerunnable: every
+//! MC-5b ktests (prefix `mc.ps.`): `ps`, `kill` and `output`/`stop` by pid through the kernel's call machinery
+//! (`mcp::testclient`), with `progs`' tiny programs. Safe and rerunnable: every
 //! program a test starts is ended (and waited for) before it returns.
 
 use super::progs;
@@ -9,10 +9,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use ktest::{TestResult, kassert, ktest};
-use mcp::testclient::{Client, call_number, with_server};
+use mcp::testclient::{Client, call_number, with_tools};
 use vfs::File;
 
-const PORT: u16 = 25060;
 const SEC: u64 = 1_000_000_000;
 
 /// The `ps` row of `pid` (the line whose first column is it).
@@ -49,7 +48,7 @@ fn end(p: &Process) {
 /// A run job in ps (state, threads, command line, its thread line), found by pid through `output`, stopped and
 /// continued by `kill`, then `stop {"pid"}`: SIGINT ends it (no handler), the result names it.
 fn job_ps_kill_stop_by_pid() -> TestResult {
-    with_server(PORT, mcp::TOOLS.entries(), |c| {
+    with_tools(mcp::TOOLS.entries(), |c| {
         let r = c.call("run", &format!(r#"{{"elf_b64":"{}","path":"ps-sleeploop","args":["a b"],"timeout_ms":300}}"#, b64(progs::SLEEPLOOP)))?;
         kassert!(r.error && r.text.starts_with("Still running"), "{}", r.text);
         let n = call_number(&r.text)?;
@@ -83,7 +82,7 @@ fn spinner_cpu_time_and_kill() -> TestResult {
     if let Some(r) = needs_two_cpus() {
         return r;
     }
-    with_server(PORT, mcp::TOOLS.entries(), |c| {
+    with_tools(mcp::TOOLS.entries(), |c| {
         let r = c.call("run", &format!(r#"{{"elf_b64":"{}","path":"ps-spin","timeout_ms":300}}"#, b64(progs::SPIN)))?;
         let n = call_number(&r.text)?;
         let pid = pid_in(&r.text)?;
@@ -104,7 +103,7 @@ ktest!("mc.ps.spinner_cpu_time_and_kill", Safe, spinner_cpu_time_and_kill);
 /// What is refused or wrong: PID 1 without confirm (kill and stop; signal 0 may look), a kernel thread's id,
 /// a pid that is not there, a bad signal, pid and pgid together.
 fn refusals() -> TestResult {
-    with_server(PORT, mcp::TOOLS.entries(), |c| {
+    with_tools(mcp::TOOLS.entries(), |c| {
         if crate::find(1).is_some_and(|p| !p.is_finished()) {
             let k = c.call("kill", r#"{"pid":1,"signal":"SIGTERM"}"#)?;
             kassert!(k.error && k.text.contains("PID 1 (init) gets SIGTERM only with confirm: true"), "{}", k.text);
@@ -155,7 +154,7 @@ fn console_style_jobs() -> TestResult {
     let e = background("ps-bg-e", progs::SLEEPLOOP, None)?;
     b.set_pgid(a.pid);
     a.set_pgid(a.pid);
-    let r = ignore(&d, uapi::ab::signal::SIGINT).and_then(|()| with_server(PORT, mcp::TOOLS.entries(), |c| {
+    let r = ignore(&d, uapi::ab::signal::SIGINT).and_then(|()| with_tools(mcp::TOOLS.entries(), |c| {
         let o = c.ok("output", &format!(r#"{{"pid":{}}}"#, a.pid))?;
         kassert!(o.contains("was not started by a run call") && o.contains(&format!("tid={} state=", a.pid)), "{o}");
         let t0 = time::now_ns();
@@ -195,7 +194,7 @@ fn kill_outcomes() -> TestResult {
                 let _ = s.set_blocked(k, bit(SIGTERM) | bit(SIGTSTP) | bit(35));
             }
         });
-        with_server(PORT, mcp::TOOLS.entries(), |c| {
+        with_tools(mcp::TOOLS.entries(), |c| {
             let k = c.ok("kill", &format!(r#"{{"pid":{},"signal":"TERM"}}"#, p.pid))?;
             kassert!(k.contains("sent SIGTERM: pending") && k.ends_with("now running"), "{k}");
             let t0 = time::now_ns();
@@ -231,7 +230,7 @@ fn threads_kill_by_tid() -> TestResult {
         }
         kassert!(p.thread_count() == 4, "4 threads expected, {}", p.thread_count());
         let other = p.threads().iter().map(|t| t.tid()).find(|&t| t != p.pid).ok_or("no second thread")?;
-        with_server(PORT, mcp::TOOLS.entries(), |c| {
+        with_tools(mcp::TOOLS.entries(), |c| {
             let t = c.ok("ps", r#"{"threads":true,"kernel":true}"#)?;
             for tid in p.threads().iter().map(|t| t.tid()) {
                 kassert!(t.contains(&format!("tid={tid} state=")), "thread {tid} missing: {t}");

@@ -7,8 +7,9 @@
 //! comes up without its lifeline falls back by itself.
 //!
 //! "MCP answered" is read from a klog counter (no lock, no dependency on the MCP crate's internals): MC's
-//! `mcp.answered` (authenticated requests answered; change request in the RB-6 notes) when the kernel has it,
-//! else `mcp.requests` (every request MCP answered, refusals included: the server and the network work).
+//! `mcp.answered` (requests with the token answered through bitsmcp and the gate; change request in the RB-6
+//! notes). A new generation without `mcp=service` has no remote answers: its desktop or Georg's "Ja" confirms it,
+//! or it falls back.
 //!
 //! UPDATE (Georg 15.11.: an update he starts himself must not depend on the remote desk): the desktop confirms
 //! too (`DesktopWatch`). The confirmation's purpose is "this version works well enough to reach and use the
@@ -38,8 +39,8 @@ const SAMPLE_NS: u64 = 2 * SEC;
 const RETRY_NS: u64 = 30 * SEC;
 const TRIES: u32 = 20;
 
-/// The counters that say "MCP answered", best first.
-pub const COUNTERS: &[&str] = &["mcp.answered", "mcp.requests"];
+/// The counter that says "MCP answered".
+pub const COUNTER: &str = "mcp.answered";
 
 /// UPDATE: the counters of the desktop proof (gopfb's screen holds, console's physical input handed to readers).
 pub const SCREEN_TAKES: &str = "fbdev.takes";
@@ -209,7 +210,7 @@ pub enum Status {
     Unknown,
     /// Nothing to confirm, and why.
     NotNeeded(String),
-    Pending { generation: u32, covered_s: u64, need_s: u64, counter: &'static str },
+    Pending { generation: u32, covered_s: u64, need_s: u64 },
     Writing { generation: u32 },
     Confirmed { generation: u32 },
     /// The generation was replaced by an install in this boot.
@@ -240,8 +241,8 @@ pub fn describe(s: &Status) -> String {
     match s {
         Status::Unknown => String::from("not decided yet"),
         Status::NotNeeded(why) => format!("nothing to confirm: {why}"),
-        Status::Pending { generation, covered_s, need_s, counter } => format!(
-            "generation {generation} waits for its confirmation: MCP answers seen over {covered_s} s of {need_s} s without a pause over {} s (counter {counter}); a reboot before that falls back",
+        Status::Pending { generation, covered_s, need_s } => format!(
+            "generation {generation} waits for its confirmation: MCP answers seen over {covered_s} s of {need_s} s without a pause over {} s (counter {COUNTER}); a reboot before that falls back",
             gap_for(*need_s * SEC) / SEC
         ),
         Status::Writing { generation } => format!("generation {generation}: writing OK to the stick"),
@@ -265,13 +266,9 @@ pub fn needs_confirmation(reload_counter: u32, record: Option<bootinfo::Generati
     Ok(g.number)
 }
 
-fn counter() -> Option<(&'static str, u64)> {
-    for want in COUNTERS {
-        if let Some((n, v)) = klog::metrics::snapshot().find(|(n, _)| n == want) {
-            return Some((n, v));
-        }
-    }
-    None
+/// The MCP answers so far (None: this kernel has no such counter).
+fn answers() -> Option<u64> {
+    klog::metrics::snapshot().find(|(n, _)| *n == COUNTER).map(|(_, v)| v)
 }
 
 /// One counter's value (0 when this kernel has none: the desktop proof then never completes).
@@ -332,13 +329,12 @@ fn run(n: u32, need: u64) {
             Written::Done => return,
             Written::Failed(why) if super::confirm_ask::taken(n) => {
                 super::confirm_ask::answer_lost(n);
-                let name = counter().map_or("", |c| c.0);
                 {
                     let mut s = STATUS.lock();
                     if !matches!(*s, Status::Writing { .. }) {
                         return;
                     }
-                    *s = Status::Pending { generation: n, covered_s: p.mcp.covered_ns() / SEC, need_s: need / SEC, counter: name };
+                    *s = Status::Pending { generation: n, covered_s: p.mcp.covered_ns() / SEC, need_s: need / SEC };
                 }
                 klog::event!(Warn, "kexec", "boot.confirm_answer_lost", generation = n, reason = why.as_str();
                     "OK could not be written after Georg's Ja: the question stands again and the watch goes on");
@@ -363,7 +359,7 @@ enum Written {
 fn wait(p: &mut Proofs, n: u32, need: u64) -> bool {
     loop {
         sched::sleep_ns(SAMPLE_NS);
-        let Some((name, count)) = counter() else {
+        let Some(count) = answers() else {
             set(Status::Failed { generation: n, why: String::from("no MCP counter in this kernel") });
             klog::event!(Error, "kexec", "boot.confirm_failed", generation = n, reason = "no MCP counter");
             return false;
@@ -384,7 +380,7 @@ fn wait(p: &mut Proofs, n: u32, need: u64) -> bool {
                 "MCP was silent longer than the proof allows: the proof starts again");
         }
         if by == Some("mcp") {
-            klog::event!(Info, "kexec", "boot.confirm_proof", generation = n, by = "mcp", covered_s = w.covered_ns() / SEC, counter = name, answers = count;
+            klog::event!(Info, "kexec", "boot.confirm_proof", generation = n, by = "mcp", covered_s = w.covered_ns() / SEC, counter = COUNTER, answers = count;
                 "MCP answered over the whole proof time");
             super::confirm_ask::note_by("mcp");
             break;
@@ -403,7 +399,7 @@ fn wait(p: &mut Proofs, n: u32, need: u64) -> bool {
         if !matches!(*s, Status::Pending { .. }) {
             return false;
         }
-        *s = Status::Pending { generation: n, covered_s: w.covered_ns() / SEC, need_s: need / SEC, counter: name };
+        *s = Status::Pending { generation: n, covered_s: w.covered_ns() / SEC, need_s: need / SEC };
     }
     let mut s = STATUS.lock();
     if !matches!(*s, Status::Pending { .. }) {
@@ -524,7 +520,7 @@ fn start() -> Result<(), &'static str> {
         }
     };
     let need = need_ns();
-    set(Status::Pending { generation: n, covered_s: 0, need_s: need / SEC, counter: COUNTERS[COUNTERS.len() - 1] });
+    set(Status::Pending { generation: n, covered_s: 0, need_s: need / SEC });
     klog::event!(Info, "kexec", "boot.confirm_pending", generation = n, need_s = need / SEC;
         "this generation's one try: OK is written once MCP has answered over the proof time");
     sched::spawn("boot-confirm", sched::Class::Background, move || run(n, need))

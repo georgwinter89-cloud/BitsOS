@@ -6,6 +6,10 @@
 #   stl.img  id 13: the script throttles the drive under the stick (QMP) until a data stage runs out of time
 # What QEMU's device cannot do (a failing Bulk-Only reset) is injected at the kernel's link.
 # Never judges time: only what happened.
+# proves: a stalled USB stick costs a port reset or a re-enumeration, never the boot disk, with traffic going on through the reset
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/us-55-recover}"

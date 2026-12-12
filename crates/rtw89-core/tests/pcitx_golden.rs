@@ -14,7 +14,6 @@
 
 mod common;
 
-use std::path::PathBuf;
 
 use rtw89_core::membus::MemBus;
 use rtw89_core::pci::{self, PciRings, RingConfig, TxDescInfo};
@@ -23,9 +22,7 @@ use rtw89_core::pcitx::fakechip::{TxChip, data_info, mgmt_info};
 use rtw89_core::tables::regs::*;
 
 fn golden() -> Vec<String> {
-    let dir = std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"));
+    let dir = common::wlan_dir();
     let p = dir.join("bringup-golden.txt");
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     text.lines().map(String::from).collect()

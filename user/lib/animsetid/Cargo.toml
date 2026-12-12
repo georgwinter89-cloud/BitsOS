@@ -1,0 +1,8 @@
+[package]
+name = "animsetid"
+version = "0.1.0"
+edition = "2024"
+description = "AS-1/AS-3/AS-4: the animation sets' setting, default, folder and the rules of a set's id and names, shared by bitscomp (reads the sets), settingsd (offers them) and the kernel's boot screen (no_std) (owner: WY)"
+publish = false
+
+[dependencies]

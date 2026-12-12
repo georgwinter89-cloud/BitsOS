@@ -60,13 +60,37 @@ pub fn last_of(v: &[Boot], generation: Option<u64>, n: usize) -> Vec<f64> {
 
 /// Notes this boot (when its start is finished). Returns its time.
 pub fn record(root: &Path) -> Option<u64> {
-    let ms = crate::probe::boot_ms(&std::fs::read_to_string("/proc/bitsos/boot").ok()?)?;
+    let text = match std::fs::read_to_string("/proc/bitsos/boot") {
+        Ok(t) => t,
+        // Not BitsOS, or a kernel without the boot list.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            crate::events::failed("boot.unreadable", "/proc/bitsos/boot", e);
+            return None;
+        }
+    };
+    let ms = crate::probe::boot_ms(&text)?;
     let at_s = (crate::time::now_s() - crate::probe::uptime_s()? as i64) / 10 * 10;
     let p = root.join("boots.json");
-    let old = crate::store::read_json(&p).ok().flatten().map(|j| parse(&j)).unwrap_or_default();
+    let old = history(&p);
     let v = with(old, Boot { at_s, ms, generation: crate::probe::generation() });
-    crate::store::write_json(&p, &to_json(&v)).ok()?;
+    if let Err(e) = crate::store::write_json(&p, &to_json(&v)) {
+        crate::events::failed("boot.unsaved", "boots.json", e);
+        return None;
+    }
     Some(ms)
+}
+
+/// The boots kept in `p` (none before the first). A file that cannot be read is said and counts as none
+/// (decision for Georg, cleanup-survey.md: the next record then writes over it).
+fn history(p: &Path) -> Vec<Boot> {
+    match crate::store::read_json(p) {
+        Ok(j) => j.map(|j| parse(&j)).unwrap_or_default(),
+        Err(e) => {
+            crate::events::failed("boot.history_unreadable", "boots.json", e);
+            Vec::new()
+        }
+    }
 }
 
 /// `systemd-analyze` (time): kernel part plus user space up to graphical.target, in ms.
@@ -103,7 +127,7 @@ pub fn run(ctx: &Ctx) -> Values {
         return Ok(vec![v]);
     }
     record(&ctx.cfg.root);
-    let all = crate::store::read_json(&ctx.cfg.root.join("boots.json")).ok().flatten().map(|j| parse(&j)).unwrap_or_default();
+    let all = history(&ctx.cfg.root.join("boots.json"));
     let v = last_of(&all, crate::probe::generation(), ctx.cfg.runs);
     if v.is_empty() {
         return Err(Fail::Missing("noch kein fertiger Start dieser Generation aufgezeichnet".into()));

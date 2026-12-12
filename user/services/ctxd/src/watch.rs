@@ -34,6 +34,8 @@ struct Watcher {
     /// ctxd's own data folder: its writes must not wake the indexer, even when a root contains it.
     skip: PathBuf,
     full: bool,
+    /// A directory could not be watched for another reason than going away (said once).
+    said_unwatched: bool,
 }
 
 impl Watcher {
@@ -53,7 +55,13 @@ impl Watcher {
                     crate::event!("warn", "watch.limit", watched = self.dirs.len(), fallback = "rescan");
                 }
                 // The directory went away between the walk and the watch: the next event or scan sees it.
-                Err(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Not watched (no permission, say): the rescan covers it; said once per watcher.
+                Err(e) => {
+                    if !std::mem::replace(&mut self.said_unwatched, true) {
+                        crate::event!("warn", "watch.unwatched", error = e.to_string(), fallback = "rescan");
+                    }
+                }
             }
         }
     }
@@ -68,8 +76,9 @@ pub fn start(e: Arc<Engine>, roots: Vec<Root>, data: PathBuf) -> Option<std::thr
             return None;
         }
     };
+    // The data folder was opened before: a path it cannot resolve is taken as it is.
     let skip = std::fs::canonicalize(&data).unwrap_or(data);
-    let mut w = Watcher { ino, dirs: HashMap::new(), excludes: e.cfg.excludes.clone(), skip, full: false };
+    let mut w = Watcher { ino, dirs: HashMap::new(), excludes: e.cfg.excludes.clone(), skip, full: false, said_unwatched: false };
     let debounce = Duration::from_millis(e.cfg.index.watch_debounce_ms.max(50));
     std::thread::Builder::new()
         .name("ctxd-watch".into())
@@ -80,6 +89,7 @@ pub fn start(e: Arc<Engine>, roots: Vec<Root>, data: PathBuf) -> Option<std::thr
             crate::event!("info", "watch.started", roots = roots.len(), watched = w.dirs.len());
             run(&mut w, &e, &roots, debounce);
         })
+        .map_err(|x| crate::event!("warn", "watch.thread_failed", error = x.to_string(), fallback = "rescan"))
         .ok()
 }
 

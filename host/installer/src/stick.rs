@@ -11,6 +11,7 @@ use crate::gens::{self, Sys};
 use crate::mbr::{self, Part};
 use crate::sha::Hashing;
 use crate::tar::EntryKind;
+use crate::ui;
 use fatfs::{Dir, ReadWriteSeek};
 use std::io::{Read, SeekFrom};
 use std::path::PathBuf;
@@ -53,7 +54,8 @@ pub struct Existing {
     pub part: Part,
     pub label: String,
     pub stick_id: Option<String>,
-    pub sys: Sys,
+    /// Its generations; an error when they cannot be read: such a stick is never updated, only erased.
+    pub sys: Result<Sys, String>,
     pub has_config: bool,
     pub free: u64,
     pub cluster: u64,
@@ -98,8 +100,10 @@ pub fn inspect(dev: &mut dyn BlockDev) -> Result<Option<Existing>, String> {
     let Ok(fs) = fat::mount(&mut w) else { return Ok(None) };
     let label = fat::label(&fs);
     let root = fs.root_dir();
-    let stick_id = fat::read_small(&root, "BITSOS2/STICK.ID", 64).ok().map(|b| String::from_utf8_lossy(&b).trim().to_ascii_lowercase()).filter(|s| crate::secrets::is_stick_id(s));
-    let sys = gens::scan(&root)?;
+    // No STICK.ID: a V1 or foreign stick. One that cannot be read is noted and counts the same: not BitsOS's, refused.
+    let id = ui::report_absent(fat::read_small(&root, "BITSOS2/STICK.ID", 64), || "cannot read the stick's STICK.ID".into());
+    let stick_id = id.map(|b| String::from_utf8_lossy(&b).trim().to_ascii_lowercase()).filter(|s| crate::secrets::is_stick_id(s));
+    let sys = gens::scan(&root);
     let has_config = fat::exists(&root, "BITSOS2/CONFIG.TXT");
     let stats = fs.stats().map_err(io("read the stick"))?;
     let cluster = stats.cluster_size() as u64;
@@ -142,6 +146,11 @@ pub fn check_fresh_space(size: u64, bytes: u64, files: u64) -> Result<(), String
 const ERASED_HALF: &str = "The stick was erased and is incomplete; it will not start. Run the installer again: it starts over.";
 const UPDATED_HALF: &str = "The update stopped halfway: the older generations are still on the stick, but trees or firmware may be \
 missing. Run the installer again with the same release: it does the update over.";
+
+/// A refusal before the stick was touched.
+pub(crate) fn nothing_written(e: String) -> String {
+    format!("refused: {e}. Nothing was written.")
+}
 
 /// `f`'s error, with `then` added once `touched` says the stick was changed.
 fn after_touch<T>(f: impl FnOnce(&std::cell::Cell<bool>) -> Result<T, String>, then: &str) -> Result<T, String> {
@@ -282,7 +291,7 @@ fn fresh_inner(dev: &mut dyn BlockDev, plan: &Plan, stick_id: &str, config: &str
         let n = (dev.size() - at).min(1 << 20) as usize;
         dev.write_all(&wipe[..n]).map_err(io("wipe the stick's ends"))?;
     }
-    let sig = u32::from_str_radix(&crate::secrets::random_hex(4)?, 16).unwrap_or(0x4249_5453);
+    let sig = u32::from_str_radix(&crate::secrets::random_hex(4)?, 16).expect("eight hex digits are a u32");
     let mut sector0 = [0u8; 4096];
     sector0[..512].copy_from_slice(&mbr::build(part, sig));
     dev.seek(SeekFrom::Start(0)).map_err(io("partition table"))?;
@@ -334,7 +343,12 @@ fn update_inner(dev: &mut dyn BlockDev, plan: &Plan, log: &mut dyn FnMut(&str), 
     let (written, number) = {
         let fs = fat::mount(&mut w).map_err(io("mount the stick"))?;
         let root = fs.root_dir();
-        let st = gens::scan(&root)?;
+        let st = gens::scan(&root).map_err(nothing_written)?;
+        // sys_keep before anything changes: no CONFIG.TXT keeps the default, one that cannot be read stops (the prune
+        // would otherwise take generations Georg asked to keep).
+        let config = ui::absent(fat::read_small(&root, "BITSOS2/CONFIG.TXT", 1 << 20))
+            .map_err(|e| nothing_written(format!("{}; how many generations to keep is unknown", ui::unreadable("\\BITSOS2\\CONFIG.TXT", &e))))?;
+        let keep = gens::sys_keep(config.as_deref());
         let (number, replaces) = st.next()?;
         // What goes anyway counts as free: the trees and firmware replaced, an unconfirmed newest generation.
         let mut freed = 0u64;
@@ -371,8 +385,7 @@ fn update_inner(dev: &mut dyn BlockDev, plan: &Plan, log: &mut dyn FnMut(&str), 
         }
         finish_generation(&root, number, "NEW")?;
         let after = gens::scan(&root)?;
-        let config = fat::read_small(&root, "BITSOS2/CONFIG.TXT", 1 << 20).ok();
-        match gens::sys_keep(config.as_deref()) {
+        match keep {
             Some(keep) => {
                 for n in gens::prune(&after.gens, keep, after.pin) {
                     let g = after.gens.iter().find(|g| g.number == n).expect("listed");

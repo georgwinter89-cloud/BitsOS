@@ -7,6 +7,7 @@
 //! them) and `shared` (also used by another program), and each version says what only it uses (`alone`:
 //! removing just that version frees it).
 
+use crate::fsx;
 use crate::store::Store;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -101,19 +102,51 @@ pub fn is_cache(name: &str) -> bool {
 pub fn report(st: &Store, only: Option<&str>) -> Result<(Vec<ProgramSpace>, StoreSpace), String> {
     if let Some(n) = only {
         crate::names::check_name(n)?;
-        if !fs::symlink_metadata(st.pkg(n)).map(|m| m.is_dir()).unwrap_or(false) {
+        if !fsx::look(&st.pkg(n), "space.unreadable").is_some_and(|m| m.is_dir()) {
             return Err(format!("{n} is not installed"));
         }
     }
     let names = st.packages()?;
     // Every program is scanned even for one name: sharing is only known from all of them.
-    let mut users = Users::default();
-    let mut meta: HashMap<Ino, fs::Metadata> = HashMap::new();
-    let mut per_version: HashMap<(String, String), HashSet<Ino>> = HashMap::new();
-    let mut other: HashMap<(String, String), Size> = HashMap::new();
-    // manifest.toml is written into the version folder, never into the store: no copy.
-    let mut manifests: HashSet<Ino> = HashSet::new();
-    for name in &names {
+    let sc = scan(st, &names)?;
+    let store_inos = store_inodes(st);
+    let mut out = Vec::new();
+    for name in names.iter().filter(|n| only.is_none_or(|o| o == n.as_str())) {
+        out.push(program_space(st, &sc, &store_inos, name)?);
+    }
+    if only.is_some() {
+        // One program asked for: the store part (and walking orphan data folders) is left out.
+        return Ok((out, StoreSpace::default()));
+    }
+    Ok((out, store_space(st, &sc.users, &names)))
+}
+
+/// Every installed version's files by inode: who uses each, their metadata, each version's set and its other
+/// entries (folders, links), and the manifests.
+struct Scan {
+    users: Users,
+    meta: HashMap<Ino, fs::Metadata>,
+    per_version: HashMap<(String, String), HashSet<Ino>>,
+    other: HashMap<(String, String), Size>,
+    /// manifest.toml is written into the version folder, never into the store: no copy.
+    manifests: HashSet<Ino>,
+}
+
+impl Scan {
+    fn size_of(&self, set: &mut dyn Iterator<Item = &Ino>) -> Size {
+        let mut s = Size::default();
+        for i in set {
+            if let Some(md) = self.meta.get(i) {
+                s.add_md(md);
+            }
+        }
+        s
+    }
+}
+
+fn scan(st: &Store, names: &[String]) -> Result<Scan, String> {
+    let mut sc = Scan { users: Users::default(), meta: HashMap::new(), per_version: HashMap::new(), other: HashMap::new(), manifests: HashSet::new() };
+    for name in names {
         for v in st.versions(name)? {
             let key = (name.clone(), v.clone());
             let mut inos = HashSet::new();
@@ -122,85 +155,79 @@ pub fn report(st: &Store, only: Option<&str>) -> Result<(Vec<ProgramSpace>, Stor
                 if md.is_file() {
                     let i = (md.dev(), md.ino());
                     inos.insert(i);
-                    meta.entry(i).or_insert_with(|| md.clone());
-                    users.0.entry(i).or_default().insert(key.clone());
+                    sc.meta.entry(i).or_insert_with(|| md.clone());
+                    sc.users.0.entry(i).or_default().insert(key.clone());
                 } else {
                     rest.add_md(md);
                 }
             });
-            if let Ok(md) = fs::symlink_metadata(st.version_dir(name, &v).join(crate::manifest::FILE_NAME)) {
-                manifests.insert((md.dev(), md.ino()));
+            if let Some(md) = fsx::look(&st.version_dir(name, &v).join(crate::manifest::FILE_NAME), "space.unreadable") {
+                sc.manifests.insert((md.dev(), md.ino()));
             }
-            per_version.insert(key.clone(), inos);
-            other.insert(key, rest);
+            sc.per_version.insert(key.clone(), inos);
+            sc.other.insert(key, rest);
         }
     }
-    let size_of = |set: &mut dyn Iterator<Item = &Ino>| {
-        let mut s = Size::default();
-        for i in set {
-            if let Some(md) = meta.get(i) {
-                s.add_md(md);
-            }
-        }
-        s
+    Ok(sc)
+}
+
+/// One program's part: each version's size and what it alone has, the package, own and shared sizes, copies.
+fn program_space(st: &Store, sc: &Scan, store_inos: &HashSet<Ino>, name: &String) -> Result<ProgramSpace, String> {
+    let (cur, prev) = (st.current(name), st.previous(name));
+    let mut p = ProgramSpace {
+        name: name.clone(),
+        versions: Vec::new(),
+        package: Size::default(),
+        own: Size::default(),
+        shared: Size::default(),
+        copies: 0,
+        data: data_space(&st.data_dir(name)),
     };
-    let store_inos = store_inodes(st);
-    let mut out = Vec::new();
-    for name in names.iter().filter(|n| only.is_none_or(|o| o == n.as_str())) {
-        let (cur, prev) = (st.current(name), st.previous(name));
-        let mut p = ProgramSpace {
-            name: name.clone(),
-            versions: Vec::new(),
-            package: Size::default(),
-            own: Size::default(),
-            shared: Size::default(),
-            copies: 0,
-            data: data_space(&st.data_dir(name)),
+    let mut all: HashSet<Ino> = HashSet::new();
+    for v in st.versions(name)? {
+        let key = (name.clone(), v.clone());
+        let inos = &sc.per_version[&key];
+        let alone: Vec<&Ino> = inos.iter().filter(|i| sc.users.0[*i].len() == 1).collect();
+        let mut size = sc.size_of(&mut inos.iter());
+        let rest = sc.other[&key];
+        size.add(rest);
+        let mut alone_size = sc.size_of(&mut alone.into_iter());
+        alone_size.add(rest);
+        let role = if cur.as_deref() == Some(&v) {
+            "current"
+        } else if prev.as_deref() == Some(&v) {
+            "previous"
+        } else {
+            "kept"
         };
-        let mut all: HashSet<Ino> = HashSet::new();
-        for v in st.versions(name)? {
-            let key = (name.clone(), v.clone());
-            let inos = &per_version[&key];
-            let alone: Vec<&Ino> = inos.iter().filter(|i| users.0[*i].len() == 1).collect();
-            let mut size = size_of(&mut inos.iter());
-            let rest = other[&key];
-            size.add(rest);
-            let mut alone_size = size_of(&mut alone.into_iter());
-            alone_size.add(rest);
-            let role = if cur.as_deref() == Some(&v) {
-                "current"
-            } else if prev.as_deref() == Some(&v) {
-                "previous"
-            } else {
-                "kept"
-            };
-            p.versions.push(VersionSpace { version: v, role, size, alone: alone_size });
-            p.package.add(rest);
-            p.own.add(rest);
-            all.extend(inos.iter().copied());
-        }
-        for i in &all {
-            let Some(md) = meta.get(i) else { continue };
-            p.package.add_md(md);
-            if users.0[i].iter().all(|(n, _)| n == name) {
-                p.own.add_md(md);
-            } else {
-                p.shared.add_md(md);
-            }
-            if !store_inos.contains(i) && !manifests.contains(i) {
-                p.copies += 1;
-            }
-        }
-        out.push(p);
+        p.versions.push(VersionSpace { version: v, role, size, alone: alone_size });
+        p.package.add(rest);
+        p.own.add(rest);
+        all.extend(inos.iter().copied());
     }
+    for i in &all {
+        let Some(md) = sc.meta.get(i) else { continue };
+        p.package.add_md(md);
+        if sc.users.0[i].iter().all(|(n, _)| n == name) {
+            p.own.add_md(md);
+        } else {
+            p.shared.add_md(md);
+        }
+        if !store_inos.contains(i) && !sc.manifests.contains(i) {
+            p.copies += 1;
+        }
+    }
+    Ok(p)
+}
+
+/// The store part: its files (unused ones counted apart), the trash, and data folders of no installed program.
+fn store_space(st: &Store, users: &Users, names: &[String]) -> StoreSpace {
     let mut s = StoreSpace::default();
-    if only.is_some() {
-        // One program asked for: the store part (and walking orphan data folders) is left out.
-        return Ok((out, s));
-    }
-    if let Ok(rd) = fs::read_dir(st.content()) {
-        for e in rd.flatten() {
-            let Ok(md) = fs::symlink_metadata(e.path()) else { continue };
+    // What cannot be listed or looked at is left out of the counts, as before; why is an event.
+    let content = st.content();
+    if let Some(rd) = listing(&content) {
+        for e in fsx::entries(rd, &content, "space.unreadable") {
+            let Some(md) = fsx::look(&e.path(), "space.unreadable") else { continue };
             s.files += 1;
             s.size.add_md(&md);
             if md.is_file() && !users.0.contains_key(&(md.dev(), md.ino())) {
@@ -218,24 +245,37 @@ pub fn report(st: &Store, only: Option<&str>) -> Result<(Vec<ProgramSpace>, Stor
         });
     }
     let installed: HashSet<&String> = names.iter().collect();
-    if let Ok(rd) = fs::read_dir(&st.data) {
-        let mut orphans: Vec<(String, Size)> = rd
-            .flatten()
+    if let Some(rd) = listing(&st.data) {
+        let mut orphans: Vec<(String, Size)> = fsx::entries(rd, &st.data, "space.unreadable")
             .filter_map(|e| {
                 let n = e.file_name().to_string_lossy().to_string();
-                let dir = e.file_type().ok()?.is_dir();
+                let dir = e.file_type().map_err(|x| fsx::io_event("space.unreadable", &e.path(), &x)).ok()?.is_dir();
                 (dir && !n.starts_with('.') && !installed.contains(&n)).then(|| (n.clone(), data_space(&e.path()).map(|d| d.size).unwrap_or_default()))
             })
             .collect();
         orphans.sort_by(|a, b| a.0.cmp(&b.0));
         s.orphan_data = orphans;
     }
-    Ok((out, s))
+    s
 }
 
 fn store_inodes(st: &Store) -> HashSet<Ino> {
-    let Ok(rd) = fs::read_dir(st.content()) else { return HashSet::new() };
-    rd.flatten().filter_map(|e| fs::symlink_metadata(e.path()).ok()).map(|md| (md.dev(), md.ino())).collect()
+    let content = st.content();
+    let Some(rd) = listing(&content) else { return HashSet::new() };
+    fsx::entries(rd, &content, "space.unreadable").filter_map(|e| fsx::look(&e.path(), "space.unreadable")).map(|md| (md.dev(), md.ino())).collect()
+}
+
+/// A folder's listing for the counts: not there is none (nothing to count), another failure is an event.
+fn listing(dir: &Path) -> Option<fs::ReadDir> {
+    match fs::read_dir(dir) {
+        Ok(rd) => Some(rd),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                fsx::io_event("space.unreadable", dir, &e);
+            }
+            None
+        }
+    }
 }
 
 /// Disk use of one inode: `st_blocks * 512`. A file system that leaves st_blocks 0 for a non-empty regular file
@@ -253,7 +293,7 @@ pub fn disk_of(md: &fs::Metadata) -> u64 {
 /// file system: like `du -x`, a mount point inside counts as its folder but is not descended into. Unreadable
 /// folders are skipped; the count of them is returned.
 fn walk(top: &Path, f: &mut dyn FnMut(&fs::Metadata)) -> usize {
-    let Ok(md) = fs::symlink_metadata(top) else { return 0 };
+    let Some(md) = fsx::look(top, "space.unreadable") else { return 0 };
     if !md.is_dir() {
         return 0;
     }
@@ -266,7 +306,7 @@ fn walk(top: &Path, f: &mut dyn FnMut(&fs::Metadata)) -> usize {
             unreadable += 1;
             continue;
         };
-        for e in rd.flatten() {
+        for e in fsx::entries(rd, &d, "space.unreadable") {
             let p = e.path();
             let Ok(md) = fs::symlink_metadata(&p) else {
                 unreadable += 1;
@@ -282,7 +322,7 @@ fn walk(top: &Path, f: &mut dyn FnMut(&fs::Metadata)) -> usize {
 }
 
 fn data_space(dir: &Path) -> Option<DataSpace> {
-    let md = fs::symlink_metadata(dir).ok()?;
+    let md = fsx::look(dir, "space.unreadable")?;
     if !md.is_dir() {
         return None;
     }
@@ -299,10 +339,10 @@ fn data_space(dir: &Path) -> Option<DataSpace> {
     let dev = md.dev();
     let mut stack = vec![(dir.to_path_buf(), String::new())];
     while let Some((p, rel)) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&p) else { continue };
-        for e in rd.flatten() {
+        let Some(rd) = listing(&p) else { continue };
+        for e in fsx::entries(rd, &p, "space.unreadable") {
             // Real folders on the same file system only (the same rule as walk).
-            if !fs::symlink_metadata(e.path()).map(|m| m.is_dir() && m.dev() == dev).unwrap_or(false) {
+            if !fsx::look(&e.path(), "space.unreadable").is_some_and(|m| m.is_dir() && m.dev() == dev) {
                 continue;
             }
             let n = e.file_name().to_string_lossy().to_string();

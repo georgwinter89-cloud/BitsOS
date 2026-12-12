@@ -45,6 +45,10 @@ pub struct Planned {
     pub download: u64,
     /// A removal that leaves the data folder (`keep_data`, CR-PK-7a-1); false for every other plan.
     pub keep_data: bool,
+    /// The Zusätze the plan took (CR-PK-7a-2); empty for a removal.
+    pub with: Vec<String>,
+    /// PK-F: an install of a package file (the service's copy); None for every other plan.
+    pub file: Option<crate::fileplan::FilePlan>,
     pub made: Instant,
 }
 
@@ -106,7 +110,7 @@ mod tests {
     #[test]
     fn once_and_not_after_ttl() {
         let t = Instant::now();
-        let p = Planned { action: Action::Install, name: "jq".into(), program: "jq".into(), parts: vec![], download: 0, keep_data: false, made: t };
+        let p = Planned { action: Action::Install, name: "jq".into(), program: "jq".into(), parts: vec![], download: 0, keep_data: false, with: Vec::new(), file: None, made: t };
         let mut ps = Plans::default();
         let a = ps.add(p.clone());
         let b = ps.add(p.clone());

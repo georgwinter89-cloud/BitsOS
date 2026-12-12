@@ -18,6 +18,14 @@ struct Listener {
 /// namespace's loopback only.
 pub struct ProgListener(Prog);
 
+/// A program listener's connection buffers: its own sizes (SO_RCVBUF/SO_SNDBUF), or the kept pool's (the
+/// reserve, `TCP_BITSOS_RESERVE`: the pool's sockets are made once with fixed sizes and reused).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProgBufs {
+    Own(usize, usize),
+    Reserve,
+}
+
 enum Prog {
     Stack(Listener),
     Lo(LoListener),
@@ -43,7 +51,7 @@ impl ProgListener {
         }
         let queue = Arc::new(AcceptQueue::new());
         if addr.ip.is_unspecified() || addr.ip.is_loopback() {
-            lo.register_side(addr.port, side, &queue)?;
+            lo.register_side(addr, side, &queue)?;
         }
         Ok(ProgListener(Prog::Lo(LoListener { queue })))
     }
@@ -62,9 +70,16 @@ impl ProgListener {
         }
     }
     pub fn pending(&self) -> usize {
+        self.queue().len()
+    }
+    /// The listening socket names its wait queue (accepts, poll and epoll wait there).
+    pub(crate) fn set_wait_queue(&self, q: Arc<vfs::poll::PollQueue>) {
+        self.queue().set_wait_queue(q);
+    }
+    fn queue(&self) -> &AcceptQueue {
         match &self.0 {
-            Prog::Stack(l) => l.shared.queue.len(),
-            Prog::Lo(l) => l.queue.len(),
+            Prog::Stack(l) => &l.shared.queue,
+            Prog::Lo(l) => &l.queue,
         }
     }
 }
@@ -93,8 +108,8 @@ impl Drop for Listener {
         self.stack.listeners_gen.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         // The reserve shrinks first, so the listening sockets given back below are freed (a listener started
         // again makes new ones while memory is there).
-        if self.shared.reserve && !self.shared.ip.is_loopback() {
-            self.stack.kept_reserve(super::iface::listen_want(&self.shared), false);
+        if self.shared.pooled() {
+            self.stack.kept_reserve(super::iface::listen_per_card(&self.shared), false);
         }
         let now = self.stack.now();
         for i in self.stack.iface_list() {
@@ -108,19 +123,9 @@ impl Drop for Listener {
 impl KSocket for Stack {
     /// Every listener the kernel's stack makes is private-only (NW-4, spec §2.4, B8: "every BitsOS service listens
     /// on private addresses only", V1 for MCP and listening programs alike): a SYN from outside RFC 1918 gets RST
-    /// before any state. Only `tcp_listen_public` (tests) makes another kind.
+    /// before any state (`iface::refuse_public`). Only `tcp_listen_public` (tests) makes another kind.
     fn tcp_listen(&self, addr: SockAddr, backlog: usize) -> Result<Box<dyn TcpListener>, NetError> {
-        self.listen_with(addr, backlog, true, false)
-    }
-
-    /// The lifeline's listener (MCP): private-only as every listener, plus the reserve (NW-4, V2-PLAN §6): its
-    /// listening sockets (at least `iface::RESERVE_MIN` per card, made now while memory is there) come from the
-    /// stack's kept pool and return to it after each connection; the pool also holds `RESERVE_MIN` idle spares per
-    /// card (made now, topped up every round while memory is there) that refill the listening sockets an accept
-    /// used. So a program that empties the heap cannot take MCP away. SYNs from outside the private networks are aborted in SYN-RECEIVED inside the round that
-    /// received them, so the peer gets RST instead of SYN-ACK and nothing is allocated (`iface::refuse_public`).
-    fn tcp_listen_private(&self, addr: SockAddr, backlog: usize) -> Result<Box<dyn TcpListener>, NetError> {
-        self.listen_with(addr, backlog, true, true)
+        self.listen_with(addr, backlog, true)
     }
 
     fn tcp_connect(&self, to: SockAddr, timeout_ns: Option<u64>) -> Result<Box<dyn TcpStream>, NetError> {
@@ -136,26 +141,32 @@ impl Stack {
     /// Whether a listener of this stack (the kernel's or a program's) holds `port` on `ip` or on 0.0.0.0.
     pub(crate) fn listening_on(&self, ip: crate::Ipv4, port: u16) -> bool {
         let cards = self.listeners.lock().iter().any(|x| x.port == port && !x.queue.is_closed() && (x.ip == ip || x.ip.is_unspecified() || ip.is_unspecified()));
-        cards || ((ip.is_loopback() || ip.is_unspecified()) && self.lo.is_listening(port))
+        cards || ((ip.is_loopback() || ip.is_unspecified()) && self.lo.is_listening(ip, port))
     }
 
     /// A listener that also takes peers outside the private networks. Not reachable through `KSocket` (B8: no
     /// BitsOS service listens publicly); a deliberate test-only escape hatch (ktests and host tests only, C1).
-    pub fn tcp_listen_public(&self, addr: SockAddr, backlog: usize) -> Result<Box<dyn TcpListener>, NetError> {
-        self.listen_with(addr, backlog, false, false)
+    #[cfg(any(test, target_os = "none"))]
+    pub(crate) fn tcp_listen_public(&self, addr: SockAddr, backlog: usize) -> Result<Box<dyn TcpListener>, NetError> {
+        self.listen_with(addr, backlog, false)
     }
 
-    fn listen_with(&self, addr: SockAddr, backlog: usize, private_only: bool, reserve: bool) -> Result<Box<dyn TcpListener>, NetError> {
-        self.listen_inner(addr, Side::V4, backlog, private_only, reserve, policy::Subject::KERNEL, None).map(|l| Box::new(l) as Box<dyn TcpListener>)
+    fn listen_with(&self, addr: SockAddr, backlog: usize, private_only: bool) -> Result<Box<dyn TcpListener>, NetError> {
+        self.listen_inner(addr, Side::V4, backlog, private_only, policy::Subject::KERNEL, None).map(|l| Box::new(l) as Box<dyn TcpListener>)
     }
 
     /// A program's listener (NW-5): private networks only like every listener of this stack, its owner named in
-    /// the records of what it accepts, `rx`/`tx` buffer sizes for its connections.
-    pub(crate) fn listen_prog(&self, addr: SockAddr, side: Side, backlog: usize, owner: policy::Subject, rx: usize, tx: usize) -> Result<ProgListener, NetError> {
-        self.listen_inner(addr, side, backlog, true, false, owner, Some((rx, tx))).map(|l| ProgListener(Prog::Stack(l)))
+    /// the records of what it accepts. `bufs`: its connections' buffer sizes, or the reserve (W67 MR, V2-PLAN
+    /// §6): its listening sockets (at least `iface::RESERVE_MIN` per card, made now while memory is there) come
+    /// from the stack's kept pool and return to it after each connection; the pool also holds `RESERVE_MIN` idle
+    /// spares per card (made now, topped up every round while memory is there) that refill the listening sockets
+    /// an accept used, and their slots in the socket table are held back from every other socket. So a program
+    /// that empties the heap cannot take bitsmcp's listener away. The reserve's sockets carry the pool's sizes.
+    pub(crate) fn listen_prog(&self, addr: SockAddr, side: Side, backlog: usize, owner: policy::Subject, bufs: ProgBufs) -> Result<ProgListener, NetError> {
+        self.listen_inner(addr, side, backlog, true, owner, Some(bufs)).map(|l| ProgListener(Prog::Stack(l)))
     }
 
-    fn listen_inner(&self, addr: SockAddr, side: Side, backlog: usize, private_only: bool, reserve: bool, owner: policy::Subject, prog: Option<(usize, usize)>) -> Result<Listener, NetError> {
+    fn listen_inner(&self, addr: SockAddr, side: Side, backlog: usize, private_only: bool, owner: policy::Subject, prog: Option<ProgBufs>) -> Result<Listener, NetError> {
         let st = self.this()?;
         if addr.port == 0 {
             return Err(NetError::Other);
@@ -166,7 +177,6 @@ impl Stack {
             backlog: backlog.max(1),
             queue: Arc::new(AcceptQueue::new()),
             private_only,
-            reserve,
             owner,
             prog,
             settling: core::sync::atomic::AtomicBool::new(true),
@@ -179,15 +189,15 @@ impl Stack {
             }
             // 127.x and 0.0.0.0 listeners also hear the loopback.
             if addr.ip.is_unspecified() || addr.ip.is_loopback() {
-                st.lo.register_side(addr.port, side, &shared.queue)?;
+                st.lo.register_side(addr, side, &shared.queue)?;
             }
             if side.has_v4() && !addr.ip.is_loopback() {
                 l.push(shared.clone());
                 st.listeners_gen.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
             }
         }
-        if reserve && !addr.ip.is_loopback() {
-            st.kept_reserve(super::iface::listen_want(&shared), true);
+        if shared.pooled() {
+            st.kept_reserve(super::iface::listen_per_card(&shared), true);
         }
         let listener = Listener { shared: shared.clone(), stack: st };
         if !addr.ip.is_loopback() {
@@ -203,7 +213,7 @@ impl Stack {
             }
             // The reserve's idle spares exist before the caller hears "listening" (a heap emptied right after
             // still lets the first accepts be refilled); short is logged and retried by every poll round.
-            if reserve {
+            if shared.reserve() {
                 st.top_up_kept(false);
             }
         }
@@ -211,7 +221,7 @@ impl Stack {
         st.kick();
         let k = st.kept_info();
         klog::event!(Info, "net", "tcp.listen", ip = ip_str(addr.ip), port = addr.port, backlog = backlog, private_only = private_only,
-            reserve = reserve, kept_made = k.made, pid = owner.pid);
+            reserve = shared.reserve(), kept_made = k.made, pid = owner.pid);
         Ok(listener)
     }
 

@@ -18,6 +18,10 @@
 #     Its own cp.dmar.enable_refused: with a blocking IOMMU verdict no function is given bus master (B7).
 # Any line that names a panic, a #GP or a #UD in any of the three logs is red.
 # What this cannot show: HWP (KVM shows no HWP bit), P and E cores, the real registers' values, CPUID 0x15 (KVM hides it).
+# proves: on a bare-looking Intel machine (no hypervisor bit, MWAIT, DMAR) no unguarded MSR access ends the boot, and the Gaming-PC's remote ktest list passes
+# run: gate
+# vcpus: 20
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"
@@ -108,7 +112,7 @@ image_and_boot bare-boot 75 "$BARE_CONFIG" "${BARE[@]}"
 L="$RUN/bare-boot.log"
 check "$L" 'smp done cpus=4 planned=3 up=3 failed=0' "bare boot: every CPU up"
 check "$L" 'ul init.start pid=1' "bare boot: init started"
-check "$L" 'init: started the console shell /bin/sh' "bare boot: the console shell came up"
+check "$L" 'init: (started the console shell /bin/sh|first start: asking for the sudo password)' "bare boot: the console shell came up"
 check "$L" 'klog metrics.start period_s=2 .*temps="not an AMD CPU" rapl="no AMD RAPL' "bare boot: the sampler runs and leaves AMD's sensors alone"
 check "$L" 'acpi dma.state verdict=free blocked=false' "bare boot: DMA is free"
 # The sampler's rounds went by (every 2 s): the log reaches well past the boot.

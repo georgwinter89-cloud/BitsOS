@@ -10,7 +10,6 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use std::path::PathBuf;
 
 use super::hookbus::HookBus;
 use super::*;
@@ -23,15 +22,9 @@ use crate::tables::fw_feat::*;
 use crate::tables::regs::*;
 use crate::trace::{OpKind, TraceEntry};
 
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::test_desk::desk("werkzeuge/plattform/wlan"))
-}
-
 /// The firmware file, read only (spec/wlan.md §2.2); missing fails the test
 fn file() -> Vec<u8> {
-    let p = wlan_dir().join("firmware/rtw8852b_fw-2.bin");
+    let p = crate::test_desk::wlan_dir().join("firmware/rtw8852b_fw-2.bin");
     std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
@@ -673,8 +666,7 @@ fn status_2_every_try_five_tries_with_dumps() {
         ),
         "status 2: checksum fail: {err:?}"
     );
-    assert_eq!(err.fw_status(), Some(2));
-    assert_eq!(download::fwdl_status_text(2), Some("fw checksum fail"));
+    assert_eq!(err.fw_status(), Some(RTW89_FWDL_CHECKSUM_FAIL));
     assert_eq!(
         bad.count(2, R_AX_DBG_PORT_SEL),
         75,
@@ -907,7 +899,7 @@ fn early_h2c_and_ofld_cfg_after_the_download() {
             st.st.ready,
             st.st.h2c_seq,
             st.st.early_h2c.len(),
-            fw.has_feat(RTW89_FW_FEATURE_SCAN_OFFLOAD)
+            fw.has_feat_name("SCAN_OFFLOAD")
         ),
         (true, 1, 0, true),
         "state after the download and one H2C"
@@ -1248,7 +1240,7 @@ fn t2_chip() -> MemBus {
 }
 
 fn golden() -> Vec<String> {
-    let p = wlan_dir().join("bringup-golden.txt");
+    let p = crate::test_desk::wlan_dir().join("bringup-golden.txt");
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     text.lines()
         .filter(|l| !l.is_empty())

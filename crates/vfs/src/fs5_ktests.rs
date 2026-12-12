@@ -1,6 +1,6 @@
 //! FS-5 ktests: the page cache on real frames, the `/tmp` and `/dev/shm` mounts, the pools (ENOSPC/ENOMEM),
 //! the Chromium shm pattern at the backing level (MM's fault path on top is tested by `vfs-sys` once MM's side
-//! is in). All Safe and rerunnable in one boot: unique names, the pool limit restored, everything removed.
+//! is in). All Safe and rerunnable in one boot: unique names, everything removed.
 
 use crate::abi::{O_CREAT, O_EXCL, O_RDWR};
 use crate::mmap::{self, MapBacking, MAP_SHARED};
@@ -19,7 +19,9 @@ use uapi::errno::*;
 const P: u64 = 4096;
 static RUN: AtomicU64 = AtomicU64::new(0);
 
-/// `/tmp` and `/dev/shm` are tmpfs instances of their own (1777), bounded only by the system pool.
+/// `/tmp`, `/dev/shm` and the root are tmpfs instances of their own (1777 for the two), each of Linux's default
+/// size, half of RAM (`shmem_default_max_blocks`) as RAM was when it was mounted (the initramfs module goes back
+/// to the frame allocator after `vfs::init` mounted them); /proc/mounts shows no size for them, statfs reports it.
 fn mounts() -> TestResult {
     let ns = crate::root_ns();
     let root_dev = ns.root_path().attr().dev;
@@ -30,13 +32,20 @@ fn mounts() -> TestResult {
         kassert!(p.is_mount_root() && p.mnt.sb.fstype == "tmpfs", "{path}: {} mount root {}", p.mnt.sb.fstype, p.is_mount_root());
         kassert!(a.mode == uapi::S_IFDIR | 0o1777, "{path}: mode {:o}", a.mode);
         kassert!(a.dev != root_dev && !devs.contains(&a.dev), "{path}: dev {:#x} not its own", a.dev);
-        kassert!(p.mnt.sb.pool.size().is_none(), "{path} has its own size {:?}", p.mnt.sb.pool.size());
         devs.push(a.dev);
     }
-    let lim = pool::system_limit();
-    let total = mm_core::frames().map(|f| f.stats().total_bytes).unwrap_or(0);
-    // Exact: measured again after the initramfs module went back to the frame allocator (D4, INT-A1d).
-    kassert!(lim == pool::limit_for(total), "pool {lim} pages of {} (RAM minus POOL_KEEP: {})", total / P, pool::limit_for(total));
+    let total = mm_core::frames().map_or(0, |f| f.stats().total_bytes) / P;
+    let released = mm_core::boot_buddy().map_or(0, |b| b.released_module_bytes()) / P;
+    for path in ["/", "/tmp", "/dev/shm"] {
+        let p = ns.lookup_path(path.as_bytes(), true).map_err(|e| format!("{path}: {e}"))?;
+        let size = p.mnt.sb.pool.size().ok_or_else(|| format!("{path} has no size"))?;
+        kassert!(size <= total / 2 && size >= total.saturating_sub(released) / 2, "{path}: {size} pages, half of RAM is {} ({released} pages came back later)", total / 2);
+        kassert!(!p.mnt.sb.options().contains("size="), "{path} shows a size: {}", p.mnt.sb.options());
+        let st = crate::statfs::of(&p.mnt.sb, false).map_err(|e| format!("statfs {path}: {e}"))?;
+        kassert!(st.blocks == size, "{path}: statfs {} blocks, size {size}", st.blocks);
+    }
+    let shm = crate::memfd::shm_mount();
+    kassert!(shm.sb.pool.size().is_none(), "the kernel's own instance has a size: {:?}", shm.sb.pool.size());
     Ok(())
 }
 ktest!("fs.cache.mounts", Safe, mounts);
@@ -72,8 +81,9 @@ fn frames() -> TestResult {
 }
 ktest!("fs.cache.frames", Safe, frames);
 
-/// The pools (FS-14: pages charged when allocated): a mount's own size and the system pool both answer ENOSPC
-/// (a short write first), a growing ftruncate is free; both give everything back.
+/// The pools (FS-14: pages charged when allocated): a mount's own size answers ENOSPC (a short write first), a
+/// growing ftruncate is free; everything goes back. (The system's commit refusing a tmpfs page, overcommit mode 2,
+/// is `mm.commit.system_limit`: mode 2 holds the whole machine.)
 fn pools() -> TestResult {
     let ns = MountNs::new_empty();
     let c = Ctx::kernel(&ns);
@@ -88,15 +98,11 @@ fn pools() -> TestResult {
     let g = c.open(None, b"/big/g", O_CREAT | O_RDWR, 0o600).map_err(|e| format!("open: {e}"))?;
     let gi = g.inode().ok_or("no inode")?.clone();
     let charged = pool::system_charged();
-    // The limit is on data and metadata together (review INT-A1d fs 1): two pages above what is in use now.
-    pool::set_system_limit(Some(pool::system_used() + 2));
+    kassert!(big.sb.pool.size() == tmpfs::default_size(), "a mount without size= has the default: {:?}", big.sb.pool.size());
     let r1 = gi.truncate(3 * P);
     let r2 = g.pwrite(0, &vec![2u8; 3 * P as usize]);
-    let r3 = g.pwrite(2 * P, b"y");
-    pool::set_system_limit(None);
-    kassert!(r1 == Ok(()), "ftruncate past the system pool is free: {r1:?}");
-    kassert!(r2 == Ok(2 * P as usize), "write at the system pool: {r2:?}");
-    kassert!(r3 == Err(ENOSPC), "write past the system pool: {r3:?}");
+    kassert!(r1 == Ok(()) && r2 == Ok(3 * P as usize), "ftruncate {r1:?}, write {r2:?}");
+    kassert!(pool::system_charged() == charged + 3, "three pages charged: {} -> {}", charged, pool::system_charged());
     drop((f, g, i, gi));
     for p in [b"/small/f".as_slice(), b"/big/g"] {
         c.unlink(None, p).map_err(|e| format!("unlink: {e}"))?;

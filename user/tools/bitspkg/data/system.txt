@@ -1,8 +1,9 @@
 # Packages that are parts of a Linux system, not programs (plan 1.5). bitspkg refuses them with the reason.
 # One rule per line: `PATTERN SCOPE REASON`. PATTERN is a package name with `*` for any text. SCOPE `top`: refused
 # when asked for as the program; `all`: also refused when a program's closure needs it (the program then is
-# refused, naming the part). The file rule (usr/lib/modules, usr/lib/firmware, boot/, hooks and units only) is
-# checked on the package's file list once it is downloaded (PK-6d).
+# refused, naming the part). The file rule (policy::system_by_files: usr/lib/modules, usr/lib/firmware, boot/
+# refuse; hooks and units only leave the package out below the top level) reads the sources' file lists (.files)
+# before any download and the downloaded package's real list after it.
 linux all Linux-Kern: BitsOS hat seinen eigenen Kern
 linux-firmware* all Firmware: BitsOS bringt die Firmware seiner Geräte selbst mit
 linux-* top Linux-Kern oder ein Teil davon: BitsOS hat seinen eigenen Kern

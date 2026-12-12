@@ -54,13 +54,13 @@ async fn do_action(bus: &Bus, app: &str, path: &str, prefer: &[&str], first_else
 }
 
 async fn select_in(bus: &Bus, app: &str, parent: &str, index: i32) -> bool {
-    bus.call::<_, bool>(app, parent, atspi::SELECTION, "SelectChild", &(index,)).await.unwrap_or(false)
+    bus.or(bus.call::<_, bool>(app, parent, atspi::SELECTION, "SelectChild", &(index,)).await, app, "SelectChild", false)
 }
 
 /// Selects `path` in its parent (an option of a list or a menu). `press_else`: an option that its parent cannot
 /// select is pressed instead (how a menu's or a combo popup's items are chosen).
 async fn choose_item(bus: &Bus, app: &str, path: &str, parent: Option<&str>, press_else: bool) -> Done {
-    let index: i32 = bus.call(app, path, atspi::ACCESSIBLE, "GetIndexInParent", &()).await.unwrap_or(-1);
+    let index: i32 = bus.or(bus.call(app, path, atspi::ACCESSIBLE, "GetIndexInParent", &()).await, app, "GetIndexInParent", -1);
     if let Some(p) = parent.filter(|_| index >= 0) {
         if select_in(bus, app, p, index).await {
             return Ok(Acted::Done);
@@ -84,7 +84,7 @@ async fn find_option(bus: &Bus, app: &str, path: &str, want: &str) -> Option<(St
 
 async fn selects(bus: &Bus, app: &str, path: Option<&str>) -> bool {
     let Some(p) = path else { return false };
-    let ifaces: Vec<String> = bus.call(app, p, atspi::ACCESSIBLE, "GetInterfaces", &()).await.unwrap_or_default();
+    let ifaces: Vec<String> = bus.or(bus.call(app, p, atspi::ACCESSIBLE, "GetInterfaces", &()).await, app, "GetInterfaces", Default::default());
     ifaces.iter().any(|i| i == atspi::SELECTION)
 }
 
@@ -132,12 +132,12 @@ pub async fn act(bus: &Bus, app: &str, path: &str, parent: Option<&str>, frame: 
             },
         },
         "focus" => {
-            let ok: bool = bus.call(app, path, atspi::COMPONENT, "GrabFocus", &()).await.unwrap_or(false);
+            let ok: bool = bus.or(bus.call(app, path, atspi::COMPONENT, "GrabFocus", &()).await, app, "GrabFocus", false);
             if ok { Ok(Acted::Done) } else { no("Dieses Element kann nicht ausgewählt werden") }
         }
         "scroll" if !can(atspi::COMPONENT) => no("Dieses Element kann nicht ausgewählt werden"),
         "scroll" => {
-            let ok: bool = bus.call(app, path, atspi::COMPONENT, "ScrollTo", &(atspi::SCROLL_ANYWHERE,)).await.unwrap_or(false);
+            let ok: bool = bus.or(bus.call(app, path, atspi::COMPONENT, "ScrollTo", &(atspi::SCROLL_ANYWHERE,)).await, app, "ScrollTo", false);
             if ok { Ok(Acted::Done) } else { no("Das Programm kann nicht dorthin blättern") }
         }
         other => Err(format!("„{other}“ kann Durchblick hier nicht tun")),
@@ -149,7 +149,7 @@ pub async fn act(bus: &Bus, app: &str, path: &str, parent: Option<&str>, frame: 
 /// One that does not get there is left alone, so the text never lands elsewhere.
 async fn focus_for_desktop(bus: &Bus, app: &str, path: &str, frame: &str) -> Done {
     use crate::focus::Proof;
-    let grab = || async { bus.call::<_, bool>(app, path, atspi::COMPONENT, "GrabFocus", &()).await.unwrap_or(false) };
+    let grab = || async { bus.or(bus.call::<_, bool>(app, path, atspi::COMPONENT, "GrabFocus", &()).await, app, "GrabFocus", false) };
     if !grab().await {
         return no("Das Feld lässt sich nicht auswählen; es wurde nichts geschrieben");
     }
@@ -184,15 +184,15 @@ pub async fn select_all(bus: &Bus, app: &str, path: &str) -> Result<bool, String
     if n == 0 {
         return Ok(true);
     }
-    let have: i32 = bus.call(app, path, atspi::TEXT, "GetNSelections", &()).await.unwrap_or(0);
+    let have: i32 = bus.or(bus.call(app, path, atspi::TEXT, "GetNSelections", &()).await, app, "GetNSelections", 0);
     let set: bool = if have > 0 {
-        bus.call(app, path, atspi::TEXT, "SetSelection", &(0i32, 0i32, n)).await.unwrap_or(false)
+        bus.or(bus.call(app, path, atspi::TEXT, "SetSelection", &(0i32, 0i32, n)).await, app, "SetSelection", false)
     } else {
-        bus.call(app, path, atspi::TEXT, "AddSelection", &(0i32, n)).await.unwrap_or(false)
+        bus.or(bus.call(app, path, atspi::TEXT, "AddSelection", &(0i32, n)).await, app, "AddSelection", false)
     };
     if !set {
         return Ok(false);
     }
-    let got: (i32, i32) = bus.call(app, path, atspi::TEXT, "GetSelection", &(0i32,)).await.unwrap_or((0, 0));
+    let got: (i32, i32) = bus.or(bus.call(app, path, atspi::TEXT, "GetSelection", &(0i32,)).await, app, "GetSelection", (0, 0));
     Ok(got == (0, n) || got == (n, 0))
 }

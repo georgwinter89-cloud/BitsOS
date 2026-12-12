@@ -9,7 +9,7 @@
 //! Trusted base: building the slice from two linker symbols is the one unsafe operation here.
 #![no_std]
 #![feature(allow_internal_unsafe)]
-#![allow(internal_features)]
+#![allow(internal_features, reason = "allow_internal_unsafe is an internal feature; declare! needs it so the crates that expand the macro stay forbid(unsafe_code)")]
 
 /// A registry over the linker section `kreg_<name>` holding entries of type `T`.
 pub struct Registry<T: 'static> {
@@ -60,7 +60,7 @@ impl<T: 'static> Registry<T> {
 macro_rules! declare {
     ($vis:vis $NAME:ident : $T:ty = $sect:literal) => {
         $vis static $NAME: $crate::Registry<$T> = {
-            #[allow(improper_ctypes)]
+            #[allow(improper_ctypes, reason = "START and STOP are only the linker's section bounds, never read as C values; their type is the entry type so the bounds are typed pointers")]
             unsafe extern "C" {
                 #[link_name = concat!("__start_kreg_", $sect)]
                 static START: $T;

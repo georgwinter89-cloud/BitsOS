@@ -53,6 +53,7 @@ fn sys_all() -> System {
         devices: vec![("gpu".into(), "/dev/dri".into())],
         user_folders: vec!["Downloads".into(), "Documents".into()],
         fonts: Some(plan::SYSTEM_FONTS.into()),
+        prog_sockets: Vec::new(),
     }
 }
 
@@ -61,7 +62,7 @@ fn input<'a>(tree: &'a Fake, system: System, perms: &'a [Permission], env: &[(&s
         tree,
         tree_dir: T.into(),
         name: Some("probe".into()),
-        data: Some("/data/appdata/probe".into()),
+        data: Some(plan::Data::Dir("/data/appdata/probe".into())),
         home: "/data/home/1000".into(),
         user: "user".into(),
         system,
@@ -69,6 +70,7 @@ fn input<'a>(tree: &'a Fake, system: System, perms: &'a [Permission], env: &[(&s
         env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
         program: "/usr/bin/probe".into(),
         args: vec!["all".into()],
+        window: None,
     }
 }
 
@@ -324,9 +326,30 @@ fn the_systems_fonts_are_in_every_view_read_only() {
     assert!(!lines(&plan::build(&input(&with, none, &[], &[])).unwrap().ops).iter().any(|s| s.contains("/usr/share/fonts")));
     // A program named `fonts` keeps its data folder at ~/.local/share/fonts; the fonts go to fontconfig's ~/.fonts.
     let mut i = input(&with, sys_all(), &[], &[]);
-    (i.name, i.data) = (Some("fonts".into()), Some("/data/appdata/fonts".into()));
+    (i.name, i.data) = (Some("fonts".into()), Some(plan::Data::Dir("/data/appdata/fonts".into())));
     let p = plan::build(&i).unwrap();
     let l = lines(&p.ops);
     assert!(l.contains(&"ro-bind /usr/share/fonts -> /data/home/1000/.fonts".to_string()) && l.contains(&"bind /data/appdata/fonts -> /data/home/1000/.local/share/fonts".to_string()), "{l:?}");
     assert!(p.notes.iter().any(|n| n.starts_with("Schriften:")), "{:?}", p.notes);
+}
+
+/// PK-F/FP-1: the program-window sockets stay in the view of a program whose `.desktop` names a window; any other
+/// program finds /dev/null at the place of every one, whatever its WAYLAND_DISPLAY names, right after the runtime
+/// folder's bind.
+#[test]
+fn the_program_window_socket_only_for_a_program_with_a_window() {
+    let f = full_etc();
+    let sys = System { prog_sockets: vec!["/run/user/1000/wayland-0.prog".into(), "/run/user/1000/wayland-1.prog".into()], ..sys_all() };
+    let runtime = "bind /run/user/1000 -> /run/user/1000";
+    let mask = "ro-bind /dev/null -> /run/user/1000/wayland-1.prog";
+    let plain = plan::build(&input(&f, sys.clone(), &[], &[("WAYLAND_DISPLAY", "wayland-1")])).unwrap();
+    let ops = lines(&plain.ops);
+    let at = ops.iter().position(|o| o == runtime).unwrap();
+    assert_eq!((ops[at + 1].as_str(), ops[at + 2].as_str()), ("ro-bind /dev/null -> /run/user/1000/wayland-0.prog", mask), "{ops:?}");
+    assert!(plain.notes.iter().any(|n| n.contains("wayland-1.prog verdeckt")), "{:?}", plain.notes);
+    let windowed = plan::build(&Input { window: Some("probe".into()), ..input(&f, sys, &[], &[]) }).unwrap();
+    assert!(!lines(&windowed.ops).iter().any(|o| o == mask), "{:?}", windowed.ops);
+    assert!(windowed.notes.iter().any(|n| n == "Programmfenster: /run/user/1000/wayland-1.prog in der Sicht (X-BitsOS-Window=probe)"), "{:?}", windowed.notes);
+    let none = plan::build(&input(&f, sys_all(), &[], &[])).unwrap();
+    assert!(!none.notes.iter().any(|n| n.contains("Programmfenster")), "no socket, nothing to say");
 }

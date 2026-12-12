@@ -85,7 +85,8 @@ impl MapBacking for ShmMap {
 }
 
 /// shmat: the address it landed at. `SHMLBA` is the page size on x86.
-pub fn shmat(c: &Caller<'_>, mm: &AddressSpace, id: i32, shmaddr: u64, flg: i32) -> Result<u64, Errno> {
+/// `who`: the caller's memory limits (RLIMIT_AS holds for the attachment, as `do_mmap`'s).
+pub fn shmat(c: &Caller<'_>, who: &mm::Caller, mm: &AddressSpace, id: i32, shmaddr: u64, flg: i32) -> Result<u64, Errno> {
     if id < 0 {
         return Err(EINVAL);
     }
@@ -124,7 +125,7 @@ pub fn shmat(c: &Caller<'_>, mm: &AddressSpace, id: i32, shmaddr: u64, flg: i32)
         (path, i.segsz)
     };
     let backing = Arc::new(ShmMap { file: FileMap::new(path, !rdonly, true), seg: seg.clone(), ns: c.ns.clone(), size });
-    let r = mm.shm_attach(addr, size, prot, flg & SHM_REMAP != 0, !rdonly, backing);
+    let r = mm.shm_attach(who, addr, size, prot, flg & SHM_REMAP != 0, !rdonly, backing);
     if r.is_ok() {
         ATTACHES.inc();
     }

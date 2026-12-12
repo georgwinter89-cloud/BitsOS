@@ -21,6 +21,8 @@ fn main() {
     let mut mcp_socket = Some(std::env::var("BITSOS_MCP_SOCK").unwrap_or_else(|_| mcpreg::DEFAULT_SOCKET.into()));
     let mut it = args.iter().filter(|a| *a != "serve");
     while let Some(a) = it.next() {
+        // decision for Georg, cleanup-survey.md: an option without its value is the empty text and a deadline
+        // that is not a number 5 s, where the usage and exit 2 would be right (init passes these options).
         let mut v = || it.next().cloned().unwrap_or_default();
         match a.as_str() {
             "--stick" => paths.stick = v().into(),
@@ -37,7 +39,7 @@ fn main() {
         }
     }
     let socket = paths.socket.clone();
-    let reg = Registry::open(paths, Events::system(), deadline);
+    let reg = Registry::open(paths, Events::system("settingsd"), deadline);
     let listener = match server::bind(&socket, &reg) {
         Ok(l) => l,
         Err(e) => {
@@ -47,7 +49,7 @@ fn main() {
     };
     let shared = Arc::new(server::Shared::new(reg));
     if let Some(socket) = mcp_socket {
-        let b = mcp::Bridge { socket: socket.into(), shared: shared.clone(), events: Events::system() };
+        let b = mcp::Bridge { socket: socket.into(), shared: shared.clone(), events: Events::system("settingsd") };
         // Without the bridge settingsd still serves its socket; Claude then lacks only the tools.
         if let Err(e) = mcp::spawn(b) {
             eprintln!("settingsd: no MCP thread: {e}");

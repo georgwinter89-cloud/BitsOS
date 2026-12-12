@@ -28,6 +28,8 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 # SO_PEERSEC (the kernel's record of the asking program) without unsafe code here, as ctxd and assist use it.
 usys = { path = "../../tools/usys" }
+# B6 events (kmsg and stderr), the services' shared way.
+svcevents = { path = "../../lib/svcevents" }
 
 [profile.release]
 opt-level = 3

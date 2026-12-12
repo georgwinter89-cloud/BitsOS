@@ -4,6 +4,10 @@
 # output with the file. On V2 ktest fs.memfd.programs runs `basic` and fs.memfd.wl_shm runs the wl-client and
 # wl-compositor halves (the kernel hands the client's memfd to the compositor, as SCM_RIGHTS would), each half
 # compared with the wl-fork block; `cargo xtask abi-diff abi-memfd` compares `basic` (user/abi-tests/c/memfd.c).
+# proves: Linux itself gives exactly the memfd answers of host/tests/fs/memfd-linux.txt (basic, across fork, across a socket), which V2's memfd ktests are checked against
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "$BITSOS_ROOT"
 RUN="${BITSOS_RUN_DIR:-$(mktemp -d)}"

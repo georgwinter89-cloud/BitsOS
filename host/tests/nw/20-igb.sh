@@ -8,6 +8,10 @@
 # 3. two cards as on the Mini-PC, the first without link (QMP set_link off before the kernel runs), the
 #    second behind a PCIe root port: both run, the second carries traffic, the first gets its link later.
 # Fails if a run is red, if a test skipped because its card was missing, or if a scenario never reached QMP.
+# proves: the igc driver passes every ktest on QEMU's igb, survives a cable pull, and drives two cards as on the Mini-PC, never green for want of a card
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nw-20-igb}"
@@ -43,9 +47,12 @@ wait_line() { # $1 = pattern, $2 = log, $3 = seconds
     for _ in $(seq 1 "$n"); do grep -aq "$1" "$2" 2>/dev/null && return 0; sleep 0.1; done
     return 1
 }
+# QMP's socket comes once QEMU runs. xtask syncs the fresh images to the host's disk first (qemu_sync.rs), which
+# took 24 s alone on a busy /daten (desk 03.12.), so the wait follows the xtask, not a clock: it ends when the socket
+# is there or the xtask has ended without it.
 wait_sock() {
-    for _ in $(seq 1 100); do [ -S "$RUN_DIR/qmp.sock" ] && return 0; sleep 0.1; done
-    return 1
+    while kill -0 "$QPID" 2>/dev/null; do [ -S "$RUN_DIR/qmp.sock" ] && return 0; sleep 0.1; done
+    [ -S "$RUN_DIR/qmp.sock" ]
 }
 QPID=""
 QNAME=""

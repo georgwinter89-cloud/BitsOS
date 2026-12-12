@@ -25,7 +25,8 @@ pub fn is_vmd(vendor: u16, device: u16) -> bool {
 
 /// Buses behind a VMD: its configuration BAR holds 1 MiB per bus (vmd.c:1116 refuses a BAR under 1 MiB; this
 /// machine's 32 MiB BAR gives the 32 buses e0-ff Linux logs).
-pub fn buses_behind(cfgbar_bytes: u64) -> u32 {
+#[cfg(test)]
+pub(crate) fn buses_behind(cfgbar_bytes: u64) -> u32 {
     (cfgbar_bytes >> 20).min(256) as u32
 }
 

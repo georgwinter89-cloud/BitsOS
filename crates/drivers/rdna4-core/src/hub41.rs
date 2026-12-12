@@ -222,6 +222,8 @@ pub const GART_ENGINE: u32 = 17;
 pub const ENGINES: u32 = 18;
 /// `mmhub_v4_1_0_setup_vmid_config` walks contexts 1 to 15 (:311).
 pub const USER_CONTEXTS: u32 = 15;
+/// Every context of a hub, 0 to 15 (AMDGPU_NUM_VMID; `amdgpu_gmc_set_vm_fault_masks` walks them all).
+pub const CONTEXTS: u32 = USER_CONTEXTS + 1;
 
 /// mmhub_4_1_0_sh_mask.h; gc_12_0_0_sh_mask.h has every one of them at the same bits for GFXHUB's registers
 /// (`rdna4-regs`' test holds both).
@@ -254,6 +256,9 @@ pub mod f {
     pub const RETRY_PERMISSION_OR_INVALID_PAGE_FAULT: Field = Field::new(8, 0x0000_0100);
     /// RANGE, DUMMY_PAGE, PDE0, VALID, READ, WRITE and EXECUTE `_PROTECTION_FAULT_ENABLE_DEFAULT` of a context.
     pub const CONTEXT_FAULT_DEFAULTS: u32 = 0x0000_0800 | 0x0000_2000 | 0x0000_8000 | 0x0002_0000 | 0x0008_0000 | 0x0020_0000 | 0x0080_0000;
+    /// Wave 50: the same seven faults' `_ENABLE_INTERRUPT` bits, `vm_cntx_cntl_vm_fault` (gfxhub_v12_0.c:500-506,
+    /// mmhub_v4_1_0.c:495-501), which `amdgpu_gmc_set_vm_fault_masks` sets in each context's CNTL.
+    pub const CONTEXT_FAULT_INTERRUPTS: u32 = 0x0000_0400 | 0x0000_1000 | 0x0000_4000 | 0x0001_0000 | 0x0004_0000 | 0x0010_0000 | 0x0040_0000;
     /// The eleven `_PROTECTION_FAULT_ENABLE_DEFAULT` bits of MMVM_L2_PROTECTION_FAULT_CNTL (bits 2 to 12).
     pub const FAULT_DEFAULTS: u32 = 0x0000_1FFC;
     pub const ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY: Field = Field::new(18, 0x0004_0000);

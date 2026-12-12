@@ -228,7 +228,31 @@ fn a_browser_field_gets_the_focus_and_the_desktop_writes() {
     let mut all = Vec::new();
     flat(fe, &mut all);
     assert_eq!(all.iter().filter(|e| e["name"] == "Google Suche").count(), 1, "the hidden copy in the closed suggestions is not offered");
+    // A field's file that cannot be read (a folder in its place) ends the fake with the reason, never an empty text.
+    // The page is Google's now: its search box (field 10) is read.
+    std::fs::remove_file(dir.join("text.10")).unwrap();
+    std::fs::create_dir(dir.join("text.10")).unwrap();
+    let _ = atspid::client::ask(&sock, "tree", json!({"pid": pid, "window": "w9"}));
+    let mut ended = None;
+    wait_for("the fake's end", || {
+        ended = fake.0.try_wait().unwrap();
+        ended.is_some()
+    });
+    assert_eq!(ended.and_then(|s| s.code()), Some(1), "the fake ends with 1");
     drop(fake);
     drop(serve);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_control_file_the_fake_cannot_write_ends_it_with_the_reason() {
+    // A folder where the fake writes the focus: the first write fails, before the fake looks for a bus.
+    let dir = PathBuf::from(format!("/tmp/us-ax-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("focus")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_atspid-fake")).arg("--browser").arg(&dir).arg("--bus").arg(dir.join("bus")).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("atspid-fake: cannot write ") && err.contains("/focus"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

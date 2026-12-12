@@ -5,7 +5,7 @@
 //! 4.1 GB of it) and a 385 GiB "Linux data" partition without a file system. The table is built sparse (only the
 //! blocks that hold something), read through the same `table::scan` the boot uses. The serial is made up.
 
-use super::window::{Key, Why, boot_esp, check_table, foreign_esp, signature, validate};
+use super::window::{BootDisk, Key, Why, boot_esp, check_table, foreign_esp, signature, validate};
 use crate::table::{self, GUID_EFI_SYSTEM, GUID_LINUX_DATA, Scan};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -141,11 +141,12 @@ fn the_window_rules_on_georgs_lexar() {
 
     // /boot on that ESP takes writes only with both keys, both windows armed, and exactly that partition.
     let (armed, named) = (Some((data.first, data.blocks)), Some((esp.first, esp.blocks)));
-    assert_eq!(boot_esp(&Ok(data.clone()), &Ok(Some(esp.clone())), armed, named, TOTAL, &s, esp.first, esp.blocks), Ok(()));
-    assert!(boot_esp(&Ok(data.clone()), &Ok(None), armed, named, TOTAL, &s, esp.first, esp.blocks).is_err());
-    assert!(boot_esp(&Ok(data.clone()), &Ok(Some(esp.clone())), None, named, TOTAL, &s, esp.first, esp.blocks).is_err());
-    assert!(boot_esp(&Ok(data.clone()), &Ok(Some(esp.clone())), armed, named, TOTAL, &s, DATEN_FIRST, esp.blocks).is_err(), "the boot volume is not the ESP");
-    assert!(boot_esp(&Ok(data.clone()), &Ok(Some(esp)), armed, named, TOTAL, &s, ESP.0, 2048).is_err());
+    let disk = BootDisk { armed, named, total: TOTAL, scan: &s };
+    assert_eq!(boot_esp(&Ok(data.clone()), &Ok(Some(esp.clone())), &disk, esp.first, esp.blocks), Ok(()));
+    assert!(boot_esp(&Ok(data.clone()), &Ok(None), &disk, esp.first, esp.blocks).is_err());
+    assert!(boot_esp(&Ok(data.clone()), &Ok(Some(esp.clone())), &BootDisk { armed: None, ..disk }, esp.first, esp.blocks).is_err());
+    assert!(boot_esp(&Ok(data.clone()), &Ok(Some(esp.clone())), &disk, DATEN_FIRST, esp.blocks).is_err(), "the boot volume is not the ESP");
+    assert!(boot_esp(&Ok(data.clone()), &Ok(Some(esp)), &disk, ESP.0, 2048).is_err());
 }
 
 /// What Georg might do differently in the partition manager: a second ESP (the boot flag on the wrong partition),

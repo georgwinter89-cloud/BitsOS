@@ -16,7 +16,7 @@ def finde(name):
 
 def satz(installieren=False):
     """Der Satz „skripte“: je Programm installiert oder was es lädt. ``installieren=True`` installiert die
-    fehlenden (das darf root an der Konsole, nie der Assistent)."""
+    fehlenden (das darf root an der Konsole mit sudo, nie der Assistent ohne Georgs sudo-Erlaubnis)."""
     return bits("programm", "satz", *(["--installieren"] if installieren else []))["programs"]
 
 

@@ -25,7 +25,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use ksync::{SpinLock, WaitQueue};
 use uapi::errno::*;
 
-const SLICE_NS: u64 = 50_000_000;
 
 struct Event {
     wd: i32,
@@ -199,10 +198,7 @@ impl Group {
             if nonblock {
                 return Err(EAGAIN);
             }
-            if crate::dentry::interrupted() {
-                return Err(EINTR);
-            }
-            self.wq.wait_until_timeout(&|| self.queued() > 0, SLICE_NS);
+            crate::poll::wait_event_interruptible(&self.wq, || self.queued() > 0)?;
         }
     }
 

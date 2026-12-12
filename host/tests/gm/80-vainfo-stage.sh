@@ -9,6 +9,10 @@
 # library tried or started must lie in the tree's lib/.
 # The host needs (red without them, never skipped): bash, unshare with user namespaces (-rm), gcc and libva's headers
 # (/usr/include/va, pacman libva, which the stage needs too), and the BusyBox build of user/ports/busybox.
+# proves: the staged Mesa tree's VA-API resolves only inside the tree, carries the H.264/H.265 signs, and vainfo and the driver's init answer plainly without a device
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 ROOT=$PWD

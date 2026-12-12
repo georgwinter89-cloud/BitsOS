@@ -15,7 +15,7 @@ use super::power;
 pub const PCI_COMMAND: u16 = 0x04;
 pub const PCI_COMMAND_MASTER: u32 = 0x4;
 
-/// reg.h:332-334 (the emitted register list has only MAC_AX_MAC_ON)
+/// reg.h:332-334, the whole enum (the emitted register list has only MAC_AX_MAC_ON)
 pub const MAC_AX_MAC_OFF: u32 = 0;
 pub const MAC_AX_MAC_LPS: u32 = 2;
 

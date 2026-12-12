@@ -45,8 +45,6 @@ const NSEC: i64 = 1_000_000_000;
 const KTIME_MAX: i64 = i64::MAX;
 /// `KTIME_SEC_MAX`: a timespec with more seconds is KTIME_MAX (`timespec64_to_ktime`).
 const KTIME_SEC_MAX: i64 = KTIME_MAX / NSEC;
-/// A blocked read looks at the kill state this often (B4; expiries wake it at once).
-const SLICE_NS: u64 = 50_000_000;
 /// `struct itimerspec` (two timespecs: it_interval, then it_value).
 const ITIMERSPEC_SIZE: usize = 32;
 const O_RDWR: u64 = 2;
@@ -348,10 +346,8 @@ impl TimerFd {
                     return Ok(ticks);
                 }
             }
-            if vfs::dentry::interrupted() {
-                return Err(EINTR);
-            }
-            sh.wq.wait_until_timeout(|| sh.st.lock().ticks != 0 || vfs::dentry::interrupted(), SLICE_NS);
+            // Expiries, kills and signals (`sched::kick_thread`) wake it: no slice.
+            vfs::poll::wait_event_interruptible(&sh.wq, || sh.st.lock().ticks != 0)?;
         }
     }
 }

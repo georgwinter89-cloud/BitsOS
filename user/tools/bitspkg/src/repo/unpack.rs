@@ -1,8 +1,10 @@
-//! The compression of a sync database (or package): gzip (Arch's `.db`, through miniz_oxide), zstd (CachyOS's
-//! `.db` and every `.pkg.tar.zst`, through ruzstd) or none, found by the magic bytes as libarchive does
+//! The one way into a compressed archive (a sync database, a package, its `.MTREE`, a file list, a charmap,
+//! bitsupdate's tree pieces): gzip (Arch's `.db`, through miniz_oxide), zstd (CachyOS's `.db` and every
+//! `.pkg.tar.zst`, through ruzstd) or none, found by the magic bytes as libarchive does
 //! (pacman/lib/libalpm/util.c _alpm_open_archive uses archive_read_support_filter_all). Several gzip members and
-//! several zstd frames in a row are one stream (gzip(1) and zstd(1) both read them so). `Bounded` ends a stream
-//! that unpacks to more than a bound (R1: one input's bound, a database at most 256 MiB).
+//! several zstd frames in a row are one stream (gzip(1) and zstd(1) both read them so). [`open`] demands the bound
+//! on the unpacked bytes and counts them after the decoder (audit B3: a bound on the packed bytes let a small bomb
+//! through); the decoders and the counter are private, so no caller can unpack without one or count the wrong side.
 
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
@@ -15,8 +17,20 @@ fn bad(m: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m.into())
 }
 
-/// The unpacked bytes of `r`, whatever its compression.
-pub fn open<R: Read + 'static>(r: R) -> io::Result<Box<dyn Read>> {
+/// What an archive whose content is `size` bytes (a package's %ISIZE%, a part's signed byte count) may unpack to:
+/// the content, an eighth more for the archive's own headers and padding, and 64 MiB on top (R1, the package
+/// path's bound since PK-6d).
+pub fn bound(size: u64) -> u64 {
+    size.saturating_add(size / 8).saturating_add(64 << 20)
+}
+
+/// The unpacked bytes of `r`, whatever its compression; the stream ends with an error once more than `max`
+/// unpacked bytes came through (`what` names the input in that error).
+pub fn open<R: Read + 'static>(r: R, max: u64, what: &str) -> io::Result<Box<dyn Read>> {
+    Ok(Box::new(Bounded { r: decoder(r)?, got: 0, max, what: what.to_string() }))
+}
+
+fn decoder<R: Read + 'static>(r: R) -> io::Result<Box<dyn Read>> {
     let mut b = BufReader::with_capacity(64 << 10, r);
     let head = b.fill_buf()?.to_vec();
     if head.starts_with(&GZIP) {
@@ -52,7 +66,7 @@ pub fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0u32, |c, &b| t[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8))
 }
 
-pub struct Gz<R: BufRead> {
+struct Gz<R: BufRead> {
     r: R,
     st: Box<InflateState>,
     table: [u32; 256],
@@ -64,7 +78,7 @@ pub struct Gz<R: BufRead> {
 }
 
 impl<R: BufRead> Gz<R> {
-    pub fn new(r: R) -> Gz<R> {
+    fn new(r: R) -> Gz<R> {
         Gz { r, st: InflateState::new_boxed(DataFormat::Raw), table: crc_table(), crc: !0, size: 0, in_member: false, members: 0, done: false }
     }
 
@@ -191,7 +205,7 @@ type Frame<R> = ruzstd::decoding::StreamingDecoder<R, ruzstd::decoding::FrameDec
 
 /// Several frames in a row; each frame's content checksum (when its header has one) is checked at its end, as
 /// libarchive's zstd filter does through libzstd.
-pub struct Zstd<R: BufRead> {
+struct Zstd<R: BufRead> {
     idle: Option<R>,
     frame: Option<Frame<R>>,
     frames: u64,
@@ -199,7 +213,7 @@ pub struct Zstd<R: BufRead> {
 }
 
 impl<R: BufRead> Zstd<R> {
-    pub fn new(r: R) -> Zstd<R> {
+    fn new(r: R) -> Zstd<R> {
         Zstd { idle: Some(r), frame: None, frames: 0, hash: Default::default() }
     }
 }
@@ -237,25 +251,19 @@ impl<R: BufRead> Read for Zstd<R> {
 }
 
 /// Ends the stream with an error once more than `max` bytes came through.
-pub struct Bounded<R> {
-    r: R,
-    pub got: u64,
+struct Bounded {
+    r: Box<dyn Read>,
+    got: u64,
     max: u64,
     what: String,
 }
 
-impl<R: Read> Bounded<R> {
-    pub fn new(r: R, max: u64, what: &str) -> Bounded<R> {
-        Bounded { r, got: 0, max, what: what.to_string() }
-    }
-}
-
-impl<R: Read> Read for Bounded<R> {
+impl Read for Bounded {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let n = self.r.read(out)?;
         self.got += n as u64;
         if self.got > self.max {
-            return Err(bad(format!("{} entpackt mehr als {} MiB (Grenze je Datenbank)", self.what, self.max >> 20)));
+            return Err(bad(format!("{} entpackt mehr als {} MiB: abgelehnt", self.what, self.max >> 20)));
         }
         Ok(n)
     }

@@ -73,7 +73,7 @@ impl Client {
         let spawned = std::thread::Builder::new().name("bitscomp-pkg".into()).spawn(move || {
             let m = run(&socket, &job, &mut |m| tx.send(m).is_ok());
             if let Some(m) = m {
-                let _ = tx.send(m);
+                crate::report::receiver_may_be_gone(tx.send(m));
             }
         });
         if let Err(e) = spawned {

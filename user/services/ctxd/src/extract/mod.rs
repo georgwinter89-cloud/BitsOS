@@ -1,6 +1,7 @@
 //! Extraction (DESIGN §5): sniff by magic bytes, then extension; one extractor per kind. Runs inside a
 //! child process (`pool`), so a hostile file ends a worker, never the service.
 
+pub mod filter;
 pub mod mail;
 pub mod office;
 pub mod pdf;

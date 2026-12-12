@@ -137,6 +137,7 @@ impl KernelHeap {
     /// pointer into a hole of the physical map (small and large layout; nothing may be read there), a slab
     /// freed as a page run, and a later piece of a page run freed on its own. Each must be refused and
     /// counted, and nothing may change. Returns the number refused (`PROBE_REFUSALS`).
+    /// Ktest seam: used by mm's ktests.
     pub fn probe_bad_frees(&self) -> Result<u64, &'static str> {
         let l64 = Layout::from_size_align(64, 8).map_err(|_| "layout")?;
         let l512 = Layout::from_size_align(512, 8).map_err(|_| "layout")?;

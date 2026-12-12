@@ -190,7 +190,8 @@ pub fn impose(map: &mut BTreeMap<String, String>, lines: &[(&'static str, &'stat
 pub const WRITE_SWITCHES: &[&str] = &["nvme_write", "usb_msd_write", "stick_write"];
 
 /// The write switches forced off for `t` (with a named controller `nvme_write` is the stick's, for that one).
-pub fn write_switches(t: Tiers) -> impl Iterator<Item = &'static str> {
+#[cfg(test)]
+pub(crate) fn write_switches(t: Tiers) -> impl Iterator<Item = &'static str> {
     WRITE_SWITCHES.iter().copied().filter(move |k| !(t.nvme && NVME_RELEASED.contains(k)))
 }
 

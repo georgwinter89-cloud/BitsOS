@@ -10,7 +10,7 @@ pub const fn align(n: usize) -> usize {
     (n + 3) & !3
 }
 
-// nlmsg_type
+// nlmsg_type: the control types, all of them (include/uapi/linux/netlink.h).
 pub const NLMSG_NOOP: u16 = 1;
 pub const NLMSG_ERROR: u16 = 2;
 pub const NLMSG_DONE: u16 = 3;

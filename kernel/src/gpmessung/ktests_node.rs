@@ -121,7 +121,9 @@ fn ask(r: &Request) -> TestResult {
         kassert!(time::now_ns() < end, "the question did not come up within 5 s");
         sched::sleep_ns(10_000_000);
     }
-    sched::sleep_ns(report_page::ASK_ARM_NS + 300_000_000);
+    // `text_ask::open` sets the arming time to `time::now_ns()` plus ASK_ARM_NS before `standing` turns true, and
+    // `sleep_ns` returns only once that clock passed its end, so every key after this is handled after the arming.
+    sched::sleep_ns(report_page::ASK_ARM_NS);
     Ok(())
 }
 

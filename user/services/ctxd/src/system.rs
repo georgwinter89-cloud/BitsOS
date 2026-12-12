@@ -28,7 +28,9 @@ pub fn model_path(data: &Path) -> PathBuf {
 
 /// llama-server as V2 ships it: `/bin/ctxd-llama`, beside ctxd itself.
 fn llama_beside_me() -> PathBuf {
+    // Without its own path ctxd looks where V2 ships it, said.
     std::env::current_exe()
+        .map_err(|e| crate::event!("warn", "system.no_own_path", error = e.to_string(), fallback = "/bin/ctxd-llama"))
         .ok()
         .and_then(|e| e.parent().map(|d| d.join("ctxd-llama")))
         .unwrap_or_else(|| PathBuf::from("/bin/ctxd-llama"))
@@ -37,7 +39,7 @@ fn llama_beside_me() -> PathBuf {
 fn runtime_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         Some(r) => PathBuf::from(r),
-        None => PathBuf::from(format!("/run/user/{}", usys::geteuid().unwrap_or(1000))),
+        None => PathBuf::from(format!("/run/user/{}", usys::geteuid().expect("geteuid cannot fail"))),
     }
 }
 
@@ -69,7 +71,7 @@ pub fn model_ready(p: &Path) -> bool {
 /// between two looks means "start anew".
 pub fn fingerprint(c: &Context) -> String {
     let model = c.embedder.model.as_deref().is_some_and(model_ready);
-    format!("{}|model={model}", serde_json::to_string(c).unwrap_or_default())
+    format!("{}|model={model}", crate::util::json_line(c))
 }
 
 /// Never root (it reads the owner's files with the owner's rights, and root could read every user's).
@@ -86,7 +88,7 @@ pub fn refuse_root() -> Result<(), String> {
 /// and be restarted by init every few seconds for the whole boot).
 pub fn wait_for_data(data: &Path) {
     let parent = data.parent().unwrap_or(Path::new("/"));
-    let me = usys::geteuid().ok().map(|u| u as u32);
+    let me = Some(usys::geteuid().expect("geteuid cannot fail") as u32);
     let mut said = false;
     while !data_ready(parent, me) {
         if !said {
@@ -127,7 +129,7 @@ pub fn watch(base: Context, sock: PathBuf, running: String) {
         std::thread::sleep(if last_err.is_some() { LOOK_SOON } else { LOOK });
         let (c, err) = configured(&base, &sock);
         if err.is_some() && err != last_err && last_err.as_deref() != Some("") {
-            crate::event!("warn", "settings.unavailable", reason = err.clone().unwrap_or_default());
+            crate::event!("warn", "settings.unavailable", reason = err.clone());
         }
         last_err = err;
         let now = fingerprint(&c);
@@ -141,7 +143,11 @@ pub fn watch(base: Context, sock: PathBuf, running: String) {
 /// exec of the same program with the same arguments. Every descriptor is close-on-exec, so the socket, the
 /// llama-server pipe (its wrapper ends it) and the workers' pipes close; the new run binds the socket anew.
 pub fn restart() -> ! {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/bin/ctxd"));
+    // Without its own path the program where V2 ships it is started, said.
+    let exe = std::env::current_exe().unwrap_or_else(|e| {
+        crate::event!("warn", "service.restart_no_exe", error = e.to_string(), fallback = "/bin/ctxd");
+        PathBuf::from("/bin/ctxd")
+    });
     let e = std::process::Command::new(&exe).args(std::env::args_os().skip(1)).exec();
     eprintln!("ctxd: Neustart misslungen ({e}); init startet den Dienst neu");
     std::process::exit(1)

@@ -31,8 +31,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { connect, fnv1a64, McpError, readToken, upload } from './mcp-call.mjs';
-import { tokenFileFor } from './token.mjs';
+import { connect, deskOpts, fnv1a64, McpError, upload } from './mcp-call.mjs';
 
 // The install server's ports (the desk's range, open in the Gaming-PC's firewall). BITSOS_INSTALL_PORTS=<lo>-<hi>
 // moves it, for the lane's own tests only (host/tests convention: scenarios use their lane's port range).
@@ -108,8 +107,9 @@ if (opts.config) config = readBundleFile(opts.config).toString('utf8');
 const fnv = { KERNEL: fnv1a64(kernel), INITRD: fnv1a64(initrd) };
 console.log(`bundle: KERNEL ${kernel.length} bytes (fnv ${fnv.KERNEL}) from ${kernelFile}; INITRD ${initrd.length} bytes (fnv ${fnv.INITRD}) from ${initrdFile}`);
 
-let token;
-try { token = readToken(tokenFileFor(opts['token-file'], opts['gaming-pc'])); } catch (e) { fail(e.message, 2); }
+// The token, --tls and the key store's place, once (token.mjs deskFiles).
+let desk;
+try { desk = deskOpts(opts); } catch (e) { fail(e.message, 2); }
 
 // ---- the HTTP server (not with --upload) ----
 const dir = `/install-${randomBytes(6).toString('hex')}/`;
@@ -164,7 +164,7 @@ function parseAnswer(text) {
 // ---- BitsOS ----
 let session;
 try {
-  session = await connect(host, { token, tls: opts.tls, tokenFile: opts['token-file'] });
+  session = await connect(host, desk);
 } catch (e) {
   if (!(e instanceof McpError)) throw e;
   fail(`${e.message}: is BitsOS running with its MCP server (CONFIG.TXT token=...)?`, 2);
@@ -252,7 +252,7 @@ let back = null;
 while (!back && Date.now() - tReboot < backMs) {
   await sleep(1000);
   try {
-    const s = await connect(host, { token, ms: 3000, tls: opts.tls, tokenFile: opts['token-file'] });
+    const s = await connect(host, { ...desk, ms: 3000 });
     const line = await startLine(s);
     if (line !== before) back = { s, line };
   } catch (e) {
@@ -278,7 +278,7 @@ for (;;) {
     info = await back.s.call('reload_info', {});
   } catch (e) {
     if (!(e instanceof McpError)) throw e;
-    back.s = await connect(host, { token, ms: 3000, tls: opts.tls, tokenFile: opts['token-file'] }).catch((e) => { if (e.kind === 'pin') fail(e.message); return back.s; });
+    back.s = await connect(host, { ...desk, ms: 3000 }).catch((e) => { if (e.kind === 'pin') fail(e.message); return back.s; });
     info = null;
   }
   const m = info && /boot confirmation \(RB-6\): ([^\n]*)/.exec(info.text);

@@ -1,23 +1,34 @@
 #!/usr/bin/env python3
 """PK-6f on V2 through MCP (QEMU hostfwd) and the root console shell (QMP keys): bitspkgd.
-Usage: pk_daemon_check.py <kernel port> <bitsmcp port> <token> <qmp socket> <serial log> <http port> <slow port>.
+Usage: pk_daemon_check.py <bitsmcp port> <token> <qmp socket> <serial log> <http port> <slow port> <package file>.
 Exit 0 = green. The fixture mirror is the host's 127.0.0.1:<http port> (the guest's 10.0.2.2), the slow mirror the
 same at <slow port>. Root asks pkg.sock from the console; uid 1000 (the kernel's `run`) is neither root nor the
-compositor; Claude's tools go through bitsmcp (8766) and the installer with the test confirmer. The first refresh
-of the run is Claude's (programs_refresh): nothing is loaded before it, nothing is fetched before the yes."""
+compositor; Claude's tools go through bitsmcp and the installer with the test confirmer. Two clients over TLS
+(W65-1): `k`, the test image's key, the harness (run, read_file, write_file), and `s`, its second key without full
+access, whose requests go to the installer. This image has no /data (data_img_mb=0), so `k`'s full access comes
+per start (W65-3): root, at the console typed by QEMU's keyboard, starts the test confirmer, which answers k's one
+access question (1 h) and leaves. The first refresh
+of the run is Claude's (programs_refresh): nothing is loaded before it, nothing is fetched before the yes.
+PK-F with the real rights: the package file (made by `cargo xtask pkgfile`) lies in uid 1000's 0700 folder; root's
+bitspkgd reads it for uid 1000 only through its read-file child as uid 1000, and a root-only copy is refused."""
 import base64
 import http.client
 import json
 import os
 import re
-import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 sys.dont_write_bytecode = True
-KPORT, SPORT, TOKEN, QMP_PATH, LOG, HTTP, SLOW = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], int(sys.argv[6]), int(sys.argv[7])
+PORT, TOKEN, QMP_PATH, LOG, HTTP, SLOW, PF = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6]), sys.argv[7]
 D, BB = "/bin/bitspkgd", "/bin/busybox"
 W = "/tmp/pkd"
+PFNAME = os.path.basename(PF)
+# uid 1000's 0700 folder with the package file, and root's own 0700 folder with a 0600 copy of it.
+PFDIR, ROOTONLY = W + "/pf", "/tmp/pkd-root"
 next_id = 0
 
 
@@ -28,8 +39,8 @@ def need(cond, what, detail=""):
 
 
 class Client:
-    def __init__(self, port, wait_s):
-        self.port = port
+    def __init__(self, store, wait_s):
+        self.store = store
         end = time.time() + wait_s
         while True:
             try:
@@ -37,13 +48,13 @@ class Client:
                 return
             except (OSError, http.client.HTTPException, ValueError) as e:
                 if time.time() > end:
-                    raise SystemExit(f"RED: no MCP answer on 127.0.0.1:{port}: {e}")
+                    raise SystemExit(f"RED: no MCP answer on 127.0.0.1:{PORT}: {e}")
                 time.sleep(1)
 
     def rpc(self, method, params=None, timeout=120):
         global next_id
         next_id += 1
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=timeout, store=self.store)
         c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": next_id, "method": method, "params": params or {}}),
                   {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
         r = c.getresponse()
@@ -103,44 +114,6 @@ def wait_serial(pattern, what, timeout=60, after=0):
     raise SystemExit(f"RED: {what}: no /{pattern}/ in the serial log\n" + "\n".join(serial().splitlines()[-30:]))
 
 
-# QEMU qcodes on V2's German console layout ('-' where the US slash is, '/' = shift+7); no y/z (swapped).
-KEYS = {c: [c] for c in "abcdefghijklmnopqrstuvwx0123456789"}
-KEYS.update({" ": ["spc"], "-": ["slash"], "\n": ["ret"], "/": ["shift", "7"]})
-
-
-class Qmp:
-    def __init__(self, path):
-        end = time.time() + 60
-        while True:
-            try:
-                self.s = socket.socket(socket.AF_UNIX)
-                self.s.settimeout(30)
-                self.s.connect(path)
-                break
-            except OSError:
-                if time.time() > end:
-                    raise SystemExit("RED: no QMP socket")
-                time.sleep(0.5)
-        self.f = self.s.makefile("rw")
-        self.f.readline()
-        self.cmd("qmp_capabilities")
-
-    def cmd(self, name, args=None):
-        self.f.write(json.dumps({"execute": name, "arguments": args or {}}) + "\n")
-        self.f.flush()
-        while True:
-            r = json.loads(self.f.readline())
-            if "return" in r:
-                return r["return"]
-            if "error" in r:
-                raise SystemExit(f"RED: qmp {name}: {r['error']}")
-
-    def type(self, text):
-        for ch in text:
-            self.cmd("send-key", {"keys": [{"type": "qcode", "data": n} for n in KEYS[ch]], "hold-time": 40})
-            time.sleep(0.08)
-
-
 HEAD = f"""#!/bin/sh
 P={D}
 o() {{ n=$1; shift; "$@" > {W}/$OUT/$n.txt 2>&1; echo "exit $?" >> {W}/$OUT/$n.txt; }}
@@ -180,6 +153,31 @@ o appdata {BB} ls -a /data/appdata
 o trash {BB} ls -a /apps/.trash
 o space2 $P call '{{"op":"space","name":"jq"}}'
 o keys settings list
+o status $P call '{{"op":"status"}}'
+o fplan $P call '{{"op":"plan","action":"install","name":"foot","with":["xdg-utils"]}}'
+fid=$(pid fplan)
+o fbad $P call '{{"op":"plan","action":"install","name":"foot","with":["nothing-like-it"]}}'
+o fdo $P call "{{\\"op\\":\\"do\\",\\"plan_id\\":\\"$fid\\"}}"
+o finfo $P call '{{"op":"info","name":"foot"}}'
+o mkcache {BB} sh -c 'mkdir -p /data/appdata/foot/.cache/fontconfig && echo x > /data/appdata/foot/.cache/fontconfig/f'
+( cd /data/appdata/foot && exec {BB} sleep 30 ) &
+holder=$!
+{BB} sleep 1
+o fbusy $P call '{{"op":"clean","name":"foot"}}'
+kill $holder
+wait $holder
+o fclean $P call '{{"op":"clean","name":"foot"}}'
+o fcache {BB} ls -a /data/appdata/foot/.cache
+o frplan $P call '{{"op":"plan","action":"remove","name":"foot"}}'
+frid=$(pid frplan)
+o frdo $P call "{{\\"op\\":\\"do\\",\\"plan_id\\":\\"$frid\\"}}"
+o cleanall $P call '{{"op":"clean"}}'
+o nothing $P call '{{"op":"info","name":"nothing-like-it"}}'
+mkdir -p {ROOTONLY}
+chmod 700 {ROOTONLY}
+cp {PFDIR}/{PFNAME} {ROOTONLY}/{PFNAME}
+chmod 600 {ROOTONLY}/{PFNAME}
+o rootonly {BB} stat -c '%u %a' {ROOTONLY} {ROOTONLY}/{PFNAME}
 id > {W}/$OUT/id.txt
 chmod -R a+rX {W}/$OUT
 echo done > {W}/$OUT/done
@@ -234,7 +232,7 @@ def http_log():
 def first_refresh(k):
     """Claude asks for the first refresh (the Mini-PC on 12.11.: no list loaded, no tool to load one). The tool is
     class change: the kernel hands it to the installer as kind program, and nothing is fetched before the yes."""
-    s = Client(SPORT, 120)
+    s = Client(mcp_tls.ungranted_store(), 120)
     want = {"programs_search", "programs_info", "program_install", "program_remove", "programs_refresh"}
     end = time.time() + 60
     while time.time() < end and not want <= {t["name"] for t in s.rpc("tools/list")["tools"]}:
@@ -272,7 +270,8 @@ def first_refresh(k):
          "with the test confirmer's yes programs_refresh loads the lists and answers with one line per source", t)
     wait_serial(r"bitsinstall: request \d+ programs_refresh \(program\) from \S+: yes by dialog", "bitsinstall's journal line: yes by the dialog", 10, mark)
     wait_serial(r"mcp svc\.install_decided id=\d+ tool=programs_refresh decision=yes by=dialog", "the kernel's event: yes by the dialog", 10, mark)
-    need("GET /main/fixture/fixture.db" in http_log(), "the list came from the fixture mirror after the yes", http_log()[-2000:])
+    need("GET /main/fixture/fixture.db" in http_log() and "GET /main/fixture/fixture.files" in http_log(),
+         "the list and its file lists came from the fixture mirror after the yes", http_log()[-2000:])
     src, raw = as_user(k, '{"op":"sources"}')
     need((src["sources"][0].get("packages") or 0) > 0, "the source now has its package list", raw)
     e, t = s.call("programs_search", {"query": "jq"})
@@ -284,8 +283,40 @@ def first_refresh(k):
     return s
 
 
+class Keys:
+    """QEMU's keyboard over QMP (host/tests/mcp/qmp_type.py)."""
+
+    def __init__(self, path):
+        self.qt = sudo_console.qmp_type_module()
+        self.cmd = self.qt.connect(path)
+
+    def type(self, text):
+        self.qt.type_text(self.cmd, text)
+
+    def press(self, names):
+        self.qt.press(self.cmd, names)
+
+
+def harness_access(q):
+    """W65-3: root's console (the first start's answer and sudo, read from the serial mirror) starts the test
+    confirmer for k's one access question; it leaves after its hold time, so the checks start without one."""
+    wait_serial(r"init: (started the console shell|first start: asking)", "the console shell", 300)
+    sudo_console.to_root_qmp(serial, q.press, q.type)
+    # First the client (it waits until the installer handed over its grants, about 20 s without /data), then the
+    # confirmer, whose hold time is short so that it is gone before the checks.
+    k = Client(mcp_tls.test_store(), 300)
+    mark = len(serial())
+    q.type("bitsinstall test-confirmer --answers access:1 --hold-ms 15000 &\n")
+    wait_serial(r"bitsinstall: confirmer connected: /bin/bitsinstall", "root's test confirmer holds the place", 30, mark)
+    e, t = k.call("request_access", {"hours": 1}, 300)
+    need(not e and t.startswith("full access"), "the harness key got full access from root's test confirmer", t)
+    wait_serial(r"bitsinstall: confirmer gone: ", "root's test confirmer left", 60, mark)
+    return k
+
+
 def main():
-    k = Client(KPORT, 300)
+    q = Keys(QMP_PATH)
+    k = harness_access(q)
     wait_serial(r"init: started the program service /bin/bitspkgd \(pid \d+\)", "init started bitspkgd after settingsd", 120)
     wait_serial(r"event=pkg\.daemon\.start socket=/run/bitsos/pkg\.sock", "bitspkgd's events reach the journal (/dev/kmsg)", 60)
     end = time.time() + 120
@@ -296,15 +327,16 @@ def main():
     need(st and st.endswith("exit 0"), "scratch folder", f"{st}{out}{err}")
     for f in sorted(os.listdir("/usr/share/pacman/keyrings")):
         put(k, f"{W}/keyrings/{f}", open(f"/usr/share/pacman/keyrings/{f}", "rb").read())
+    st, out, err = run(k, [BB, "mkdir", "-p", PFDIR])
+    st2, out2, err2 = run(k, [BB, "chmod", "700", PFDIR])
+    need(st and st.endswith("exit 0") and st2 and st2.endswith("exit 0"), "uid 1000's package folder", f"{st}{out}{err}{st2}{out2}{err2}")
+    put(k, f"{PFDIR}/{PFNAME}", open(PF, "rb").read())
     put(k, W + "/go0", GO0.encode())
     put(k, W + "/go", GO.encode())
     put(k, W + "/go2", GO2.encode())
     s0, _ = as_user(k, '{"op":"status"}')
     need(s0.get("ok") is True and s0.get("busy") is None, "bitspkgd answers uid 1000's status", s0)
 
-    wait_serial(r"init: started the console shell", "the console shell", 120)
-    q = Qmp(QMP_PATH)
-    q.type("\n")
     o0 = root_phase(q, k, "go0", "out0")
     need(o0("srv").rstrip().endswith("exit 0") and o0("kr").rstrip().endswith("exit 0"), "the fixture source's keys are bitspkgd's registered keys", o0("src0") + o0("srv") + o0("kr"))
     src = final(o0("sources"))
@@ -349,14 +381,62 @@ def main():
     need(sp2.get("ok") is not True or not any(p.get("name") == "jq" for p in sp2.get("programs", [])), "B2: space no longer names jq", o("space2"))
     need(not re.search(r"(^|[\s\"/])(app\.)?jq\.", o("keys"), re.M), "B2: no settings key of jq is left", o("keys")[-2000:])
 
-    # uid 1000, not the compositor: reads and plans, never changes.
+    # Wave 53 (CR-PK-7a-2, -4, -5, -8): the features, a Zusatz in the closure, info's origin and signer, clean, kinds.
+    need(final(o("status")).get("features") == ["keep_data", "with", "clean", "file"], "status names the features keep_data, with, clean and file", o("status"))
+    fp = final(o("fplan"))
+    names = {p.get("name") for p in fp.get("packages", [])}
+    need(fp.get("plan_id") and fp.get("with") == ["xdg-utils"] and {"foot", "xdg-utils", "file", "lz4"} <= names and not any(x.get("dep") == "xdg-utils" for x in fp.get("optional", [])),
+         "plan install foot with xdg-utils: the Zusatz and what it needs join the closure, echoed in with", o("fplan")[-3000:])
+    fb = final(o("fbad"))
+    bad = (fb.get("refused") or [{}])[0]
+    need(fb.get("installable") is False and fb.get("plan_id") is None and bad.get("kind") == "policy" and "kein Zusatz von foot" in bad.get("reason", ""),
+         "a Zusatz foot does not offer refuses the plan, with the kind policy", o("fbad")[-2000:])
+    need(final(o("fdo")).get("done") is True, "do: foot installed with xdg-utils (the plan held with its Zusatz)", o("fdo")[-3000:])
+    fi = final(o("finfo")).get("installed", {})
+    og = fi.get("origin") or {}
+    need(fi.get("with") == ["xdg-utils"] and og.get("repo") == "fixture" and og.get("name") == "foot" and len(og.get("key", "")) == 40 and "@" in (og.get("signer") or ""),
+         "info foot: its Zusatz, where it came from and who signed it (the keyring's user ID)", o("finfo")[-3000:])
+    need(fi.get("current") in (fi.get("dates") or {}) and fi.get("needed_by") == [] and fi.get("permissions") and (fi.get("size") or {}).get("package", 0) > 0,
+         "info foot: the install date, its size, its permissions in German, needed by no other program", o("finfo")[-3000:])
+    fbz = final(o("fbusy"))
+    need(fbz.get("ok") is False and fbz.get("kind") == "policy" and "läuft gerade" in fbz.get("message", "") and "/data/appdata/foot" in fbz.get("message", ""),
+         "clean foot while a process has its working folder in foot's data folder: refused (policy), nothing deleted", o("fbusy"))
+    fc = final(o("fclean"))
+    need(fc.get("ok") is True and fc.get("done") is True and isinstance(fc.get("freed"), int) and any("Zwischenspeicher geleert: .cache" in l for l in fc.get("report", [])),
+         "clean foot as root, once nothing runs: its cache folder emptied, with what it freed", o("fclean"))
+    need(o("fcache").split() == [".", "..", "exit", "0"], "foot's .cache is empty and stays as a folder", o("fcache"))
+    need(final(o("frdo")).get("done") is True, "do remove: foot gone", o("frdo")[-2000:])
+    ca = final(o("cleanall"))
+    need(ca.get("ok") is True and isinstance(ca.get("freed"), int), "clean of everything as root", o("cleanall"))
+    nf = final(o("nothing"))
+    need(nf.get("ok") is False and nf.get("error") == "refused" and nf.get("kind") == "not_found", "an error answer carries its kind (info of an unknown name: not_found)", o("nothing"))
+
+    # uid 1000 started through MCP's run, not the compositor: reads and plans, never changes. Since INT-W36k the
+    # kernel's mcp_run list decides first (peer.rs judge), so the refusal names MCP, not the compositor; the
+    # compositor's wording is the host tests' (peer.rs, tests/daemon.rs).
     up, t = as_user(k, '{"op":"plan","action":"install","name":"jq"}')
     need(up.get("installable") is True and up.get("plan_id") is None and "nur lesen" in up.get("note", ""), "uid 1000 may plan, but its plan gets no id (a reader cannot fill the table)", t)
-    for req in ['{"op":"do","plan_id":"%s"}' % plan["plan_id"], '{"op":"switch","name":"jq","version":"1"}', '{"op":"rollback","name":"jq"}', '{"op":"refresh"}']:
+    for req in ['{"op":"do","plan_id":"%s"}' % plan["plan_id"], '{"op":"switch","name":"jq","version":"1"}', '{"op":"rollback","name":"jq"}', '{"op":"refresh"}', '{"op":"clean"}', '{"op":"clean","name":"jq"}']:
         r, t = as_user(k, req)
-        need(r.get("error") == "read_only" and "Compositor" in r.get("message", ""), f"uid 1000 refused: {req[:30]}", t)
+        need(r.get("error") == "read_only" and r.get("kind") == "read_only" and "(uid 1000) wurde über MCP gestartet" in r.get("message", ""), f"uid 1000 refused: {req[:30]}", t)
     r, t = as_user(k, '{"op":"list"}')
     need(r.get("ok") is True and r.get("programs") == [], "nothing was installed by uid 1000", t)
+
+    # PK-F with the real rights (build rule 11): root's bitspkgd reads uid 1000's file through read-file as uid 1000.
+    st, out, err = run(k, [BB, "stat", "-c", "%u %a", PFDIR])
+    need(out.strip() == "1000 700", "the package file lies in uid 1000's own 0700 folder", f"{st}{out}{err}")
+    r, t = as_user(k, json.dumps({"op": "plan", "action": "install", "file": f"{PFDIR}/{PFNAME}"}))
+    f = r.get("file") or {}
+    need(r.get("ok") is True and f.get("name") == "pfprobe" and f.get("version") == "1.0-1" and f.get("commands") == ["pfprobe"],
+         "root's bitspkgd read uid 1000's package file through its read-file child as uid 1000", t)
+    need(r.get("plan_id") is None and "nur lesen" in r.get("note", ""), "uid 1000's file plan gets no number (a reader)", t)
+    read_lines = [j for j in lines(t) if j.get("progress") == "file"]
+    need(bool(read_lines) and read_lines[-1].get("done_bytes") == read_lines[-1].get("total_bytes") == os.path.getsize(PF),
+         "the plan streams the reading up to the file's whole size", t)
+    need(o("rootonly").split("\n")[:2] == ["0 700", "0 600"], "root's copy lies in root's 0700 folder, 0600", o("rootonly"))
+    r, t = as_user(k, json.dumps({"op": "plan", "action": "install", "file": f"{ROOTONLY}/{PFNAME}"}))
+    need(r.get("ok") is False and r.get("kind") == "unreadable" and "nicht lesbar" in r.get("message", ""),
+         "a root-only package file is refused for uid 1000: root's rights are never used", t)
 
     # Claude over bitsmcp: read tools without a dialog, change tools only after a yes.
     mark = len(serial())

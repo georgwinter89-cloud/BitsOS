@@ -63,7 +63,10 @@ export function makeClient(cn = clientName()) {
 }
 
 export const fingerprint = (der) => createHash('sha256').update(der).digest('hex');
-const pem = (der) => `-----BEGIN CERTIFICATE-----\n${der.toString('base64').replace(/.{64}/g, '$&\n').replace(/\n?$/, '\n')}-----END CERTIFICATE-----\n`;
+// The fingerprint as BitsOS's keyboard questions show it in a title (mcp_wire::access::fp_short): the first 16
+// hex digits in groups of four.
+export const fpShort = (fp) => fp.slice(0, 16).match(/.{1,4}/g).join(' ');
+export const pem = (der) => `-----BEGIN CERTIFICATE-----\n${der.toString('base64').replace(/.{64}/g, '$&\n').replace(/\n?$/, '\n')}-----END CERTIFICATE-----\n`;
 
 // The store's absolute path; never inside the repository (except a build directory `target`, for the tests)
 export function storePath(dir = DEFAULT_STORE) {

@@ -49,18 +49,23 @@ fn mime(p: &Path) -> &'static str {
     }
 }
 
+/// A client that left before the answer (broken pipe, reset) is no error of the server; anything else is reported.
 fn respond(s: &mut TcpStream, code: u16, reason: &str, ctype: &str, body: &[u8], head_only: bool) {
     let h = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    let _ = s.write_all(h.as_bytes());
-    if !head_only {
-        let _ = s.write_all(body);
+    let sent = s.write_all(h.as_bytes()).and_then(|()| if head_only { Ok(()) } else { s.write_all(body) });
+    if let Err(e) = sent
+        && !matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset)
+    {
+        warn("serve: cannot send the answer", &e);
     }
 }
 
 fn handle(mut s: TcpStream, dir: &Path) {
-    let peer = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    // Only the log line names it: a client gone already is an empty name.
+    let peer = report(s.peer_addr(), || "serve: the client's address".into()).map(|a| a.to_string()).unwrap_or_default();
     let mut line = String::new();
-    if BufReader::new(&s).read_line(&mut line).is_err() {
+    if let Err(e) = BufReader::new(&s).read_line(&mut line) {
+        warn(&format!("serve: no request from {peer}"), &e);
         return;
     }
     let mut it = line.split_whitespace();
@@ -75,7 +80,11 @@ fn handle(mut s: TcpStream, dir: &Path) {
                     respond(&mut s, 200, "OK", mime(&p), &body, method == "HEAD");
                     (200, body.len())
                 }
-                Err(_) => {
+                Err(e) => {
+                    // Not there is the 404 it asks for; a file that cannot be read gets the same answer, reported.
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn(&format!("serve: cannot read {}", p.display()), &e);
+                    }
                     respond(&mut s, 404, "Not Found", "text/plain", b"not found\n", method == "HEAD");
                     (404, 0)
                 }
@@ -104,9 +113,22 @@ pub fn cmd_serve(root: &Path, mut a: Args) -> Result<(), String> {
     }
     let l = TcpListener::bind(("0.0.0.0", port as u16)).map_err(|e| format!("bind 0.0.0.0:{port}: {e}"))?;
     println!("serve: {} on 0.0.0.0:{port} (lane {lane})", dir.display());
-    for c in l.incoming().flatten() {
-        let d = dir.clone();
-        std::thread::spawn(move || handle(c, &d));
+    // A connection that cannot be taken is passed over as always; reported once until one is taken again (accept
+    // can fail on every pass while file handles run out).
+    let mut failing = false;
+    for c in l.incoming() {
+        match c {
+            Ok(c) => {
+                failing = false;
+                let d = dir.clone();
+                std::thread::spawn(move || handle(c, &d));
+            }
+            Err(e) if !failing => {
+                failing = true;
+                warn("serve: cannot take a connection", &e);
+            }
+            Err(_) => {}
+        }
     }
     Ok(())
 }

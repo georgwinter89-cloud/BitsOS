@@ -5,7 +5,7 @@
 
 mod tokens;
 
-pub use tokens::{ACCENT, BOARD_SCALE, DARK, LIGHT, Shadow, Style};
+pub use tokens::{ACCENT, BOARD_SCALE, DARK, LIGHT, RADIUS_CARD, RADIUS_SMALL, Shadow, Style, line_height};
 
 use crate::settings::Values;
 use crate::text::{Families, Family, Font, Typeface, Weight};
@@ -147,6 +147,8 @@ pub struct Theme {
     pub min_float: (i32, i32),
     pub menu_radius: i32,
     pub menu_item_size: (i32, i32),
+    /// A circle-menu item's hint line below its label ("Anheften": where the pin goes); the item grows by one per line.
+    pub menu_hint_line: i32,
     /// Inside this radius the circle menu picks nothing, so opening and releasing in place keeps it open.
     pub menu_dead: i32,
     pub hung_box_size: (i32, i32),
@@ -167,6 +169,11 @@ pub fn hex(s: &str) -> Option<Rgba> {
     Some([c(0)?, c(2)?, c(4)?, 1.0])
 }
 
+/// One of the palettes' own `#rrggbb` constants (DARK, LIGHT): written in this file, they always parse.
+pub fn palette(s: &str) -> Rgba {
+    hex(s).expect("the palettes hold #rrggbb colours")
+}
+
 /// `c` at alpha `a`, premultiplied.
 pub fn alpha(c: Rgba, a: f32) -> Rgba {
     [c[0] * a, c[1] * a, c[2] * a, c[3] * a]
@@ -179,6 +186,51 @@ pub fn test_theme() -> &'static Theme {
     &T
 }
 
+/// The settings as `Theme::build` reads them: each key with its default, a colour of the shown mode's palette.
+struct Read<'a> {
+    v: &'a Values,
+    mode: &'static str,
+}
+
+impl Read<'_> {
+    fn text(&self, k: &str, d: &str) -> String {
+        self.v.text(k).unwrap_or(d).to_string()
+    }
+
+    fn int(&self, k: &str, d: i64, lo: i64, hi: i64) -> i64 {
+        self.v.int(k).unwrap_or(d).clamp(lo, hi)
+    }
+
+    fn flag(&self, k: &str, d: bool) -> bool {
+        self.v.flag(k).unwrap_or(d)
+    }
+
+    fn col(&self, name: &str, d: &str) -> Rgba {
+        self.v.text(&format!("theme.{}.{name}", self.mode)).and_then(hex).unwrap_or_else(|| palette(d))
+    }
+
+    /// (accent, accent_soft, on_accent): the user's accent, if any (`tokens::ACCENT` is settingsd's default and
+    /// means the mode's own).
+    fn accent(&self, pal: &tokens::Palette, dark: bool, bg: Rgba, panel: Rgba) -> (Rgba, Rgba, Rgba) {
+        let user = self.v.text("theme.accent").and_then(hex).filter(|c| Some(*c) != hex(ACCENT));
+        match user {
+            None => (self.col("accent", pal.accent), self.col("accent_soft", pal.accent_soft), self.col("on_accent", pal.on_accent)),
+            Some(a) => (a, soft(a, if dark { bg } else { panel }, dark), on(a)),
+        }
+    }
+
+    fn layout(&self) -> Layout {
+        Layout {
+            address_top: self.text("theme.layout.address_bar", "top") != "tile",
+            favourites: self.flag("theme.layout.favourites_bar", true),
+            workspaces: self.flag("theme.layout.workspaces_bar", true),
+            sidebar: self.flag("theme.layout.claude_sidebar", true),
+            statusbar: self.flag("theme.layout.statusbar", true),
+            preset: Preset::parse(&self.text("theme.layout.preset", "buehne")),
+        }
+    }
+}
+
 impl Default for Theme {
     fn default() -> Self {
         Theme::build(&Values::default())
@@ -186,63 +238,47 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// The theme of the settings `v`; every missing or malformed key takes its default.
+    /// The theme of the settings `v`; every missing or malformed key takes its default. Long because it is one flat
+    /// construction of the Theme: the values it needs first, then every field in the struct's order.
     pub fn build(v: &Values) -> Theme {
-        let text = |k: &str, d: &str| v.text(k).unwrap_or(d).to_string();
-        let int = |k: &str, d: i64, lo: i64, hi: i64| v.int(k).unwrap_or(d).clamp(lo, hi);
-        let flag = |k: &str, d: bool| v.flag(k).unwrap_or(d);
         let dark = crate::theme_auto::dark_now(v);
         let (pal, mode) = if dark { (&DARK, "dark") } else { (&LIGHT, "light") };
-        let col = |name: &str, d: &str| {
-            v.text(&format!("theme.{mode}.{name}")).and_then(hex).unwrap_or_else(|| hex(d).unwrap())
-        };
-        let bg = col("bg", pal.bg);
-        let panel = col("surface", pal.panel);
-        let ink = col("text", pal.text);
-        let line = col("border", pal.line);
-        // The user's accent, if any (`tokens::ACCENT` is settingsd's default and means the mode's own).
-        let user = v.text("theme.accent").and_then(hex).filter(|c| Some(*c) != hex(ACCENT));
-        let (accent, accent_soft, on_accent) = match user {
-            None => (col("accent", pal.accent), col("accent_soft", pal.accent_soft), col("on_accent", pal.on_accent)),
-            Some(a) => (a, soft(a, if dark { bg } else { panel }, dark), on(a)),
-        };
+        let r = Read { v, mode };
+        let bg = r.col("bg", pal.bg);
+        let panel = r.col("surface", pal.panel);
+        let ink = r.col("text", pal.text);
+        let line = r.col("border", pal.line);
+        let (accent, accent_soft, on_accent) = r.accent(pal, dark, bg, panel);
         // theme.glow 60 % (the default) is the mock-up's glow: 18 % alpha dark, 14 % light.
-        let glow_k = int("theme.glow", 60, 0, 100) as f32 / 60.0;
+        let glow_k = r.int("theme.glow", 60, 0, 100) as f32 / 60.0;
         let glow_a = (if dark { 0.18 } else { 0.14 } * glow_k).min(0.4);
         let kontext =
-            [col("kontext_1", pal.kontext[0]), col("kontext_2", pal.kontext[1]), col("kontext_3", pal.kontext[2])];
-        let (shadow_raised, shadow_lifted) = tokens::shadows(dark, line, ink, hex(pal.lifted_ring).unwrap());
+            [r.col("kontext_1", pal.kontext[0]), r.col("kontext_2", pal.kontext[1]), r.col("kontext_3", pal.kontext[2])];
+        let (shadow_raised, shadow_lifted) = tokens::shadows(dark, line, ink, palette(pal.lifted_ring));
         let family = |k: &str, d: Typeface| v.text(k).and_then(Typeface::by_name).unwrap_or(d);
         let design = Families::default();
-        let spacing = int("theme.spacing", 8, 0, 64) as f32 / 8.0;
+        let spacing = r.int("theme.spacing", 8, 0, 64) as f32 / 8.0;
         let sp = |px: i32| (px as f32 * spacing).round() as i32;
-        let radius = int("theme.radius", 8, 0, 32) as f32 / 8.0;
+        let radius = r.int("theme.radius", 8, 0, 32) as f32 / 8.0;
         let rad = |px: i32| (px as f32 * radius).round() as i32;
-        let layout = Layout {
-            address_top: text("theme.layout.address_bar", "top") != "tile",
-            favourites: flag("theme.layout.favourites_bar", true),
-            workspaces: flag("theme.layout.workspaces_bar", true),
-            sidebar: flag("theme.layout.claude_sidebar", true),
-            statusbar: flag("theme.layout.statusbar", true),
-            preset: Preset::parse(&text("theme.layout.preset", "buehne")),
-        };
+        let layout = r.layout();
         // DS-3: the Bühne lays its tiles out as the boards' blocks: 24 board px apart, radius-a (28) corners. Board
         // px in logical px do not depend on theme.scale (`board` / `scale`), so the Bühne keeps its proportions.
         let buehne = layout.preset == Preset::Buehne;
         let lb = |px: f32| (px as f64 * BOARD_SCALE / tokens::BOARD_AT_SCALE).round() as i32;
         let tile_bar = if layout.address_top { 0 } else { 34 };
         let tab_row = 38;
-        let danger = col("warnung", pal.warnung);
-        let scale = int("theme.scale", 125, 100, 300) as f64 / 100.0;
+        let danger = r.col("warnung", pal.warnung);
+        let scale = r.int("theme.scale", 125, 100, 300) as f64 / 100.0;
         Theme {
             dark,
             bg,
             panel,
-            panel2: col("surface2", pal.panel2),
-            paper: col("paper", pal.paper),
+            panel2: r.col("surface2", pal.panel2),
+            paper: r.col("paper", pal.paper),
             line,
             text: ink,
-            muted: col("text_dim", pal.muted),
+            muted: r.col("text_dim", pal.muted),
             accent,
             glow: alpha(accent, glow_a),
             glow_soft: alpha(accent, glow_a / 2.0),
@@ -251,14 +287,14 @@ impl Theme {
             danger_chip: alpha(danger, 0.14),
             warm: kontext[1],
             veil: alpha(bg, 0.8),
-            line_strong: col("line_strong", pal.line_strong),
+            line_strong: r.col("line_strong", pal.line_strong),
             accent_soft,
             on_accent,
-            claude: col("claude", pal.claude),
-            terminal: col("terminal", pal.terminal),
-            on_terminal: col("on_terminal", pal.on_terminal),
+            claude: r.col("claude", pal.claude),
+            terminal: r.col("terminal", pal.terminal),
+            on_terminal: r.col("on_terminal", pal.on_terminal),
             kontext,
-            on_kontext: col("on_kontext", pal.on_kontext),
+            on_kontext: r.col("on_kontext", pal.on_kontext),
             shadow_raised,
             shadow_lifted,
             space: tokens::SPACE.map(sp),
@@ -269,17 +305,17 @@ impl Theme {
                 ui: family("theme.font.ui", design.ui),
                 mono: family("theme.font.mono", design.mono),
             },
-            scanlines: flag("theme.scanlines", true),
-            motion: match text("theme.motion", "medium").as_str() {
+            scanlines: r.flag("theme.scanlines", true),
+            motion: match r.text("theme.motion", "medium").as_str() {
                 "off" => Motion::Off,
                 "calm" => Motion::Calm,
                 _ => Motion::Medium,
             },
             layout,
-            font_display: text("theme.font.display", design.display.name()),
-            font_ui: text("theme.font.ui", design.ui.name()),
-            font_mono: text("theme.font.mono", design.mono.name()),
-            text_k: int("theme.font.size", 15, 8, 48) as f32 / 15.0,
+            font_display: r.text("theme.font.display", design.display.name()),
+            font_ui: r.text("theme.font.ui", design.ui.name()),
+            font_mono: r.text("theme.font.mono", design.mono.name()),
+            text_k: r.int("theme.font.size", 15, 8, 48) as f32 / 15.0,
             top_h: 56,
             fav_h: 34,
             list_w: 212,
@@ -310,11 +346,12 @@ impl Theme {
             min_float: (160, 100),
             menu_radius: 120,
             menu_item_size: (160, 28),
+            menu_hint_line: 14,
             menu_dead: 24,
             hung_box_size: (360, 190),
             kill_button_size: (120, 44),
             scale,
-            cursor_size: int("theme.cursor.size", 32, 16, 128) as u32,
+            cursor_size: r.int("theme.cursor.size", 32, 16, 128) as u32,
         }
     }
 

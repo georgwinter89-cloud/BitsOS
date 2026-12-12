@@ -118,7 +118,8 @@ impl Mtrrs {
     }
 
     /// The type of the 4 KiB page holding `addr`.
-    pub fn type_at(&self, addr: u64) -> u8 {
+    #[cfg(test)]
+    pub(crate) fn type_at(&self, addr: u64) -> u8 {
         self.block_type(addr & !0xFFF, 4096).unwrap_or(MT_UC)
     }
 

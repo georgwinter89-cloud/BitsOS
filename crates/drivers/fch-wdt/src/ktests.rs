@@ -18,6 +18,14 @@ use ktest::{TestResult, kassert, ktest};
 const MS: u64 = 1_000_000;
 const SEC: u64 = 1_000_000_000;
 
+/// Arms the fake system dog again after a Quiesce, through its start (`system::start_fake`, which then arms the
+/// fake already in place the way the start does).
+fn rearm_fake() -> TestResult {
+    kassert!(system::on_fake(), "rearm_fake on a real watchdog");
+    kassert!(system::start_fake(Box::new(Fake::new(false, false, Some(time::now_ns)))), "the fake was not armed again: {:?}", system::state());
+    Ok(())
+}
+
 fn wait_started() -> State {
     let t0 = time::now_ns();
     while matches!(system::state(), State::NotStarted | State::Starting) && time::now_ns() - t0 < 20 * SEC {
@@ -210,10 +218,31 @@ fn start_verdict() -> TestResult {
 }
 ktest!("rb.wdt.start", Safe, start_verdict);
 
+/// R-6: the early serve's place among the initcalls: Subsys, so after every Core one (the CPUs, `crash.init` with
+/// the inherited driver notes and the panic settings) and before `kexec.handover`, whose R-5 halt then finds the
+/// chip served; a start without the Reload's note (QEMU has no chip, nothing hands one on) serves nothing early.
+fn early_order() -> TestResult {
+    let all = kreg::INITCALLS.entries();
+    let find = |n: &str| all.iter().find(|c| c.name == n).ok_or(format!("{n} is not registered"));
+    let early = find("fch-wdt.early")?;
+    let handover = find("kexec.handover")?;
+    let crash = find("crash.init")?;
+    kassert!(early.level == kreg::Level::Subsys && handover.level == kreg::Level::Subsys, "levels {:?} {:?}", early.level, handover.level);
+    // `run_level`'s order: by level, then by name.
+    kassert!(early.name < handover.name, "fch-wdt.early would run after kexec.handover (R-5's halt)");
+    kassert!(crash.level < early.level, "crash.init (the notes) runs at {:?}", crash.level);
+    if kexec::crash::note_from_last(system::NOTE_TAG).is_none() {
+        kassert!(!system::served_early(), "served early without the Reload's note");
+    }
+    Ok(())
+}
+ktest!("rb.wdt.early_order", Safe, early_order);
+
 /// The whole system path on the fake block: armed with the real kicker hrtimer (kicks arrive), the `watchdog`
-/// tool's text, Quiesce for a reboot (grace count, still running, no kicks), resume, Quiesce for a Reload
-/// (stopped), resume, the panic hook (RB-13: grace count of the panic delay plus margin, no kicks), resume, and
-/// stopped at the end (so `hang` refuses again).
+/// tool's text, Quiesce for a reboot (grace count, still running, no kicks), resume, Quiesce for a Reload (R-6:
+/// held, the jump's crumb kept, still running, never stopped; the next start's first look reads it), the failed
+/// jump, resume, the panic hook (RB-13: grace count of the panic delay plus margin, no kicks), resume, and on the
+/// reboot's grace at the end (so `hang` refuses again).
 fn system_fake() -> TestResult {
     if !hal::cpu::detect().hypervisor {
         return ktest::fail("only under a hypervisor (the real chip is the system's)");
@@ -238,44 +267,37 @@ fn system_fake() -> TestResult {
     kassert!(text.contains("state=armed") && text.contains("fake=yes") && text.contains("cpu 0 live="), "{text}");
     kassert!(crate::tool::hang_refusal(system::state()).is_none());
     // Reboot: kept armed with the grace count, no kicks.
-    kassert!(system::quiesce_now(false) == State::Grace);
+    kassert!(system::quiesce_for_reboot() == State::Grace);
     let grace = system::config().map_or(240, |c| c.grace_s);
     kassert!(regs::running(d.regs()) && d.regs().count_read() == grace, "grace: control {:#x} count {}", d.regs().ctl_read(), d.regs().count_read());
     let k1 = d.kicks();
     sched::sleep_ns(2500 * MS);
     kassert!(d.kicks() == k1, "no kicks after the quiesce");
-    system::resume().map_err(|e| e.text())?;
-    // Reload: stopped.
-    let left = system::quiesce_now(true);
-    kassert!(left == State::Stopped && !regs::running(d.regs()), "stopped for a Reload: {left:?}");
-    system::resume().map_err(|e| e.text())?;
-    // RB-17: the Reload's own Quiesce holds the chip (no kicks, still counting) so the crumbs up to the jump land;
-    // kexec's before-jump hook stops it after the last one, which the next start then reads as the end.
+    rearm_fake()?;
+    // RB-17, R-6: the Reload's own Quiesce holds the chip (no kicks, still counting) so the crumbs up to the jump
+    // land, and nothing stops it after the jump's crumb: it runs through the jump.
     let left = system::quiesce_for_jump();
     kassert!(left == State::Grace && regs::running(d.regs()), "held for the jump: {left:?} control {:#x}", d.regs().ctl_read());
     let base = system::crumb_base();
-    let jump = crate::crumb::code(klog::crumb::Stage::ReloadJump as u16, base);
-    if let Some(jump) = jump {
-        kassert!(d.crumb(jump), "the jump's crumb is kept while held");
-    }
+    let jump = crate::crumb::code(klog::crumb::Stage::ReloadJump as u16, base).ok_or("no crumb range")?;
+    kassert!(d.crumb(jump), "the jump's crumb is kept while held");
     let k4 = d.kicks();
     sched::sleep_ns(1500 * MS);
     kassert!(d.kicks() == k4, "no kicks while held");
-    kassert!(system::stop_at_jump() && system::state() == State::Stopped && !regs::running(d.regs()));
-    if jump.is_some() {
-        let prev = crate::crumb::Previous::read_with(d.regs().count_read(), base, false);
-        kassert!(prev.id == Some(klog::crumb::Stage::ReloadJump as u16) && !prev.incomplete(), "{}", prev.text());
-    }
-    kassert!(!system::stop_at_jump(), "the stop is one-shot");
-    // RB-17 fixer: the jump failed after that stop: kexec's failed-jump hook arms the chip again without kicks,
-    // and no second stop follows it (the next stop needs a new hold).
+    kassert!(regs::running(d.regs()) && system::state() == State::Grace, "still running after the jump's crumb: control {:#x}", d.regs().ctl_read());
+    // The next kernel's first look (`fch-wdt.early`, before it arms): the jump's crumb, the chip still running.
+    let cfg = *system::config().ok_or("no config")?;
+    let (st, prev) = system::first_look(d.regs(), &cfg);
+    kassert!(st.was_running && prev.id == Some(klog::crumb::Stage::ReloadJump as u16) && !prev.incomplete() && prev.text().contains("about step reload_jump"),
+        "count {}: {}", st.count, prev.text());
+    // RB-17 fixer: the jump failed: kexec's failed-jump hook arms the chip again without kicks.
     system::after_failed_jump();
-    kassert!(system::state() == State::Grace && regs::running(d.regs()), "re-armed after a failed jump: {:?} control {:#x}", system::state(), d.regs().ctl_read());
+    kassert!(system::state() == State::Grace && regs::running(d.regs()) && d.regs().count_read() == d.timeout_s(),
+        "re-armed after a failed jump: {:?} control {:#x} count {}", system::state(), d.regs().ctl_read(), d.regs().count_read());
     let k5 = d.kicks();
-    kassert!(!system::stop_at_jump() && regs::running(d.regs()), "no second stop after a failed jump");
     sched::sleep_ns(1500 * MS);
     kassert!(d.kicks() == k5, "no kicks after a failed jump");
-    system::resume().map_err(|e| e.text())?;
+    rearm_fake()?;
     kassert!(system::state() == State::Armed && regs::running(d.regs()));
     // RB-13: the panic hook: counting from the panic's delay plus the margin, still running, no kicks.
     let want = kexec::crash::watchdog_secs(90);
@@ -286,22 +308,27 @@ fn system_fake() -> TestResult {
     let k3 = d.kicks();
     sched::sleep_ns(2500 * MS);
     kassert!(d.kicks() == k3, "no kicks after the panic hook");
-    system::resume().map_err(|e| e.text())?;
+    rearm_fake()?;
     // CRASHDISK fixer: a hang's panic puts the chip on the panic's grace before it panics (not 3 s from the reset).
     let got = system::hang_grace();
     let count = d.regs().count_read();
     kassert!(matches!(got, kexec::crash::Watchdog::Grace { secs } if secs as u64 >= kexec::crash::WATCHDOG_MARGIN_S && count == secs)
         && system::state() == State::Grace, "hang grace: {got:?} count {count} state {:?}", system::state());
-    system::resume().map_err(|e| e.text())?;
+    rearm_fake()?;
+    // A reboot's Quiesce on a chip that stopped meanwhile: it takes no grace count, so it stays stopped and says
+    // so (a stopped chip resets nothing).
+    d.stop();
+    kassert!(system::quiesce_for_reboot() == State::Stopped && !regs::running(d.regs()),
+        "a stopped chip under the reboot's Quiesce: {:?} control {:#x}", system::state(), d.regs().ctl_read());
+    rearm_fake()?;
     let k2 = d.kicks();
     let t0 = time::now_ns();
     while d.kicks() == k2 {
         kassert!(time::now_ns() - t0 < 10 * SEC, "no kicks after resume");
         sched::sleep_ns(100 * MS);
     }
-    system::quiesce_now(true);
-    kassert!(!regs::running(d.regs()), "a Reload's quiesce stopped it");
-    kassert!(crate::tool::hang_refusal(system::state()).is_some(), "hang refuses once it is stopped");
+    kassert!(system::quiesce_for_reboot() == State::Grace && regs::running(d.regs()), "the reboot's grace at the end");
+    kassert!(crate::tool::hang_refusal(system::state()).is_some(), "hang refuses once it is quiesced");
     Ok(())
 }
 ktest!("rb.wdt.system_fake", QemuOnly, system_fake);
@@ -316,12 +343,13 @@ fn crumb_in_the_count() -> TestResult {
         kassert!(system::start_fake(Box::new(fake)) || system::on_fake(), "the fake system dog did not start");
     }
     let Some(d) = system::system() else { return ktest::fail(&format!("no system watchdog ({})", st.name())) };
-    let stopped_before = system::state() != State::Armed;
+    let found = system::state();
+    let stopped_before = found != State::Armed;
     if stopped_before {
         if !system::on_fake() {
             return ktest::fail(&format!("the real watchdog is {} (not armed): nothing to write into", system::state().name()));
         }
-        system::resume().map_err(|e| e.text())?;
+        rearm_fake()?;
     }
     kassert!(devmodel::place_of("fch-wdt") == devmodel::Place::Final, "the watchdog is not placed last");
     let base = system::crumb_base();
@@ -333,9 +361,13 @@ fn crumb_in_the_count() -> TestResult {
     klog::crumb::clear();
     let restored = d.regs().count_read();
     if stopped_before {
-        d.stop();
-        system::quiesce_now(true);
+        // A chip found stopped is stopped again: the reboot's Quiesce then leaves it so (it takes no grace).
+        if found == State::Stopped {
+            d.stop();
+        }
+        system::quiesce_for_reboot();
     }
+    kassert!(system::state() == found, "left as {:?}, found {found:?}", system::state());
     kassert!(left.keep == Some(true), "the keep store did not take the crumb: {left:?}");
     kassert!(count <= code && count + 2 >= code, "count {count}, code {code}");
     kassert!(back == Some(klog::crumb::Stage::Test as u16), "count {count} decodes to {back:?}");

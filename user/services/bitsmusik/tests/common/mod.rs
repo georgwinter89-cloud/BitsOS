@@ -1,7 +1,7 @@
 //! Files the tests make themselves (no recorded music anywhere): a sine as 16-bit PCM, written as WAV or as
 //! FLAC with VERBATIM subframes (a valid stream symphonia decodes; no encoder needed), ID3v2 tags and an Ogg
 //! stream's header packets.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary that includes this module uses a part of it")]
 
 use std::path::PathBuf;
 

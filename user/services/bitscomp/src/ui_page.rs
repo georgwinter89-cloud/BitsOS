@@ -61,7 +61,7 @@ impl App {
         if let Some(d) = &s.confirm {
             let parts = crate::page_confirm::parts(lay.content, d);
             let at = |p: Part| parts.iter().find(|(q, _)| *q == p).map_or(lay.content, |(_, r)| *r);
-            v.push(self.ui_question(&d.title, &d.lines, lay.content, ("Abbrechen", at(Part::DialogCancel)), (&d.ok, at(Part::DialogOk)), d.on_ok, "dialog"));
+            v.push(self.ui_question(crate::ui_desk::Question { title: &d.title, lines: &d.lines, frame: lay.content, no: ("Abbrechen", at(Part::DialogCancel)), yes: (&d.ok, at(Part::DialogOk)), on_ok: d.on_ok }, "dialog"));
         }
         v
     }
@@ -110,6 +110,7 @@ impl App {
     }
 
     /// `typed`: the text of the field being edited, by its part (focused, and its value instead of the stored one).
+    /// One match over the row kinds, each arm the element of one kind (long because the kinds are many).
     pub(crate) fn ui_row(&self, lay: &Layout, i: usize, row: &Row, val: &str, typed: &dyn Fn(Part) -> Option<String>, dialog: bool) -> Element {
         let part = |p: Part| lay.part(p);
         let rect = self.ui_px(lay.rows[i]);
@@ -206,6 +207,7 @@ impl App {
                 }
                 e
             }
+            Kind::Sets(s) => crate::page_anim_app::ui_row(base(Role::Choice).value(val), s, i, &ctl),
         };
         // WY-SET: the list of changed keys and the search offer "Zurücksetzen".
         if lay.extra.get(i).is_some_and(|x| *x > 0) {
@@ -249,7 +251,7 @@ impl App {
         if let Some(d) = dialog {
             let parts = crate::page_confirm::parts(lay.content, d);
             let at = |p: Part| parts.iter().find(|(q, _)| *q == p).map_or(lay.content, |(_, r)| *r);
-            v.push(self.ui_question(&d.title, &d.lines, lay.content, ("Abbrechen", at(Part::DialogCancel)), (&d.ok, at(Part::DialogOk)), d.on_ok, "dialog"));
+            v.push(self.ui_question(crate::ui_desk::Question { title: &d.title, lines: &d.lines, frame: lay.content, no: ("Abbrechen", at(Part::DialogCancel)), yes: (&d.ok, at(Part::DialogOk)), on_ok: d.on_ok }, "dialog"));
             return v;
         }
         for (part, r) in &lay.parts {

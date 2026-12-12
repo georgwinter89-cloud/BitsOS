@@ -5,7 +5,8 @@
 //! The bootloader's two registers are refused here for every value; `bootseq::Gate` is the one thing that lets a
 //! write to them through, and only Linux's nine loads of a cold start, each at its step.
 
-use crate::regmap::{self, PSP_C2PMSG_35, PSP_C2PMSG_36, Reg};
+use crate::dalsmc::msg as dal;
+use crate::regmap::{self, PSP_C2PMSG_35, PSP_C2PMSG_36, Reg, same};
 
 /// A:`psp_v14_0.c`:54-56, the flash-writing mailbox commands, and the registers that path uses (:605-608, :651-665).
 pub const SPI_UPDATE_COMMANDS: [(u32, &str); 3] =
@@ -88,6 +89,13 @@ pub const SMU_START: [(u16, &str); 13] = [
     (0x4D, "AllowIHHostInterrupt"),
 ];
 
+/// Wave 50: what BitsOS sends after its start for power management on a running desktop, as Linux does
+/// (plan/spec/gpu-rdna4.md section 6, "The late stage"): GFXOFF allowed and taken back
+/// (`smu_v14_0_gfx_off_control`). They pass only through `thmgate::Gate`'s action `Power` with Linux's argument;
+/// without it they are refused like any message nobody reviewed. The workload mask and the feature switches of a
+/// power profile stay unreviewed until a wave sends them (row `profile-3d`).
+pub const SMU_POWER: [(u16, &str); 2] = [(0x28, "AllowGfxOff"), (0x29, "DisallowGfxOff")];
+
 /// Limits, voltage-related controls, resets and tables pushed into the SMU. Named so nobody adds them by accident; the
 /// messages in no list are simply not reviewed yet, which `smu_verdict` treats as refused too. No gate opens one of
 /// these (`smugate::Gate` asks this list first): a later wave that wants one changes this list with Georg's word.
@@ -121,6 +129,8 @@ pub enum Verdict {
     Allowed(&'static str),
     /// A message of Linux's start of the power controller: only through `smugate::Gate`.
     Start(&'static str),
+    /// Wave 50: a message of Linux's power management on the running card: only through `thmgate`'s `Power`.
+    Power(&'static str),
     Never(&'static str),
     /// A real message nobody has reviewed yet.
     NotReviewed,
@@ -137,6 +147,9 @@ pub fn smu_verdict(message: u16) -> Verdict {
     }
     if let Some(&(_, name)) = SMU_START.iter().find(|(m, _)| *m == message) {
         return Verdict::Start(name);
+    }
+    if let Some(&(_, name)) = SMU_POWER.iter().find(|(m, _)| *m == message) {
+        return Verdict::Power(name);
     }
     if message < SMU_MESSAGE_COUNT { Verdict::NotReviewed } else { Verdict::Unknown }
 }
@@ -160,10 +173,6 @@ pub fn is_spi_update(command: u32) -> bool {
 /// A:psp_gfx_if.h:43-44: the only two values a bare-metal driver writes into the ring-control register C2PMSG_64.
 pub const GFX_CTRL_INIT_GPCOM_RING: u32 = 0x0002_0000;
 pub const GFX_CTRL_DESTROY_RINGS: u32 = 0x0003_0000;
-
-fn same(a: Reg, b: Reg) -> bool {
-    a.hw_id == b.hw_id && a.base_index == b.base_index && a.offset == b.offset
-}
 
 /// Why a write of `value` to `reg` is refused whatever a stage allows, or `None`. By construction: the flash
 /// registers, the bootloader's mailbox (which only `bootseq::Gate` opens, `write_refused_at`), the SR-IOV ring, every
@@ -190,6 +199,9 @@ pub fn write_refused(reg: Reg, value: u32) -> Option<&'static str> {
             _ => Some("not a ring control a bare-metal driver sends"),
         };
     }
+    if crate::dalgate::REGS.iter().any(|r| same(*r, reg)) {
+        return Some("the display's mailbox to the PMFW opens only through `dalgate::Gate`, for Linux's messages step by step");
+    }
     if same(reg, regmap::SMU_MESSAGE) {
         return match u16::try_from(value).map(smu_verdict) {
             Ok(Verdict::Allowed(_)) => None,
@@ -207,6 +219,109 @@ pub fn write_refused_at(reg: Reg, value: u32, gate: Option<&crate::bootseq::Gate
     match (bootloader_mailbox(reg), gate) {
         (Some(to), Some(g)) => g.refused(to, value),
         _ => write_refused(reg, value),
+    }
+}
+
+/// Wave 58: the display's mailbox (DC's clock manager, `regmap::DAL_MESSAGE`), numbered by `dalsmc`, never by
+/// `smu_verdict`'s table. Questions: they change nothing in the PMFW (H: dalsmc.h; S: dcn401_clk_mgr_smu_msg.c).
+/// Even a question goes only through `dalgate::Gate` (the three registers are refused without it, `write_refused`).
+pub const DAL_QUESTIONS: [(u16, &str); 7] = [
+    (dal::GET_SMU_VERSION, "GetSmuVersion"),
+    (dal::GET_DRIVER_IF_VERSION, "GetDriverIfVersion"),
+    (dal::GET_MSG_HEADER_VERSION, "GetMsgHeaderVersion"),
+    (dal::GET_DPM_FREQ_BY_INDEX, "GetDpmFreqByIndex"),
+    (dal::GET_DC_MODE_MAX_DPM_FREQ, "GetDcModeMaxDpmFreq"),
+    (dal::RETURN_HARD_MIN_STATUS, "ReturnHardMinStatus"),
+    (dal::GET_NUM_UMC_CHANNELS, "GetNumUmcChannels"),
+];
+
+/// The messages Linux's DC sends this card at its init and at the mode it sets (trace-load 96.298-96.360 s and
+/// 97.277-97.404 s; plan/spec/gpu-rdna4.md section 6, "The display's word to the power controller"). Only through
+/// `dalgate::Gate`, each at its step with Linux's argument, and only with an argument `dal_arg_refused` lets through.
+pub const DAL_OPENED: [(u16, &str); 9] = [
+    (dal::SET_DAL_DRAM_ADDR_HIGH, "SetDalDramAddrHigh"),
+    (dal::SET_DAL_DRAM_ADDR_LOW, "SetDalDramAddrLow"),
+    (dal::TRANSFER_TABLE_DRAM2SMU, "TransferTableDram2Smu"),
+    (dal::SET_HARD_MIN_BY_FREQ, "SetHardMinByFreq"),
+    (dal::SET_MIN_DEEP_SLEEP_DCFCLK, "SetMinDeepSleepDcfclk"),
+    (dal::NUM_OF_DISPLAYS, "NumOfDisplays"),
+    (dal::ACTIVE_UCLK_FCLK, "ActiveUclkFclk"),
+    (dal::IDLE_UCLK_FCLK, "IdleUclkFclk"),
+    (dal::SET_UCLK_PSTATE_ALLOW, "SetUclkPstateAllow"),
+];
+
+/// Never through any gate: a hard maximum is a limit, BACO and the DCN reset are resets, the worst-case latency
+/// changes what the PMFW may do with the memory unasked. A wave that wants one changes this list with Georg's word.
+pub const DAL_NEVER: [(u16, &str); 4] = [
+    (dal::SET_HARD_MAX_BY_FREQ, "SetHardMaxByFreq"),
+    (dal::BACO_AUDIO_D3PME, "BacoAudioD3PME"),
+    (dal::SET_WORST_CASE_UCLK_LATENCY, "SetWorstCaseUclkLatency"),
+    (dal::DCN_EXIT_RESET, "DcnExitReset"),
+];
+
+/// The only arguments of the messages that set a clock floor: the ones Linux sends this card at kwin's mode
+/// (`linuxseq/dcn/dal-mode.txt`, parts prepare and optimize, trace-load 97.363-97.367 s and 97.384-97.404 s; amdgpu's
+/// tests hold the fixture to this list both ways). Any other value is a clock limit nobody reviewed: refused,
+/// whatever a script holds.
+pub const DAL_PINNED: [(u16, u32, &str); 8] = [
+    (dal::SET_HARD_MIN_BY_FREQ, 0x0009_019F, "DCFCLK 415 MHz"),
+    (dal::SET_HARD_MIN_BY_FREQ, 0x0006_0282, "DISPCLK 642 MHz"),
+    (dal::SET_HARD_MIN_BY_FREQ, 0x0007_0278, "DPPCLK 632 MHz"),
+    (dal::SET_MIN_DEEP_SLEEP_DCFCLK, 0x0000_00AB, "DCFCLK 171 MHz"),
+    (dal::ACTIVE_UCLK_FCLK, 0x0222_04A3, "UCLK 1187, FCLK 546 MHz"),
+    (dal::ACTIVE_UCLK_FCLK, 0x0222_01B3, "UCLK 435, FCLK 546 MHz"),
+    (dal::IDLE_UCLK_FCLK, 0x0139_04A3, "UCLK 1187, FCLK 313 MHz"),
+    (dal::IDLE_UCLK_FCLK, 0x0139_0061, "UCLK 97, FCLK 313 MHz"),
+];
+
+/// What the display's mailbox may carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DalVerdict {
+    Question(&'static str),
+    /// One of Linux's messages here: only through `dalgate::Gate`.
+    Opened(&'static str),
+    Never(&'static str),
+    /// A real DALSMC message nobody reviewed (TestMessage, TransferTableSmu2Dram, the FCLK switch, CAB, the DMUB
+    /// wait, DRR, SubVP): refused.
+    NotReviewed,
+    /// Past `DALSMC_Message_Count`.
+    Unknown,
+}
+
+pub fn dal_verdict(message: u16) -> DalVerdict {
+    if let Some(&(_, n)) = DAL_QUESTIONS.iter().find(|(m, _)| *m == message) {
+        return DalVerdict::Question(n);
+    }
+    if let Some(&(_, n)) = DAL_NEVER.iter().find(|(m, _)| *m == message) {
+        return DalVerdict::Never(n);
+    }
+    if let Some(&(_, n)) = DAL_OPENED.iter().find(|(m, _)| *m == message) {
+        return DalVerdict::Opened(n);
+    }
+    if message < crate::dalsmc::MESSAGE_COUNT { DalVerdict::NotReviewed } else { DalVerdict::Unknown }
+}
+
+/// Why `arg` is refused for a message of the display's mailbox whatever a gate's script holds, or `None`: the
+/// questions' arguments in Linux's shape (S:146-470), the table only the watermarks' at a page, a clock floor only
+/// one of `DAL_PINNED`, the p-state switch only on or off, at most the card's four timing generators. The table's
+/// address itself (SetDalDramAddrHigh, Low) is the one object the step made: its script names it, no list can.
+pub fn dal_arg_refused(message: u16, arg: u32) -> Option<&'static str> {
+    use crate::dalsmc::{TABLE_WATERMARKS, clock_of, ppclk};
+    let clock_known = clock_of(arg) <= u32::from(ppclk::DTBCLK);
+    match message {
+        dal::GET_SMU_VERSION | dal::GET_DRIVER_IF_VERSION | dal::GET_MSG_HEADER_VERSION | dal::RETURN_HARD_MIN_STATUS | dal::GET_NUM_UMC_CHANNELS if arg != 0 => {
+            Some("a question of the display's mailbox with an argument Linux does not send (0)")
+        }
+        dal::GET_DPM_FREQ_BY_INDEX if arg & 0xFF00 != 0 || !clock_known => Some("GetDpmFreqByIndex is (clock << 16) | level, a clock of PPCLK_e and a level below 0x100"),
+        dal::GET_DC_MODE_MAX_DPM_FREQ if arg & 0xFFFF != 0 || !clock_known => Some("GetDcModeMaxDpmFreq is clock << 16"),
+        dal::SET_DAL_DRAM_ADDR_LOW if arg % 4096 != 0 => Some("the watermark table lies on a page of its own"),
+        dal::TRANSFER_TABLE_DRAM2SMU if arg != TABLE_WATERMARKS => Some("TransferTableDram2Smu carries the watermark table (2) and no other: OverDrive and the PPTable are never sent"),
+        dal::SET_HARD_MIN_BY_FREQ | dal::SET_MIN_DEEP_SLEEP_DCFCLK | dal::ACTIVE_UCLK_FCLK | dal::IDLE_UCLK_FCLK if !DAL_PINNED.iter().any(|p| (p.0, p.1) == (message, arg)) => {
+            Some("a clock floor that is not one of Linux's here (refuse::DAL_PINNED)")
+        }
+        dal::NUM_OF_DISPLAYS if arg > 4 => Some("NumOfDisplays above the card's four timing generators"),
+        dal::SET_UCLK_PSTATE_ALLOW if arg > 1 => Some("SetUclkPstateAllow is 0 or 1"),
+        _ => None,
     }
 }
 

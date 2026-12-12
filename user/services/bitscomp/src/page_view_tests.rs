@@ -29,12 +29,13 @@ struct T {
     full: Model,
     vals: HashMap<String, String>,
     open: BTreeSet<String>,
+    sets: crate::page_anim::Sets,
 }
 
 impl T {
     fn new() -> T {
         let (full, vals) = gen151();
-        T { full, vals, open: BTreeSet::new() }
+        T { full, vals, open: BTreeSet::new(), sets: Default::default() }
     }
 
     fn view(&self, tab: usize, query: &str, changed_only: bool, target: &str) -> View {
@@ -44,7 +45,7 @@ impl T {
         };
         let known = |k: &str| self.vals.contains_key(k);
         let providers = vec![crate::page_join::Provider { id: "abo".into(), name: crate::page_join::ABO.into(), line: "in der Cloud · nimmt Bilder an".into() }];
-        build(&self.full, &Ctx { tab, query, changed_only, open: &self.open, target, value: &value, known: &known, programs: &[], providers: &providers })
+        build(&self.full, &Ctx { tab, query, changed_only, open: &self.open, target, value: &value, known: &known, programs: &[], providers: &providers, sets: &self.sets })
     }
 }
 
@@ -67,7 +68,8 @@ fn the_look_tab_shows_the_mock_ups_cards_with_the_rare_rows_folded() {
     let mut t = T::new();
     let v = t.view(0, "", false, "");
     assert_eq!(v.title, "Aussehen");
-    assert_eq!(heads(&v.model), ["Design", "Akzentfarbe", "Größe", "Schrift und Bewegung", "", ""]);
+    // AS-3: Bewegung moved into the card of the animation sets, beside them.
+    assert_eq!(heads(&v.model), ["Design", "Akzentfarbe", "Größe", "Schrift", "Animationen", "", ""]);
     let k = keys(&v.model);
     // Generation 151 has no hours of "Nach Uhrzeit" yet: the design card is the mode alone.
     assert_eq!(&k[..2], ["theme.mode", "theme.accent"]);

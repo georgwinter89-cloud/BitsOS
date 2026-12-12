@@ -453,7 +453,7 @@ fn the_only_opcodes_sent_are_the_builders() {
     let mut b = vec![0u8; 8192];
     c.read(1, 0, &mut b, true).unwrap();
     c.flush(2).unwrap();
-    let _ = c.get_feature(cmd::FEAT_VOLATILE_WC).unwrap();
+    let _ = c.with_admin(|a| c.admin_cmd(a, AdminCmd::get_features(cmd::FEAT_VOLATILE_WC)).map_err(|e| e.text())).unwrap();
     let _ = c.log_page(cmd::LOG_ERROR, 64).unwrap();
     let st = hw.st.lock();
     let allowed_admin: Vec<u8> = cmd::ADMIN_OPS.iter().map(|o| *o as u8).collect();

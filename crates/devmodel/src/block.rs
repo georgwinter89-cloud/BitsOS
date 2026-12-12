@@ -238,6 +238,13 @@ pub trait BlockDevice: Send + Sync {
     fn queue_depth(&self) -> u32 {
         1
     }
+    /// One page of memory this device reads into without a copy (page-frame memory with a physical address,
+    /// `Frames::phys`), for a caller that would otherwise read into heap memory: an NVMe reaches heap memory only
+    /// through bounce pages, two commands in flight per call (bitsvol's open, Mini-PC 09.12.2026). None: the device
+    /// has none to give (host devices); the caller reads into heap memory then.
+    fn io_page(&self) -> Option<IoBuf> {
+        None
+    }
     /// SYS-K: the medium can be taken out (a SCSI unit's RMB bit; Linux `/sys/block/<disk>/removable`).
     fn removable(&self) -> bool {
         false

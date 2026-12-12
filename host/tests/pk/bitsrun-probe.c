@@ -1,7 +1,8 @@
 /* PK-3's test program (host/tests/pk/80-bitsrun.sh): built on the host against its glibc, dynamic, and started
  * through bitsrun on V2. `probe all` prints what the program sees: folder listings, its interpreter (from
  * /proc/self/maps, with the inode), writes inside and outside its data folder, the environment, and a re-exec
- * through /proc/self/exe (Chromium's zygote pattern). `probe child` is the re-exec'd half. */
+ * through /proc/self/exe (Chromium's zygote pattern). `probe child` is the re-exec'd half. `probe sock PATH` makes a
+ * unix socket at PATH (it stays when the probe ends); `probe kind PATH` prints what PATH is in the probe's view. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -9,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -75,7 +79,26 @@ static void cat(const char *p) {
     printf("cat %s = %s\n", p, b);
 }
 
+static int sock(const char *p) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    if (strlen(p) >= sizeof a.sun_path) { printf("sock %s = ENAMETOOLONG\n", p); return 1; }
+    strcpy(a.sun_path, p);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof a) < 0) { printf("sock %s = %s\n", p, strerrorname_np(errno)); return 1; }
+    printf("sock %s = ok\n", p);
+    return 0;
+}
+
+static void kind(const char *p) {
+    struct stat st;
+    if (lstat(p, &st) < 0) { printf("kind %s = %s\n", p, strerrorname_np(errno)); return; }
+    const char *k = S_ISSOCK(st.st_mode) ? "socket" : S_ISCHR(st.st_mode) ? "chr" : S_ISREG(st.st_mode) ? "file" : S_ISDIR(st.st_mode) ? "dir" : "other";
+    printf("kind %s = %s\n", p, k);
+}
+
 int main(int argc, char **argv) {
+    if (argc > 2 && !strcmp(argv[1], "sock")) return sock(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "kind")) { kind(argv[2]); return 0; }
     if (argc > 1 && !strcmp(argv[1], "child")) { exe("child"); printf("child = ok\n"); return 0; }
     if (argc > 1 && !strcmp(argv[1], "fail")) { try_write("/tmp/probe-fail"); return 3; }
     const char *home = getenv("HOME");

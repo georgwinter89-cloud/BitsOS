@@ -214,7 +214,8 @@ fn mark_live(l: &Lane, on: bool) {
 }
 
 /// Turns this CPU's lane on or off without a worker (host tests drive it with `run_pending`).
-pub fn set_active(on: bool) {
+#[cfg(test)]
+pub(crate) fn set_active(on: bool) {
     mark_live(LANES.get(), on);
 }
 
@@ -250,7 +251,8 @@ pub fn pending() -> usize {
 }
 
 /// Runs the queued jobs of every lane in the calling thread; returns how many ran.
-pub fn run_pending() -> usize {
+#[cfg(test)]
+pub(crate) fn run_pending() -> usize {
     let mut n = 0;
     loop {
         let mut ran = false;

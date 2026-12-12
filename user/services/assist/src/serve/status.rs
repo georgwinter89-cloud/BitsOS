@@ -77,7 +77,15 @@ fn pick(s: &dyn Settings, cfg: &Config) -> (Option<String>, Option<Place>, Optio
 }
 
 pub fn look(s: &dyn Settings) -> Look {
-    match config::load(s) {
+    // The desktop asks every few seconds: a settingsd that does not answer is said once until it answers.
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let loaded = config::load(s);
+    match &loaded {
+        Ok(_) => SAID.store(false, std::sync::atomic::Ordering::Relaxed),
+        Err(e) if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) => crate::report::failed("serve.status.settings_unreachable", "status", e),
+        Err(_) => {}
+    }
+    match loaded {
         Err(_) => Look { name: "Assistent".into(), provider: None, place: None, local_only: false, level: Level::Ask, why: Some(UNREACHABLE.into()) },
         Ok(cfg) => {
             let (provider, place, why) = pick(s, &cfg);
@@ -89,6 +97,7 @@ pub fn look(s: &dyn Settings) -> Look {
 pub fn reply(ctx: &Ctx) -> Json {
     let l = look(&*ctx.parts.settings);
     let (running, chats) = ctx.state.view();
+    // A chat that cannot be loaded shows 0 turns; the turn that loads it says why (`serve.chat.load_failed`).
     let turns = ctx.state.default_chat().and_then(|c| ctx.store.load(&c).ok()).map_or(0, |l| super::history::plain(&l).len());
     proto::ok("status")
         .with("name", l.name.as_str())

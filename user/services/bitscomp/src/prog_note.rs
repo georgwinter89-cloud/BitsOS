@@ -98,23 +98,13 @@ fn pipe() -> std::io::Result<(File, File)> {
     Ok((File::from(r), File::from(w)))
 }
 
-/// The kernel log, opened while bitscomp is still root (uid 1000 may not open /dev/kmsg): the program lines reach
-/// MCP `log` and the journal on a machine without COM1. Without it (a start that was never root) they
-/// go to bitscomp's stderr like its other lines.
-static KMSG: std::sync::OnceLock<File> = std::sync::OnceLock::new();
-
-/// Called before bitscomp gives up root.
-pub fn open_journal() {
-    use std::os::unix::fs::OpenOptionsExt;
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_CLOEXEC).open("/dev/kmsg") {
-        let _ = KMSG.set(f);
-    }
-}
-
-/// One journal line in one write (Linux takes each write to /dev/kmsg as one record).
+/// One journal line in one write (Linux takes each write to /dev/kmsg as one record), through the kernel log
+/// `report::init` opened while bitscomp was still root: the program lines reach MCP `log` and the journal on a machine
+/// without COM1. They are `<3>` records without a stderr copy, not event lines. Without it (a start that was never
+/// root) they go to bitscomp's stderr like its other lines.
 fn journal(line: &str) {
     use std::io::Write;
-    let sent = KMSG.get().is_some_and(|f| (&*f).write_all(prog_end::kmsg_record(line).as_bytes()).is_ok());
+    let sent = crate::report::kmsg().is_some_and(|mut f| f.write_all(prog_end::kmsg_record(line).as_bytes()).is_ok());
     if !sent {
         crate::db_app::journal(line);
     }
@@ -131,6 +121,7 @@ fn journal_lines(head: &str, lines: &[String]) {
 /// looked up in PATH as execvp would.
 fn is_script(prog: &str) -> bool {
     use std::io::Read;
+    // A file that cannot be read (or is shorter than two bytes) cannot be run as a script either.
     let head = |p: &std::path::Path| {
         let mut b = [0u8; 2];
         File::open(p).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"#!"
@@ -138,6 +129,7 @@ fn is_script(prog: &str) -> bool {
     if prog.contains('/') {
         return head(prog.as_ref());
     }
+    // No PATH: a bare name is found nowhere (execvp would fail too).
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path).map(|d| d.join(prog)).find(|p| p.is_file()).is_some_and(|p| head(&p))
 }
@@ -157,7 +149,11 @@ fn read_some(f: &File, buf: &mut Vec<u8>, mut ring: Option<&mut Ring>, max: usiz
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return true,
+            // A pipe read fails otherwise only when it broke: the source goes, and that is said once.
+            Err(e) => {
+                crate::report::failed("program.output_failed", "program output pipe", &e);
+                return true;
+            }
         }
     }
     false
@@ -173,7 +169,8 @@ impl App {
     pub fn prog_pipe(&mut self) -> Option<(Pipe, File)> {
         let handle = self.runs.handle.clone()?;
         let (read, write) = pipe().map_err(|e| eprintln!("bitscomp: program output: no pipe ({e}), the program writes to the journal")).ok()?;
-        let reader = read.try_clone().ok()?;
+        // Without it the program writes to the journal, as without a pipe.
+        let reader = read.try_clone().map_err(|e| crate::report::failed("program.output_failed", "program output pipe (second handle)", &e)).ok()?;
         let id = self.runs.next;
         self.runs.next += 1;
         let token = handle
@@ -243,7 +240,7 @@ impl App {
         }
         let mut line = vec![pid, Self::group_of(pid)];
         let mut p = pid;
-        while let Some(pp) = std::fs::read_to_string(format!("/proc/{p}/stat")).ok().as_deref().and_then(prog_end::parse_ppid) {
+        while let Some(pp) = crate::report::text::read(std::path::Path::new(&format!("/proc/{p}/stat")), u64::MAX).as_deref().and_then(prog_end::parse_ppid) {
             if pp <= 1 || line.contains(&pp) {
                 break;
             }

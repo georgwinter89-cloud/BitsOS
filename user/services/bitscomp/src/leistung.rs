@@ -6,7 +6,6 @@
 //! and units are bitsbench's (user/services/bitsbench/src/catalog.rs): both lists change together.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use mcpreg::Json;
@@ -65,9 +64,31 @@ pub fn dir() -> PathBuf {
 }
 
 fn read(p: &Path) -> Option<String> {
-    let mut v = Vec::new();
-    std::fs::File::open(p).ok()?.take(MAX_FILE).read_to_end(&mut v).ok()?;
-    String::from_utf8(v).ok()
+    crate::report::text::read(p, MAX_FILE)
+}
+
+/// A file of the benchmark that is not JSON (or not the JSON it should be): read again every half minute, so
+/// reported once per change.
+static BAD: crate::report::Latch = crate::report::Latch::new();
+
+fn bad(file: &str, why: &dyn std::fmt::Display) {
+    BAD.fail(file, "leistung.bad_file", || format!("file={file} err={}", svcevents::q(&why.to_string())));
+}
+
+/// The JSON of `p`; a missing file is None, a broken one None and reported.
+fn json(p: &Path) -> Option<Json> {
+    let t = read(p)?;
+    let file = p.file_name().map_or(std::borrow::Cow::Borrowed("?"), |n| n.to_string_lossy());
+    match Json::parse(&t) {
+        Ok(j) => {
+            BAD.works(&file);
+            Some(j)
+        }
+        Err(e) => {
+            bad(&file, &e);
+            None
+        }
+    }
 }
 
 fn medians(j: Option<&Json>) -> BTreeMap<String, f64> {
@@ -86,8 +107,18 @@ fn result_medians(j: &Json) -> BTreeMap<String, f64> {
 }
 
 pub fn parse_history(text: &str) -> Vec<Night> {
-    let Ok(j) = Json::parse(text) else { return Vec::new() };
-    let Some(a) = j.get("nights").and_then(Json::as_array) else { return Vec::new() };
+    let j = match Json::parse(text) {
+        Ok(j) => j,
+        Err(e) => {
+            bad("history.json", &e);
+            return Vec::new();
+        }
+    };
+    let Some(a) = j.get("nights").and_then(Json::as_array) else {
+        bad("history.json", &"no nights list");
+        return Vec::new();
+    };
+    BAD.works("history.json");
     let mut v: Vec<Night> = a
         .iter()
         .filter_map(|n| {
@@ -109,10 +140,10 @@ pub fn parse_history(text: &str) -> Vec<Night> {
 /// Everything from the folder (missing or broken files leave their part empty).
 pub fn load(root: &Path) -> Data {
     let bench = root.join("bench");
-    let report = read(&bench.join("report.json")).and_then(|t| Json::parse(&t).ok()).and_then(|j| {
+    let report = json(&bench.join("report.json")).and_then(|j| {
         Some((j.get("night")?.as_str()?.to_string(), j.get("line")?.as_str()?.to_string(), j.get("done_ms").and_then(Json::as_u64).unwrap_or(0)))
     });
-    let cachyos = read(&root.join("cachyos.json")).and_then(|t| Json::parse(&t).ok()).and_then(|j| {
+    let cachyos = json(&root.join("cachyos.json")).and_then(|j| {
         Some(Night { night: j.get("night")?.as_str()?.to_string(), medians: result_medians(&j), ..Night::default() })
     });
     Data {
@@ -252,7 +283,7 @@ pub fn pending(d: &Data) -> Option<(String, String)> {
 
 /// Notes that night `n`'s line was shown (on a thread of its own: /data may be slow).
 pub fn mark_shown(root: PathBuf, n: String) {
-    let _ = std::thread::Builder::new().name("bitscomp-leistung-shown".into()).spawn(move || {
+    crate::report::spawn("bitscomp-leistung-shown", move || {
         let p = root.join("bench").join("report.shown");
         if let Err(e) = std::fs::write(&p, format!("{n}\n")) {
             eprintln!("bitscomp: leistung: {} not written: {e} (the line may show once more)", p.display());
@@ -267,17 +298,24 @@ fn generation_file() -> PathBuf {
 
 /// The running generation (`generation=<n>` of /proc/bitsos/generation), read once: it does not change while
 /// the system runs.
+/// The Sofa-Modus's system row shows it too.
 pub fn generation() -> Option<u32> {
     static GEN: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *GEN.get_or_init(|| {
-        let t = std::fs::read_to_string(generation_file()).ok()?;
-        t.split_whitespace().find_map(|w| w.strip_prefix("generation="))?.parse().ok().filter(|n| *n > 0)
+        let t = crate::report::text::read(&generation_file(), u64::MAX)?;
+        crate::report::text::shape("/proc/bitsos/generation", parse_generation(&t)).filter(|n| *n > 0)
     })
+}
+
+/// `generation=<n> ...` -> n.
+fn parse_generation(line: &str) -> Option<u32> {
+    line.split_whitespace().find_map(|w| w.strip_prefix("generation="))?.parse().ok()
 }
 
 /// The running generation's origin (`origin=` on /proc/bitsos/generation; level 1 builds nothing itself).
 pub fn origin() -> String {
-    let t = std::fs::read_to_string(generation_file()).unwrap_or_default();
+    // No file (a kernel without it) reads as no origin.
+    let t = crate::report::text::read(&generation_file(), u64::MAX).unwrap_or_default();
     match t.split_whitespace().find_map(|w| w.strip_prefix("origin=")) {
         Some(o) if !o.is_empty() => o.replace('_', " "),
         _ => "von Hand gebaut".into(),

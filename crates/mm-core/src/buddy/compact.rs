@@ -33,6 +33,8 @@ use crate::meta::{Meta, State};
 use crate::{FrameAlloc, Kind, Zone, MAX_ORDER, PAGE};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
+mod defer;
+
 /// Linux `PAGE_ALLOC_COSTLY_ORDER`.
 const COSTLY_ORDER: u32 = 3;
 /// Linux `COMPACT_MAX_DEFER_SHIFT`.
@@ -84,6 +86,15 @@ enum Targets {
     Unhinted,
     /// Every pageblock but the reserve's, hints neither read nor set (a last try, Linux `ignore_block_suitable`).
     Any,
+}
+
+/// One free scan's ask for targets: frames of `zone` above `low` (the end of the chunk being cleared), from the
+/// pageblocks `from` names.
+#[derive(Clone, Copy)]
+struct FreeAsk {
+    zone: usize,
+    low: u64,
+    from: Targets,
 }
 
 impl How {
@@ -173,9 +184,11 @@ pub struct CompactStats {
     pub moved: u64,
     /// Chunks the migrate scanner cleared.
     pub cleared: u64,
+    /// Askers a zone's deferral turned away without a run (`deferred`).
+    pub deferred: u64,
 }
 
-const N: usize = 13;
+const N: usize = 14;
 
 pub(super) struct CompactCounters([AtomicU64; N]);
 
@@ -204,18 +217,9 @@ impl CompactCounters {
             dropped: g(10),
             moved: g(11),
             cleared: g(12),
+            deferred: g(13),
         }
     }
-}
-
-/// How a last try ended (`Buddy::compact_last`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Last {
-    Made,
-    /// Its scanners met without a block (or the migrator drops: no last try).
-    Failed,
-    /// Its budget ended first.
-    Stopped,
 }
 
 /// The free scanner of a run.
@@ -429,42 +433,9 @@ impl Buddy {
     }
 
     /// Pageblocks whose skip hint is set (tests, MCP views).
+    /// Ktest seam: used by mm's ktests.
     pub fn skip_hints(&self) -> u64 {
         self.regions.iter().map(|r| (0..super::group::pageblocks(r.start, r.end)).filter(|&i| self.skip(r, ((r.start >> PAGEBLOCK_ORDER) + i) << PAGEBLOCK_ORDER)).count() as u64).sum()
-    }
-
-    // ---- deferral (Linux defer_compaction, compaction_deferred, compaction_defer_reset) ----
-
-    fn deferred(&self, zone: usize, order: u32) -> bool {
-        let z = &self.compact[zone];
-        if order < z.order_failed.load(Relaxed) {
-            return false;
-        }
-        let limit = 1u32 << z.defer_shift.load(Relaxed);
-        let n = z.considered.load(Relaxed).saturating_add(1);
-        z.considered.store(n.min(limit), Relaxed);
-        n < limit
-    }
-
-    fn defer(&self, zone: usize, order: u32) {
-        let z = &self.compact[zone];
-        z.considered.store(0, Relaxed);
-        let s = z.defer_shift.load(Relaxed);
-        if s < MAX_DEFER_SHIFT {
-            z.defer_shift.store(s + 1, Relaxed);
-        }
-        if order < z.order_failed.load(Relaxed) {
-            z.order_failed.store(order, Relaxed);
-        }
-    }
-
-    fn defer_reset(&self, zone: usize, order: u32) {
-        let z = &self.compact[zone];
-        z.considered.store(0, Relaxed);
-        z.defer_shift.store(0, Relaxed);
-        if order >= z.order_failed.load(Relaxed) {
-            z.order_failed.store(order + 1, Relaxed);
-        }
     }
 
     // ---- scores ----
@@ -771,8 +742,9 @@ impl Buddy {
                     let Some(kind) = kind_of(mt.kind) else { return Err(Some(p)) };
                     let owner = self.owner(p * PAGE);
                     let from = if c.last { Targets::Any } else if c.how.whole() { Targets::Unhinted } else { Targets::Hinted };
+                    let ask = FreeAsk { zone: c.zone, low: end, from };
                     let want = todo.clamp(1, CLUSTER as u64) as usize;
-                    let mut dest = || self.compaction_alloc(c.zone, &mut c.fs, want, end, &mut c.s, kind, from).map(|t| crate::compact::Target::new(self, t, 0, kind));
+                    let mut dest = || self.compaction_alloc(ask, &mut c.fs, want, &mut c.s, kind).map(|t| crate::compact::Target::new(self, t, 0, kind));
                     todo = todo.saturating_sub(1);
                     match m.migrate(p * PAGE, kind, owner, &mut dest) {
                         Moved::Moved => c.s.moved += 1,
@@ -811,10 +783,9 @@ impl Buddy {
     /// Linux `compaction_alloc`: a free target frame of `kind`, from the free scanner's isolated frames (refilled
     /// from the top of the zone down, never at or below the migrate scanner).
     /// `want`: the targets the caller can still use.
-    #[allow(clippy::too_many_arguments)]
-    fn compaction_alloc(&self, zone: usize, fs: &mut FreeScan, want: usize, low: u64, s: &mut CompactStats, kind: Kind, from: Targets) -> Option<u64> {
+    fn compaction_alloc(&self, ask: FreeAsk, fs: &mut FreeScan, want: usize, s: &mut CompactStats, kind: Kind) -> Option<u64> {
         if fs.n == 0 {
-            self.isolate_free(zone, fs, want, low, s, from);
+            self.isolate_free(ask, fs, want, s);
         }
         if fs.n == 0 {
             return None;
@@ -830,11 +801,11 @@ impl Buddy {
     }
 
     /// Linux `isolate_freepages` / `isolate_freepages_block`: free blocks below the pageblock order out of Movable
-    /// pageblocks from `fs.pfn` down to the pageblock above `low` (the end of the chunk being cleared; a pageblock
-    /// with a free pageblock-sized block is no target: Linux `suitable_migration_target`), split into frames until
-    /// `want` are taken or `fs.left` frames were read. Each block is taken under the zone lock after the lock-free
-    /// read saw it. `from` says which pageblocks and what the skip hints count for (`Targets`).
-    fn isolate_free(&self, zone: usize, fs: &mut FreeScan, want: usize, low: u64, s: &mut CompactStats, from: Targets) {
+    /// pageblocks from `fs.pfn` down to the pageblock above `ask.low` (a pageblock with a free pageblock-sized block
+    /// is no target: Linux `suitable_migration_target`), split into frames until `want` are taken or `fs.left`
+    /// frames were read. Each block is taken under the zone lock after the lock-free read saw it.
+    fn isolate_free(&self, ask: FreeAsk, fs: &mut FreeScan, want: usize, s: &mut CompactStats) {
+        let FreeAsk { zone, low, from } = ask;
         let floor = low.next_multiple_of(PAGEBLOCK_FRAMES);
         let want = want.clamp(1, CLUSTER);
         while fs.n < want && fs.left > 0 {
@@ -1003,7 +974,8 @@ impl Buddy {
                 made = true;
                 break;
             }
-            if self.deferred(zone, order) || !self.compaction_suitable(zone, order) {
+            // Without Linux's deferral-free last priority for the small orders (defer.rs says where that differs).
+            if self.deferred_ask(zone, order) || !self.compaction_suitable(zone, order) {
                 continue;
             }
             let mut c = Control::new(Some(order), How::Direct, zone);
@@ -1011,17 +983,17 @@ impl Buddy {
             let st = self.compact_zone(&mut c, DIRECT_SCAN);
             *grace = c.grace;
             made = st == Status::Success || self.zone_has_block(zone, order);
-            let mut last = Last::Failed;
             if !made && st == Status::Complete {
-                last = self.compact_last(order, How::Direct, zone, grace, None);
-                made = last == Last::Made;
+                made = self.compact_last(order, How::Direct, zone, grace, None);
             }
             if made {
-                self.defer_reset(zone, order);
-            } else if st == Status::Complete && last == Last::Failed {
-                // Linux defers after a sync run whose scanners met (COMPACT_COMPLETE); a run stopped by the drop
-                // cap (Partial) or a scan budget (Continue) leaves the shift: the next asker goes on where it
-                // stopped, and the askers together read the zone once before the scanners meet.
+                // The asker takes the block right after (`__alloc_pages_direct_compact`'s reset on success).
+                self.defer_reset(zone, order, true);
+            } else if st == Status::Complete {
+                // Linux defers after a sync run whose scanners met (COMPACT_COMPLETE), whatever the last try did
+                // (a last try stopped by its budget has made nothing either); a run stopped by the drop cap
+                // (Partial) or a scan budget (Continue) leaves the shift: the next asker goes on where it stopped,
+                // and the askers together read the zone once before the scanners meet.
                 self.defer(zone, order);
             }
             ran = Some(c);
@@ -1045,10 +1017,11 @@ impl Buddy {
     /// them compaction was deferred for the next 64 askers. Not for a migrator that drops: it needs no target.
     /// `between`: a background run in slices (None: one direct run). The tries go round the zone: each goes on
     /// where the one before stopped (re-reading the ends each time was most of the free scanner's work under
-    /// load). A try stopped by its budget has not failed, and nothing is deferred for it.
-    fn compact_last(&self, order: u32, how: How, zone: usize, grace: &mut crate::grace::WaitBudget, between: Option<&mut dyn FnMut()>) -> Last {
+    /// load). True: the block exists now; a try stopped by its budget made none (the zone is deferred all the same,
+    /// as Linux defers after the run whose scanners met).
+    fn compact_last(&self, order: u32, how: How, zone: usize, grace: &mut crate::grace::WaitBudget, between: Option<&mut dyn FnMut()>) -> bool {
         if self.with_migrator(|m| m.drops()) != Some(false) {
-            return Last::Failed;
+            return false;
         }
         let mut c = Control::new(Some(order), how, zone);
         c.last = true;
@@ -1073,11 +1046,7 @@ impl Buddy {
                 cp::LAST_MADE.inc();
             }
         }
-        match st {
-            _ if made => Last::Made,
-            Status::Continue => Last::Stopped,
-            _ => Last::Failed,
-        }
+        made
     }
 
     /// One pass of a background run for an order: at most `PASS_SLICES` slices with `between` after each
@@ -1112,30 +1081,31 @@ impl Buddy {
                 made = true;
                 break;
             }
-            if self.deferred(zone, order) || !self.compaction_suitable(zone, order) {
+            if self.deferred_ask(zone, order) || !self.compaction_suitable(zone, order) {
                 continue;
             }
             let mut c = Control::new(Some(order), How::Daemon, zone);
             let st = self.pass(&mut c, between);
             self.count_run(&c, None);
             if st == Status::Success || self.zone_has_block(zone, order) {
-                self.defer_reset(zone, order);
+                self.defer_reset(zone, order, false);
                 made = true;
                 break;
             }
             // Linux: frames stranded on per-CPU lists may merge now; then defer as a sync run whose scanners met
-            // does (a run stopped by the drop cap was making progress: no deferral).
+            // does (`kcompactd_do_work`: COMPACT_COMPLETE; a run stopped by the drop cap was making progress, one
+            // stopped by the pass's budget goes on at the next wake: no deferral for them). The last try from the
+            // zone's ends is BitsOS's own (W35 MM-2): only a block it makes lifts the deferral; one stopped by its
+            // budget made nothing, and Linux's run had ended there (W63-7: under load every wake read a pass of
+            // that try and nothing ever stepped back).
             self.drain_all();
             made = self.zone_has_block(zone, order);
             if st == Status::Complete {
-                let last = if made { Last::Failed } else { self.compact_last(order, How::Daemon, zone, &mut crate::grace::WaitBudget::default(), Some(&mut *between)) };
-                match last {
-                    Last::Made => {
-                        self.defer_reset(zone, order);
-                        made = true;
-                    }
-                    Last::Failed => self.defer(zone, order),
-                    Last::Stopped => {}
+                if !made && self.compact_last(order, How::Daemon, zone, &mut crate::grace::WaitBudget::default(), Some(&mut *between)) {
+                    self.defer_reset(zone, order, false);
+                    made = true;
+                } else {
+                    self.defer(zone, order);
                 }
             }
             if made {

@@ -4,6 +4,10 @@
 # or fall back: no kernel, a broken ELF in every generation, a broken newest generation with a good older
 # confirmed one, an ExitBootServices that never succeeds (test hook, honoured only under a hypervisor), a
 # zero-byte KERNEL next to a well-formed ELF whose entry point lies outside its code, and no INITRD.
+# proves: bitsboot stops readably or falls back to the older confirmed generation when the kernel is missing or broken, ExitBootServices never succeeds or the initrd is missing
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 . "$(dirname "$0")/lib.bash"
 
 # 1. No KERNEL at all.

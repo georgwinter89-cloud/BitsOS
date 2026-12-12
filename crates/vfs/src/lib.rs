@@ -28,6 +28,7 @@ pub mod fd;
 pub mod fpos;
 pub mod frame;
 pub mod fsops;
+mod fsize;
 pub mod hwmon;
 pub mod index;
 pub mod inotify;
@@ -39,10 +40,12 @@ pub mod meta_shrink;
 mod ktests;
 mod pm_cost_ktest;
 mod fs5_ktests;
+mod mount_max_ktest;
 pub mod mmap;
 pub mod mount_ns;
 pub mod mount_fs;
 pub mod mount_ops;
+pub mod names_before;
 mod mount_binds;
 mod mount_tree;
 pub mod mountinfo;
@@ -75,6 +78,7 @@ pub mod sysctl;
 pub mod tmpfs;
 pub mod trash;
 pub mod tty;
+mod user_mem;
 pub mod walk;
 pub mod writeback;
 
@@ -84,6 +88,8 @@ mod cases_test;
 mod fs1b_tests;
 #[cfg(test)]
 mod fixer_tests;
+#[cfg(test)]
+mod fsize_tests;
 #[cfg(test)]
 mod more_tests;
 #[cfg(test)]
@@ -100,6 +106,8 @@ mod fs12_tests;
 mod fs14b_tests;
 #[cfg(test)]
 mod fs8c_tests;
+#[cfg(test)]
+mod freeze_stop_tests;
 #[cfg(test)]
 mod fs3_tests;
 #[cfg(test)]

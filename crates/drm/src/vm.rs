@@ -538,15 +538,16 @@ fn clear_range(g: &mut State, s: u64, e: u64) -> bool {
     any
 }
 
-/// The flags a Map hands the backend: COHERENT/UNCACHED objects map uncached whatever the VA asked
-/// (linux-7.3.1/drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c:509); the mapping itself keeps the flags it was given.
-pub(crate) fn pte_flags(bo_flags: u64, flags: u32) -> u32 {
-    if bo_flags & crate::gem::UC_FLAGS != 0 { (flags & !AMDGPU_VM_MTYPE_MASK) | AMDGPU_VM_MTYPE_UC } else { flags }
+/// The flags a Map hands the backend: objects with one of `uc` (the device's `GpuDevice::uc_bo_flags`; GFX 11:
+/// COHERENT/UNCACHED, linux-7.3.1/drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c:509) map uncached whatever the VA asked;
+/// the mapping itself keeps the flags it was given.
+pub(crate) fn pte_flags(bo_flags: u64, uc: u64, flags: u32) -> u32 {
+    if bo_flags & uc != 0 { (flags & !AMDGPU_VM_MTYPE_MASK) | AMDGPU_VM_MTYPE_UC } else { flags }
 }
 
-/// MAP and REPLACE after the ioctl's checks: `va` in the index space.
+/// MAP and REPLACE after the ioctl's checks: `va` in the index space, `uc` the device's uncached object flags.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn map(vm: &FileVm, owner: Owner, bo: Option<&Arc<Bo>>, va: u64, offset: u64, size: u64, flags: u32, replace: bool) -> Result<(), Errno> {
+pub(crate) fn map(vm: &FileVm, owner: Owner, bo: Option<&Arc<Bo>>, va: u64, offset: u64, size: u64, flags: u32, replace: bool, uc: u64) -> Result<(), Errno> {
     // amdgpu_vm.c:1527-1536 / :1594-1602.
     if (va | offset | size) & PAGE_MASK != 0 {
         return Err(EINVAL);
@@ -566,7 +567,8 @@ pub(crate) fn map(vm: &FileVm, owner: Owner, bo: Option<&Arc<Bo>>, va: u64, offs
             first: offset >> PAGE_SHIFT,
             place: b.place(),
             uswc: b.flags() & AMDGPU_GEM_CREATE_CPU_GTT_USWC as u64 != 0,
-            flags: pte_flags(b.flags(), op_flags),
+            flags: pte_flags(b.flags(), uc, op_flags),
+            bo_flags: b.flags(),
         },
         None => PtOp::Prt { va, pages: e - s + 1, flags: op_flags },
     };

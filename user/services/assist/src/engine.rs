@@ -7,10 +7,8 @@ use crate::config::{self, Config};
 use crate::conv::{Conversation, Image, Message, Part, Role, Stop, ToolCall, ToolResult, Turn};
 use crate::de;
 use crate::json::Json;
-use crate::net::conn::{self, Conn};
-use crate::net::sse::Sse;
-use crate::net::url::Url;
-use crate::net::{Ctl, NetError, http};
+use httpc::sse::Sse;
+use httpc::{CONNECT, Conn, Ctl, NetError, http, tls::system as system_tls};
 use crate::provider::program::ask::{Ask, Reply, Why};
 use crate::provider::program::line::Step;
 use crate::provider::program::{self, Limits, Offer, Piece, pictures};
@@ -99,6 +97,14 @@ pub struct Session<'a> {
     pub origin: Origin,
     /// Who asked the question at work: one from the control socket or MCP gets at most the level `ask`.
     pub by: By,
+    /// The role whose provider answers (`ai.role.<role>`); `chat` for every chat.
+    pub role: String,
+    /// A program asks (`assist --once`): no tools, the program's own prompt, nothing a helper keeps, and a picture
+    /// a helper does not take ends the answer instead of being left out.
+    pub program: bool,
+    /// The provider's own words (its stop reason, its helper's error) go to the log only, never into a sentence: a
+    /// program on its window's line must not learn who the AI is (serve::program). `--once` keeps saying them.
+    pub unnamed: bool,
 }
 
 enum Fail {
@@ -119,12 +125,13 @@ pub(crate) struct NoAnswer {
 fn net_error(e: NetError) -> ApiError {
     let (kind, raw) = match e {
         NetError::Dns(m) => (ErrKind::Dns, m),
-        NetError::Connect(m) => (ErrKind::Network, m),
+        NetError::Connect(m) | NetError::NoAnswer(m) => (ErrKind::Network, m),
         NetError::Tls(m) => (ErrKind::Tls, m),
         NetError::Clock(m) => (ErrKind::Clock, m),
-        NetError::Timeout => (ErrKind::Timeout, "deadline reached".into()),
+        NetError::Timeout | NetError::Silent => (ErrKind::Timeout, "deadline reached".into()),
         NetError::Cancelled => (ErrKind::Cancelled, "cancelled".into()),
         NetError::Cut(m) => (ErrKind::Cut, m),
+        NetError::Send(m) => (ErrKind::Cut, format!("sending the request: {m}")),
         NetError::Protocol(m) => (ErrKind::Protocol, m),
         NetError::TooBig => (ErrKind::TooBig, "answer larger than the memory budget".into()),
     };
@@ -298,7 +305,7 @@ fn retry_after(header: Option<&str>) -> Option<Duration> {
 impl<'a> Session<'a> {
     pub fn new(settings: &'a dyn Settings, tools: &'a dyn ToolSource, budget: usize) -> Session<'a> {
         let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-        Session { settings, tools, conv: Conversation::default(), budget, home, helpers: pictures::owner_home(), origin: Origin::Console, by: By::Hand }
+        Session { settings, tools, conv: Conversation::default(), budget, home, helpers: pictures::owner_home(), origin: Origin::Console, by: By::Hand, role: "chat".into(), program: false, unnamed: false }
     }
 
     /// The level a question of this session works under: Georg's, at most `ask` for a remote question.
@@ -310,13 +317,19 @@ impl<'a> Session<'a> {
     /// as soon as Georg tightened `ai.level` meanwhile (tightening is free and holds at once; a loosening waits
     /// for the next question). A value that cannot be read counts as `ask`, as in [`config::load`].
     pub fn level_now(&self, cfg: &Config) -> Level {
-        let now = crate::settings::get(self.settings, Level::KEY).ok().and_then(|v| v.as_str().and_then(Level::parse)).unwrap_or(Level::Ask);
+        // The safe side on purpose: a level that cannot be read is `ask`; the read error is said.
+        let now = crate::settings::get(self.settings, Level::KEY)
+            .map_err(|e| crate::report::failed("level.unreadable", Level::KEY, e))
+            .ok()
+            .and_then(|v| v.as_str().and_then(Level::parse))
+            .unwrap_or(Level::Ask);
         self.level(cfg).min(now.for_origin(self.by))
     }
 
-    /// Whether the helper program at `address` announced that it takes pictures (contract version 3).
-    pub fn takes_pictures(&self, address: &str) -> bool {
-        self.helpers.as_deref().is_some_and(|h| pictures::takes_pictures(h, address))
+    /// What the descriptions say about the helper program at `address`: pictures (contract version 3), the request it
+    /// reads (version 6).
+    pub fn described(&self, address: &str) -> pictures::Described {
+        self.helpers.as_deref().map(|h| pictures::describe(h, address)).unwrap_or_default()
     }
 
     /// One question through all its tool rounds. Ok is how the answer ended: [`Stop::End`] for a whole one,
@@ -326,14 +339,14 @@ impl<'a> Session<'a> {
         self.ask_with(text, None, ui)
     }
 
-    /// The same with a picture after the question's text (DB3).
-    pub fn ask_with(&mut self, text: &str, image: Option<Image>, ui: &mut dyn Ui) -> Result<Stop, String> {
-        let cfg = config::load(self.settings).map_err(|e| format!("Die Einstellungen sind nicht erreichbar ({e}). Läuft settingsd?"))?;
+    /// The same with pictures after the question's text (DB3; a program's up to eight).
+    pub fn ask_with(&mut self, text: &str, images: impl IntoIterator<Item = Image>, ui: &mut dyn Ui) -> Result<Stop, String> {
+        let cfg = config::load(self.settings).map_err(|e| format!("Die Einstellungen sind nicht erreichbar ({e}). Läuft settingsd?"))?.with_role(&self.role)?;
         let level = self.level(&cfg);
-        let offered: Vec<ToolSpec> = self.tools.list().into_iter().filter(|t| permit::offered(level, t)).collect();
-        self.conv.system = prompt::system(&cfg.name, level, self.origin);
+        let offered: Vec<ToolSpec> = if self.program { Vec::new() } else { self.tools.list().into_iter().filter(|t| permit::offered(level, t)).collect() };
+        self.conv.system = if self.program { prompt::program(&cfg.name) } else { prompt::system(&cfg.name, level, self.origin) };
         let mark = self.conv.messages.len();
-        self.conv.messages.push(Message::user_with(text, image));
+        self.conv.messages.push(Message::user_with(text, images));
         let r = self.rounds(&cfg, &offered, ui);
         // A question without anything to keep after it (an error, an empty answer) is not kept either: the
         // next request would end in two questions in a row.
@@ -388,12 +401,14 @@ impl<'a> Session<'a> {
                         Stop::Other(why) => {
                             let why = wrap::inline(why, 80);
                             ui.log(&format!("stop={why:?}"));
+                            // The reason stays in the log line above.
+                            let said = if self.unnamed { String::new() } else { format!(" (gemeldet: „{why}“)") };
                             ui.note(&if why == EMPTY {
                                 "Der Anbieter hat eine leere Antwort geschickt.".to_string()
                             } else if empty {
-                                format!("Der Anbieter hat nichts geantwortet (gemeldet: „{why}“).")
+                                format!("Der Anbieter hat nichts geantwortet{said}.")
                             } else {
-                                format!("Der Anbieter hat die Antwort vorzeitig beendet; sie kann unvollständig sein (gemeldet: „{why}“).")
+                                format!("Der Anbieter hat die Antwort vorzeitig beendet; sie kann unvollständig sein{said}.")
                             });
                         }
                     }
@@ -570,18 +585,25 @@ impl<'a> Session<'a> {
             allow: helper::told(level),
             tools: offered.to_vec(),
             tools_system: prompt::TOOLS.into(),
-            tools_only: level == Level::Answer,
+            tools_only: level == Level::Answer || self.program,
             level: level.name(),
+            forget: self.program,
         };
-        let pictures = self.takes_pictures(&p.address);
-        let pictured = self.conv.messages.last().is_some_and(|m| m.parts.iter().any(|x| matches!(x, Part::Image(_))));
-        if pictured && !pictures {
+        let described = self.described(&p.address);
+        let pictured = self.conv.messages.last().map_or(0, |m| m.images().count());
+        if pictured > 0 && !described.pictures {
+            if self.program {
+                return Err(fail(format!("nimmt keine Bilder (seine Beschreibung sagt es nicht); die Frage hat {pictured}.")));
+            }
             ui.log(&format!("provider={} picture left out: its helper does not say it takes pictures", p.id));
+        }
+        if self.program && pictured > 1 && described.reads < program::FORM {
+            return Err(fail(format!("nimmt nur ein Bild je Frage (seine Beschreibung sagt nicht „request = 6“); die Frage hat {pictured}.")));
         }
         // The one prompt without the words about the tools, which go as `tools_system` to a helper that can hand
         // them on.
-        let system = prompt::base(&cfg.name, level, self.origin);
-        let request = |doors: &program::Doors| program::request(p, &system, &self.conv, &offer, doors, pictures);
+        let system = if self.program { self.conv.system.clone() } else { prompt::base(&cfg.name, level, self.origin) };
+        let request = |doors: &program::Doors| program::request(p, &system, &self.conv, &offer, doors, &described);
         let ui = RefCell::new(ui);
         // Claude Code's own tools were allowed ahead for the level the answer began with: when Georg tightens
         // the level meanwhile, the helper is ended, since nothing else could hold those tools back.
@@ -609,6 +631,8 @@ impl<'a> Session<'a> {
                 program::Fail::Garbage(_) => fail("hat etwas ausgegeben, das nicht zu lesen war.".into()),
                 program::Fail::Ended => fail("hat sich beendet, ohne die Antwort abzuschließen.".into()),
                 program::Fail::Said(why) if why.is_empty() => fail("hat einen Fehler gemeldet, ohne ihn zu nennen.".into()),
+                // Its words are in the log line above.
+                program::Fail::Said(_) if self.unnamed => fail("hat einen Fehler gemeldet; er steht im Protokoll.".into()),
                 program::Fail::Said(why) => Fail::Helper(why),
             }
         })?;
@@ -621,24 +645,30 @@ impl<'a> Session<'a> {
             return self.ask_helper(cfg, p, offered, ui, shown);
         }
         let api = |e: NetError| Fail::Api(net_error(e));
-        let url = Url::parse(&p.address).map_err(|m| Fail::Api(ApiError::new(ErrKind::Protocol, m)))?;
+        let url = config::provider_url(&p.address).map_err(|m| Fail::Api(ApiError::new(ErrKind::Protocol, m)))?;
         let adapter = p.kind.adapter();
         let req = adapter.request(p, &self.conv, offered);
         // The engine alone talks to the screen while the network waits: the cell hands `ui` to whichever of
         // the two (the cancel question, the text sink) runs at the moment; they never nest.
         let ui = RefCell::new(ui);
         let cancel = || ui.borrow_mut().cancelled();
-        let ctl = Ctl { deadline: Instant::now() + cfg.timeout, budget: self.budget, cancel: &cancel };
-        let addrs = conn::resolve(&url, &ctl).map_err(api)?;
+        let ctl = Ctl { deadline: Some(Instant::now() + cfg.timeout), idle: None, budget: self.budget, cancel: &cancel };
+        let addrs = httpc::resolve(&url, CONNECT, &ctl).map_err(api)?;
         config::admit_addrs(p, url.https, cfg.local_only, &addrs).map_err(Fail::Refused)?;
-        let conn = Conn::open(&url, &addrs, &ctl).map_err(api)?;
-        let mut resp = http::post(conn, &url, &req.path, &req.headers, &req.body, &ctl).map_err(api)?;
+        let tls = if url.https { Some(system_tls().map_err(|m| api(NetError::Tls(m)))?) } else { None };
+        let conn = Conn::open(&url, &addrs, tls.as_ref(), CONNECT, ctl).map_err(api)?;
+        if let Some(why) = conn.nodelay_failed() {
+            crate::report::failed("provider.nodelay_failed", &url.origin(), why);
+        }
+        let target = format!("{}{}", url.target.trim_end_matches('/'), req.path);
+        let mut resp = http::post(conn, &url, &target, &req.headers, req.body.as_bytes()).map_err(api)?;
         if resp.status != 200 {
             // A redirect is not followed: the key would travel to an address Georg did not set.
             if (300..400).contains(&resp.status) {
                 return Err(Fail::Api(ApiError::http(ErrKind::Protocol, resp.status, format!("redirect to {:?}", resp.header("location").unwrap_or("")))));
             }
-            let body = resp.read_all(&ctl).unwrap_or_default();
+            // The status is the error returned; a body that cannot be read only loses the provider's words.
+            let body = resp.read_all().map_err(|e| crate::report::failed("provider.error_body_unread", &resp.status.to_string(), format!("{e:?}"))).unwrap_or_default();
             let mut e = adapter.error(resp.status, &String::from_utf8_lossy(&body));
             e.status = Some(resp.status);
             e.retry_after = retry_after(resp.header("retry-after")).or(e.retry_after);
@@ -660,7 +690,7 @@ impl<'a> Session<'a> {
             }
         };
         loop {
-            let piece = resp.read(&ctl).map_err(api)?;
+            let piece = resp.read().map_err(api)?;
             let events = if piece.is_empty() { sse.end() } else { sse.feed(&piece) };
             used = used.saturating_add(piece.len());
             if used > self.budget {

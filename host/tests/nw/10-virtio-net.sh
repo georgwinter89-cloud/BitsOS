@@ -5,6 +5,10 @@
 # Fails if a run is red or if a test only passed because no card was found (`ktest.no_device`).
 # Known trap (not NW's): OVMF sometimes stalls before it reaches the boot loader (no `BdsDxe: loading` line);
 # such a boot is retried once and reported.
+# proves: the virtio-net ktests pass on a transitional and a modern-only card and through a pulled cable, never green for want of a card
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nw-10-virtio-net}"

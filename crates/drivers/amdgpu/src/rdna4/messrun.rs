@@ -19,16 +19,22 @@ use alloc::vec::Vec;
 pub struct Run<'a> {
     disk: &'a mut dyn Disk,
     pub env: &'a mut dyn Env,
-    top: usize,
     t0: u64,
-    names: Names,
-    regs: Option<(Regs14, u64)>,
-    /// The IH reader as the last record saw it.
-    ih: Option<Reader>,
-    /// Sections whose declared rules are in the protocol already.
-    sections: BTreeSet<&'static str>,
+    rec: Recorder,
     /// A write failed: said on the screen once.
     told: bool,
+}
+
+/// What the record of a stage call needs from the calls before it: the measurement's and, since wave 47 (RD), the
+/// start at boot's (`bootrec`), so both write a stage in one form.
+pub struct Recorder {
+    top: usize,
+    names: Names,
+    pub regs: Option<(Regs14, u64)>,
+    /// The IH reader as the last record saw it.
+    pub ih: Option<Reader>,
+    /// Sections whose declared rules are in the protocol already.
+    sections: BTreeSet<&'static str>,
 }
 
 /// A preflight that failed: the check's name (`messung::screen`) and the protocol's detail.
@@ -36,7 +42,7 @@ pub type Halt = (&'static str, String);
 
 impl<'a> Run<'a> {
     pub fn new(disk: &'a mut dyn Disk, env: &'a mut dyn Env, top: usize, t0: u64) -> Run<'a> {
-        Run { disk, env, top, t0, names: Names::new(), regs: None, ih: None, sections: BTreeSet::new(), told: false }
+        Run { disk, env, t0, rec: Recorder::new(top, None), told: false }
     }
 
     pub fn since_ms(&mut self) -> u64 {
@@ -88,13 +94,13 @@ impl<'a> Run<'a> {
             let _ = self.put(&text);
             return Err((name, why));
         }
-        self.regs = card.regs();
+        self.rec.regs = card.regs();
         let snap = card.snapshot();
         text.push_str(&proto::lines("GPU", "vorher", &snap));
         self.put(&text).map_err(|e| (super::messung::PROTOCOL, e))?;
         // The card cold as Linux found it: no secure OS. The look's first read of C2PMSG_81 says it.
         let sol = self.look(card, Stage::Alive, "vorher", String::new()).map_err(|e| (super::messung::PROTOCOL, e))?;
-        let cold = match (&self.regs, &sol) {
+        let cold = match (&self.rec.regs, &sol) {
             (Some((r, _)), Some(trail)) => proto::first_read(trail, r.psp.c2pmsg_81).flatten(),
             _ => None,
         };
@@ -142,6 +148,41 @@ impl<'a> Run<'a> {
 
     /// Everything of one stage call, as text.
     pub fn record(&mut self, card: &mut dyn Card, st: Stage, took: &Result<Took, String>) -> String {
+        self.rec.record(card, st, took)
+    }
+
+    /// The looks once more, the snapshot after, the last line. Every write is tried: the disk may be back.
+    pub fn end(&mut self, card: &mut dyn Card, out: &mut Outcome) {
+        let after = out.ran.last().map_or("vorpruefung", |s| s.name());
+        let touched = !out.ran.is_empty();
+        if touched {
+            let mut carried = String::from("## Am Ende (nur Lesen)\n");
+            for st in [Stage::Alive, Stage::State] {
+                let _ = self.look(card, st, "ende", core::mem::take(&mut carried));
+            }
+            let mut ih = None;
+            card.session(&mut |s| ih = s.nb.ih.as_ref().map(|u| u.reader.clone()));
+            let line = proto::ih("ende", self.rec.ih.as_ref(), ih.as_ref());
+            let snap = card.snapshot();
+            let _ = self.put(&format!("{line}\n{}", proto::after(&snap)));
+        }
+        let how = match &out.stopped {
+            None => format!("alle {} Stufen bestanden", RUN.len()),
+            Some((at, why)) => format!("angehalten bei {at}: {why}"),
+        };
+        let ms = self.since_ms();
+        let _ = self.put(&format!("ENDE nach={after} t_ms={ms} {how}; der PC schaltet sich in {OFF_IN_S} Sekunden aus\n"));
+    }
+}
+
+impl Recorder {
+    /// `top`: the stack at the run's entry; `regs`: the card's register table and VRAM size, once known.
+    pub fn new(top: usize, regs: Option<(Regs14, u64)>) -> Recorder {
+        Recorder { top, names: Names::new(), regs, ih: None, sections: BTreeSet::new() }
+    }
+
+    /// Everything of one stage call, as text.
+    pub fn record(&mut self, card: &mut dyn Card, st: Stage, took: &Result<Took, String>) -> String {
         let name = st.name();
         let t = match took {
             Ok(t) => t,
@@ -183,28 +224,5 @@ impl<'a> Run<'a> {
         text.push('\n');
         self.ih = ih;
         text
-    }
-
-    /// The looks once more, the snapshot after, the last line. Every write is tried: the disk may be back.
-    pub fn end(&mut self, card: &mut dyn Card, out: &mut Outcome) {
-        let after = out.ran.last().map_or("vorpruefung", |s| s.name());
-        let touched = !out.ran.is_empty();
-        if touched {
-            let mut carried = String::from("## Am Ende (nur Lesen)\n");
-            for st in [Stage::Alive, Stage::State] {
-                let _ = self.look(card, st, "ende", core::mem::take(&mut carried));
-            }
-            let mut ih = None;
-            card.session(&mut |s| ih = s.nb.ih.as_ref().map(|u| u.reader.clone()));
-            let line = proto::ih("ende", self.ih.as_ref(), ih.as_ref());
-            let snap = card.snapshot();
-            let _ = self.put(&format!("{line}\n{}", proto::after(&snap)));
-        }
-        let how = match &out.stopped {
-            None => format!("alle {} Stufen bestanden", RUN.len()),
-            Some((at, why)) => format!("angehalten bei {at}: {why}"),
-        };
-        let ms = self.since_ms();
-        let _ = self.put(&format!("ENDE nach={after} t_ms={ms} {how}; der PC schaltet sich in {OFF_IN_S} Sekunden aus\n"));
     }
 }

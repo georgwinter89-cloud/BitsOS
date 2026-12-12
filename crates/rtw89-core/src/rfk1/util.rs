@@ -293,15 +293,3 @@ pub fn wait_rx_mode<B: Bus + ?Sized>(
     Ok(())
 }
 
-// Linux: _tmac_tx_pause (rtw8852b_rfk.c:1587)
-pub fn tmac_tx_pause<B: Bus + ?Sized>(
-    bus: &mut B,
-    band_idx: u32,
-    is_pause: bool,
-    log: &mut EventLog<RfkEvent>,
-) -> Rtw89Result<()> {
-    if !is_pause {
-        return Ok(());
-    }
-    wait_rx_mode(bus, kpath(band_idx), log)
-}

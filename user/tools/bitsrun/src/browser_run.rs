@@ -40,8 +40,9 @@ pub fn prepare(tree: &dyn Tree, program: &str, data: &Path, stick: &Path, home: 
         notes.extend(downloads(Path::new(home), uid));
     }
     let runtime = format!("/run/user/{uid}");
-    let bus = format!("{runtime}/at-spi/bus");
-    let a11y = fs::symlink_metadata(&bus).is_ok_and(|m| m.file_type().is_socket()).then_some(bus);
+    let socket = |p: String| fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_socket()).then_some(p);
+    let a11y = socket(format!("{runtime}/at-spi/bus"));
+    let session = socket(format!("{runtime}/session/bus"));
     let cursor = std::env::var("XCURSOR_SIZE").ok().filter(|s| !s.is_empty() && s.len() <= 4 && s.bytes().all(|c| c.is_ascii_digit()));
     let mode = setting("theme.mode").unwrap_or_default();
     let dark = if mode.trim() == "auto" {
@@ -49,28 +50,47 @@ pub fn prepare(tree: &dyn Tree, program: &str, data: &Path, stick: &Path, home: 
     } else {
         browser::dark_now(&mode, None, None, None)
     };
-    crate::event("pkg.run.browser", &[("browser", b.name), ("dark", if dark { "yes" } else { "no" }), ("a11y", if a11y.is_some() { "yes" } else { "no" })]);
-    Ok(Some(Ready { browser: b, facts: Facts { dark, a11y_bus: a11y, cursor_size: cursor }, notes }))
+    crate::event("pkg.run.browser", &[("browser", b.name), ("dark", if dark { "yes" } else { "no" }), ("a11y", if a11y.is_some() { "yes" } else { "no" }), ("session_bus", if session.is_some() { "yes" } else { "no" })]);
+    Ok(Some(Ready { browser: b, facts: Facts { dark, a11y_bus: a11y, session_bus: session, cursor_size: cursor }, notes }))
 }
 
 /// One line a helper program prints within 3 s (B4: a hanging settingsd never holds a start), else None.
 fn answer(prog: &str, args: &[&str]) -> Option<String> {
     let path = ["/bin", "/usr/bin", "/sbin"].iter().map(|d| PathBuf::from(d).join(prog)).find(|p| p.is_file())?;
-    let mut c = Command::new(path).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let failed = |what: &str, e: &std::io::Error| crate::event("pkg.run.helper.failed", &[("program", prog), ("step", what), ("error", &e.to_string())]);
+    let mut c = match Command::new(&path).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            failed("spawn", &e);
+            return None;
+        }
+    };
     let end = Instant::now() + Duration::from_secs(3);
     loop {
         match c.try_wait() {
             Ok(Some(s)) if s.success() => break,
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = c.kill();
-                let _ = c.wait();
+            // A helper that says no (a key not set) or keeps silent past its 3 s has no answer.
+            r => {
+                if let Err(e) = r {
+                    failed("wait", &e);
+                }
+                if let Err(e) = c.kill() {
+                    failed("kill", &e);
+                }
+                if let Err(e) = c.wait() {
+                    failed("wait", &e);
+                }
                 return None;
             }
         }
     }
     let mut out = String::new();
-    c.stdout.take()?.take(4096).read_to_string(&mut out).ok()?;
+    let stdout = c.stdout.take()?;
+    if let Err(e) = stdout.take(4096).read_to_string(&mut out) {
+        failed("read", &e);
+        return None;
+    }
     out.lines().next().map(|l| l.trim().to_string())
 }
 
@@ -131,8 +151,9 @@ fn is_real_dir(p: &Path) -> bool {
 }
 
 /// One Brave, one profile: the first start whose profile is still empty moves the stick launcher's profile
-/// (`/data/appdata/brave`, same file system) into it, entry by entry (the user may not rename the folder itself:
-/// /data/appdata is root's). Refused while a Brave runs on the stick's profile; a failed move is undone.
+/// (`/data/appdata/brave`, same file system) into it, entry by entry: the target is the folder bitsrun already made
+/// and binds, so it stays in place (/data/appdata itself is uid 1000's since FS-8c, made 0755 by the kernel in
+/// crates/fs-ext4/src/data.rs). Refused while a Brave runs on the stick's profile; a failed move is undone.
 pub fn take_over(stick: &Path, target: &Path, dry: bool) -> Result<Option<String>, String> {
     if !is_real_dir(stick) || !stick.join("Local State").is_file() || target.join("Local State").exists() {
         return Ok(None);
@@ -167,6 +188,8 @@ pub fn take_over(stick: &Path, target: &Path, dry: bool) -> Result<Option<String
     }
     fs::DirBuilder::new().recursive(true).mode(0o700).create(target).map_err(|e| failed("mkdir", target, &e))?;
     fs::set_permissions(target, fs::Permissions::from_mode(0o700)).map_err(|e| failed("chmod", target, &e))?;
+    // Decision for Georg, cleanup-survey.md: an entry the listing could not give (it breaks off there) is left on
+    // the stick without a word, and the takeover still counts as done; stopping as a failed move does is right.
     let mut names: Vec<_> = fs::read_dir(stick).map_err(|e| failed("read", stick, &e))?.flatten().map(|e| e.file_name()).collect();
     names.sort();
     let mut moved = Vec::new();
@@ -189,10 +212,18 @@ pub fn take_over(stick: &Path, target: &Path, dry: bool) -> Result<Option<String
             }
         }
     }
+    // The stick's old locks: absent ones are the usual case.
     for l in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
-        let _ = fs::remove_file(stick.join(l));
+        if let Err(e) = fs::remove_file(stick.join(l))
+            && e.kind() != ErrorKind::NotFound
+        {
+            crate::event("pkg.run.profile.lock_left", &[("entry", l), ("error", &e.to_string())]);
+        }
     }
-    let _ = fs::write(stick.join(MOVED_NOTE), format!("{}\n", target.display()));
+    // The note only tells a person looking at the stick where the profile went.
+    if let Err(e) = fs::write(stick.join(MOVED_NOTE), format!("{}\n", target.display())) {
+        crate::event("pkg.run.profile.note_failed", &[("error", &e.to_string())]);
+    }
     crate::event("pkg.run.profile.taken", &[("from", &stick.to_string_lossy()), ("to", &target.to_string_lossy()), ("entries", &moved.len().to_string())]);
     note.insert(0, format!("Profil: das Profil des Sticks übernommen ({} Einträge von {} nach {})", moved.len(), stick.display(), target.display()));
     Ok(Some(note.join("; ")))

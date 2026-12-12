@@ -50,7 +50,7 @@ pub fn shape(t: &[Topology]) -> Shape {
 
 /// What is inconsistent in the topology of the online CPUs `(cpu, APIC ID from the MADT, topology)`; empty =
 /// fine. A sibling whose thread 0 is not online (it failed to start) is not a problem.
-pub fn topology_problems(cpus: &[(usize, u32, Topology)]) -> Vec<String> {
+pub(crate) fn topology_problems(cpus: &[(usize, u32, Topology)]) -> Vec<String> {
     let mut out = Vec::new();
     let mut ids = BTreeSet::new();
     let mut slots = BTreeSet::new();

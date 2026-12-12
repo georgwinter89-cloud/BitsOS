@@ -1,0 +1,26 @@
+[package]
+name = "sudo"
+version = "0.1.0"
+edition = "2024"
+description = "STB: sudo and passwd as Arch's behave (sudo-rs's way without PAM): the password as a yescrypt hash only root reads, 5 minutes per terminal, the wheel group in /etc/sudoers"
+publish = false
+
+# bitsinstall: the password store (`auth`, kept on the stick like its grants) and the time grants Georg sets at the
+# keyboard (Strg+Alt+G, kind `sudo`: the assistant's only way to root). yescrypt: the hashes. bitstree: whether the
+# caller is in the assistant's tree. libc (the pin in user/Cargo.lock): the calls in src/sys.rs. zeroize (in
+# user/Cargo.lock already): password buffers are wiped.
+[dependencies]
+bitsinstall = { path = "../../services/bitsinstall" }
+yescrypt = { path = "../../lib/yescrypt" }
+bitstree = { path = "../../lib/bitstree" }
+mcp-wire = { path = "../../../crates/mcp-wire" }
+libc = "=0.2.190"
+zeroize = "=1.9.1"
+
+[[bin]]
+name = "sudo"
+path = "src/bin/sudo.rs"
+
+[[bin]]
+name = "passwd"
+path = "src/bin/passwd.rs"

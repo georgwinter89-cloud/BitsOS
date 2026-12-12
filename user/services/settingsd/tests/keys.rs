@@ -41,6 +41,7 @@ fn builtins_are_valid_and_named_for_wy5() {
         "theme.font.mono",
         "theme.scale",
         "theme.motion",
+        "desktop.animset",
         "theme.dark.bg",
         "theme.light.bg",
         "kernel.loglevel",

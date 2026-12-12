@@ -99,7 +99,7 @@ impl App {
         self.menu = None;
         self.desk.min_list.open = false;
         // A reason the grey button gave a moment ago is no longer true.
-        if self.rewind.said.take().is_some_and(|s| self.desk.notice.as_ref().is_some_and(|(n, _)| *n == s)) {
+        if self.rewind.said.take().is_some_and(|s| self.desk.notice.as_ref().is_some_and(|n| n.text == s)) {
             self.desk.notice = None;
         }
         let r = &mut self.rewind;
@@ -319,8 +319,9 @@ impl App {
             }
             Ask::Restart => return,
         };
-        eprintln!("bitscomp: rewind: {} done", ask.name());
-        self.rewind_say(text, false);
+        let (text, bad) = rewind::done_text(text, j);
+        eprintln!("bitscomp: rewind: {} done{}", ask.name(), if bad { " with problems" } else { "" });
+        self.rewind_say(text, bad);
     }
 
     /// The first chip shown keeps the chosen one on the time line.

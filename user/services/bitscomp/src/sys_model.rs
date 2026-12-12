@@ -177,8 +177,7 @@ pub fn status(c: &Ctx) -> (String, Tone) {
     if s.cpu.busy.is_none() || s.mem.mem.is_none() {
         return (MEASURING.into(), Tone::Muted);
     }
-    if let Some(m) = s.mem.mem.filter(|m| m.available * 10 < m.total) {
-        let _ = m;
+    if s.mem.mem.is_some_and(|m| m.available * 10 < m.total) {
         return ("Der Speicher wird knapp".into(), Tone::Amber);
     }
     if s.heat.cpu.is_some_and(|t| t >= 90.0) || s.heat.gpu.is_some_and(|t| t >= 90.0) {

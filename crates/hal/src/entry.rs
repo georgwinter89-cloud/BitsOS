@@ -359,6 +359,7 @@ pub fn index_nospec(index: usize, size: usize) -> usize {
 }
 
 /// The kernel's RFLAGS now (tests: what `execute` leaves its caller).
+/// Ktest seam: used by syscall's ktests.
 pub fn kernel_rflags() -> u64 {
     let f: u64;
     // SAFETY: pushfq/pop reads RFLAGS through two balanced stack operations; nothing else changes.
@@ -380,6 +381,7 @@ pub fn set_user_irq_hook(f: Option<fn() -> bool>) {
 }
 
 /// The hook `set_user_irq_hook` installed (tests put it back after replacing it for a moment).
+/// Ktest seam: used by syscall's ktests.
 pub fn user_irq_hook() -> Option<fn() -> bool> {
     let h = USER_IRQ_HOOK.load(Ordering::Acquire);
     // SAFETY: only `set_user_irq_hook` stores non-zero values, always a valid `fn() -> bool`.
@@ -1033,7 +1035,7 @@ core::arch::global_asm!(
     .global hal_tp_badptr_start
     .global hal_tp_badptr_end
 hal_tp_badptr_start:
-    # rbx = end of the stack mapping (proc's STACK_TOP = USER_TOP since AB-2); nothing is mapped above it.
+    # rbx = end of the stack mapping (USER_TOP: started with ADDR_NO_RANDOMIZE); nothing is mapped above it.
     movabsq $0x7ffffffff000, %rbx
     # 11: write() from an unmapped low address
     movl $1, %eax

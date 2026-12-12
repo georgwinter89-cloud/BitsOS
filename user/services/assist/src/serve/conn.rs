@@ -6,7 +6,7 @@
 use super::events::{Level, q};
 use super::lines::{Line, Lines};
 use super::out::{Out, WRITE_WAIT};
-use super::{Ctx, ops, proto};
+use super::{Ctx, ops, program, proto};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,7 +50,15 @@ pub fn client(ctx: &Arc<Ctx>, s: UnixStream, n: u64) {
             continue;
         }
         let line = match line {
-            Ok(Line::End) | Err(_) => break,
+            Ok(Line::End) => break,
+            // The connection ends either way; a client that went is no news.
+            Err(e) => {
+                use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected, TimedOut, WouldBlock};
+                if !matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected | TimedOut | WouldBlock) {
+                    ctx.parts.events.emit(Level::Warn, "serve.client.read_failed", &format!("reason={}", q(&e.to_string())));
+                }
+                break;
+            }
             Ok(l) => l,
         };
         quiet = Instant::now();
@@ -58,20 +66,25 @@ pub fn client(ctx: &Arc<Ctx>, s: UnixStream, n: u64) {
             (Err(why), _) => {
                 // Once per connection and change of mind, not per line: a stranger cannot fill the journal.
                 if served != Some(false) {
-                    ev.emit(Level::Warn, "refused", &format!("client={n} {} why={}", peer.show(), q(why)));
+                    ev.emit(Level::Warn, "serve.refused", &format!("client={n} {} why={}", peer.show(), q(why)));
                 }
                 served = Some(false);
                 Some(proto::not_allowed())
             }
             (Ok(who), line) => {
                 if served != Some(true) {
-                    ev.emit(Level::Info, "client", &format!("client={n} who={}", q(who)));
+                    ev.emit(Level::Info, "serve.client", &format!("client={n} who={}", q(who)));
                 }
                 (served, ever) = (Some(true), true);
                 match line {
                     Line::Text(t) if t.trim().is_empty() => None,
                     Line::Text(t) => ops::request(ctx, n, &out, t.trim()),
-                    _ => Some(proto::err("bad_request", "Die Zeile ist länger, als dieser Rechner gerade im Speicher halten kann.")),
+                    Line::TooLong(head) => match program::named(&head) {
+                        Some((op, id)) => program::too_long(ctx, n, op, id),
+                        None => Some(proto::err("bad_request", "Die Zeile ist länger, als dieser Rechner gerade im Speicher halten kann.")),
+                    },
+                    // Never here: both were taken before the gate was asked.
+                    Line::More | Line::End => None,
                 }
             }
         };
@@ -81,7 +94,8 @@ pub fn client(ctx: &Arc<Ctx>, s: UnixStream, n: u64) {
             break;
         }
     }
+    ctx.programs.left(n);
     for (chat, id) in ctx.state.left(n) {
-        ev.emit(Level::Warn, "client.gone", &format!("client={n} chat={chat} id={id}"));
+        ev.emit(Level::Warn, "serve.client.gone", &format!("client={n} chat={chat} id={id}"));
     }
 }

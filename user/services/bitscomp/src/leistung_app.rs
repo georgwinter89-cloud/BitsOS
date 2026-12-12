@@ -120,7 +120,8 @@ pub fn ctl(app: &mut App, words: &[&str]) -> Option<Result<String, String>> {
         "leistung" => {
             if words.get(1) == Some(&"reload") {
                 if let Some(r) = &app.leistung.reload {
-                    let _ = r.send(());
+                    // The loader ends only when the desktop's receiver is gone.
+                    crate::report::receiver_may_be_gone(r.send(()));
                 }
             }
             let d = &app.leistung.data;

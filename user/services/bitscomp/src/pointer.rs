@@ -160,6 +160,7 @@ impl App {
         }
         if pressed {
             self.min_list_press();
+            self.tv_list_press();
             self.assist_menu_press();
         }
         // VB-1: "Ja" or "Zurück zur vorherigen" on the confirmation card (a press on the card is the card's).
@@ -189,8 +190,10 @@ impl App {
             return;
         }
         // A client's own move request started a grab on a press the client got; its release ends it.
-        if !pressed && code == BTN_LEFT && self.grab.take().is_some() {
+        if !pressed && code == BTN_LEFT && let Some(g) = self.grab.take() {
             self.needs_frame = true;
+            // Wave 63: a resized window is told it is no longer `resizing` (`configure`).
+            self.layout_dirty |= matches!(g, Grab::Resize { .. });
         }
         let state = if pressed { ButtonState::Pressed } else { ButtonState::Released };
         let ptr = self.seat.get_pointer().unwrap();
@@ -227,6 +230,10 @@ impl App {
                 }
                 false
             }
+            Hit::Deco(w, _, Part::Modal) => {
+                self.modal_press(&w);
+                true
+            }
             Hit::Deco(w, place, part) => {
                 // A tab press shows its window, as a browser does; the tab's x leaves the shown page alone.
                 let tab = match part {
@@ -253,7 +260,7 @@ impl App {
                 } else if code == BTN_LEFT {
                     self.grab = match part {
                         Part::Body | Part::Tab(_) => Some(Grab::Pending { window: target, start: pos }),
-                        Part::Float | Part::Minimize | Part::Max | Part::Close | Part::More | Part::TabClose(_) | Part::Kill | Part::Wait | Part::Address => {
+                        Part::Float | Part::Minimize | Part::Max | Part::Close | Part::More | Part::TabClose(_) | Part::Kill | Part::Wait | Part::Address | Part::Modal => {
                             Some(Grab::Button { window: target, part })
                         }
                         Part::Resize(edges) => {
@@ -279,6 +286,10 @@ impl App {
     }
 
     fn release(&mut self, code: u32) {
+        // The library's left press on a tile: started or dropped now (`library_drag`).
+        if code == BTN_LEFT && self.lib.drag.is_some() {
+            return self.library_drop();
+        }
         if self.desk.press.is_some() {
             if code == BTN_LEFT {
                 self.spot_release();
@@ -301,6 +312,8 @@ impl App {
                 self.ws.move_window(&window, drop);
                 self.layout_dirty = true;
             }
+            // Wave 63: the window is told it is no longer `resizing` (`configure`).
+            Some(Grab::Resize { .. }) => self.layout_dirty = true,
             Some(Grab::Button { window, part }) => {
                 if let Hit::Deco(w, place, p) = self.hit(self.pointer)
                     && p == part
@@ -330,7 +343,7 @@ impl App {
                 self.minimize(window, "button");
             }
             (Part::Kill, _) => {
-                let _ = self.end_window(window, "Beenden");
+                self.end_window_said(window, "Beenden");
             }
             (Part::Wait, _) => self.veil_wait_for(window),
             (Part::Address, Place::Tiled { tile, .. }) => self.address_begin(Some(tile)),
@@ -382,7 +395,9 @@ impl App {
         if let Hit::Spot(crate::desk::Spot::Assist(_)) = self.hit(self.pointer) {
             return self.assist_wheel(steps);
         }
-        if let Hit::Deco(_, Place::Tiled { tile, .. }, _) = self.hit(self.pointer) {
+        if let Hit::Deco(_, Place::Tiled { tile, .. }, p) = self.hit(self.pointer)
+            && p != Part::Modal
+        {
             if self.ws.flip(tile, if steps > 0.0 { 1 } else { -1 }) {
                 self.layout_dirty = true;
             }

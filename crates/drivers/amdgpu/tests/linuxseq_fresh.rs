@@ -55,7 +55,17 @@ fn the_fixtures_are_the_generators_from_the_trace() {
     // Linux's order is the order of the trace: the sections follow one another without a gap in between that holds
     // a register access (the generator fails on a section it cannot cut; here the line ranges are checked).
     let order = ["discovery", "nbif", "mmhub", "sw-init", "ih", "psp-boot", "psp-ring", "smu", "display", "gc-boot", "gc-hub", "gc-cp", "mes", "gc-ring", "sdma", "vcn", "late"];
-    assert_eq!(want, order.iter().map(|n| format!("{n}.txt")).collect::<BTreeSet<_>>());
+    // Wave 46: `dmub` is cut out of `display`, which keeps those lines: it lies inside display's range.
+    assert_eq!(want, order.iter().chain(&["dmub"]).map(|n| format!("{n}.txt")).collect::<BTreeSet<_>>());
+    let range = |n: &str| {
+        let text = std::fs::read_to_string(kept.join(format!("{n}.txt"))).expect("a fixture");
+        let s = parse(n, &text).unwrap_or_else(|e| panic!("{e}"));
+        (s.lines[0].init, s.lines[s.lines.len() - 1].init)
+    };
+    let (display, dmub) = (range("display"), range("dmub"));
+    // The wait's line stands at its first read (init 2047); the header names the whole cut, 1960-2051.
+    let head = std::fs::read_to_string(kept.join("dmub.txt")).expect("dmub.txt");
+    assert!(dmub.0 > display.0 && dmub.1 < display.1 && dmub == (1960, 2047) && head.contains(", init lines 1960-2051, "), "dmub {dmub:?} in display {display:?}");
     let mut last = 0;
     for n in order {
         let text = std::fs::read_to_string(kept.join(format!("{n}.txt"))).expect("a fixture");

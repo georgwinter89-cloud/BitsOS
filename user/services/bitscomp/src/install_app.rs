@@ -37,11 +37,13 @@ pub struct Install {
     pub access: Option<crate::access_dialog::AccessDialog>,
     pub access_live: Vec<AccessShown>,
     pub clients: Vec<ClientShown>,
+    /// STB: the sudo password dialog (first start, or a settings page's system setting).
+    pub pw: Option<crate::sudo_dialog::PwDialog>,
 }
 
 impl Install {
     pub fn shown(&self) -> bool {
-        self.ask.is_some() || self.grant.is_some() || self.access.is_some()
+        self.ask.is_some() || self.grant.is_some() || self.access.is_some() || self.pw.is_some()
     }
 
     pub fn connected(&self) -> bool {
@@ -128,11 +130,14 @@ impl App {
 
     fn install_line(&mut self, m: FromInstaller) {
         match m {
-            FromInstaller::Hello { version, grants, access, clients } => {
+            FromInstaller::Hello { version, grants, access, clients, password } => {
                 self.install_note(format!("hello version {version}, {} grant(s), {} full access, {} paired client(s)", grants.len(), access.len(), clients.len()));
                 self.install_grants(grants);
                 self.access_update(access, clients);
+                self.sudo_first(password);
             }
+            FromInstaller::PasswordSet => self.sudo_first_answer(Ok(())),
+            FromInstaller::Refused { what, reason } if what == "password" => self.sudo_first_answer(Err(reason)),
             FromInstaller::Access { access, clients } => {
                 self.install_note(format!("full access now: {}", access.iter().map(|a| format!("{}@{}{}", &a.client[..8], a.until, if a.nvme { "+nvme" } else { "" })).collect::<Vec<_>>().join(",")));
                 self.access_update(access, clients);
@@ -159,26 +164,35 @@ impl App {
                 }
             }
             FromInstaller::Ask { id, kind, title, text, timeout_ms } => {
-                let shown = self.install.ask.as_ref().map(|a| a.id).or_else(|| self.install.access.as_ref().and_then(|a| a.id));
-                if let Some(shown) = shown {
+                if let Some(shown) = self.install_asking() {
                     // One question at a time: a second one is refused, the shown one never swapped under a click.
                     self.install_note(format!("ask {id} while {shown} is shown: answered no"));
                     self.install_send(&link::answer(id, false, "none"));
                     return;
                 }
                 self.install_note(format!("asks {id} ({kind}, {} s): {title}", timeout_ms.div_ceil(1000)));
-                self.cancel_pointer_modes();
-                self.address_end();
-                self.page_edit_end();
-                if self.install.grant.take().is_some() || self.install.access.take().is_some() {
-                    self.install_note("own dialog closed for a question".into());
-                }
-                self.install.ask = Some(AskDialog::new(id, kind, title, text, now(), Duration::from_millis(timeout_ms)));
-                self.install.shown_key = None;
-                self.install_fit();
-                self.install_changed();
+                self.install_show(AskDialog::new(id, kind, title, text, now(), Duration::from_millis(timeout_ms)));
             }
         }
+    }
+
+    /// The id of the question shown now (the installer's, permd's or an access question), if one is.
+    pub(crate) fn install_asking(&self) -> Option<u64> {
+        self.install.ask.as_ref().map(|a| a.id).or_else(|| self.install.access.as_ref().and_then(|a| a.id))
+    }
+
+    /// Puts a question on top: pointer modes and edits end, Georg's own dialogs close.
+    pub(crate) fn install_show(&mut self, a: AskDialog) {
+        self.cancel_pointer_modes();
+        self.address_end();
+        self.page_edit_end();
+        if self.install.grant.take().is_some() || self.install.access.take().is_some() {
+            self.install_note("own dialog closed for a question".into());
+        }
+        self.install.ask = Some(a);
+        self.install.shown_key = None;
+        self.install_fit();
+        self.install_changed();
     }
 
     fn install_grants(&mut self, g: Vec<Shown>) {
@@ -190,6 +204,12 @@ impl App {
     /// Sends the answer and closes the dialog; `input` None: nobody answered (the dialog time ran out).
     fn install_answer(&mut self, yes: bool, input: Option<Origin>, how: &str) {
         let Some(a) = self.install.ask.take() else { return };
+        if a.perm {
+            // PM-3: Esc or the dialog's end on permd's question: refused this time.
+            self.perm_answer(a.id, None, input, how);
+            self.install_changed();
+            return;
+        }
         let sent = self.install_send(&link::answer(a.id, yes, input.map_or("none", Origin::name)));
         let word = if yes { "Erlauben" } else { "Ablehnen" };
         let tail = if sent { "" } else { " (not delivered: no installer)" };
@@ -205,6 +225,12 @@ impl App {
         match o {
             Outcome::Stay(changed) => self.needs_frame |= changed,
             Outcome::Answer { yes, input } => self.install_answer(yes, Some(input), how),
+            Outcome::Choice { choice, input } => {
+                if let Some(a) = self.install.ask.take() {
+                    self.perm_answer(a.id, Some(choice), Some(input), how);
+                    self.install_changed();
+                }
+            }
             Outcome::Ignored => {
                 let id = self.install.ask.as_ref().map_or(0, |a| a.id);
                 self.install_note(format!("injected {how} on dialog {id} ignored"));
@@ -213,6 +239,9 @@ impl App {
     }
 
     pub fn install_key(&mut self, sym: Keysym) {
+        if self.install.pw.is_some() {
+            return self.pw_key(sym);
+        }
         let origin = self.input_origin;
         if let Some(a) = self.install.ask.as_mut() {
             let o = a.key(sym, origin, now());
@@ -232,6 +261,9 @@ impl App {
     pub fn install_press(&mut self, code: u32) {
         if code != BTN_LEFT {
             return;
+        }
+        if self.install.pw.is_some() {
+            return self.pw_press();
         }
         let origin = self.input_origin;
         self.install_fit();
@@ -257,7 +289,9 @@ impl App {
     pub fn install_motion(&mut self) {
         let full = self.area_full();
         let (x, y) = (self.pointer.x, self.pointer.y);
-        let changed = if let Some(a) = self.install.ask.as_mut() {
+        let changed = if self.install.pw.is_some() {
+            self.pw_motion()
+        } else if let Some(a) = self.install.ask.as_mut() {
             let h = crate::install_draw::ask_hit(full, a, x, y);
             std::mem::replace(&mut a.hover, h) != h
         } else if self.install.access.is_some() {
@@ -417,12 +451,15 @@ impl App {
         }
         let t = now();
         if let Some(a) = &i.ask {
-            let (no, yes) = crate::install_draw::ask_buttons(full, a);
+            let (no, yes, always) = crate::install_draw::ask_buttons(full, a);
+            if let Some(r) = always {
+                out.push_str(&format!(" always={}", at(r)));
+            }
             out.push_str(&format!(
                 " ask={} kind={} focus={} armed={} left={} lines={}/{} scroll={} title=\"{}\" no={} yes={}",
                 a.id,
                 a.kind,
-                if a.on_yes { "yes" } else { "no" },
+                format!("{:?}", a.focus).to_lowercase(),
                 a.armed(t),
                 a.secs_left(t),
                 a.visible.min(a.lines),
@@ -490,10 +527,14 @@ impl Stop {
 }
 
 impl Btn {
-    pub fn label(self) -> &'static str {
-        match self {
-            Btn::No => "Ablehnen",
-            Btn::Yes => "Erlauben",
+    /// The button's word; `perm`: in a program's question (PM-3).
+    pub fn label(self, perm: bool) -> &'static str {
+        match (self, perm) {
+            (Btn::No, false) => "Ablehnen",
+            (Btn::Yes, false) => "Erlauben",
+            (Btn::No, true) => "Nie",
+            (Btn::Yes, true) => "Einmal",
+            (Btn::Always, _) => "Immer",
         }
     }
 }
@@ -556,7 +597,7 @@ mod tests {
     #[test]
     fn a_lost_link_closes_the_question_unanswered_and_forgets_the_grants() {
         let (_d, mut app, mut p) = linked();
-        line(&mut app, 1, FromInstaller::Hello { version: 1, grants: vec![Shown { kind: "pin".into(), until: crate::status::epoch_secs() + 60 }], access: vec![], clients: vec![] });
+        line(&mut app, 1, FromInstaller::Hello { version: 1, grants: vec![Shown { kind: "pin".into(), until: crate::status::epoch_secs() + 60 }], access: vec![], clients: vec![], password: None });
         line(&mut app, 1, ask(3));
         // An older link's end changes nothing.
         app.install_msg(Msg::Down(0, "old".into()));
@@ -591,10 +632,10 @@ mod tests {
     fn the_access_question_and_the_chip() {
         let (_d, mut app, mut p) = linked();
         let c = "cd".repeat(32);
-        let q = |id| FromInstaller::AskAccess { id, title: String::new(), text: "Der Gaming-PC bittet um Vollzugriff für 24 h.".into(), timeout_ms: 240_000, client: "cd".repeat(32), name: "bitsos-desk".into(), hours: 24 };
+        let q = |id| FromInstaller::AskAccess { id, title: String::new(), text: "Der Rechner bittet um Vollzugriff für 24 h.".into(), timeout_ms: 240_000, client: "cd".repeat(32), name: "bitsos-desk".into(), hours: 24 };
         line(&mut app, 1, q(5));
         assert!(app.install.shown() && app.install.access.as_ref().is_some_and(|a| a.id == Some(5) && a.focus == crate::access_dialog::AStop::Yes));
-        assert!(app.install_report().contains("access-dialog id=5") && app.install_report().contains("Vollzugriff für den Gaming-PC (bitsos-desk, cdcd cdcd cdcd cdcd) bis"));
+        assert!(app.install_report().contains("access-dialog id=5") && app.install_report().contains("Vollzugriff für diesen Rechner (bitsos-desk, cdcd cdcd cdcd cdcd) bis"));
         // A second question while it is shown: no.
         line(&mut app, 1, ask(6));
         assert_eq!(sent(&mut p), link::answer(6, false, "none"));
@@ -640,7 +681,7 @@ mod tests {
         };
         line(&mut app, 1, ask(8));
         let a = app.install.ask.as_mut().unwrap();
-        (a.on_yes, a.seen_end, a.opened) = (true, true, Duration::ZERO);
+        (a.focus, a.seen_end, a.opened) = (Btn::Yes, true, Duration::ZERO);
         for code in [0x122, 0x123, 0x120, 0x124] {
             press(&mut app, code);
         }
@@ -648,7 +689,7 @@ mod tests {
         // Select+Start held past 500 ms: Home, which must not open the library over the question either.
         app.pad_feed(1, &[(EV_KEY, 0x128, 1), (EV_KEY, 0x129, 1), (EV_SYN, SYN_REPORT, 0)]);
         app.pad_tick(crate::pacer::now() + Duration::from_secs(1));
-        assert!(app.install.ask.as_ref().is_some_and(|a| a.id == 8 && a.on_yes), "the pad moved or answered the question");
+        assert!(app.install.ask.as_ref().is_some_and(|a| a.id == 8 && a.focus == Btn::Yes), "the pad moved or answered the question");
         assert!(!app.lib.open);
         assert_eq!(sent(&mut p), "", "nothing answered");
         assert_eq!(app.pads.list[0].1.last.map(|l| l.0), Some("Home"));
@@ -719,7 +760,7 @@ mod tests {
             app.sofa.front = if program { crate::sofa::Front::Program } else { crate::sofa::Front::Shell };
             line(&mut app, 1, ask(n));
             let a = app.install.ask.as_mut().unwrap();
-            (a.on_yes, a.seen_end, a.opened) = (true, true, Duration::ZERO);
+            (a.focus, a.seen_end, a.opened) = (Btn::Yes, true, Duration::ZERO);
             let before = app.sofa_state();
             feed(&mut app, &[(EV_KEY, 0x122, 1)]);
             feed(&mut app, &[(EV_KEY, 0x122, 0)]);
@@ -730,7 +771,7 @@ mod tests {
             feed(&mut app, &[(EV_KEY, 0x128, 0), (EV_KEY, 0x129, 0)]);
             assert_eq!(app.pads.list[0].1.last.map(|l| l.0), Some("Home"), "the chord came out as Home");
             assert_eq!(app.sofa_state(), before, "a pad press over the question changed the sofa mode (program {program})");
-            assert!(app.install.ask.as_ref().is_some_and(|a| a.id == n && a.on_yes), "the pad answered the question");
+            assert!(app.install.ask.as_ref().is_some_and(|a| a.id == n && a.focus == Btn::Yes), "the pad answered the question");
             assert_eq!(sent(&mut p), "", "nothing answered");
             // Win+Esc on the real keyboard: the question has the key (its Esc), the mode stays as it was.
             for (code, pressed) in [(125, true), (1, true), (1, false), (125, false)] {

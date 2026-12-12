@@ -2,31 +2,17 @@
 //! stderr. The kernel's events of the gate are the journal's record of each call; these lines say what the
 //! service itself did (start, refusals of tools it does not offer, errors).
 
-use std::io::Write;
-use std::sync::{Mutex, OnceLock};
+static LOG: svcevents::Lines = svcevents::Lines::new("bitsmcp");
 
-static KMSG: OnceLock<Mutex<std::fs::File>> = OnceLock::new();
-
-/// Opens /dev/kmsg for later lines (false: the lines go to stderr).
+/// Opens /dev/kmsg for later lines (false: the lines go to stderr: a host run, a kernel without it).
 pub fn open() -> bool {
-    match std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
-        Ok(f) => KMSG.set(Mutex::new(f)).is_ok(),
-        Err(_) => false,
-    }
-}
-
-fn emit(prio: &str, msg: &str) {
-    let line = format!("bitsmcp: {msg}\n");
-    let sent = KMSG.get().is_some_and(|m| m.lock().is_ok_and(|mut f| f.write_all(format!("{prio}{line}").as_bytes()).is_ok()));
-    if !sent {
-        eprint!("{line}");
-    }
+    LOG.open()
 }
 
 pub fn info(msg: &str) {
-    emit("<6>", msg);
+    LOG.info(msg);
 }
 
 pub fn warn(msg: &str) {
-    emit("<4>", msg);
+    LOG.warn(msg);
 }

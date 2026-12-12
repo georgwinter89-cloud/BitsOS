@@ -162,7 +162,8 @@ fn record() -> TestResult {
     let r = (|| -> TestResult {
         let at = vfs::Ctx::kernel(&vfs::root_ns()).lookup(None, door::PROGRAM.as_bytes(), true).map_err(|e| format!("lookup: errno {e}"))?.attr();
         let rec = crate::peer::record(&real);
-        let want = format!("bitsos:program:1:init:{}:{}:{}", at.dev, at.ino, door::PROGRAM);
+        // `held` starts it as MCP's `run` would: program 1.
+        let want = format!("bitsos:program:2:1:init:{}:{}:{}", at.dev, at.ino, door::PROGRAM);
         kassert!(rec.label == want.as_bytes(), "label {:?}, want {want:?}", String::from_utf8_lossy(&rec.label));
         kassert!(crate::peer::image(&rec).is_some_and(|i| Arc::ptr_eq(&i, &real)), "the record is not the image");
         kassert!(crate::peer::native(&real), "a program started plainly is not native");
@@ -173,7 +174,7 @@ fn record() -> TestResult {
         boxed.unshare(&t, CLONE_NEWUSER).map_err(|e| format!("unshare(user): errno {e}"))?;
         kassert!(!crate::peer::native(boxed), "a program in a user namespace of its own counts as native");
         let label = crate::peer::record(boxed).label.clone();
-        kassert!(label.starts_with(b"bitsos:program:1:own:"), "label {:?}", String::from_utf8_lossy(&label));
+        kassert!(label.starts_with(b"bitsos:program:2:1:own:"), "label {:?}", String::from_utf8_lossy(&label));
         kassert!(d.judge(peer(boxed, 1000), &by(boxed)).is_err_and(|e| e.contains("namespace of its own")), "the door admits an assistant in a user namespace");
         // A copy of the mount view (root may make one without a user namespace).
         let rooted = rooted.as_ref().map_err(|e| e.clone())?;

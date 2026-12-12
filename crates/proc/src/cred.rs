@@ -233,11 +233,28 @@ impl Cred {
         self.fsgid == gid || self.groups.binary_search(&gid).is_ok()
     }
 
-    /// What execve leaves (no set-id programs in V2, `prctl_state.rs`): `cap_bprm_creds_from_file` sets
-    /// `suid = fsuid = euid` and `sgid = fsgid = egid`.
+    /// What execve leaves (`cap_bprm_creds_from_file`, linux-7.3.1/security/commoncap.c:919): a set-id file's
+    /// owner becomes the effective id (`bprm_fill_uid` decided `file`), then `suid = fsuid = euid` and
+    /// `sgid = fsgid = egid`. `unsafe_share`: the caller's file-system state is shared with another process
+    /// (LSM_UNSAFE_SHARE), so a gained id goes back to the real one unless the caller holds CAP_SETUID.
     /// SX-2: stored sets go; the id rule gives them again, relative to the namespace's root.
-    pub fn for_exec(&self) -> Cred {
-        Cred { suid: self.euid, fsuid: self.euid, sgid: self.egid, fsgid: self.egid, caps: None, ..self.clone() }
+    pub fn for_exec(&self, file: FileIds, unsafe_share: bool) -> ExecCred {
+        let mut n = Cred { caps: None, ..self.clone() };
+        if let Some(u) = file.uid {
+            n.euid = u;
+        }
+        if let Some(g) = file.gid {
+            n.egid = g;
+        }
+        // Decided before the downgrade, as Linux does: a downgraded exec is still a secure one.
+        let id_changed = n.euid != self.euid || !self.in_group(n.egid);
+        if id_changed && unsafe_share && !own_capable(self, Cap::Setuid) {
+            n.euid = n.uid;
+            n.egid = n.gid;
+        }
+        // commoncap.c:998 "Check for privilege-elevated exec" (file capabilities do not exist in V2).
+        let secure = id_changed || n.euid != self.uid || n.egid != self.gid;
+        ExecCred { cred: Cred { suid: n.euid, fsuid: n.euid, sgid: n.egid, fsgid: n.egid, ..n }, secure }
     }
 
     /// The file-system view (`vfs::Cred`): fsuid and fsgid.
@@ -252,6 +269,22 @@ impl Cred {
     fn has_gid(&self, id: u32) -> bool {
         id == self.gid || id == self.egid || id == self.sgid
     }
+}
+
+/// The ids a set-id program file gives at execve (`bprm_fill_uid`): its owner for S_ISUID, its group for
+/// S_ISGID with S_IXGRP; None where the file gives none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileIds {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+}
+
+/// execve's new credentials and `bprm->secureexec` (AT_SECURE, the parent-death signal cleared, RLIMIT_STACK
+/// clamped for the layout).
+#[derive(Clone, Debug)]
+pub struct ExecCred {
+    pub cred: Cred,
+    pub secure: bool,
 }
 
 /// The outcome of a set*id call: `Ok(None)` changes nothing.
@@ -488,6 +521,7 @@ impl Drop for HeldIds<'_> {
 }
 
 /// Calls that found the published ids busy and took `proc.cred` (`Group::call_ids`).
+/// Ktest seam: used by vfs-sys's ktests.
 pub fn ids_locked() -> u64 {
     IDS_LOCKED.get()
 }
@@ -551,6 +585,11 @@ impl Process {
     /// outlives the memory: an ended non-dumpable target (a zombie of a set-id program) stays refused; and a
     /// non-dumpable target that unshared a user namespace after its execve stays closed to its uid (that new
     /// namespace is the uid's, the exec one is not).
+    ///
+    /// PM-3 as the LSM's last word (`security_ptrace_access_check`): a foreign program (any package id, with or
+    /// without rules of its own) reaches only its own program's processes, also as root, as AppArmor refuses a
+    /// confined tracer on another label (security/apparmor/lsm.c:127 `apparmor_ptrace_access_check`); else its
+    /// rules would end at the memory or the fds of a BitsOS program of the same uid.
     pub fn may_ptrace(&self, target: &Process, fs_creds: bool) -> bool {
         if Arc::ptr_eq(self.group(), target.group()) {
             return true;
@@ -558,7 +597,18 @@ impl Process {
         let (me, t) = (self.cred(), target.cred());
         let (u, g) = if fs_creds { (me.fsuid, me.fsgid) } else { (me.uid, me.gid) };
         let ids = [t.uid, t.euid, t.suid].iter().all(|&x| x == u) && [t.gid, t.egid, t.sgid].iter().all(|&x| x == g);
-        (ids || ns_capable(&me, &t.user_ns, Cap::SysPtrace)) && (target.mm_flags.dumpable() == 1 || ns_capable(&me, &target.exec_user_ns, Cap::SysPtrace))
+        (ids || ns_capable(&me, &t.user_ns, Cap::SysPtrace))
+            && (target.mm_flags.dumpable() == 1 || ns_capable(&me, &target.exec_user_ns, Cap::SysPtrace))
+            && (self.program.is_own() || self.program == target.program)
+    }
+
+    /// `ptrace_may_access(target, PTRACE_MODE_ATTACH)`: `may_ptrace` and then Yama (`yama::may_attach`, RV-2),
+    /// which Linux asks only for another thread group (the same group returns before any LSM).
+    pub fn may_attach(&self, target: &Process, fs_creds: bool) -> bool {
+        if Arc::ptr_eq(self.group(), target.group()) {
+            return true;
+        }
+        self.may_ptrace(target, fs_creds) && crate::yama::may_attach(self, target)
     }
 
     /// Computes and commits new credentials from the current ones in one step (two threads of the group cannot
@@ -581,156 +631,12 @@ impl Process {
             self.mm_flags.set_dumpable(0);
             t.prctl().set_pdeath_signal(0);
         }
+        crate::nproc::uid_changed(self, t, old.uid, new.uid);
         klog::event!(Info, "proc", "cred.change", pid = self.pid, uid = new.uid, euid = new.euid, suid = new.suid, fsuid = new.fsuid, gid = new.gid, egid = new.egid, sgid = new.sgid, fsgid = new.fsgid, groups = new.groups.len());
         Ok(old)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn published_ids_are_one_set_under_a_writer() {
-        extern crate std;
-        use core::sync::atomic::AtomicBool;
-        let set = |n: u32| Cred { fsuid: n, fsgid: n, euid: n, ..Cred::new(n, n) };
-        let ids = Arc::new(PublishedIds::new(&set(1), false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let readers: Vec<_> = (0..3)
-            .map(|_| {
-                let (ids, stop) = (ids.clone(), stop.clone());
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        if let Some(c) = ids.read() {
-                            assert!(c.fs.uid == c.fs.gid && c.fs.uid == c.euid, "a torn set: {c:?}");
-                        }
-                    }
-                })
-            })
-            .collect();
-        for n in 0..200_000 {
-            ids.publish(&set(n % 7 + 1));
-        }
-        stop.store(true, Ordering::Relaxed);
-        for r in readers {
-            r.join().unwrap();
-        }
-        assert_eq!(ids.read(), Some(CallIds::of(&set(199_999 % 7 + 1))));
-    }
-
-    fn c(r: u32, e: u32, s: u32) -> Cred {
-        Cred { uid: r, euid: e, suid: s, fsuid: e, ..Cred::new(r, r) }
-    }
-    fn ids(c: &Cred) -> [u32; 4] {
-        [c.uid, c.euid, c.suid, c.fsuid]
-    }
-
-    #[test]
-    fn setuid_root_sets_all_user_only_effective() {
-        assert_eq!(ids(&set_uid(&c(0, 0, 0), 1000).unwrap().unwrap()), [1000; 4]);
-        // seteuid-style root (ruid 0, euid 1000): not capable, may go back to its saved 0 (effective only).
-        assert_eq!(ids(&set_uid(&c(0, 1000, 0), 0).unwrap().unwrap()), [0, 0, 0, 0]);
-        assert_eq!(ids(&set_uid(&c(1000, 1000, 0), 0).unwrap().unwrap()), [1000, 0, 0, 0]);
-        assert_eq!(set_uid(&c(1000, 1000, 1000), 0), Err(EPERM));
-        assert_eq!(set_uid(&c(0, 0, 0), NO_ID), Err(EINVAL));
-        assert_eq!(ids(&set_uid(&c(1000, 1000, 1000), 1000).unwrap().unwrap()), [1000; 4]);
-    }
-
-    #[test]
-    fn setreuid_rules() {
-        // Unprivileged swap of real and effective: suid follows the new euid (ruid given).
-        assert_eq!(ids(&set_reuid(&c(1000, 1001, 1001), 1001, 1000).unwrap().unwrap()), [1001, 1000, 1000, 1000]);
-        // Only euid, to the real id: suid unchanged.
-        assert_eq!(ids(&set_reuid(&c(1000, 1001, 1002), NO_ID, 1000).unwrap().unwrap()), [1000, 1000, 1002, 1000]);
-        // Only euid, to the saved id (not the real one): suid = new euid.
-        assert_eq!(ids(&set_reuid(&c(1000, 1001, 1002), NO_ID, 1002).unwrap().unwrap()), [1000, 1002, 1002, 1002]);
-        // The real id may not become the saved id.
-        assert_eq!(set_reuid(&c(1000, 1001, 1002), 1002, NO_ID), Err(EPERM));
-        assert_eq!(set_reuid(&c(1000, 1000, 1000), NO_ID, 0), Err(EPERM));
-        assert_eq!(ids(&set_reuid(&c(0, 0, 0), 5, 6).unwrap().unwrap()), [5, 6, 6, 6]);
-    }
-
-    #[test]
-    fn setresuid_rules() {
-        assert_eq!(set_resuid(&c(1000, 1000, 1000), NO_ID, NO_ID, NO_ID), Ok(None));
-        assert_eq!(set_resuid(&c(1000, 1000, 1000), 0, NO_ID, NO_ID), Err(EPERM));
-        assert_eq!(ids(&set_resuid(&c(1000, 1001, 1002), 1002, 1000, 1001).unwrap().unwrap()), [1002, 1000, 1001, 1000]);
-        assert_eq!(ids(&set_resuid(&c(0, 0, 0), 1, 2, 3).unwrap().unwrap()), [1, 2, 3, 2]);
-        // euid equal but fsuid differs: not a no-op, fsuid follows euid.
-        let mut x = c(1000, 1000, 1000);
-        x.fsuid = 7;
-        assert_eq!(ids(&set_resuid(&x, NO_ID, 1000, NO_ID).unwrap().unwrap()), [1000; 4]);
-        assert_eq!(set_resuid(&c(0, 0, 0), NO_ID, 5, NO_ID).unwrap().map(|n| capable(&n, Cap::Setuid)), Some(false));
-    }
-
-    #[test]
-    fn setfsuid_and_fs_caps() {
-        assert_eq!(set_fsuid(&c(1000, 1000, 1000), 0), None);
-        let root = c(0, 0, 0);
-        let n = set_fsuid(&root, 1000).unwrap();
-        assert!(!capable(&n, Cap::DacOverride) && capable(&n, Cap::Setuid));
-        let full = (1u64 << 41) - 1;
-        assert_eq!(cap_sets(&n, full), (full, full & !CAP_FS_MASK));
-        assert_eq!(cap_sets(&root, full), (full, full));
-        assert_eq!(cap_sets(&c(1000, 1000, 0), full), (full, 0), "a saved root keeps the permitted set");
-        assert_eq!(set_fsuid(&root, NO_ID), None);
-        assert_eq!(set_fsuid(&c(1000, 1001, 0), 0).map(|n| capable(&n, Cap::Fowner)), Some(true));
-    }
-
-    #[test]
-    fn groups_sorted_and_privileged() {
-        let n = set_groups(&Cred::new(0, 0), sorted_groups(alloc::vec![30, 10, 20, 10])).unwrap().unwrap();
-        assert_eq!(*n.groups, alloc::vec![10, 10, 20, 30]);
-        assert!(n.in_group(20) && n.in_group(0) && !n.in_group(25));
-        assert_eq!(set_groups(&Cred::new(1000, 1000), sorted_groups(alloc::vec![])), Err(EPERM));
-        let g = set_gid(&Cred::new(0, 0), 1000).unwrap().unwrap();
-        assert_eq!((g.gid, g.egid, g.sgid, g.fsgid), (1000, 1000, 1000, 1000));
-        assert_eq!(set_regid(&Cred::new(1000, 1000), 5, NO_ID), Err(EPERM));
-        assert_eq!(set_resgid(&Cred::new(1000, 1000), NO_ID, 1000, NO_ID), Ok(None));
-    }
-
-    #[test]
-    fn setresuid_noop_keeps_fsuid_as_linux() {
-        let x = set_fsuid(&c(0, 0, 0), 1234).unwrap();
-        assert_eq!(set_resuid(&x, NO_ID, NO_ID, NO_ID), Ok(None));
-        assert_eq!(ids(&set_resuid(&x, NO_ID, 0, NO_ID).unwrap().unwrap()), [0; 4]);
-        assert_eq!(set_resuid(&x, 0, NO_ID, NO_ID), Ok(None), "the same real id with eff -1 is a no-op too");
-    }
-
-    /// Credentials are per thread group, and musl/glibc repeat every set*id in each thread (`__synccall`;
-    /// musl kills the process when a later thread fails). So each call must also succeed when it is repeated
-    /// on its own result, even when the first one dropped the privilege it needed.
-    #[test]
-    fn repeated_calls_succeed_after_a_drop() {
-        type F = fn(&Cred) -> Change;
-        let calls: [(&str, F); 10] = [
-            ("setuid", |o| set_uid(o, 1000)),
-            ("setgid", |o| set_gid(o, 1000)),
-            ("setreuid", |o| set_reuid(o, 1000, 2000)),
-            ("setreuid -1", |o| set_reuid(o, NO_ID, 1000)),
-            ("setregid", |o| set_regid(o, 1000, 2000)),
-            ("setresuid", |o| set_resuid(o, 1000, 2000, 3000)),
-            ("seteuid", |o| set_resuid(o, NO_ID, 1000, NO_ID)),
-            ("setresgid", |o| set_resgid(o, 1000, 2000, 3000)),
-            ("setgroups", |o| set_groups(o, sorted_groups(alloc::vec![5, 1000]))),
-            ("setuid back", |o| set_uid(o, 0)),
-        ];
-        let starts = [c(0, 0, 0), c(1000, 0, 0), c(0, 1000, 0), set_uid(&Cred::new(0, 0), 1000).unwrap().unwrap()];
-        for start in &starts {
-            for (name, f) in &calls {
-                let Ok(first) = f(start) else { continue };
-                let once = first.unwrap_or_else(|| start.clone());
-                let again = f(&once);
-                assert!(again.is_ok(), "{name} from {start:?}: the repeat failed with {again:?}");
-                assert_eq!(again.unwrap().unwrap_or_else(|| once.clone()), once, "{name}: the repeat changed the ids");
-            }
-        }
-    }
-
-    #[test]
-    fn exec_moves_saved_to_effective() {
-        let x = Cred { euid: 0, ..c(1000, 1000, 1000) }.for_exec();
-        assert_eq!(ids(&x), [1000, 0, 0, 0]);
-    }
-}
+#[path = "cred_tests.rs"]
+mod tests;

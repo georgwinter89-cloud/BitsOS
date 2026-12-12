@@ -367,6 +367,10 @@ pub fn model(specs: &[Spec]) -> Model {
         if v.iter().any(|s| s.key.starts_with("access.")) && !v.iter().any(|s| s.key == crate::werhatwas::LINK_KEY) {
             m.rows.push(crate::werhatwas::link_row());
         }
+        // Wave 70 (TB): fritzd's keys (it registers them while it runs) come with the way to "Fernseher-Sperre".
+        if v.iter().any(|s| s.key.starts_with("fritz.")) && !v.iter().any(|s| s.key == crate::tv_page::LINK_KEY) {
+            m.rows.push(crate::tv_page::link_row());
+        }
         // UPDATE: the kernel's group (settingsd's kernel keys, known by its log level) ends with the way to
         // "Aktualisieren".
         if v.iter().any(|s| s.key == "kernel.loglevel") && !v.iter().any(|s| s.key == crate::update_page::LINK_KEY) {

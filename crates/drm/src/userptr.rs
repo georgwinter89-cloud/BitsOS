@@ -253,6 +253,9 @@ impl Exporter for UserptrMem {
     fn frames(&self) -> Option<Arc<dyn Exporter>> {
         self.pages.lock().clone()
     }
+    fn read_only(&self) -> bool {
+        self.readonly()
+    }
     fn read(&self, off: u64, out: &mut [u8]) -> bool {
         self.with(|p| p.read(off, out)).unwrap_or(false)
     }

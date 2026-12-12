@@ -19,9 +19,11 @@ const sha = (s) => createHash('sha256').update(s).digest('hex');
 const file = (path, s) => ({ path, type: 'file', size: Buffer.byteLength(s), sha256: sha(s) });
 const dirE = (path) => ({ path, type: 'directory' });
 
-for (const good of ['cobalt', 'bin', 'my_pkg-2.0']) ok(nameProblem(good) === null, `name ${good}`);
+for (const good of ['brave', 'bin', 'my_pkg-2.0']) ok(nameProblem(good) === null, `name ${good}`);
 for (const bad of ['SYS', 'sys.', 'Config.TXT', 'STICK.ID', 'home', 'EFI', '.push-x', '-x', 'a/b', '', 'x'.repeat(65)]) ok(nameProblem(bad) !== null, `name ${bad} refused`);
-for (const good of ['a/b.txt', 'lib/libcobalt.so', '.hidden']) ok(fatProblem(good) === null, `fat ${good}`);
+for (const key of ['mcp', 'MCP']) ok(/never pushed/.test(nameProblem(key) ?? ''), `name ${key} refused: bitsmcp's key folder (wave 65)`);
+ok(fileTarget('/boot/BITSOS2/mcp/paired/first.der', '/boot/BITSOS2').problem?.includes('never pushed'), 'a file into the key folder refused (wave 65)');
+for (const good of ['a/b.txt', 'lib/libbrave.so', '.hidden']) ok(fatProblem(good) === null, `fat ${good}`);
 for (const bad of ['a/b:c', 'x?', 'dir./x', 'x ', 'a//b', '../x', 'a\\b', 'x'.repeat(256)]) ok(fatProblem(bad) !== null, `fat ${bad} refused`);
 
 const tmp = mkdtempSync(join(process.env.BITSOS_RUN_DIR ?? tmpdir(), 'mcpush-plan-'));
@@ -74,28 +76,28 @@ for (const bad of ['SYS', 'config.txt', 'EFI', '.push-home']) ok(nameProblem(bad
 ok(!isHome('homes') && nameProblem('homes') === null, 'homes is a package');
 // --file --to: <root>/<package>/<path>.
 const R = '/boot/BITSOS2';
-const ft = fileTarget(`${R}/bin/cobalt`, R);
-ok(ft.pkg === 'bin' && ft.dir === `${R}/bin` && ft.name === 'cobalt', `fileTarget ${JSON.stringify(ft)}`);
-const deep = fileTarget(`${R}/cobalt/lib/x.so`, R);
-ok(deep.pkg === 'cobalt' && deep.dir === `${R}/cobalt/lib` && deep.name === 'x.so', `fileTarget deep ${JSON.stringify(deep)}`);
+const ft = fileTarget(`${R}/bin/brave`, R);
+ok(ft.pkg === 'bin' && ft.dir === `${R}/bin` && ft.name === 'brave', `fileTarget ${JSON.stringify(ft)}`);
+const deep = fileTarget(`${R}/brave/lib/x.so`, R);
+ok(deep.pkg === 'brave' && deep.dir === `${R}/brave/lib` && deep.name === 'x.so', `fileTarget deep ${JSON.stringify(deep)}`);
 const tmpT = fileTarget('/tmp/t1/pkg/f', '/tmp/t1');
 ok(tmpT.dir === '/tmp/t1/pkg' && tmpT.name === 'f', `fileTarget tmp ${JSON.stringify(tmpT)}`);
-for (const bad of [`${R}/x`, `${R}/SYS/x`, `${R}/config.txt/x`, `${R}/.push-bin/x`, '/boot/x/y', '/tmp/t1/pkg/f', `${R}/bin/../x`, `${R}/bin/a:b`, `${R}/bin/`, `${R}//x`, `${R}/home/.cobalt/x`]) {
+for (const bad of [`${R}/x`, `${R}/SYS/x`, `${R}/config.txt/x`, `${R}/.push-bin/x`, '/boot/x/y', '/tmp/t1/pkg/f', `${R}/bin/../x`, `${R}/bin/a:b`, `${R}/bin/`, `${R}//x`, `${R}/home/.brave/x`]) {
   ok(fileTarget(bad, R).problem, `fileTarget ${bad} refused`);
 }
-const ht = fileTarget(`${R}/Home/.cobalt/x`, R, { allowHome: true });
-ok(ht.pkg === 'Home' && ht.dir === `${R}/Home/.cobalt` && ht.name === 'x', `fileTarget home with --home ${JSON.stringify(ht)}`);
+const ht = fileTarget(`${R}/Home/.brave/x`, R, { allowHome: true });
+ok(ht.pkg === 'Home' && ht.dir === `${R}/Home/.brave` && ht.name === 'x', `fileTarget home with --home ${JSON.stringify(ht)}`);
 // keep: nothing removed, the would-be removals counted.
 const kp = makePlan(local, remote, staged, { keep: true });
 ok(kp.remove.length === 0 && kp.kept === 2 && kp.upload.length === p.upload.length, `keep: remove ${kp.remove} kept ${kp.kept}`);
 ok(p.kept === 0, 'kept 0 without keep');
 // A single-file plan (--file): the one file new, then the same.
-const one = { files: [L('cobalt', '#!/bin/sh')], dirs: [] };
+const one = { files: [L('brave', '#!/bin/sh')], dirs: [] };
 const fresh = makePlan(one, [], [], { keep: true });
 ok(fresh.upload.length === 1 && fresh.remove.length === 0 && fresh.same === 0, 'one file new');
-const sameOne = makePlan(one, [file('cobalt', '#!/bin/sh')], [], { keep: true });
+const sameOne = makePlan(one, [file('brave', '#!/bin/sh')], [], { keep: true });
 ok(sameOne.upload.length + sameOne.reuse.length + sameOne.remove.length === 0 && sameOne.same === 1, 'one file up to date');
-const changed = makePlan(one, [file('Cobalt', 'old')], [file('cobalt', '#!/bin/sh')], { keep: true });
+const changed = makePlan(one, [file('Brave', 'old')], [file('brave', '#!/bin/sh')], { keep: true });
 ok(changed.reuse.length === 1 && changed.upload.length === 0 && changed.stale.length === 0, 'one file staged already');
 // extraOk (--home): files only on BitsOS are fine, a missing or different one is not.
 ok(compare(local, [...after, file('extra', 'e')], { extraOk: true }).length === 0, 'compare extraOk');
@@ -103,7 +105,7 @@ ok(compare(local, [...after.slice(1), file('extra', 'e')], { extraOk: true }).jo
 // journalProblem: an interrupted commit goes only to its package or below (a damaged PLAN.json elsewhere is refused).
 ok(journalProblem({ remove: ['a/b'] }, R, 'bin') === null, 'journal without to (the package)');
 ok(journalProblem({ to: `${R}/bin`, remove: [] }, R, 'bin') === null, 'journal to the package');
-ok(journalProblem({ to: `${R}/Home/.cobalt`, remove: [] }, R, 'home') === null, 'journal to a folder of the home');
+ok(journalProblem({ to: `${R}/Home/.brave`, remove: [] }, R, 'home') === null, 'journal to a folder of the home');
 for (const to of [`${R}/bin/../sys`, `${R}/bin/./x`, `${R}/bin//x`, `${R}/bin/x\\..\\y`, `${R}/sys`, `${R}/binx`, `${R}`, '/boot/other/bin', 7]) {
   ok(journalProblem({ to, remove: [] }, R, 'bin'), `journal to ${to} refused`);
 }

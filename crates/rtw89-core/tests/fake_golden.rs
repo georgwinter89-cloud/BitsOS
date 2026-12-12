@@ -69,21 +69,15 @@ const TXRX_PATH: (usize, usize) = (15505, 15539);
 const RADIO_ON: (usize, usize) = (15545, 15601);
 
 fn firmware() -> Vec<u8> {
-    let p = wlan_dir().join("firmware/rtw8852b_fw-2.bin");
+    let p = common::wlan_dir().join("firmware/rtw8852b_fw-2.bin");
     std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
 /// The MAC address in the kit's dumped logical efuse map (the chip's own, so it stays out of the source)
 fn efuse_log_mac() -> Vec<u8> {
-    let p = wlan_dir().join("kit/efuse-log.bin");
+    let p = common::wlan_dir().join("kit/efuse-log.bin");
     let log = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     log[EF_MAC_ADDR_E..EF_MAC_ADDR_E + 6].to_vec()
-}
-
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"))
 }
 
 /// The line goes to the real stderr, past the test harness's capture, so a skip is always seen
@@ -107,7 +101,7 @@ fn skip(test: &str) -> bool {
 }
 
 fn golden() -> Vec<String> {
-    let p = wlan_dir().join("bringup-golden.txt");
+    let p = common::wlan_dir().join("bringup-golden.txt");
     let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     text.lines()
         .filter(|l| !l.is_empty())

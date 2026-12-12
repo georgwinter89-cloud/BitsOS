@@ -8,6 +8,10 @@
 # from completion callbacks), stall and clear the IN endpoints, time out on the idle keyboard (stop and skip) and
 # run interrupt pipes with idle reports; for us.xfer.hid_input this script presses "a" and moves the tablet through
 # QMP once the kernel says `ktest.hid_ready`. No PS/2 (i8042=off), so QEMU sends keys to the USB keyboard.
+# proves: bulk and interrupt transfers read every stick right through hubs and bursts, recover from stalls and timeouts, and deliver HID input
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/us-40-xfer}"

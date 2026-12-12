@@ -32,13 +32,13 @@ fn a_tree_removal_on_the_stick_goes_to_the_home_trash() {
     let ns = view(&vol);
     let k = Ctx::kernel(&ns);
     k.mkdir(None, b"/boot/BITSOS2/home", 0o700).unwrap();
-    k.mkdir(None, b"/boot/BITSOS2/home/cobalt", 0o700).unwrap();
-    ns.create_file_bytes(b"/boot/BITSOS2/home/cobalt/Lesezeichen", 0o600, b"marks").unwrap();
+    k.mkdir(None, b"/boot/BITSOS2/home/brave", 0o700).unwrap();
+    ns.create_file_bytes(b"/boot/BITSOS2/home/brave/Lesezeichen", 0o600, b"marks").unwrap();
     let t = tree_ctx(&ns);
-    t.unlink(None, b"/boot/BITSOS2/home/cobalt/Lesezeichen").unwrap();
+    t.unlink(None, b"/boot/BITSOS2/home/brave/Lesezeichen").unwrap();
     let e = entries(&ns);
     assert_eq!(e.len(), 1, "{e:?}");
-    let kept = format!("/boot/BITSOS2/home/.papierkorb/{}/files/BITSOS2/home/cobalt/Lesezeichen", e[0]);
+    let kept = format!("/boot/BITSOS2/home/.papierkorb/{}/files/BITSOS2/home/brave/Lesezeichen", e[0]);
     assert_eq!(ns.read_file(&kept, 100).unwrap(), b"marks");
     let a = t.stat(None, b"/boot/BITSOS2/home/.papierkorb", false).unwrap();
     assert_eq!((a.uid, a.mode & 0o777), (1000, 0o700), "the stick's trash is the desktop user's");
@@ -46,9 +46,9 @@ fn a_tree_removal_on_the_stick_goes_to_the_home_trash() {
     assert_eq!(t.unlink(None, kept.as_bytes()).err(), Some(EPERM));
     let georg = vfs::trash::Caller { pid: 7301, tree: 0, cred: Cred { uid: 1000, gid: 1000 }, program: policy::ProgramId(1) };
     assert_eq!(vfs::trash::restore(&ns, &georg, b"/boot", e[0].as_bytes(), None).map(|r| r.moved), Ok(1));
-    assert_eq!(ns.read_file("/boot/BITSOS2/home/cobalt/Lesezeichen", 100).unwrap(), b"marks");
+    assert_eq!(ns.read_file("/boot/BITSOS2/home/brave/Lesezeichen", 100).unwrap(), b"marks");
     assert!(entries(&ns).is_empty());
-    ns.lookup("/boot/BITSOS2/home/cobalt/Lesezeichen").unwrap().inode.sync(SyncKind::Fsync).unwrap();
+    ns.lookup("/boot/BITSOS2/home/brave/Lesezeichen").unwrap().inode.sync(SyncKind::Fsync).unwrap();
     vol.sync(true).unwrap();
     assert_clean(&dir, &dev.image());
 }

@@ -3,7 +3,8 @@
 //! once, into `SYS\STAGING` first (bitsboot ignores names that are not numbers), and appears under its number
 //! by one rename after its files and marker are on the stick.
 use super::bundle::Bundle;
-use super::gate::{find_ci, read_bounded, resolve_ci};
+use super::gate::{Unread, find_ci, read_bounded, refuse, resolve_ci, unreadable};
+use crate::util::{before, report};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -85,25 +86,34 @@ impl SysState {
     }
 }
 
+/// An entry of SYS or of a generation is a folder; a type that cannot be read is an error, since a KERNEL or OK
+/// there would be missed.
+fn is_dir_entry(t: std::io::Result<std::fs::FileType>, p: &Path) -> Result<bool, String> {
+    t.map(|t| t.is_dir()).map_err(|e| unreadable(p, &e))
+}
+
+/// The generations on the stick. No BITSOS2 or SYS is a stick without any; a folder, an entry or a PIN that cannot be
+/// read is an error, and nothing is planned on it.
 pub fn scan(point: &Path) -> Result<SysState, String> {
     let mut st = SysState::default();
-    let Some(b2) = find_ci(point, "BITSOS2") else { return Ok(st) };
+    let Some(b2) = find_ci(point, "BITSOS2")? else { return Ok(st) };
     st.bitsos2 = b2.file_name().map(|n| n.to_string_lossy().to_string());
-    let Some(sys) = find_ci(&b2, "SYS") else { return Ok(st) };
+    let Some(sys) = find_ci(&b2, "SYS")? else { return Ok(st) };
     st.sys = sys.file_name().map(|n| n.to_string_lossy().to_string());
     let rd = std::fs::read_dir(&sys).map_err(|e| format!("{}: {e}", sys.display()))?;
     for e in rd {
         let e = e.map_err(|e| format!("{}: {e}", sys.display()))?;
         let name = e.file_name().to_string_lossy().to_string();
-        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let is_dir = is_dir_entry(e.file_type(), &e.path())?;
         if is_dir && let Some(number) = parse_name(&name) {
             if st.gens.iter().any(|g| g.number == number) {
                 st.dupes.push(number);
                 continue;
             }
             let mut g = Gen { number, name: name.clone(), ..Gen::default() };
-            for f in std::fs::read_dir(e.path()).map_err(|x| format!("{}: {x}", e.path().display()))?.flatten() {
-                if f.file_type().map(|t| t.is_dir()).unwrap_or(true) {
+            for f in std::fs::read_dir(e.path()).map_err(|x| format!("{}: {x}", e.path().display()))? {
+                let f = f.map_err(|x| format!("{}: {x}", e.path().display()))?;
+                if is_dir_entry(f.file_type(), &f.path())? {
                     continue;
                 }
                 let n = f.file_name().to_string_lossy().to_string();
@@ -120,8 +130,12 @@ pub fn scan(point: &Path) -> Result<SysState, String> {
         } else if is_dir && name.eq_ignore_ascii_case(STAGING) {
             st.staging = Some(name);
         } else if !is_dir && name.eq_ignore_ascii_case("PIN") {
-            let text = read_bounded(&e.path(), 4096).unwrap_or_default();
-            st.pin = std::str::from_utf8(&text).ok().and_then(|t| parse_name(t.trim())).map(Pin::Number).unwrap_or(Pin::Invalid);
+            st.pin = match read_bounded(&e.path(), 4096) {
+                Ok(text) => std::str::from_utf8(&text).ok().and_then(|t| parse_name(t.trim())).map(Pin::Number).unwrap_or(Pin::Invalid),
+                // A folder, or a file too large to hold a number, names no generation: invalid, as bitsboot takes it.
+                Err(Unread::Shape(_)) => Pin::Invalid,
+                Err(Unread::Io(why)) => return Err(format!("the PIN cannot be read ({why}); the pinned generation is unknown")),
+            };
             st.pin_name = Some(name);
         } else {
             st.junk.push(name);
@@ -148,13 +162,13 @@ pub fn version_of(kernel: &[u8]) -> Result<Option<u32>, String> {
 /// pruning deletes by this number, so a CONFIG.TXT that exists but cannot be read, or a sys_keep that is no
 /// number, refuses instead of falling back to the default (Georg may have asked to keep more).
 pub fn sys_keep(point: &Path) -> Result<(u32, String), String> {
-    let Some(f) = resolve_ci(point, "BITSOS2/CONFIG.TXT") else { return Ok((SYS_KEEP_DEFAULT, "default, no CONFIG.TXT".into())) };
     let unknown = |why: String| format!("refused: \\BITSOS2\\CONFIG.TXT: {why}; the number of generations to keep is unknown and nothing is pruned on a guess (give --sys-keep <n>). Nothing was written.");
-    let text = read_bounded(&f, MAX_CONFIG).map_err(unknown)?;
+    let Some(f) = resolve_ci(point, "BITSOS2/CONFIG.TXT").map_err(unknown)? else { return Ok((SYS_KEEP_DEFAULT, "default, no CONFIG.TXT".into())) };
+    let text = read_bounded(&f, MAX_CONFIG).map_err(|e| unknown(e.to_string()))?;
     let mut found = None;
     for raw in text.split(|&b| b == b'\n') {
         let l = String::from_utf8_lossy(raw);
-        let l = l.split('#').next().unwrap_or("").trim().to_string();
+        let l = before(&l, "#").trim().to_string();
         if let Some((k, v)) = l.split_once('=')
             && k.trim() == "sys_keep"
         {
@@ -304,7 +318,11 @@ impl<'a> Planner<'a> {
     }
 
     fn same_as(&self, g: &Gen, b: &Bundle) -> bool {
-        let read = |n: &str| g.file(n).and_then(|f| std::fs::read(self.point.join(self.gen_rel(g)).join(f)).ok());
+        // A file that cannot be read is not the bundle's: the bundle goes on as a new generation, as always (reported).
+        let read = |n: &str| g.file(n).and_then(|f| {
+            let p = self.point.join(self.gen_rel(g)).join(f);
+            report(std::fs::read(&p), || format!("cannot compare {} with the bundle", p.display()))
+        });
         read("KERNEL").as_deref() == Some(&b.kernel[..]) && read("INITRD").as_deref() == Some(&b.initrd[..])
     }
 
@@ -350,12 +368,13 @@ impl<'a> Planner<'a> {
         match (&b.bitsboot, loader) {
             (Some((nb, _)), Some(old)) if nb[..] == *old => self.notes.push("bitsboot is unchanged and stays".into()),
             (Some((nb, from)), _) => {
-                let efi = resolve_ci(self.point, "EFI").and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+                let name = |p: Option<std::path::PathBuf>| p.and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+                let efi = name(resolve_ci(self.point, "EFI").map_err(refuse)?);
                 let efi = efi.unwrap_or_else(|| {
                     self.steps.push(Step::Mkdir("EFI".into()));
                     "EFI".into()
                 });
-                let boot = find_ci(&self.point.join(&efi), "BOOT").and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+                let boot = name(find_ci(&self.point.join(&efi), "BOOT").map_err(refuse)?);
                 let boot = format!(
                     "{efi}/{}",
                     boot.unwrap_or_else(|| {
@@ -363,7 +382,7 @@ impl<'a> Planner<'a> {
                         "BOOT".into()
                     })
                 );
-                let cur = find_ci(&self.point.join(&boot), "BOOTX64.EFI").and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()));
+                let cur = name(find_ci(&self.point.join(&boot), "BOOTX64.EFI").map_err(refuse)?);
                 self.steps.push(Step::Write { to: format!("{boot}/BOOTX64.NEW"), bytes: nb.clone(), from: src(from) });
                 self.steps.push(Step::Sync);
                 self.steps.push(Step::Rename { from: format!("{boot}/BOOTX64.NEW"), to: format!("{boot}/{}", cur.unwrap_or_else(|| "BOOTX64.EFI".into())) });
@@ -398,21 +417,22 @@ impl<'a> Planner<'a> {
     }
 
     /// `\BITSOS2\CONFIG.TXT` from `text`, only when the stick has none (the stick's own is Georg's).
-    pub fn config(&mut self, text: &[u8], from: &Path) {
-        if resolve_ci(self.point, "BITSOS2/CONFIG.TXT").is_some() {
+    pub fn config(&mut self, text: &[u8], from: &Path) -> Result<(), String> {
+        if resolve_ci(self.point, "BITSOS2/CONFIG.TXT").map_err(refuse)?.is_some() {
             self.notes.push("the stick's own \\BITSOS2\\CONFIG.TXT stays as it is (--config is only for a stick without one)".into());
-            return;
+            return Ok(());
         }
         self.ensure_sys();
         let b2 = self.st.bitsos2.clone().unwrap_or_else(|| "BITSOS2".into());
         self.steps.push(Step::Write { to: format!("{b2}/CONFIG.TXT"), bytes: text.to_vec(), from: Some(from.display().to_string()) });
+        Ok(())
     }
 
     /// GP-R2: an extra firmware set into `\BITSOS2\firmware\` (`xtask stick --firmware`): a file the stick holds
     /// byte for byte stays, every other one is written over the stick's own name for it (a different one is
     /// replaced); nothing else in the folder changes. One line per file for the plan: path, bytes, SHA-256, what
     /// happens.
-    pub fn firmware(&mut self, files: &[crate::firmware::SetFile]) -> Vec<String> {
+    pub fn firmware(&mut self, files: &[crate::firmware::SetFile]) -> Result<Vec<String>, String> {
         let b2 = self.st.bitsos2.clone().unwrap_or_else(|| "BITSOS2".into());
         if self.st.bitsos2.is_none() {
             self.steps.push(Step::Mkdir(b2.clone()));
@@ -422,7 +442,7 @@ impl<'a> Planner<'a> {
         let mut lines = Vec::new();
         for f in files {
             let rel = format!("{b2}/firmware/{}", f.rel);
-            let have = resolve_ci(self.point, &rel).filter(|p| p.is_file());
+            let have = resolve_ci(self.point, &rel).map_err(refuse)?.filter(|p| p.is_file());
             let state = match &have {
                 Some(p) if std::fs::read(p).is_ok_and(|b| b == f.bytes) => "unchanged",
                 Some(_) => "replaces a different file",
@@ -432,7 +452,7 @@ impl<'a> Planner<'a> {
                 let parts: Vec<&str> = rel.split('/').collect();
                 for i in 2..parts.len() {
                     let dir = parts[..i].join("/");
-                    if resolve_ci(self.point, &dir).is_none() && !made.contains(&dir) {
+                    if resolve_ci(self.point, &dir).map_err(refuse)?.is_none() && !made.contains(&dir) {
                         self.steps.push(Step::Mkdir(dir.clone()));
                         made.push(dir);
                     }
@@ -442,11 +462,11 @@ impl<'a> Planner<'a> {
             }
             lines.push(format!("{} {} bytes sha256 {} ({state})", f.rel, f.bytes.len(), crate::image::package::sha256(&f.bytes)));
         }
-        lines
+        Ok(lines)
     }
 
     /// Stale markers next to `OK` (a confirmation cut short) go, then generations beyond `keep` confirmed ones.
-    pub fn finish(&mut self, keep: u32) {
+    pub fn finish(&mut self, keep: u32) -> Result<(), String> {
         if let Some(s) = self.st.staging.take() {
             let p = format!("{}/{s}", self.sys_rel());
             self.notes.push(format!("{} is left over from an interrupted write and goes", dos(&p)));
@@ -487,7 +507,7 @@ impl<'a> Planner<'a> {
         // this plan writes it again, it goes.
         let loader_planned = self.steps.iter().any(|s| matches!(s, Step::Write { to, .. } if to.to_ascii_uppercase().ends_with("/BOOTX64.NEW")));
         if !loader_planned
-            && let Some(f) = resolve_ci(self.point, "EFI/BOOT/BOOTX64.NEW").filter(|f| f.is_file())
+            && let Some(f) = resolve_ci(self.point, "EFI/BOOT/BOOTX64.NEW").map_err(refuse)?.filter(|f| f.is_file())
             && let Ok(rel) = f.strip_prefix(self.point)
         {
             let rel = rel.to_string_lossy().to_string();
@@ -497,6 +517,7 @@ impl<'a> Planner<'a> {
         if !self.steps.is_empty() && self.steps.last() != Some(&Step::Sync) {
             self.steps.push(Step::Sync);
         }
+        Ok(())
     }
 }
 
@@ -519,10 +540,8 @@ pub fn sync_fs(point: &Path) -> Result<(), String> {
 }
 
 fn sync_dir(p: &Path) {
-    // Best effort: vfat flushes directories with syncfs anyway, which every plan ends with.
-    if let Ok(d) = File::open(p) {
-        let _ = d.sync_all();
-    }
+    // Best effort: vfat flushes directories with syncfs anyway, which every plan ends with. A failure is reported.
+    report(File::open(p).and_then(|d| d.sync_all()), || format!("cannot flush the folder {}", p.display()));
 }
 
 #[cfg(test)]
@@ -533,17 +552,17 @@ thread_local! {
 
 /// Called before every change the tool makes (stick and backup); a test makes it fail after N operations
 /// to check that every cut leaves a stick that starts and a backup that is never trusted half-done.
-pub fn checkpoint(what: &str) -> Result<(), String> {
+// `_what` is named only by the test build's fault.
+pub fn checkpoint(_what: &str) -> Result<(), String> {
     #[cfg(test)]
     FAIL_AFTER.with(|c| match c.get() {
-        Some(0) => Err(format!("injected fault before {what}")),
+        Some(0) => Err(format!("injected fault before {_what}")),
         Some(n) => {
             c.set(Some(n - 1));
             Ok(())
         }
         None => Ok(()),
     })?;
-    let _ = what;
     Ok(())
 }
 
@@ -647,6 +666,17 @@ mod tests {
             assert!(!allowed(&Step::RemoveTree(p.into())), "{p}");
         }
         assert!(!allowed(&Step::Rename { from: "BITSOS2/SYS/STAGING".into(), to: "BITSOS/SYS".into() }));
+    }
+
+    /// An entry whose type cannot be read (no file system here makes that happen, so the error is handed in) stops
+    /// the scan, naming it.
+    #[test]
+    fn an_entry_whose_type_cannot_be_read_stops_the_scan() {
+        let p = Path::new("/s/BITSOS2/SYS/1/OK");
+        let e = is_dir_entry(Err(std::io::Error::other("injected")), p).unwrap_err();
+        assert_eq!(e, "/s/BITSOS2/SYS/1/OK cannot be read (injected)");
+        let here = std::fs::read_dir(".").unwrap().next().unwrap().unwrap();
+        assert_eq!(is_dir_entry(here.file_type(), &here.path()), Ok(here.file_type().unwrap().is_dir()));
     }
 
     #[test]

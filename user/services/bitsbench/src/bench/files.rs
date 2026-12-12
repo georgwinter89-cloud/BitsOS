@@ -31,7 +31,7 @@ struct Gone(PathBuf);
 
 impl Drop for Gone {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        crate::events::tidy_dir(&self.0);
     }
 }
 
@@ -59,6 +59,7 @@ fn read_round(files: &[PathBuf]) -> std::io::Result<f64> {
     }
     std::thread::sleep(READ_FOR);
     stop.store(true, Ordering::Relaxed);
+    // A reader that panicked said so through its panic message; its bytes count as far as they came.
     for h in hs {
         let _ = h.join();
     }

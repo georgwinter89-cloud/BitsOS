@@ -117,14 +117,16 @@ fn child_checks(c: &mut Checks) {
             None => Err(format!("pid {pid} never showed argv {want_argv:?}")),
         },
     );
-    let _ = child.kill();
+    let killed = child.kill();
     let st = child.wait();
     c.check(
         "child gone after kill and wait",
-        match st {
-            Ok(_) if std::fs::metadata(format!("/proc/{pid}")).is_err() && !list_pids().unwrap_or_default().contains(&pid) => Ok(()),
-            Ok(_) => Err(format!("/proc/{pid} still there")),
-            Err(e) => Err(format!("wait: {e}")),
+        match (killed, st, list_pids()) {
+            (Err(e), _, _) => Err(format!("kill: {e}")),
+            (_, Err(e), _) => Err(format!("wait: {e}")),
+            (_, _, Err(e)) => Err(format!("listing /proc: {e}")),
+            (_, _, Ok(pids)) if std::fs::metadata(format!("/proc/{pid}")).is_err() && !pids.contains(&pid) => Ok(()),
+            _ => Err(format!("/proc/{pid} still there")),
         },
     );
 }

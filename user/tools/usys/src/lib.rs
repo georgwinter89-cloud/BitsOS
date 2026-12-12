@@ -9,244 +9,30 @@
 //!
 //! The calls go straight to `syscall` (no musl wrapper in between), so musl's own emulations and fallbacks never
 //! hide a kernel difference (linux-7.3.1/arch/x86/entry/syscalls/syscall_64.tbl for the numbers).
+//!
+//! About half the wrappers (the `_bad`/`_probe` calls, futex, prctl, the inet sockets) have the `abi-*` programs as
+//! their only users: they live here because those programs keep no unsafe code of their own.
 
 use std::ffi::CString;
-use std::fmt;
 use std::sync::atomic::AtomicU32;
 
+pub mod beneath;
 pub mod dev;
+pub mod label;
+pub use label::peer::{peer_cred, peer_label};
+pub mod paced;
 pub mod perf;
 pub mod power;
+pub mod seccomp;
 pub mod session;
+pub mod statx;
 
-pub mod nr {
-    pub const READ: usize = 0;
-    pub const WRITE: usize = 1;
-    pub const OPEN: usize = 2;
-    pub const CLOSE: usize = 3;
-    pub const STAT: usize = 4;
-    pub const FSTAT: usize = 5;
-    pub const LSTAT: usize = 6;
-    pub const POLL: usize = 7;
-    pub const LSEEK: usize = 8;
-    pub const MMAP: usize = 9;
-    pub const MPROTECT: usize = 10;
-    pub const MUNMAP: usize = 11;
-    pub const BRK: usize = 12;
-    pub const RT_SIGACTION: usize = 13;
-    pub const RT_SIGPROCMASK: usize = 14;
-    pub const IOCTL: usize = 16;
-    pub const PREAD64: usize = 17;
-    pub const PWRITE64: usize = 18;
-    pub const READV: usize = 19;
-    pub const WRITEV: usize = 20;
-    pub const ACCESS: usize = 21;
-    pub const PIPE: usize = 22;
-    pub const SCHED_YIELD: usize = 24;
-    pub const MREMAP: usize = 25;
-    pub const MSYNC: usize = 26;
-    pub const MINCORE: usize = 27;
-    pub const MADVISE: usize = 28;
-    pub const DUP: usize = 32;
-    pub const DUP2: usize = 33;
-    pub const NANOSLEEP: usize = 35;
-    pub const GETPID: usize = 39;
-    pub const SOCKET: usize = 41;
-    pub const CONNECT: usize = 42;
-    pub const SENDTO: usize = 44;
-    pub const RECVFROM: usize = 45;
-    pub const SENDMSG: usize = 46;
-    pub const RECVMSG: usize = 47;
-    pub const SHUTDOWN: usize = 48;
-    pub const BIND: usize = 49;
-    pub const LISTEN: usize = 50;
-    pub const GETSOCKNAME: usize = 51;
-    pub const GETPEERNAME: usize = 52;
-    pub const SOCKETPAIR: usize = 53;
-    pub const SETSOCKOPT: usize = 54;
-    pub const GETSOCKOPT: usize = 55;
-    pub const CLONE: usize = 56;
-    pub const EXIT: usize = 60;
-    pub const WAIT4: usize = 61;
-    pub const KILL: usize = 62;
-    pub const UNAME: usize = 63;
-    pub const FCNTL: usize = 72;
-    pub const FSYNC: usize = 74;
-    pub const FDATASYNC: usize = 75;
-    pub const TRUNCATE: usize = 76;
-    pub const FTRUNCATE: usize = 77;
-    pub const GETCWD: usize = 79;
-    pub const CHDIR: usize = 80;
-    pub const FCHDIR: usize = 81;
-    pub const RENAME: usize = 82;
-    pub const MKDIR: usize = 83;
-    pub const RMDIR: usize = 84;
-    pub const LINK: usize = 86;
-    pub const UNLINK: usize = 87;
-    pub const SYMLINK: usize = 88;
-    pub const READLINK: usize = 89;
-    pub const CHMOD: usize = 90;
-    pub const FCHMOD: usize = 91;
-    pub const FCHOWN: usize = 93;
-    pub const UMASK: usize = 95;
-    pub const GETTIMEOFDAY: usize = 96;
-    pub const SYSINFO: usize = 99;
-    pub const GETUID: usize = 102;
-    pub const GETGID: usize = 104;
-    pub const GETEUID: usize = 107;
-    pub const GETEGID: usize = 108;
-    pub const GETPPID: usize = 110;
-    pub const GETPGRP: usize = 111;
-    pub const GETPGID: usize = 121;
-    pub const SIGALTSTACK: usize = 131;
-    pub const STATFS: usize = 137;
-    pub const FSTATFS: usize = 138;
-    pub const SCHED_GETPARAM: usize = 143;
-    pub const SCHED_SETSCHEDULER: usize = 144;
-    pub const SCHED_GETSCHEDULER: usize = 145;
-    pub const SCHED_GET_PRIORITY_MAX: usize = 146;
-    pub const SCHED_GET_PRIORITY_MIN: usize = 147;
-    pub const PRCTL: usize = 157;
-    pub const ARCH_PRCTL: usize = 158;
-    pub const MOUNT: usize = 165;
-    pub const UMOUNT2: usize = 166;
-    pub const PIVOT_ROOT: usize = 155;
-    pub const UNSHARE: usize = 272;
-    pub const SETHOSTNAME: usize = 170;
-    pub const GETTID: usize = 186;
-    pub const TKILL: usize = 200;
-    pub const FUTEX: usize = 202;
-    pub const SCHED_GETAFFINITY: usize = 204;
-    pub const GETDENTS64: usize = 217;
-    pub const SET_TID_ADDRESS: usize = 218;
-    pub const CLOCK_GETTIME: usize = 228;
-    pub const CLOCK_GETRES: usize = 229;
-    pub const CLOCK_NANOSLEEP: usize = 230;
-    pub const EXIT_GROUP: usize = 231;
-    pub const EPOLL_WAIT: usize = 232;
-    pub const EPOLL_CTL: usize = 233;
-    pub const TGKILL: usize = 234;
-    pub const OPENAT: usize = 257;
-    pub const MKDIRAT: usize = 258;
-    pub const NEWFSTATAT: usize = 262;
-    pub const UNLINKAT: usize = 263;
-    pub const RENAMEAT: usize = 264;
-    pub const FACCESSAT: usize = 269;
-    pub const PPOLL: usize = 271;
-    pub const UTIMENSAT: usize = 280;
-    pub const EPOLL_PWAIT: usize = 281;
-    pub const ACCEPT4: usize = 288;
-    pub const EVENTFD2: usize = 290;
-    pub const EPOLL_CREATE1: usize = 291;
-    pub const DUP3: usize = 292;
-    pub const PIPE2: usize = 293;
-    pub const PRLIMIT64: usize = 302;
-    pub const GETCPU: usize = 309;
-    pub const RENAMEAT2: usize = 316;
-    pub const GETRANDOM: usize = 318;
-    pub const MEMFD_CREATE: usize = 319;
-}
+pub use uapi::nr;
 
-/// A Linux errno as the kernel returned it (`-4095..-1` in rax). `Errno(0)` is never a kernel answer: the
-/// probes return it when they refused to make a call that could have touched usable memory.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Errno(pub i32);
-
-pub const EPERM: Errno = Errno(1);
-pub const ENOENT: Errno = Errno(2);
-pub const ESRCH: Errno = Errno(3);
-pub const EINTR: Errno = Errno(4);
-pub const EBADF: Errno = Errno(9);
-pub const ECHILD: Errno = Errno(10);
-pub const EAGAIN: Errno = Errno(11);
-pub const EACCES: Errno = Errno(13);
-pub const EEXIST: Errno = Errno(17);
-pub const EINVAL: Errno = Errno(22);
-pub const ENOSYS: Errno = Errno(38);
-pub const REFUSED: Errno = Errno(0);
-
-impl Errno {
-    pub fn name(self) -> String {
-        let n = match self.0 {
-            0 => "REFUSED_LOCALLY",
-            1 => "EPERM",
-            2 => "ENOENT",
-            3 => "ESRCH",
-            4 => "EINTR",
-            5 => "EIO",
-            6 => "ENXIO",
-            7 => "E2BIG",
-            8 => "ENOEXEC",
-            9 => "EBADF",
-            10 => "ECHILD",
-            11 => "EAGAIN",
-            12 => "ENOMEM",
-            13 => "EACCES",
-            14 => "EFAULT",
-            15 => "ENOTBLK",
-            16 => "EBUSY",
-            17 => "EEXIST",
-            18 => "EXDEV",
-            19 => "ENODEV",
-            20 => "ENOTDIR",
-            21 => "EISDIR",
-            22 => "EINVAL",
-            23 => "ENFILE",
-            24 => "EMFILE",
-            25 => "ENOTTY",
-            26 => "ETXTBSY",
-            27 => "EFBIG",
-            28 => "ENOSPC",
-            29 => "ESPIPE",
-            30 => "EROFS",
-            31 => "EMLINK",
-            32 => "EPIPE",
-            33 => "EDOM",
-            34 => "ERANGE",
-            35 => "EDEADLK",
-            36 => "ENAMETOOLONG",
-            37 => "ENOLCK",
-            38 => "ENOSYS",
-            39 => "ENOTEMPTY",
-            40 => "ELOOP",
-            42 => "ENOMSG",
-            61 => "ENODATA",
-            75 => "EOVERFLOW",
-            88 => "ENOTSOCK",
-            89 => "EDESTADDRREQ",
-            90 => "EMSGSIZE",
-            91 => "EPROTOTYPE",
-            92 => "ENOPROTOOPT",
-            93 => "EPROTONOSUPPORT",
-            94 => "ESOCKTNOSUPPORT",
-            95 => "EOPNOTSUPP",
-            96 => "EPFNOSUPPORT",
-            97 => "EAFNOSUPPORT",
-            98 => "EADDRINUSE",
-            99 => "EADDRNOTAVAIL",
-            100 => "ENETDOWN",
-            101 => "ENETUNREACH",
-            103 => "ECONNABORTED",
-            104 => "ECONNRESET",
-            105 => "ENOBUFS",
-            106 => "EISCONN",
-            107 => "ENOTCONN",
-            110 => "ETIMEDOUT",
-            111 => "ECONNREFUSED",
-            113 => "EHOSTUNREACH",
-            114 => "EALREADY",
-            115 => "EINPROGRESS",
-            _ => return format!("E{}", self.0),
-        };
-        n.to_string()
-    }
-}
-
-impl fmt::Display for Errno {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "-{}", self.name())
-    }
-}
+mod errno;
+pub use errno::*;
+mod wait;
+pub use wait::*;
 
 pub type SysResult<T = usize> = Result<T, Errno>;
 
@@ -307,10 +93,16 @@ fn ints(n: usize, args: &[usize]) -> SysResult {
     ret(unsafe { raw(n, a) })
 }
 
-/// A path as a C string; an interior NUL (never in our tests) gives an empty path, which the kernel answers
-/// with ENOENT. Never panics.
-pub fn cpath(s: &str) -> CString {
-    CString::new(s).unwrap_or_default()
+/// A path or name as a C string; one with a NUL inside is EINVAL before any call, as Rust's std refuses it
+/// (the kernel would read only the part before it, or an empty name some calls accept). Never panics.
+pub fn cpath(s: &str) -> SysResult<CString> {
+    CString::new(s).map_err(|_| EINVAL)
+}
+
+/// `cpath` for any Linux name, also one that is not UTF-8 (the file view keeps such names as they are).
+pub fn cpath_os<P: AsRef<std::ffi::OsStr>>(p: P) -> SysResult<CString> {
+    use std::os::unix::ffi::OsStrExt;
+    CString::new(p.as_ref().as_bytes()).map_err(|_| EINVAL)
 }
 
 /// True when a raw address range cannot touch any page this program uses: unaligned (the kernel refuses before
@@ -389,7 +181,7 @@ pub fn ftruncate(fd: usize, len: i64) -> SysResult {
 }
 /// memfd_create(name, flags) (linux-7.3.1/mm/memfd.c:503): a new fd.
 pub fn memfd_create(name: &str, flags: usize) -> SysResult {
-    let p = cpath(name);
+    let p = cpath(name)?;
     // SAFETY: p is a NUL-terminated string the kernel only reads.
     ret(unsafe { raw(nr::MEMFD_CREATE, [p.as_ptr() as usize, flags, 0, 0, 0, 0]) })
 }
@@ -420,8 +212,6 @@ pub fn epoll_create1(flags: usize) -> SysResult {
 pub fn sched_getscheduler(pid: usize) -> SysResult {
     ints(nr::SCHED_GETSCHEDULER, &[pid])
 }
-pub const SCHED_OTHER: usize = 0;
-pub const SCHED_BATCH: usize = 3;
 /// The Background class on V2 (sched::attr, SC-6); on Linux the idle policy.
 pub const SCHED_IDLE: usize = 5;
 /// sched_setscheduler(pid, policy, &{prio}); pid 0 is the calling thread.
@@ -457,9 +247,10 @@ pub fn prctl_int(option: usize, arg2: usize) -> SysResult {
 }
 
 pub fn exit_group(code: i32) -> ! {
-    let _ = ints(nr::EXIT_GROUP, &[code as usize]);
-    // exit_group does not return; if a kernel ever let it, end through the libc path.
-    std::process::exit(code)
+    // exit_group does not return, so its result says nothing; if a kernel ever let it, end through the libc path.
+    match ints(nr::EXIT_GROUP, &[code as usize]) {
+        Ok(_) | Err(_) => std::process::exit(code),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -517,12 +308,12 @@ pub fn readv(fd: usize, parts: &mut [&mut [u8]]) -> SysResult {
 }
 
 pub fn open(path: &str, flags: usize, mode: usize) -> SysResult {
-    let p = cpath(path);
+    let p = cpath(path)?;
     // SAFETY: p is a NUL-terminated string the kernel only reads.
     ret(unsafe { raw(nr::OPEN, [p.as_ptr() as usize, flags, mode, 0, 0, 0]) })
 }
 pub fn openat(dirfd: isize, path: &str, flags: usize, mode: usize) -> SysResult {
-    let p = cpath(path);
+    let p = cpath(path)?;
     // SAFETY: as open.
     ret(unsafe { raw(nr::OPENAT, [dirfd as usize, p.as_ptr() as usize, flags, mode, 0, 0]) })
 }
@@ -536,18 +327,18 @@ pub fn open_bad_path(addr: usize) -> SysResult {
 }
 
 fn path1(n: usize, path: &str, a1: usize, a2: usize) -> SysResult {
-    let p = cpath(path);
+    let p = cpath(path)?;
     // SAFETY: the only pointer is p, a NUL-terminated string the kernel only reads (callers pass integer
     // a1/a2 only).
     ret(unsafe { raw(n, [p.as_ptr() as usize, a1, a2, 0, 0, 0]) })
 }
 fn path2(n: usize, a: &str, b: &str) -> SysResult {
-    let (pa, pb) = (cpath(a), cpath(b));
+    let (pa, pb) = (cpath(a)?, cpath(b)?);
     // SAFETY: two NUL-terminated strings, read only.
     ret(unsafe { raw(n, [pa.as_ptr() as usize, pb.as_ptr() as usize, 0, 0, 0, 0]) })
 }
 fn at1(n: usize, dirfd: isize, path: &str, a2: usize, a3: usize) -> SysResult {
-    let p = cpath(path);
+    let p = cpath(path)?;
     // SAFETY: one NUL-terminated string, read only; a2/a3 are integers for these calls.
     ret(unsafe { raw(n, [dirfd as usize, p.as_ptr() as usize, a2, a3, 0, 0]) })
 }
@@ -595,14 +386,14 @@ pub fn renameat(olddir: isize, a: &str, newdir: isize, b: &str) -> SysResult {
     renameat2(olddir, a, newdir, b, usize::MAX)
 }
 /// renameat2; `flags == usize::MAX` means plain renameat (syscall 264).
-pub fn renameat2(olddir: isize, a: &str, newdir: isize, b: &str, flags: usize) -> SysResult {
-    let (pa, pb) = (cpath(a), cpath(b));
+pub fn renameat2<A: AsRef<std::ffi::OsStr>, B: AsRef<std::ffi::OsStr>>(olddir: isize, a: A, newdir: isize, b: B, flags: usize) -> SysResult {
+    let (pa, pb) = (cpath_os(a)?, cpath_os(b)?);
     let (n, f) = if flags == usize::MAX { (nr::RENAMEAT, 0) } else { (nr::RENAMEAT2, flags) };
     // SAFETY: two NUL-terminated strings, read only.
     ret(unsafe { raw(n, [olddir as usize, pa.as_ptr() as usize, newdir as usize, pb.as_ptr() as usize, f, 0]) })
 }
 pub fn readlink(path: &str, buf: &mut [u8]) -> SysResult {
-    let p = cpath(path);
+    let p = cpath(path)?;
     // SAFETY: the kernel reads p and writes at most buf.len() bytes into buf.
     ret(unsafe { raw(nr::READLINK, [p.as_ptr() as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0]) })
 }
@@ -634,87 +425,8 @@ pub fn parse_dirents(buf: &[u8]) -> Vec<(Vec<u8>, u8)> {
     out
 }
 
-/// The fields of `struct stat` (x86-64 layout, 144 bytes) the tests look at.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Stat {
-    pub dev: u64,
-    pub ino: u64,
-    pub nlink: u64,
-    pub mode: u32,
-    pub uid: u32,
-    pub gid: u32,
-    pub rdev: u64,
-    pub size: i64,
-    pub blksize: i64,
-    pub blocks: i64,
-    pub mtime: (i64, i64),
-}
-
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    let mut a = [0u8; 8];
-    a.copy_from_slice(&b[o..o + 8]);
-    u64::from_le_bytes(a)
-}
-fn u32_at(b: &[u8], o: usize) -> u32 {
-    let mut a = [0u8; 4];
-    a.copy_from_slice(&b[o..o + 4]);
-    u32::from_le_bytes(a)
-}
-
-impl Stat {
-    fn from(b: &[u8; 144]) -> Stat {
-        Stat {
-            dev: u64_at(b, 0),
-            ino: u64_at(b, 8),
-            nlink: u64_at(b, 16),
-            mode: u32_at(b, 24),
-            uid: u32_at(b, 28),
-            gid: u32_at(b, 32),
-            rdev: u64_at(b, 40),
-            size: u64_at(b, 48) as i64,
-            blksize: u64_at(b, 56) as i64,
-            blocks: u64_at(b, 64) as i64,
-            mtime: (u64_at(b, 88) as i64, u64_at(b, 96) as i64),
-        }
-    }
-    pub fn file_type(&self) -> &'static str {
-        match self.mode & 0o170000 {
-            0o140000 => "socket",
-            0o120000 => "symlink",
-            0o100000 => "regular",
-            0o060000 => "block",
-            0o040000 => "directory",
-            0o020000 => "char",
-            0o010000 => "fifo",
-            _ => "unknown",
-        }
-    }
-}
-
-pub fn fstat(fd: usize) -> SysResult<Stat> {
-    let mut b = [0u8; 144];
-    // SAFETY: the kernel writes one struct stat (144 bytes) into b.
-    ret(unsafe { raw(nr::FSTAT, [fd, b.as_mut_ptr() as usize, 0, 0, 0, 0]) }).map(|_| Stat::from(&b))
-}
-pub fn stat(path: &str) -> SysResult<Stat> {
-    let p = cpath(path);
-    let mut b = [0u8; 144];
-    // SAFETY: the kernel reads p and writes one struct stat into b.
-    ret(unsafe { raw(nr::STAT, [p.as_ptr() as usize, b.as_mut_ptr() as usize, 0, 0, 0, 0]) }).map(|_| Stat::from(&b))
-}
-pub fn lstat(path: &str) -> SysResult<Stat> {
-    let p = cpath(path);
-    let mut b = [0u8; 144];
-    // SAFETY: as stat.
-    ret(unsafe { raw(nr::LSTAT, [p.as_ptr() as usize, b.as_mut_ptr() as usize, 0, 0, 0, 0]) }).map(|_| Stat::from(&b))
-}
-pub fn newfstatat(dirfd: isize, path: &str, flags: usize) -> SysResult<Stat> {
-    let p = cpath(path);
-    let mut b = [0u8; 144];
-    // SAFETY: as stat.
-    ret(unsafe { raw(nr::NEWFSTATAT, [dirfd as usize, p.as_ptr() as usize, b.as_mut_ptr() as usize, flags, 0, 0]) })
-        .map(|_| Stat::from(&b))
-}
+pub use statx::{Stat, fstat, lstat, newfstatat, stat};
+use statx::{u32_at, u64_at};
 /// fstat into an address that is never usable memory (EFAULT check).
 pub fn fstat_bad(fd: usize, addr: usize) -> SysResult {
     if !(addr < 0x10000 || addr >= 0x0000_8000_0000_0000) {
@@ -726,7 +438,7 @@ pub fn fstat_bad(fd: usize, addr: usize) -> SysResult {
 
 /// `struct statfs` fields (x86-64: f_type, f_bsize, ... 120 bytes).
 pub fn statfs(path: &str) -> SysResult<(u64, u64)> {
-    let p = cpath(path);
+    let p = cpath(path)?;
     let mut b = [0u8; 120];
     // SAFETY: the kernel reads p and writes one struct statfs (120 bytes) into b.
     ret(unsafe { raw(nr::STATFS, [p.as_ptr() as usize, b.as_mut_ptr() as usize, 0, 0, 0, 0]) })
@@ -734,8 +446,8 @@ pub fn statfs(path: &str) -> SysResult<(u64, u64)> {
 }
 /// statfs's sizes: (unit, blocks, bfree, bavail), the counts in `unit` bytes. The unit is f_frsize (offset 72)
 /// when the file system sets it, else f_bsize, as glibc's statvfs and df do; the counts are offsets 16, 24, 32.
-pub fn statfs_blocks(path: &str) -> SysResult<(u64, u64, u64, u64)> {
-    let p = cpath(path);
+pub fn statfs_blocks<P: AsRef<std::ffi::OsStr>>(path: P) -> SysResult<(u64, u64, u64, u64)> {
+    let p = cpath_os(path)?;
     let mut b = [0u8; 120];
     // SAFETY: the kernel reads p and writes one struct statfs (120 bytes) into b.
     ret(unsafe { raw(nr::STATFS, [p.as_ptr() as usize, b.as_mut_ptr() as usize, 0, 0, 0, 0]) })?;
@@ -753,7 +465,7 @@ pub fn fstatfs(fd: usize) -> SysResult<(u64, u64)> {
 
 /// utimensat(dirfd, path or NULL, times or NULL, flags).
 pub fn utimensat(dirfd: isize, path: Option<&str>, times: Option<[(i64, i64); 2]>, flags: usize) -> SysResult {
-    let p = path.map(cpath);
+    let p = path.map(cpath).transpose()?;
     let t: Option<[i64; 4]> = times.map(|t| [t[0].0, t[0].1, t[1].0, t[1].1]);
     let pp = p.as_ref().map(|c| c.as_ptr() as usize).unwrap_or(0);
     let tp = t.as_ref().map(|a| a.as_ptr() as usize).unwrap_or(0);
@@ -905,8 +617,19 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: our own range (after remap: the new one).
-        let _ = unsafe { raw(nr::MUNMAP, [self.addr, self.len, 0, 0, 0, 0]) };
+        unsafe { unmap_own(self.addr, self.len) }
     }
+}
+
+/// munmap of a whole mapping this program made and nothing points into any more (a Drop, a probe). It cannot
+/// fail: munmap refuses only unaligned, empty or non-user ranges, and this range is the one the kernel handed out.
+///
+/// # Safety
+/// `addr..addr + len` is the caller's own mapping and no Rust reference points into it.
+pub(crate) unsafe fn unmap_own(addr: usize, len: usize) {
+    // SAFETY: the caller's contract.
+    let r = unsafe { raw(nr::MUNMAP, [addr, len, 0, 0, 0, 0]) };
+    debug_assert_eq!(r, 0, "munmap of an own mapping");
 }
 
 /// mmap with raw arguments for refusal checks. Refused locally when it could replace a usable page
@@ -919,7 +642,7 @@ pub fn mmap_probe(addr: usize, len: usize, prot: usize, flags: usize, fd: usize,
     // SAFETY: without MAP_FIXED the kernel only uses free space; with it the range is harmless (above).
     let a = ret(unsafe { raw(nr::MMAP, [addr, len, prot, flags, fd, off]) })?;
     // SAFETY: the mapping just made is ours alone.
-    let _ = unsafe { raw(nr::MUNMAP, [a, len, 0, 0, 0, 0]) };
+    unsafe { unmap_own(a, len) };
     Ok(a)
 }
 /// munmap with raw arguments; only when [`harmless`].
@@ -1021,9 +744,10 @@ pub fn gettimeofday() -> SysResult<(i64, i64)> {
     ret(unsafe { raw(nr::GETTIMEOFDAY, [t.as_mut_ptr() as usize, 0, 0, 0, 0, 0]) }).map(|_| (t[0], t[1]))
 }
 
-/// Monotonic nanoseconds (clock_gettime syscall, never the vDSO), 0 on error.
+/// Monotonic nanoseconds (clock_gettime syscall, never the vDSO).
 pub fn mono_ns() -> u64 {
-    clock_gettime(CLOCK_MONOTONIC).map(|(s, n)| (s as u64).saturating_mul(1_000_000_000).saturating_add(n as u64)).unwrap_or(0)
+    let (s, n) = clock_gettime(CLOCK_MONOTONIC).expect("CLOCK_MONOTONIC into a buffer of our own cannot fail");
+    (s as u64).saturating_mul(1_000_000_000).saturating_add(n as u64)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1084,7 +808,7 @@ pub fn prlimit64(pid: usize, res: usize, new: Option<(u64, u64)>) -> SysResult<(
 }
 
 pub fn prctl_set_name(name: &str) -> SysResult {
-    let p = cpath(name);
+    let p = cpath(name)?;
     // SAFETY: PR_SET_NAME (15) reads up to 16 bytes of the string p.
     ret(unsafe { raw(nr::PRCTL, [15, p.as_ptr() as usize, 0, 0, 0, 0]) })
 }
@@ -1191,7 +915,8 @@ pub fn sigaltstack_try(sp: u64, flags: u32, size: u64) -> SysResult {
         old[8..12].copy_from_slice(&(oflags & 2).to_le_bytes()); // SS_DISABLE kept, SS_ONSTACK is not settable
         old[16..24].copy_from_slice(&osize.to_le_bytes());
         // SAFETY: as above, restoring the stack std installed.
-        let _ = unsafe { raw(nr::SIGALTSTACK, [old.as_ptr() as usize, 0, 0, 0, 0, 0]) };
+        let back = ret(unsafe { raw(nr::SIGALTSTACK, [old.as_ptr() as usize, 0, 0, 0, 0, 0]) });
+        back.expect("restoring the values the kernel itself reported cannot fail");
     }
     r
 }
@@ -1206,6 +931,7 @@ pub struct PollFd {
     pub events: i16,
     pub revents: i16,
 }
+// poll(2)'s event bits (asm-generic/poll.h), kept as the whole list.
 pub const POLLIN: i16 = 1;
 pub const POLLPRI: i16 = 2;
 pub const POLLOUT: i16 = 4;
@@ -1300,12 +1026,6 @@ pub fn sched_getparam(pid: usize) -> SysResult<i32> {
     // SAFETY: the kernel writes one struct sched_param (an int) into p.
     ret(unsafe { raw(nr::SCHED_GETPARAM, [pid, &mut p as *mut i32 as usize, 0, 0, 0, 0]) }).map(|_| p)
 }
-/// getcpu(&cpu, &node, NULL).
-pub fn getcpu() -> SysResult<(u32, u32)> {
-    let (mut c, mut n) = (0u32, 0u32);
-    // SAFETY: the kernel writes one u32 each into c and n.
-    ret(unsafe { raw(nr::GETCPU, [&mut c as *mut u32 as usize, &mut n as *mut u32 as usize, 0, 0, 0, 0]) }).map(|_| (c, n))
-}
 /// The CPU number from IA32_TSC_AUX via rdtscp (Linux and V2 both store `node << 12 | cpu` there).
 pub fn rdtscp_cpu() -> u32 {
     let mut aux = 0u32;
@@ -1314,33 +1034,10 @@ pub fn rdtscp_cpu() -> u32 {
     aux & 0xfff
 }
 
-// ---------------------------------------------------------------------------------------------------------
-// Processes
-
-/// wait4(pid, &status, options, NULL): (pid, raw status). With WNOHANG and nothing ended: Ok((0, 0)).
-pub fn wait4(pid: isize, options: usize) -> SysResult<(usize, i32)> {
-    let mut st = 0i32;
-    // SAFETY: the kernel writes one int into st; rusage is NULL.
-    ret(unsafe { raw(nr::WAIT4, [pid as usize, &mut st as *mut i32 as usize, options, 0, 0, 0]) }).map(|p| (p, st))
-}
-pub const WNOHANG: usize = 1;
-
-/// The wait status as text: `exit N` or `signal N` (or `stopped`/`status 0x..`).
-pub fn status_text(st: i32) -> String {
-    let sig = st & 0x7f;
-    if sig == 0 {
-        format!("exit {}", (st >> 8) & 0xff)
-    } else if sig == 0x7f {
-        "stopped".to_string()
-    } else {
-        format!("signal {sig}")
-    }
-}
-
 /// mount(source, target, fstype, flags, data).
 pub fn mount(source: &str, target: &str, fstype: &str, flags: usize, data: Option<&str>) -> SysResult {
-    let (s, t, f) = (cpath(source), cpath(target), cpath(fstype));
-    let d = data.map(cpath);
+    let (s, t, f) = (cpath(source)?, cpath(target)?, cpath(fstype)?);
+    let d = data.map(cpath).transpose()?;
     let dp = d.as_ref().map(|c| c.as_ptr() as usize).unwrap_or(0);
     // SAFETY: four NUL-terminated strings (or NULL), read only.
     ret(unsafe { raw(nr::MOUNT, [s.as_ptr() as usize, t.as_ptr() as usize, f.as_ptr() as usize, flags, dp, 0]) })
@@ -1355,13 +1052,13 @@ pub fn unshare(flags: usize) -> SysResult {
 }
 /// pivot_root(new_root, put_old).
 pub fn pivot_root(new_root: &str, put_old: &str) -> SysResult {
-    let (n, o) = (cpath(new_root), cpath(put_old));
+    let (n, o) = (cpath(new_root)?, cpath(put_old)?);
     // SAFETY: two NUL-terminated strings, read only.
     ret(unsafe { raw(nr::PIVOT_ROOT, [n.as_ptr() as usize, o.as_ptr() as usize, 0, 0, 0, 0]) })
 }
 /// umount2(target, flags).
 pub fn umount2(target: &str, flags: usize) -> SysResult {
-    let t = cpath(target);
+    let t = cpath(target)?;
     // SAFETY: one NUL-terminated string, read only.
     ret(unsafe { raw(nr::UMOUNT2, [t.as_ptr() as usize, flags, 0, 0, 0, 0]) })
 }
@@ -1465,43 +1162,6 @@ pub fn getsockopt_bytes(fd: usize, level: usize, opt: usize, buf: &mut [u8]) -> 
     }
 }
 
-/// SO_PEERCRED of a connected Unix socket: (pid, uid, gid) of the peer as the kernel recorded them at
-/// connect, in the reader's namespaces (linux/net/unix/af_unix.c `init_peercred`). A later exit, exec or
-/// setuid does not change them. A socket without a peer answers pid 0 and ids -1.
-pub fn peer_cred(fd: usize) -> SysResult<(u32, u32, u32)> {
-    let mut b = [0u8; 12];
-    match getsockopt_bytes(fd, 1, 17, &mut b) {
-        Ok(12) => {
-            let at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-            Ok((at(0), at(4), at(8)))
-        }
-        Ok(_) => Err(Errno(22)),
-        Err((e, _)) => Err(e),
-    }
-}
-
-/// SO_PEERSEC of a connected Unix socket: the label the kernel recorded at connect for the program at the
-/// other end, without its closing NUL. BitsOS names the program there (kernel: `proc::peer`); a Linux
-/// without such a label answers ENOPROTOOPT. The label has no fixed length: a buffer that is too short is
-/// answered with the length it takes, and the call is made again with that.
-pub fn peer_label(fd: usize) -> SysResult<Vec<u8>> {
-    let mut buf = vec![0u8; 256];
-    loop {
-        match getsockopt_bytes(fd, 1, 31, &mut buf) {
-            Ok(n) => {
-                buf.truncate(n);
-                if buf.last() == Some(&0) {
-                    buf.pop();
-                }
-                return Ok(buf);
-            }
-            // ERANGE with a longer length: once more with that much room.
-            Err((Errno(34), need)) if need > buf.len() => buf.resize(need, 0),
-            Err((e, _)) => return Err(e),
-        }
-    }
-}
-
 pub fn socketpair(domain: usize, ty: usize) -> SysResult<(usize, usize)> {
     let mut fds = [0i32; 2];
     // SAFETY: the kernel writes two ints into fds.
@@ -1560,15 +1220,15 @@ mod tests {
     }
 
     /// A socket pair names this process (the real kernel's answer); its label is the kernel's or, on a Linux
-    /// without one, ENOPROTOOPT.
+    /// without one, none.
     #[test]
     fn peer_of_a_socket_pair() {
         let (a, b) = socketpair(1, 1).unwrap();
         let (pid, uid, gid) = peer_cred(a).unwrap();
         assert_eq!((pid as usize, uid as usize, gid as usize), (getpid().unwrap(), geteuid().unwrap(), getegid().unwrap()));
-        match peer_label(a) {
-            Ok(l) => assert!(!l.contains(&0), "{l:?}"),
-            Err(e) => assert_eq!(e, Errno(92), "{e}"),
+        // The kernel's label, or none on a Linux without a security module (ENOPROTOOPT); never an error.
+        if let Some(l) = peer_label(a).unwrap() {
+            assert!(!l.contains(&0), "{l:?}");
         }
         let mut short = [0u8; 4];
         assert!(matches!(getsockopt_bytes(a, 1, 17, &mut short), Ok(4)), "a short buffer gets the first bytes");
@@ -1583,6 +1243,9 @@ mod tests {
         assert_eq!(status_text(11), "signal 11");
     }
 }
+
+#[cfg(test)]
+mod cpath_tests;
 
 #[cfg(test)]
 mod tests_pk {

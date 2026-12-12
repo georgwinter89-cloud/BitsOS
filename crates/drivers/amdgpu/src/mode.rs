@@ -433,7 +433,7 @@ impl core::fmt::Display for Gate {
 impl From<FlipError> for Gate {
     fn from(e: FlipError) -> Gate {
         match e {
-            FlipError::Read(b) | FlipError::Write(b) => Gate::Read(b),
+            FlipError::Read(b) | FlipError::Write(b) | FlipError::Refused(b) => Gate::Read(b),
             FlipError::LockStuck(k) => Gate::Locked(u32::from(k)),
         }
     }

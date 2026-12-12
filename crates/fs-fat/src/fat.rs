@@ -24,12 +24,19 @@ pub struct Fat {
     read_from: u64,
     ss: usize,
     clusters: u32,
-    cache: BTreeMap<u64, Vec<u8>>,
+    cache: BTreeMap<u64, Sector>,
     dirty: BTreeSet<u64>,
     /// Free clusters, once counted (or taken from FSInfo).
     pub free: Option<u32>,
     /// Where the next free-cluster search starts.
     pub hint: u32,
+}
+
+/// A cached FAT sector; `used` since the last light give-back round (`shrink`): Linux's buffer cache keeps
+/// the FAT in reclaimable pages, which an LRU round passes over once while they are referenced.
+struct Sector {
+    bytes: Vec<u8>,
+    used: bool,
 }
 
 impl Fat {
@@ -51,9 +58,24 @@ impl Fat {
         if !self.cache.contains_key(&idx) {
             let mut b = vec![0u8; self.ss];
             dev.read(self.read_from + idx, &mut b)?;
-            self.cache.insert(idx, b);
+            self.cache.insert(idx, Sector { bytes: b, used: true });
         }
-        self.cache.get_mut(&idx).ok_or(EIO)
+        let s = self.cache.get_mut(&idx).ok_or(EIO)?;
+        s.used = true;
+        Ok(&mut s.bytes)
+    }
+
+    /// Gives back cached sectors the disk holds unchanged (never one waiting for `write_out`): with `all`, every
+    /// such sector; else those not used since the last such call. Returns the bytes.
+    pub fn shrink(&mut self, all: bool) -> u64 {
+        let before = self.cache.len();
+        let dirty = &self.dirty;
+        self.cache.retain(|idx, s| {
+            let keep = dirty.contains(idx) || (!all && s.used);
+            s.used = false;
+            keep
+        });
+        ((before - self.cache.len()) * self.ss) as u64
     }
 
     /// The entry of cluster `c` (28 bits).
@@ -87,9 +109,22 @@ impl Fat {
         Ok(())
     }
 
-    /// The clusters of a chain from `first` (empty for 0). A link outside the volume, to a free or bad cluster,
-    /// or a loop (more links than clusters) is EIO, as Linux's "invalid cluster chain".
-    pub fn chain(&mut self, dev: &dyn Dev, first: u32) -> Result<Vec<u32>, i64> {
+    /// The clusters of a chain from `first` (empty for 0), at most `max` of them: a longer chain is EIO, as Linux's
+    /// `fat_get_cluster` stops at the cluster count the largest file or directory can have ("detected the cluster
+    /// chain loop", linux-7.3.1/fs/fat/cache.c:253), so a hostile image is never walked or kept further. A link
+    /// outside the volume, to a free or bad cluster, or a loop (more links than clusters) is EIO too, as Linux's
+    /// "invalid cluster chain".
+    pub fn chain(&mut self, dev: &dyn Dev, first: u32, max: usize) -> Result<Vec<u32>, i64> {
+        self.walk(dev, first, max, true)
+    }
+
+    /// The first `n` clusters of a chain (fewer when it is shorter): what a read of its start needs, the rest is
+    /// never walked.
+    pub fn head(&mut self, dev: &dyn Dev, first: u32, n: usize) -> Result<Vec<u32>, i64> {
+        self.walk(dev, first, n, false)
+    }
+
+    fn walk(&mut self, dev: &dyn Dev, first: u32, max: usize, whole: bool) -> Result<Vec<u32>, i64> {
         let mut out = Vec::new();
         if first == 0 {
             return Ok(out);
@@ -97,6 +132,13 @@ impl Fat {
         let mut c = first;
         loop {
             if !self.valid(c) || out.len() as u64 > self.clusters as u64 {
+                return Err(EIO);
+            }
+            if out.len() == max {
+                if !whole {
+                    return Ok(out);
+                }
+                klog::event!(Warn, "fat", "chain.too_long", first = first, max = max; "a chain longer than a FAT file or directory can be: refused");
                 return Err(EIO);
             }
             out.try_reserve(1).map_err(|_| ENOMEM)?;
@@ -166,7 +208,7 @@ impl Fat {
         for copy in 0..self.copies as u64 {
             for &idx in &self.dirty {
                 let s = self.cache.get(&idx).ok_or(EIO)?;
-                dev.write(self.first + copy * self.size + idx, s)?;
+                dev.write(self.first + copy * self.size + idx, &s.bytes)?;
             }
         }
         self.dirty.clear();
@@ -188,7 +230,7 @@ impl Fat {
                 let mut buf = Vec::new();
                 buf.try_reserve_exact((j - i) * self.ss).map_err(|_| ENOMEM)?;
                 for k in &idx[i..j] {
-                    buf.extend_from_slice(self.cache.get(k).ok_or(EIO)?);
+                    buf.extend_from_slice(&self.cache.get(k).ok_or(EIO)?.bytes);
                 }
                 dev.write(self.first + copy * self.size + idx[i], &buf)?;
                 i = j;
@@ -216,12 +258,12 @@ impl Fat {
                 let mut buf = vec![0u8; k as usize * self.ss];
                 dev.read(self.read_from + idx, &mut buf)?;
                 for (j, s) in buf.chunks(self.ss).enumerate() {
-                    self.cache.entry(idx + j as u64).or_insert_with(|| s.to_vec());
+                    self.cache.entry(idx + j as u64).or_insert_with(|| Sector { bytes: s.to_vec(), used: true });
                 }
             }
             for i in idx..idx + k {
                 let s = self.cache.get(&i).ok_or(EIO)?;
-                for (e, v) in s.chunks_exact(4).enumerate() {
+                for (e, v) in s.bytes.chunks_exact(4).enumerate() {
                     let c = i * per + e as u64;
                     let past = if done == 0 { c >= from as u64 } else { true };
                     if past && self.valid(c as u32) && u32::from_le_bytes([v[0], v[1], v[2], v[3]]) & MASK == 0 {
@@ -258,7 +300,7 @@ impl Fat {
             dev.read(self.read_from + idx, &mut buf)?;
             for k in 0..n {
                 let s: &[u8] = match self.cache.get(&(idx + k)) {
-                    Some(c) => c,
+                    Some(c) => &c.bytes,
                     None => &buf[k as usize * self.ss..(k as usize + 1) * self.ss],
                 };
                 for (j, e) in s.chunks_exact(4).enumerate() {

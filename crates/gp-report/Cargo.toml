@@ -5,5 +5,9 @@ edition = "2024"
 description = "The Gaming-PC's report page (gp-roadmap B10): rows in plain German, pages for the firmware screen, the file names on the stick; pure logic"
 publish = false
 
+# mcp-wire: the certificate's shape and bitsmcp's rule for paired desks (`der`), which the pairing row counts by.
+[dependencies]
+mcp-wire = { path = "../mcp-wire" }
+
 [lints]
 workspace = true

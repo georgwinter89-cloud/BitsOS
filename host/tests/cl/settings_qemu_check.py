@@ -1,17 +1,28 @@
 #!/usr/bin/env python3
-"""CL-1 on V2 through MCP: settingsd (static musl, sent with write_file) serves on V2, the client sets, applies
-and undoes every key, R8 switches are refused, kernel keys land in \\BITSOS2\\CONFIG.TXT with the guarded lines
-untouched, values survive a kill -9 and init's restart, and without a stick it runs on the fallback. Since INT-W3
-settingsd is in the image and init (pid 1, uid 0) starts it; the client runs as uid 1000 (MCP run).
+"""CL-1 on V2 through MCP: settingsd serves on V2, the client sets, applies and undoes every key it may change, R8
+switches are refused, kernel keys land in \\BITSOS2\\CONFIG.TXT with the guarded lines untouched, values survive a
+kill -9 and init's restart, and without a stick it runs on the fallback. Since INT-W3 settingsd is in the image and
+init (pid 1, uid 0) starts it. With the real rights (build rule 11): the uid 1000 client runs through MCP `run`, the
+root client through sudo in the console's user shell (typed with send_keys; STB). The AI's settings (ai.*, RV-4) are refused to both,
+in both directions: only the desktop's page changes them, and QEMU has no desktop. The system settings (kernel.*,
+settings.history_keep, access.*, journal.*; A7) are refused to uid 1000 and set, applied and undone by root.
 
 Usage: settings_qemu_check.py <mcp host port> <token> <settingsd binary> <run dir>
 """
 import base64
 import http.client
 import json
+import os
 import re
+import shlex
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import settings_rules  # noqa: E402
+import sudo_console  # noqa: E402
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, BIN, RUN_DIR = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 next_id = 0
@@ -41,7 +52,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "cl1", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -101,38 +112,23 @@ def sample(d):
     raise SystemExit(f"RED: no sample for {d['key']}")
 
 
-# Georg's own yes (settingsd leash.rs, vouch.rs): a change that lets an AI do or see more is refused with
-# not_confirmer for this client (uid 1000 through MCP run, neither root nor the compositor); tightening is
-# anyone's. This mirrors leash.rs, so the scenario proves the guard instead of impersonating Georg.
-# EINS K2: the assistant's one level, freest first (leash.rs strictness).
-LEVELS = ["auto", "ask", "answer"]
+# Georg's own yes (settingsd leash.rs, vouch.rs): a change that lets an AI see more of his files is refused with
+# not_confirmer for this client (uid 1000 through MCP run, neither root nor the compositor); tightening is anyone's.
+# This mirrors leash.rs's table for ctxd's keys, so the scenario proves the guard instead of impersonating Georg.
+# (The assistant's own keys, ai.*, are the desktop page's alone, the system settings root's: settings_rules, the
+# reference's rules, not settingsd's copy of them.)
 CONTEXT = {"context.roots": "gains", "context.private_roots": "loses", "context.excludes": "loses",
            "context.claude.snippet_chars": "grows", "context.claude.allow_forget": "on", "context.enabled": "on"}
-
-
-LEVEL_KEY = "ai.level"
 LEASH_RS = "user/services/settingsd/src/leash.rs"
+settings_rules.check_rules_rs()
 
 
 def tables_match_leash_rs():
-    """The tables above are a copy of leash.rs: red as soon as it changes them, before the boot. This also keeps the
-    ctxd branch honest, which this boot cannot reach (no /data: ctxd registers no context.* keys)."""
+    """CONTEXT is a copy of leash.rs's: red as soon as it changes, before the boot. This also keeps the ctxd branch
+    honest, which this boot cannot reach (no /data: ctxd registers no context.* keys)."""
     src = open(LEASH_RS, encoding="utf-8").read()
     ctx = dict(re.findall(r'\("(context\.[a-z_.]+)", Loose::(\w+)\)', src))
     need({k: v.lower() for k, v in ctx.items()} == CONTEXT, f"CONTEXT equals {LEASH_RS}'s", ctx)
-    lv = re.search(r'Value::Text\(t\) => \[("[a-z]+"(?:, "[a-z]+")*)\]', src)
-    need(lv is not None and re.findall(r'"([a-z]+)"', lv.group(1)) == LEVELS, f"LEVELS equals {LEASH_RS}'s strictness",
-         lv and lv.group(1))
-    key = re.search(r'pub const LEVEL: &str = "([a-z.]+)";', src)
-    need(key is not None and key.group(1) == LEVEL_KEY, f"LEVEL_KEY equals {LEASH_RS}'s LEVEL", key and key.group(1))
-
-
-def is_level_key(key):
-    return key == LEVEL_KEY
-
-
-def leashed(key):
-    return key in CONTEXT or key == "ai.mcp.ask_tools" or is_level_key(key)
 
 
 def entries(v):
@@ -146,7 +142,7 @@ def overlap(a, b):
 
 
 def loosens(key, old, new, roots):
-    """leash.rs loosens_beside; roots: context.roots's value now."""
+    """leash.rs loosens_beside for ctxd's keys; roots: context.roots's value now."""
     how = CONTEXT.get(key)
     if how == "gains":
         return any(e not in entries(old) for e in entries(new))
@@ -159,11 +155,6 @@ def loosens(key, old, new, roots):
         return isinstance(new, int) and not isinstance(new, bool) and (new > old if isinstance(old, int) else new > 0)
     if how == "on":
         return old is not True and new is True
-    if key == "ai.mcp.ask_tools":
-        return old is False and new is not False
-    if is_level_key(key):
-        rank = lambda v: LEVELS.index(v) if v in LEVELS else 2
-        return rank(new) < rank(old)
     return False
 
 
@@ -171,9 +162,7 @@ def tighter(d):
     """A value other than the default that allows less (None: the default is already the tightest)."""
     k, s, default = d["key"], d["schema"], d["default"]
     how = CONTEXT.get(k)
-    if is_level_key(k):
-        return "answer" if default != "answer" else None
-    if how == "on" or k == "ai.mcp.ask_tools":
+    if how == "on":
         return False if default is True else None
     if how == "grows":
         return s["min"] if default > s["min"] else None
@@ -195,6 +184,46 @@ def read_file(c, path):
 
 def guarded(text):
     return [l for l in (text or "").splitlines() if re.match(r"\s*(nvme_write|stick_write|usb_msd_write)\s*=", l, re.I)]
+
+
+ROOT_RUNS = [0]
+
+
+def root_ctl(c, *args):
+    """settings as root through sudo (STB): typed into the console's user shell as `sudo -k -S` with the scenarios'
+    password on its input, as the settings pages' root helper does; the answer goes to a file read back with
+    read_file."""
+    ROOT_RUNS[0] += 1
+    out = f"/tmp/cl20-root-{ROOT_RUNS[0]}.json"
+    cmd = " ".join(shlex.quote(a) for a in ["sudo", "-k", "-S", "-p", "", SD, "--socket", SOCK, "--json", "--source", "qemu-root", *args])
+    line = f"echo {shlex.quote(sudo_console.PASSWORD)} | {cmd} > {out} 2>&1\n"
+    err, text = call(c, "send_keys", {"text": line})
+    if err:
+        raise SystemExit(f"RED: send_keys to the console: {text[:400]}")
+    end = time.time() + 30
+    while time.time() < end:
+        t = read_file(c, out)
+        for l in (t or "").splitlines():
+            if l.strip().startswith("{") and '"ok"' in l:
+                return json.loads(l)
+        time.sleep(0.5)
+    raise SystemExit(f"RED: no answer from root's settings {' '.join(args)} on the console ({out}: {read_file(c, out)!r})")
+
+
+def root_shell(c):
+    """STB: the console's shell is Georg's user (uid 1000, HOME /data/home/1000) after the first start's answer;
+    root's settings go through sudo (`root_ctl`)."""
+    sudo_console.first_start(lambda: call(c, "screen", {"format": "text"})[1], lambda t: call(c, "send_keys", {"text": t + "\n"}))
+    end = time.time() + 90
+    while True:
+        call(c, "send_keys", {"text": "echo $(id -u) $HOME > /tmp/cl20-id\n"})
+        time.sleep(1)
+        got = (read_file(c, "/tmp/cl20-id") or "").strip()
+        if got == "1000 /data/home/1000":
+            print("ok: the console's shell is the user's (uid 1000), root comes through sudo")
+            return
+        if time.time() > end:
+            raise SystemExit(f"RED: the console's shell is not the user's: {got!r}")
 
 
 def start(c, extra=()):
@@ -253,22 +282,72 @@ def main():
     ls = ctl(c, "describe", "kernel.loglevel")["key"]["schema"]
     need(ls.get("type") == "choice" and ls.get("choices") == ["error", "warn", "info", "debug", "trace"]
          and len(ls.get("choices_de", [])) == 5, "kernel.loglevel is a choice of five levels with German names", ls)
+    root_shell(c)
+    user = lambda *a: ctl(c, *a)
+    root = lambda *a: root_ctl(c, *a)
     changes = fixed = 0
-    refused = []
+    refused, desk, system, perm, secret = [], [], [], [], []
     for k in keys:
         d = ctl(c, "describe", k["key"])["key"]
         roots = lambda: ctl(c, "get", "context.roots").get("value", "")
         v = sample(d)
+        rule = settings_rules.rule(d["key"], d["applier"]["by"])
+        if rule == "not_desktop":
+            # RV-4: neither this uid 1000 program nor root changes the AI's settings, in either direction.
+            for who, run_ctl in [("uid 1000", user), ("root", root)]:
+                tries = [("set", d["key"], json.dumps(d["default"]) if not isinstance(d["default"], str) else d["default"]), ("reset", d["key"])]
+                if v is not None:
+                    tries.insert(0, ("set", d["key"], v if isinstance(v, str) else json.dumps(v)))
+                for t in tries:
+                    a = run_ctl(*t)
+                    if a.get("error") != "not_desktop" or "Seite KI" not in a.get("message", ""):
+                        raise SystemExit(f"RED: {who}: {' '.join(t)} must be not_desktop: {a}")
+            g = ctl(c, "get", d["key"])
+            if g.get("value") != d["default"]:
+                raise SystemExit(f"RED: {d['key']} changed: {g}")
+            desk.append(d["key"])
+            continue
+        if d.get("safety") == "secret":
+            # A stored key (wave 70: fritzd's fritz.password) is changed only by its owner's program or by Georg's
+            # own confirmed change (settingsd owners.rs check_secret_write): neither uid 1000 nor root here.
+            for who, run_ctl in [("uid 1000", user), ("root", root)]:
+                for t in [("set", d["key"], "cl20-not-the-owner"), ("reset", d["key"])]:
+                    a = run_ctl(*t)
+                    if a.get("error") != "not_owner" or "gespeicherten Schlüssel" not in a.get("message", ""):
+                        raise SystemExit(f"RED: {who}: {' '.join(t)} of a stored key must be not_owner: {a}")
+            secret.append(d["key"])
+            continue
+        given = d["default"] if v is None else v
+        shown = given if isinstance(given, str) else json.dumps(given)
+        by = user
+        if rule == "needs_root":
+            # A7: a system setting is root's, and so is every key that writes the kernel's files; this uid 1000
+            # program is refused, and so is its undo below.
+            for t in [("set", d["key"], shown), ("reset", d["key"])]:
+                a = user(*t)
+                if a.get("error") != "needs_root" or "nur root" not in a.get("message", ""):
+                    raise SystemExit(f"RED: uid 1000: {' '.join(t)} must be needs_root: {a}")
+            by = root
+            system.append(d["key"])
+        elif rule == "desk_or_root":
+            # PM-3: a program's rules (permd's perm.* keys, perm._foreign among them) are Georg's own input on the
+            # desktop or root's; this uid 1000 program is refused.
+            for t in [("set", d["key"], shown), ("reset", d["key"])]:
+                a = user(*t)
+                if a.get("error") != "desk_or_root" or "oder root" not in a.get("message", ""):
+                    raise SystemExit(f"RED: uid 1000: {' '.join(t)} must be desk_or_root: {a}")
+            by = root
+            perm.append(d["key"])
         if v is None:
-            a = ctl(c, "set", d["key"], d["default"])
-            b = ctl(c, "set", d["key"], "cl20-not-a-choice")
+            a = by("set", d["key"], d["default"])
+            b = by("set", d["key"], "cl20-not-a-choice")
             g = ctl(c, "get", d["key"])
             if not a.get("ok") or b.get("error") != "bad_value" or g.get("value") != d["default"]:
                 raise SystemExit(f"RED: fixed key {d['key']} takes only {d['default']}: {a} / {b} / {g}")
             fixed += 1
             continue
-        a = ctl(c, "set", d["key"], v if isinstance(v, str) else json.dumps(v))
-        if leashed(d["key"]) and loosens(d["key"], d["default"], v, roots()):
+        a = by("set", d["key"], shown)
+        if CONTEXT.get(d["key"]) and loosens(d["key"], d["default"], v, roots()):
             g = ctl(c, "get", d["key"])
             if a.get("error") != "not_confirmer" or g.get("value") != d["default"]:
                 raise SystemExit(f"RED: set {d['key']}={v} loosens and needs Georg's own yes: {a} / {g}")
@@ -278,7 +357,7 @@ def main():
                 continue
             if loosens(d["key"], d["default"], v, roots()):
                 raise SystemExit(f"RED: the check's tighter value for {d['key']} loosens: {v}")
-            a = ctl(c, "set", d["key"], v if isinstance(v, str) else json.dumps(v))
+            a = by("set", d["key"], v if isinstance(v, str) else json.dumps(v))
         want = v
         if not (a.get("ok") and a.get("new") == want and a.get("stored") == "stick"):
             raise SystemExit(f"RED: set {d['key']}={v}: {a}")
@@ -293,9 +372,13 @@ def main():
             line = f"{d['applier']['config']}={shown}"
             if line not in (cfg or "").splitlines():
                 raise SystemExit(f"RED: {line} not in CONFIG.TXT: {cfg}")
-        u = ctl(c, "undo")
+        if rule in ("needs_root", "desk_or_root"):
+            u = user("undo")
+            if u.get("error") != rule or ctl(c, "get", d["key"]).get("value") != want:
+                raise SystemExit(f"RED: uid 1000 undid root's {d['key']}: {u}")
+        u = by("undo")
         g = ctl(c, "get", d["key"])
-        if leashed(d["key"]) and loosens(d["key"], v, d["default"], roots()):
+        if CONTEXT.get(d["key"]) and loosens(d["key"], v, d["default"], roots()):
             # An undo that loosens is a change like any other: refused, the tighter value stays.
             if u.get("error") != "not_confirmer" or g.get("value") != v:
                 raise SystemExit(f"RED: undo {d['key']} loosens and needs Georg's own yes: {u} / {g}")
@@ -304,7 +387,12 @@ def main():
         if not u.get("ok") or g.get("value") != d["default"]:
             raise SystemExit(f"RED: undo {d['key']}: {u} / {g}")
         changes += 1
-    need(LEVEL_KEY in refused, f"{len(refused)} loosening changes refused (not_confirmer): {' '.join(refused)}")
+    need("ai.level" in desk and "ai.local_only" in desk, f"{len(desk)} AI settings refused to uid 1000 and to root (not_desktop): {' '.join(desk)}")
+    need("kernel.loglevel" in system and "settings.history_keep" in system,
+         f"{len(system)} system settings refused to uid 1000 (needs_root) and set, applied and undone by root: {' '.join(system)}")
+    print(f"ok: {len(perm)} program rules refused to uid 1000 (desk_or_root) and set by root: {' '.join(perm)}")
+    print(f"ok: {len(secret)} stored keys refused to uid 1000 and root (not_owner): {' '.join(secret)}")
+    print(f"ok: {len(refused)} loosening changes of ctxd's keys refused (not_confirmer): {' '.join(refused)}")
     ctx = [k["key"] for k in keys if k["key"] in CONTEXT]
     # This boot has no /data, so ctxd registers none: its branch is the tables' tie to leash.rs and leash.rs's unit
     # tests (the_context_services_privacy_only_georg_loosens). Should ctxd register them here one day, they run above.

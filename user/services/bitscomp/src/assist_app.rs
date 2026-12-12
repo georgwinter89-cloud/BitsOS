@@ -186,12 +186,14 @@ impl App {
                 self.assist.link_down(&why, now);
                 self.assist_route.reset();
                 self.db_link_down();
+                self.pwin_assist_gone();
                 Vec::new()
             }
             Msg::Stranger(why) => {
                 self.assist.link_stranger(&why, now);
                 self.assist_route.reset();
                 self.db_link_down();
+                self.pwin_assist_gone();
                 Vec::new()
             }
             Msg::Line(j) => {
@@ -201,6 +203,10 @@ impl App {
             }
             Msg::Paste(text, origin) => {
                 self.assist.paste(&text, origin != Origin::Physical);
+                Vec::new()
+            }
+            Msg::Drained => {
+                self.pwin_go_on();
                 Vec::new()
             }
         };
@@ -316,7 +322,7 @@ impl App {
                     eprintln!("bitscomp: assist: \"Fenster vorne mitsehen\" from injected input refused");
                     self.assist.note = Some((crate::assist_views::SEES_REFUSED.into(), true));
                 } else {
-                    self.assist_set(lv::SIDEBAR_SEES, mcpreg::Json::Bool(on), on);
+                    self.assist_set(lv::SIDEBAR_SEES, mcpreg::Json::Bool(on), on, real);
                 }
                 Vec::new()
             }

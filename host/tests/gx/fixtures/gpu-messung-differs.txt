@@ -3,7 +3,7 @@ KOPF format=1
 KOPF kernel=test
 KOPF karte=0000:04:00.0 1002:7550 rev 0xc0
 KOPF loglevel=info
-KOPF stufen=nbif,gmc,ih,sos,ring,toc,tmr,fw,autoload,fwrest,ta,pmfw,gcboot,gchub,gccp,mes,mesq,gcring,sdma,sdmatest,ringtest
+KOPF stufen=nbif,gmc,ih,sos,ring,toc,tmr,fw,autoload,fwrest,ta,pmfw,dmub,gcboot,gchub,gccp,mes,mesq,gcring,sdma,sdmatest,ringtest,late
 KOPF grenze_s=90
 KOPF aus_nach_s=15
 KOPF stapel_budget=24576
@@ -33,24 +33,24 @@ PRUEF firmware ok amdgpu/smu_14_0_3.bin: 4352 bytes, header 2.0, ip 0.0, version
 PRUEF firmware ok amdgpu/gc_12_0_1_pfp.bin: 10496 bytes, header 2.0, ip 0.0, version 0x00000c94, 2 images (andere Größe als gemessen)
 PRUEF firmware ok amdgpu/gc_12_0_1_me.bin: 10496 bytes, header 2.0, ip 0.0, version 0x00000c26, 2 images (andere Größe als gemessen)
 PRUEF firmware ok amdgpu/gc_12_0_1_mec.bin: 10496 bytes, header 2.0, ip 0.0, version 0x00000da2, 3 images (andere Größe als gemessen)
-PRUEF firmware ok amdgpu/gc_12_0_1_rlc.bin: 6912 bytes, header 2.2, ip 0.0, version 0x00010203, 5 images (andere Größe als gemessen)
-PRUEF firmware ok amdgpu/gc_12_0_1_imu.bin: 3328 bytes, header 1.0, ip 0.0, version 0x00010203, 2 images (andere Größe als gemessen)
+PRUEF firmware ok amdgpu/gc_12_0_1_rlc.bin: 6912 bytes, header 2.2, ip 0.0, version 0x00be7da0, 5 images (andere Größe als gemessen)
+PRUEF firmware ok amdgpu/gc_12_0_1_imu.bin: 3328 bytes, header 1.0, ip 0.0, version 0x0c302b00, 2 images (andere Größe als gemessen)
 PRUEF firmware ok amdgpu/gc_12_0_1_uni_mes.bin: 5376 bytes, header 1.0, ip 0.0, version 0x00010203, 4 images (andere Größe als gemessen)
-PRUEF firmware ok amdgpu/sdma_7_0_1.bin: 4352 bytes, header 3.0, ip 0.0, version 0x00010203, 1 images (andere Größe als gemessen)
-PRUEF firmware ok amdgpu/dcn_4_0_1_dmcub.bin: 9472 bytes, header 1.0, ip 0.0, version 0x00010203, 1 images (andere Größe als gemessen)
-PRUEF firmware ok amdgpu/vcn_5_0_0.bin: 12544 bytes, header 1.0, ip 0.0, version 0x00010203, 1 images (andere Größe als gemessen)
+PRUEF firmware ok amdgpu/sdma_7_0_1.bin: 4352 bytes, header 3.0, ip 0.0, version 0x00798e96, 1 images (andere Größe als gemessen)
+PRUEF firmware ok amdgpu/dcn_4_0_1_dmcub.bin: 9472 bytes, header 1.0, ip 0.0, version 0x0a005000, 1 images (andere Größe als gemessen)
+PRUEF firmware ok amdgpu/vcn_5_0_0.bin: 12544 bytes, header 1.0, ip 0.0, version 0x0910d021, 1 images (andere Größe als gemessen)
 FIRMWARE amdgpu/psp_14_0_3_sos.bin ok stage=sos also=ring,toc,ta measured=false 29627 bytes, header 2.0, ip 0.0, version 0x00010203, 11 parts
 FIRMWARE amdgpu/psp_14_0_3_ta.bin ok stage=ta also=- measured=false 18450 bytes, header 2.0, ip 0.0, version 0x00010203, 4 applications
 FIRMWARE amdgpu/smu_14_0_3.bin ok stage=fw also=- measured=false 4352 bytes, header 2.0, ip 0.0, version 0x00010203, 1 images
 FIRMWARE amdgpu/gc_12_0_1_pfp.bin ok stage=fw also=gcboot measured=false 10496 bytes, header 2.0, ip 0.0, version 0x00000c94, 2 images
 FIRMWARE amdgpu/gc_12_0_1_me.bin ok stage=fw also=gcboot measured=false 10496 bytes, header 2.0, ip 0.0, version 0x00000c26, 2 images
 FIRMWARE amdgpu/gc_12_0_1_mec.bin ok stage=fw also=gcboot measured=false 10496 bytes, header 2.0, ip 0.0, version 0x00000da2, 3 images
-FIRMWARE amdgpu/gc_12_0_1_rlc.bin ok stage=fw also=- measured=false 6912 bytes, header 2.2, ip 0.0, version 0x00010203, 5 images
-FIRMWARE amdgpu/gc_12_0_1_imu.bin ok stage=fw also=- measured=false 3328 bytes, header 1.0, ip 0.0, version 0x00010203, 2 images
+FIRMWARE amdgpu/gc_12_0_1_rlc.bin ok stage=fw also=- measured=false 6912 bytes, header 2.2, ip 0.0, version 0x00be7da0, 5 images
+FIRMWARE amdgpu/gc_12_0_1_imu.bin ok stage=fw also=- measured=false 3328 bytes, header 1.0, ip 0.0, version 0x0c302b00, 2 images
 FIRMWARE amdgpu/gc_12_0_1_uni_mes.bin ok stage=fw also=- measured=false 5376 bytes, header 1.0, ip 0.0, version 0x00010203, 4 images
-FIRMWARE amdgpu/sdma_7_0_1.bin ok stage=fw also=sdma measured=false 4352 bytes, header 3.0, ip 0.0, version 0x00010203, 1 images
-FIRMWARE amdgpu/dcn_4_0_1_dmcub.bin ok stage=fw also=fwrest measured=false 9472 bytes, header 1.0, ip 0.0, version 0x00010203, 1 images
-FIRMWARE amdgpu/vcn_5_0_0.bin ok stage=fw also=fwrest measured=false 12544 bytes, header 1.0, ip 0.0, version 0x00010203, 1 images
+FIRMWARE amdgpu/sdma_7_0_1.bin ok stage=fw also=sdma measured=false 4352 bytes, header 3.0, ip 0.0, version 0x00798e96, 1 images
+FIRMWARE amdgpu/dcn_4_0_1_dmcub.bin ok stage=fw also=fwrest,dmub measured=false 9472 bytes, header 1.0, ip 0.0, version 0x0a005000, 1 images
+FIRMWARE amdgpu/vcn_5_0_0.bin ok stage=fw also=fwrest measured=false 12544 bytes, header 1.0, ip 0.0, version 0x0910d021, 1 images
 GPU vorher power controller: scpm Enabled { status: 1 } (the PSP's runtime database at memory size - 1 MiB); link path [LinkNow { speed: 5, width: 16 }, LinkNow { speed: 5, width: 16 }, LinkNow { speed: 5, width: 16 }, LinkNow { speed: 5, width: 16 }] (the card first), Linux's limit generation code 4, width code 6; host Fixed (Fixed: Linux forces every link level to the link as it runs)
 GPU vorher firmware amdgpu/psp_14_0_3_sos.bin: present, 29627 bytes (NOT the measured size), header 2.0, ip 0.0, version 0x00010203
 GPU vorher firmware amdgpu/psp_14_0_3_ta.bin: present, 18450 bytes (NOT the measured size), header 2.0, ip 0.0, version 0x00010203
@@ -58,13 +58,13 @@ GPU vorher firmware amdgpu/smu_14_0_3.bin: present, 4352 bytes (NOT the measured
 GPU vorher firmware amdgpu/gc_12_0_1_pfp.bin: present, 10496 bytes (NOT the measured size), header 2.0, ip 0.0, version 0x00000c94
 GPU vorher firmware amdgpu/gc_12_0_1_me.bin: present, 10496 bytes (NOT the measured size), header 2.0, ip 0.0, version 0x00000c26
 GPU vorher firmware amdgpu/gc_12_0_1_mec.bin: present, 10496 bytes (NOT the measured size), header 2.0, ip 0.0, version 0x00000da2
-GPU vorher firmware amdgpu/gc_12_0_1_rlc.bin: present, 6912 bytes (NOT the measured size), header 2.2, ip 0.0, version 0x00010203
-GPU vorher firmware amdgpu/gc_12_0_1_imu.bin: present, 3328 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x00010203
+GPU vorher firmware amdgpu/gc_12_0_1_rlc.bin: present, 6912 bytes (NOT the measured size), header 2.2, ip 0.0, version 0x00be7da0
+GPU vorher firmware amdgpu/gc_12_0_1_imu.bin: present, 3328 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x0c302b00
 GPU vorher firmware amdgpu/gc_12_0_1_uni_mes.bin: present, 5376 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x00010203
-GPU vorher firmware amdgpu/sdma_7_0_1.bin: present, 4352 bytes (NOT the measured size), header 3.0, ip 0.0, version 0x00010203
-GPU vorher firmware amdgpu/dcn_4_0_1_dmcub.bin: present, 9472 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x00010203
-GPU vorher firmware amdgpu/vcn_5_0_0.bin: present, 12544 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x00010203
-GPU vorher stages: next of the chain nbif; nbif not run, gart off, ih off, window none, bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal taker: no IH in this boot
+GPU vorher firmware amdgpu/sdma_7_0_1.bin: present, 4352 bytes (NOT the measured size), header 3.0, ip 0.0, version 0x00798e96
+GPU vorher firmware amdgpu/dcn_4_0_1_dmcub.bin: present, 9472 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x0a005000
+GPU vorher firmware amdgpu/vcn_5_0_0.bin: present, 12544 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x0910d021
+GPU vorher stages: next of the chain nbif; nbif not run, gart off, ih off, window none, bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal taker: no IH in this boot
 BLICK alive nach=vorher START
 BLICK alive nach=vorher Grafikkarte 1 (zeigt das Bild): Sicherheitsprozessor prüfen: fertig.
 BLICK alive nach=vorher gx_bringup card0 alive: PASS
@@ -89,10 +89,10 @@ BLICK state nach=vorher Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=vorher gx_bringup card0 state: PASS
 BLICK state nach=vorher writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=vorher psp: C2PMSG_81 0x0, ring registers 67 0x0 71 0x0 69 0x0 70 0x0
-BLICK state nach=vorher session: next of the chain nbif; nbif not run, gart off, ih off, window none, bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal taker: no IH in this boot
+BLICK state nach=vorher session: next of the chain nbif; nbif not run, gart off, ih off, window none, bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal taker: no IH in this boot
 BLICK state nach=vorher nb registers: doorbell aperture 0x0, MMVM_CONTEXT0_CNTL 0x3fffc00, IH_RB_CNTL 0x40610000 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40410000 RPTR 0x0 WPTR 0x0
 BLICK state nach=vorher writes=0 us=0
-## Stufe 1 von 21: nbif (Anschluss der Karte einrichten)
+## Stufe 1 von 23: nbif (Anschluss der Karte einrichten)
 START nbif nr=1 t_ms=2
 ANTWORT nbif Grafikkarte 1 (zeigt das Bild): Anschluss der Karte einrichten: fertig.
 ANTWORT nbif gx_bringup card0 nbif: PASS
@@ -133,10 +133,10 @@ BLICK state nach=nbif Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=nbif gx_bringup card0 state: PASS
 BLICK state nach=nbif writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=nbif psp: C2PMSG_81 0x0, ring registers 67 0x0 71 0x0 69 0x0 70 0x0
-BLICK state nach=nbif session: next of the chain gmc; nbif done (HDP flush at its remapped place), gart off, ih off, window none, bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal taker: no IH in this boot
+BLICK state nach=nbif session: next of the chain gmc; nbif done (HDP flush at its remapped place), gart off, ih off, window none, bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal taker: no IH in this boot
 BLICK state nach=nbif nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc00, IH_RB_CNTL 0x40610000 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40410000 RPTR 0x0 WPTR 0x0
 BLICK state nach=nbif writes=0 us=0
-## Stufe 2 von 21: gmc (Speicher der Karte einrichten)
+## Stufe 2 von 23: gmc (Speicher der Karte einrichten)
 START gmc nr=2 t_ms=4
 ANTWORT gmc Grafikkarte 1 (zeigt das Bild): Speicher der Karte einrichten: fertig.
 ANTWORT gmc gx_bringup card0 gmc: PASS
@@ -144,6 +144,7 @@ ANTWORT gmc writes: 146 register writes (0 failed), 0 refused by the stage's lis
 ANTWORT gmc gmc: BIOS_SCRATCH_4 0xab91 (read as Linux does; BitsOS parses no VBIOS), memory 16304 MiB, VRAM at mc 0x8000000000..=0x83faffffff, base offset 0x0, GART at mc 0x0..=0x1fffffff
 ANTWORT gmc gmc: GART table 0x100000 bytes at vram 0x5200000, default page at vram 0x5300000
 ANTWORT gmc gmc: DMAR survey allows DMA; dummy page (system) at 0x456780000
+ANTWORT gmc gmc: the gfx queue's work area, a zeroed system page at 0x456781000, bound at GART page 1 (mc 0x1000), below what programs map
 ANTWORT gmc gmc: PCIE GART of 512M enabled (table at mc 0x8005200000), page table base 0x5200001
 ANTWORT gmc W 0x6973c 0x05200001 # MMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 read - Ok
 ANTWORT gmc W 0x69740 0x00000000 # MMVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_HI32 read - Ok
@@ -484,17 +485,17 @@ BLICK state nach=gmc Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=gmc gx_bringup card0 state: PASS
 BLICK state nach=gmc writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=gmc psp: C2PMSG_81 0x0, ring registers 67 0x0 71 0x0 69 0x0 70 0x0
-BLICK state nach=gmc session: next of the chain ih; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 0 buffers bound), ih off, window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal taker: no IH in this boot
+BLICK state nach=gmc session: next of the chain ih; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih off, window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal taker: no IH in this boot
 BLICK state nach=gmc nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40610000 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40410000 RPTR 0x0 WPTR 0x0
 BLICK state nach=gmc writes=0 us=0
-## Stufe 3 von 21: ih (Meldungen der Karte einschalten)
+## Stufe 3 von 23: ih (Meldungen der Karte einschalten)
 START ih nr=3 t_ms=6
 ANTWORT ih Grafikkarte 1 (zeigt das Bild): Meldungen der Karte einschalten: fertig.
 ANTWORT ih gx_bringup card0 ih: PASS
 ANTWORT ih writes: 37 register writes (0 failed), 0 refused by the stage's list
 ANTWORT ih ih: the function is enabled for sending (bus master was on, as the firmware left it before): the model's command register
 ANTWORT ih ih: MSI vector 0x41 on CPU 0 (the model's)
-ANTWORT ih ih: rings at mc 0x1000 and 0x41000, write-back at mc 0x81000 (system pages at 0x456781000)
+ANTWORT ih ih: rings at mc 0x2000 and 0x42000, write-back at mc 0x82000 (system pages at 0x456782000)
 ANTWORT ih W 0x04480 0x40610000 # IH_RB_CNTL read - Ok
 ANTWORT ih W 0x04484 0x00000000 # IH_RB_RPTR read - Ok
 ANTWORT ih W 0x04488 0x00000000 # IH_RB_WPTR read - Ok
@@ -508,15 +509,15 @@ ANTWORT ih W 0x7f000 0x00000000 # HDP_MEM_FLUSH_CNTL (remapped) read - Ok
 ANTWORT ih W 0x69660 0x00f80001 # MMVM_INVALIDATE_ENG17_REQ read - Ok
 ANTWORT ih W 0x69618 0x00000000 # MMVM_INVALIDATE_ENG17_SEM read - Ok
 ANTWORT ih W 0x69400 0x12105c17 # MMVM_L2_BANK_SELECT_RESERVED_CID2 read - Ok
-ANTWORT ih W 0x0448c 0x00000010 # IH_RB_BASE read - Ok
+ANTWORT ih W 0x0448c 0x00000020 # IH_RB_BASE read - Ok
 ANTWORT ih W 0x04490 0x00000000 # IH_RB_BASE_HI read - Ok
 ANTWORT ih W 0x04480 0xc0310120 # IH_RB_CNTL read - Ok
-ANTWORT ih W 0x04498 0x00081000 # IH_RB_WPTR_ADDR_LO read - Ok
+ANTWORT ih W 0x04498 0x00082000 # IH_RB_WPTR_ADDR_LO read - Ok
 ANTWORT ih W 0x04494 0x00000000 # IH_RB_WPTR_ADDR_HI read - Ok
 ANTWORT ih W 0x04488 0x00000000 # IH_RB_WPTR read - Ok
 ANTWORT ih W 0x04484 0x00000000 # IH_RB_RPTR read - Ok
 ANTWORT ih W 0x0449c 0x100002f0 # IH_DOORBELL_RPTR read - Ok
-ANTWORT ih W 0x044bc 0x00000410 # IH_RB_BASE_RING1 read - Ok
+ANTWORT ih W 0x044bc 0x00000420 # IH_RB_BASE_RING1 read - Ok
 ANTWORT ih W 0x044c0 0x00000000 # IH_RB_BASE_HI_RING1 read - Ok
 ANTWORT ih W 0x044b0 0xc0100320 # IH_RB_CNTL_RING1 read - Ok
 ANTWORT ih W 0x044b8 0x00000000 # IH_RB_WPTR_RING1 read - Ok
@@ -564,16 +565,16 @@ SPUR ih W MMVM_INVALIDATE_ENG17_SEM 0x1a586 0x00000000
 SPUR ih R MMVM_L2_BANK_SELECT_RESERVED_CID2 0x1a500 0x10105c17
 SPUR ih W MMVM_L2_BANK_SELECT_RESERVED_CID2 0x1a500 0x12105c17
 SPUR ih R MMVM_L2_BANK_SELECT_RESERVED_CID2 0x1a500 0x10105c17
-SPUR ih W IH_RB_BASE 0x1123 0x00000010
+SPUR ih W IH_RB_BASE 0x1123 0x00000020
 SPUR ih W IH_RB_BASE_HI 0x1124 0x00000000
 SPUR ih R IH_RB_CNTL 0x1120 0x40610000
 SPUR ih W IH_RB_CNTL 0x1120 0xc0310120
-SPUR ih W IH_RB_WPTR_ADDR_LO 0x1126 0x00081000
+SPUR ih W IH_RB_WPTR_ADDR_LO 0x1126 0x00082000
 SPUR ih W IH_RB_WPTR_ADDR_HI 0x1125 0x00000000
 SPUR ih W IH_RB_WPTR 0x1122 0x00000000
 SPUR ih W IH_RB_RPTR 0x1121 0x00000000
 SPUR ih W IH_DOORBELL_RPTR 0x1127 0x100002f0
-SPUR ih W IH_RB_BASE_RING1 0x112f 0x00000410
+SPUR ih W IH_RB_BASE_RING1 0x112f 0x00000420
 SPUR ih W IH_RB_BASE_HI_RING1 0x1130 0x00000000
 SPUR ih R IH_RB_CNTL_RING1 0x112c 0x40410000
 SPUR ih W IH_RB_CNTL_RING1 0x112c 0xc0100320
@@ -608,10 +609,10 @@ BLICK state nach=ih Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=ih gx_bringup card0 state: PASS
 BLICK state nach=ih writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=ih psp: C2PMSG_81 0x0, ring registers 67 0x0 71 0x0 69 0x0 70 0x0
-BLICK state nach=ih session: next of the chain sos; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=ih session: next of the chain sos; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 0 of 9, secure os None, ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=ih nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=ih writes=0 us=0
-## Stufe 4 von 21: sos (sicheres Betriebssystem laden)
+## Stufe 4 von 23: sos (sicheres Betriebssystem laden)
 START sos nr=4 t_ms=8
 ANTWORT sos Grafikkarte 1 (zeigt das Bild): sicheres Betriebssystem laden: fertig.
 ANTWORT sos gx_bringup card0 sos: PASS
@@ -742,10 +743,10 @@ BLICK state nach=sos Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=sos gx_bringup card0 state: PASS
 BLICK state nach=sos writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=sos psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x0 71 0x0 69 0x0 70 0x0
-BLICK state nach=sos session: next of the chain ring; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=sos session: next of the chain ring; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring none, reserved None, toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=sos nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=sos writes=0 us=0
-## Stufe 5 von 21: ring (Befehlskanal anlegen)
+## Stufe 5 von 23: ring (Befehlskanal anlegen)
 START ring nr=5 t_ms=10
 ANTWORT ring Grafikkarte 1 (zeigt das Bild): Befehlskanal anlegen: fertig.
 ANTWORT ring gx_bringup card0 ring: PASS
@@ -790,10 +791,10 @@ BLICK state nach=ring Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=ring gx_bringup card0 state: PASS
 BLICK state nach=ring writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=ring psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x20 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=ring session: next of the chain toc; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=ring session: next of the chain toc; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc None, tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=ring nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=ring writes=0 us=0
-## Stufe 6 von 21: toc (Inhaltsverzeichnis laden)
+## Stufe 6 von 23: toc (Inhaltsverzeichnis laden)
 START toc nr=6 t_ms=12
 ANTWORT toc Grafikkarte 1 (zeigt das Bild): Inhaltsverzeichnis laden: fertig.
 ANTWORT toc gx_bringup card0 toc: PASS
@@ -817,10 +818,10 @@ BLICK state nach=toc Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=toc gx_bringup card0 state: PASS
 BLICK state nach=toc writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=toc psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x30 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=toc session: next of the chain tmr; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=toc session: next of the chain tmr; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr false, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=toc nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=toc writes=0 us=0
-## Stufe 7 von 21: tmr (geschützten Speicher einrichten)
+## Stufe 7 von 23: tmr (geschützten Speicher einrichten)
 START tmr nr=7 t_ms=14
 ANTWORT tmr Grafikkarte 1 (zeigt das Bild): geschützten Speicher einrichten: fertig.
 ANTWORT tmr gx_bringup card0 tmr: PASS
@@ -839,10 +840,10 @@ BLICK state nach=tmr Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=tmr gx_bringup card0 state: PASS
 BLICK state nach=tmr writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=tmr psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x30 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=tmr session: next of the chain fw; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=tmr session: next of the chain fw; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 0 (+0 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=tmr nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=tmr writes=0 us=0
-## Stufe 8 von 21: fw (Steuerprogramme laden)
+## Stufe 8 von 23: fw (Steuerprogramme laden)
 START fw nr=8 t_ms=16
 ANTWORT fw Grafikkarte 1 (zeigt das Bild): Steuerprogramme laden: fertig.
 ANTWORT fw gx_bringup card0 fw: PASS
@@ -980,10 +981,10 @@ BLICK state nach=fw Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=fw gx_bringup card0 state: PASS
 BLICK state nach=fw writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=fw psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x170 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=fw session: next of the chain autoload; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 20 (+2 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=fw session: next of the chain autoload; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 20 (+2 after the autoload), autoload false, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=fw nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=fw writes=0 us=0
-## Stufe 9 von 21: autoload (Grafikteil starten)
+## Stufe 9 von 23: autoload (Grafikteil starten)
 START autoload nr=9 t_ms=18
 ANTWORT autoload Grafikkarte 1 (zeigt das Bild): Grafikteil starten: fertig.
 ANTWORT autoload gx_bringup card0 autoload: PASS
@@ -1007,10 +1008,10 @@ BLICK state nach=autoload Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=autoload gx_bringup card0 state: PASS
 BLICK state nach=autoload writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=autoload psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x180 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=autoload session: next of the chain fwrest; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 20 (+2 after the autoload), autoload true, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=autoload session: next of the chain fwrest; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 20 (+2 after the autoload), autoload true, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=autoload nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=autoload writes=0 us=0
-## Stufe 10 von 21: fwrest (Video- und Bildprogramm laden)
+## Stufe 10 von 23: fwrest (Video- und Bildprogramm laden)
 START fwrest nr=10 t_ms=20
 ANTWORT fwrest Grafikkarte 1 (zeigt das Bild): Video- und Bildprogramm laden: fertig.
 ANTWORT fwrest gx_bringup card0 fwrest: PASS
@@ -1040,10 +1041,10 @@ BLICK state nach=fwrest Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=fwrest gx_bringup card0 state: PASS
 BLICK state nach=fwrest writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=fwrest psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x1a0 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=fwrest session: next of the chain ta; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=fwrest session: next of the chain ta; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=fwrest nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=fwrest writes=0 us=0
-## Stufe 11 von 21: ta (Vertrauensprogramme laden)
+## Stufe 11 von 23: ta (Vertrauensprogramme laden)
 START ta nr=11 t_ms=22
 ANTWORT ta Grafikkarte 1 (zeigt das Bild): Vertrauensprogramme laden: fertig.
 ANTWORT ta gx_bringup card0 ta: PASS
@@ -1092,10 +1093,10 @@ BLICK state nach=ta Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=ta gx_bringup card0 state: PASS
 BLICK state nach=ta writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=ta psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x1f0 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=ta session: next of the chain pmfw; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=ta session: next of the chain pmfw; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller not started, graphics block not powered by this boot, running features not read, 0 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert not armed in this boot; taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures not read; reads 0; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=ta nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=ta writes=0 us=0
-## Stufe 12 von 21: pmfw (Energieverwaltung starten)
+## Stufe 12 von 23: pmfw (Energieverwaltung starten)
 START pmfw nr=12 t_ms=24
 ANTWORT pmfw Grafikkarte 1 (zeigt das Bild): Energieverwaltung starten: fertig.
 ANTWORT pmfw gx_bringup card0 pmfw: PASS
@@ -2596,11 +2597,201 @@ BLICK state nach=pmfw Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=pmfw gx_bringup card0 state: PASS
 BLICK state nach=pmfw writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=pmfw psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x1f0 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=pmfw session: next of the chain gcboot; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller started, graphics block powered, running features 0x048cf19e38fffcfb, 7 clock tables, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert armed, upper threshold 118 C (the table's software shutdown temperature; offset 0 C for a fan fault); taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures edge 34 C, hotspot 38 C, memory 40 C; reads 1; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=pmfw session: next of the chain dmub; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller started, graphics block powered, running features 0x048cf19e38fffcfb, 7 clock tables, dmub not started, graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert armed, upper threshold 118 C (the table's software shutdown temperature; offset 0 C for a fan fault); taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures edge 34 C, hotspot 38 C, memory 40 C; reads 1; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=pmfw nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=pmfw writes=0 us=0
-## Stufe 13 von 21: gcboot (Grafikteil vorbereiten)
-START gcboot nr=13 t_ms=26
+## Stufe 13 von 23: dmub (Steuerprogramm der Anzeige starten)
+START dmub nr=13 t_ms=26
+ANTWORT dmub Grafikkarte 1 (zeigt das Bild): Steuerprogramm der Anzeige starten: fertig.
+ANTWORT dmub gx_bringup card0 dmub: PASS
+ANTWORT dmub writes: 64 register writes (0 failed), 0 refused by the stage's list
+ANTWORT dmub dmub firmware: version 0x0a005000, inst const 0x2000 bytes (window 0: 0x1e00), bss 0x0; meta at 0x1fbc: fw_region 0x1a240, trace 0x10010, shared 0x500, version 0x0a005000
+ANTWORT dmub vbios: 58880 bytes from ACPI VFCT (ATOM)
+ANTWORT dmub dmub memory: 0xf4000 bytes at vram 0x531e000 (mc 0x800531e000), windows [0, 1e00, a1e00, a1e00, b0400, b4400, c4500, de800, dec00, df900, dff00, eff00]..[1e00, a1e00, a1e00, b0400, b4400, c4440, de740, dec00, df880, dff00, eff00, f36c0]
+ANTWORT dmub dmub: SCRATCH0 0x00000083 after 43 reads 100 us apart: firmware DAL, mailbox ready
+ANTWORT dmub W 0x0d9bc 0x00000000 # DMCUB_REGION3_CW2_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9c0 0x0301ffff # DMCUB_REGION3_CW3_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9c4 0x0400ffff # DMCUB_REGION3_CW4_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9c8 0x0503ffff # DMCUB_REGION3_CW5_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9cc 0x0601ffff # DMCUB_REGION3_CW6_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9d0 0x07000c88 # DMCUB_REGION3_CW7_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0da5c 0x00000000 # DMCUB_INBOX1_RPTR read - Ok
+ANTWORT dmub W 0x0da58 0x00000000 # DMCUB_INBOX1_WPTR read - Ok
+ANTWORT dmub W 0x0da7c 0x00000000 # DMCUB_OUTBOX1_RPTR read - Ok
+ANTWORT dmub W 0x0da78 0x00000000 # DMCUB_OUTBOX1_WPTR read - Ok
+ANTWORT dmub W 0x0da6c 0x00000000 # DMCUB_OUTBOX0_RPTR read - Ok
+ANTWORT dmub W 0x0da68 0x00000000 # DMCUB_OUTBOX0_WPTR read - Ok
+ANTWORT dmub W 0x0da8c 0x00000000 # DMCUB_SCRATCH0 read - Ok
+ANTWORT dmub W 0x0dae0 0x00000000 # DMCUB_GPINT_DATAIN1 read - Ok
+ANTWORT dmub W 0x0d9bc 0x00000000 # DMCUB_REGION3_CW2_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9c0 0x0301ffff # DMCUB_REGION3_CW3_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9c4 0x0400ffff # DMCUB_REGION3_CW4_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9c8 0x0503ffff # DMCUB_REGION3_CW5_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9cc 0x0601ffff # DMCUB_REGION3_CW6_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9d0 0x07000c88 # DMCUB_REGION3_CW7_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0da5c 0x00000000 # DMCUB_INBOX1_RPTR read - Ok
+ANTWORT dmub W 0x0da58 0x00000000 # DMCUB_INBOX1_WPTR read - Ok
+ANTWORT dmub W 0x0da7c 0x00000000 # DMCUB_OUTBOX1_RPTR read - Ok
+ANTWORT dmub W 0x0da78 0x00000000 # DMCUB_OUTBOX1_WPTR read - Ok
+ANTWORT dmub W 0x0da6c 0x00000000 # DMCUB_OUTBOX0_RPTR read - Ok
+ANTWORT dmub W 0x0da68 0x00000000 # DMCUB_OUTBOX0_WPTR read - Ok
+ANTWORT dmub W 0x0da8c 0x00000000 # DMCUB_SCRATCH0 read - Ok
+ANTWORT dmub W 0x0dae0 0x00000000 # DMCUB_GPINT_DATAIN1 read - Ok
+ANTWORT dmub W 0x0d9ec 0x053bfe00 # DMCUB_REGION3_CW3_OFFSET read - Ok
+ANTWORT dmub W 0x0d9f0 0x00000080 # DMCUB_REGION3_CW3_OFFSET_HIGH read - Ok
+ANTWORT dmub W 0x0d9a0 0x63000000 # DMCUB_REGION3_CW3_BASE_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9c0 0x8300e600 # DMCUB_REGION3_CW3_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9f4 0x053ce400 # DMCUB_REGION3_CW4_OFFSET read - Ok
+ANTWORT dmub W 0x0d9f8 0x00000080 # DMCUB_REGION3_CW4_OFFSET_HIGH read - Ok
+ANTWORT dmub W 0x0d9a4 0x64000000 # DMCUB_REGION3_CW4_BASE_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9c4 0x84004000 # DMCUB_REGION3_CW4_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9fc 0x053d2400 # DMCUB_REGION3_CW5_OFFSET read - Ok
+ANTWORT dmub W 0x0da00 0x00000080 # DMCUB_REGION3_CW5_OFFSET_HIGH read - Ok
+ANTWORT dmub W 0x0d9a8 0x65000000 # DMCUB_REGION3_CW5_BASE_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9c8 0x85010040 # DMCUB_REGION3_CW5_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d960 0x053d2400 # DMCUB_REGION5_OFFSET read - Ok
+ANTWORT dmub W 0x0d964 0x00000080 # DMCUB_REGION5_OFFSET_HIGH read - Ok
+ANTWORT dmub W 0x0d988 0x8001003f # DMCUB_REGION5_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0da04 0x053e2500 # DMCUB_REGION3_CW6_OFFSET read - Ok
+ANTWORT dmub W 0x0da08 0x00000080 # DMCUB_REGION3_CW6_OFFSET_HIGH read - Ok
+ANTWORT dmub W 0x0d9ac 0x66000000 # DMCUB_REGION3_CW6_BASE_ADDRESS read - Ok
+ANTWORT dmub W 0x0d9cc 0x8601a240 # DMCUB_REGION3_CW6_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0d968 0x053fd900 # DMCUB_REGION6_OFFSET read - Ok
+ANTWORT dmub W 0x0d96c 0x00000080 # DMCUB_REGION6_OFFSET_HIGH read - Ok
+ANTWORT dmub W 0x0d98c 0x800005ff # DMCUB_REGION6_TOP_ADDRESS read - Ok
+ANTWORT dmub W 0x0da60 0xa0000010 # DMCUB_OUTBOX0_BASE_ADDRESS read - Ok
+ANTWORT dmub W 0x0da64 0x00010030 # DMCUB_OUTBOX0_SIZE read - Ok
+ANTWORT dmub W 0x0da50 0x64000000 # DMCUB_INBOX1_BASE_ADDRESS read - Ok
+ANTWORT dmub W 0x0da54 0x00002000 # DMCUB_INBOX1_SIZE read - Ok
+ANTWORT dmub W 0x0da70 0x64002000 # DMCUB_OUTBOX1_BASE_ADDRESS read - Ok
+ANTWORT dmub W 0x0da74 0x00002000 # DMCUB_OUTBOX1_SIZE read - Ok
+ANTWORT dmub W 0x0db88 0x00000001 # HOST_INTERRUPT_CSR read - Ok
+ANTWORT dmub W 0x0db88 0x00000003 # HOST_INTERRUPT_CSR read - Ok
+ANTWORT dmub W 0x0dac4 0x00000000 # DMCUB_SCRATCH14 read - Ok
+ANTWORT dmub W 0x0dac4 0x00000000 # DMCUB_SCRATCH14 read - Ok
+ANTWORT dmub W 0x0e004 0x00000000 # MMHUBBUB_SOFT_RESET read - Ok
+ANTWORT dmub W 0x0dac8 0x00000000 # DMCUB_SCRATCH15 read - Ok
+ANTWORT dmub W 0x0dad8 0x000900c6 # DMCUB_CNTL read - Ok
+ANTWORT dmub W 0x0db00 0x00000000 # DMCUB_CNTL2 read - Ok
+ANTWORT dmub WAIT 0x0da8c # DMCUB_SCRATCH0 until (value & 0x00000003) == 0x00000003: 43 reads in 4200 us, last 0x00000083
+ANTWORT dmub linuxseq dmub: equal
+ZEIT dmub us=4200
+STAPEL dmub bytes=0
+VERGLEICH dmub section=dmub said=equal answers=0
+REGELN dmub address DMCUB_REGION3_CW3_OFFSET,DMCUB_REGION3_CW3_OFFSET_HIGH shift=0 keep=0x0
+REGELN dmub address DMCUB_REGION3_CW4_OFFSET,DMCUB_REGION3_CW4_OFFSET_HIGH shift=0 keep=0x0
+REGELN dmub address DMCUB_REGION3_CW5_OFFSET,DMCUB_REGION3_CW5_OFFSET_HIGH shift=0 keep=0x0
+REGELN dmub address DMCUB_REGION5_OFFSET,DMCUB_REGION5_OFFSET_HIGH shift=0 keep=0x0
+REGELN dmub address DMCUB_REGION3_CW6_OFFSET,DMCUB_REGION3_CW6_OFFSET_HIGH shift=0 keep=0x0
+REGELN dmub address DMCUB_REGION6_OFFSET,DMCUB_REGION6_OFFSET_HIGH shift=0 keep=0x0
+REGELN dmub update DMCUB_REGION3_CW2_TOP_ADDRESS mask=0x80000000 set=0x0
+REGELN dmub update DMCUB_REGION3_CW3_TOP_ADDRESS mask=0x80000000 set=0x0
+REGELN dmub update DMCUB_REGION3_CW4_TOP_ADDRESS mask=0x80000000 set=0x0
+REGELN dmub update DMCUB_REGION3_CW5_TOP_ADDRESS mask=0x80000000 set=0x0
+REGELN dmub update DMCUB_REGION3_CW6_TOP_ADDRESS mask=0x80000000 set=0x0
+REGELN dmub update DMCUB_REGION3_CW7_TOP_ADDRESS mask=0x80000000 set=0x0
+SPURINFO dmub accesses=88 lines=88 lost=0
+SPUR dmub R CC_DC_PIPE_DIS 0x358a 0x00010000
+SPUR dmub R DMCUB_CNTL 0x36b6 0x000800c6
+SPUR dmub R DMCUB_CNTL2 0x36c0 0x00000001
+SPUR dmub R DMCUB_REGION3_CW2_TOP_ADDRESS 0x366f 0x00000000
+SPUR dmub W DMCUB_REGION3_CW2_TOP_ADDRESS 0x366f 0x00000000
+SPUR dmub R DMCUB_REGION3_CW3_TOP_ADDRESS 0x3670 0x8301ffff
+SPUR dmub W DMCUB_REGION3_CW3_TOP_ADDRESS 0x3670 0x0301ffff
+SPUR dmub R DMCUB_REGION3_CW4_TOP_ADDRESS 0x3671 0x8400ffff
+SPUR dmub W DMCUB_REGION3_CW4_TOP_ADDRESS 0x3671 0x0400ffff
+SPUR dmub R DMCUB_REGION3_CW5_TOP_ADDRESS 0x3672 0x8503ffff
+SPUR dmub W DMCUB_REGION3_CW5_TOP_ADDRESS 0x3672 0x0503ffff
+SPUR dmub R DMCUB_REGION3_CW6_TOP_ADDRESS 0x3673 0x8601ffff
+SPUR dmub W DMCUB_REGION3_CW6_TOP_ADDRESS 0x3673 0x0601ffff
+SPUR dmub R DMCUB_REGION3_CW7_TOP_ADDRESS 0x3674 0x87000c88
+SPUR dmub W DMCUB_REGION3_CW7_TOP_ADDRESS 0x3674 0x07000c88
+SPUR dmub W DMCUB_INBOX1_RPTR 0x3697 0x00000000
+SPUR dmub W DMCUB_INBOX1_WPTR 0x3696 0x00000000
+SPUR dmub W DMCUB_OUTBOX1_RPTR 0x369f 0x00000000
+SPUR dmub W DMCUB_OUTBOX1_WPTR 0x369e 0x00000000
+SPUR dmub W DMCUB_OUTBOX0_RPTR 0x369b 0x00000000
+SPUR dmub W DMCUB_OUTBOX0_WPTR 0x369a 0x00000000
+SPUR dmub W DMCUB_SCRATCH0 0x36a3 0x00000000
+SPUR dmub W DMCUB_GPINT_DATAIN1 0x36b8 0x00000000
+SPUR dmub R DMCUB_CNTL 0x36b6 0x000800c6
+SPUR dmub R DMCUB_CNTL2 0x36c0 0x00000001
+SPUR dmub R DMCUB_REGION3_CW2_TOP_ADDRESS 0x366f 0x00000000
+SPUR dmub W DMCUB_REGION3_CW2_TOP_ADDRESS 0x366f 0x00000000
+SPUR dmub R DMCUB_REGION3_CW3_TOP_ADDRESS 0x3670 0x0301ffff
+SPUR dmub W DMCUB_REGION3_CW3_TOP_ADDRESS 0x3670 0x0301ffff
+SPUR dmub R DMCUB_REGION3_CW4_TOP_ADDRESS 0x3671 0x0400ffff
+SPUR dmub W DMCUB_REGION3_CW4_TOP_ADDRESS 0x3671 0x0400ffff
+SPUR dmub R DMCUB_REGION3_CW5_TOP_ADDRESS 0x3672 0x0503ffff
+SPUR dmub W DMCUB_REGION3_CW5_TOP_ADDRESS 0x3672 0x0503ffff
+SPUR dmub R DMCUB_REGION3_CW6_TOP_ADDRESS 0x3673 0x0601ffff
+SPUR dmub W DMCUB_REGION3_CW6_TOP_ADDRESS 0x3673 0x0601ffff
+SPUR dmub R DMCUB_REGION3_CW7_TOP_ADDRESS 0x3674 0x07000c88
+SPUR dmub W DMCUB_REGION3_CW7_TOP_ADDRESS 0x3674 0x07000c88
+SPUR dmub W DMCUB_INBOX1_RPTR 0x3697 0x00000000
+SPUR dmub W DMCUB_INBOX1_WPTR 0x3696 0x00000000
+SPUR dmub W DMCUB_OUTBOX1_RPTR 0x369f 0x00000000
+SPUR dmub W DMCUB_OUTBOX1_WPTR 0x369e 0x00000000
+SPUR dmub W DMCUB_OUTBOX0_RPTR 0x369b 0x00000000
+SPUR dmub W DMCUB_OUTBOX0_WPTR 0x369a 0x00000000
+SPUR dmub W DMCUB_SCRATCH0 0x36a3 0x00000000
+SPUR dmub W DMCUB_GPINT_DATAIN1 0x36b8 0x00000000
+SPUR dmub W DMCUB_REGION3_CW3_OFFSET 0x367b 0x053bfe00
+SPUR dmub W DMCUB_REGION3_CW3_OFFSET_HIGH 0x367c 0x00000080
+SPUR dmub W DMCUB_REGION3_CW3_BASE_ADDRESS 0x3668 0x63000000
+SPUR dmub W DMCUB_REGION3_CW3_TOP_ADDRESS 0x3670 0x8300e600
+SPUR dmub W DMCUB_REGION3_CW4_OFFSET 0x367d 0x053ce400
+SPUR dmub W DMCUB_REGION3_CW4_OFFSET_HIGH 0x367e 0x00000080
+SPUR dmub W DMCUB_REGION3_CW4_BASE_ADDRESS 0x3669 0x64000000
+SPUR dmub W DMCUB_REGION3_CW4_TOP_ADDRESS 0x3671 0x84004000
+SPUR dmub W DMCUB_REGION3_CW5_OFFSET 0x367f 0x053d2400
+SPUR dmub W DMCUB_REGION3_CW5_OFFSET_HIGH 0x3680 0x00000080
+SPUR dmub W DMCUB_REGION3_CW5_BASE_ADDRESS 0x366a 0x65000000
+SPUR dmub W DMCUB_REGION3_CW5_TOP_ADDRESS 0x3672 0x85010040
+SPUR dmub W DMCUB_REGION5_OFFSET 0x3658 0x053d2400
+SPUR dmub W DMCUB_REGION5_OFFSET_HIGH 0x3659 0x00000080
+SPUR dmub W DMCUB_REGION5_TOP_ADDRESS 0x3662 0x8001003f
+SPUR dmub W DMCUB_REGION3_CW6_OFFSET 0x3681 0x053e2500
+SPUR dmub W DMCUB_REGION3_CW6_OFFSET_HIGH 0x3682 0x00000080
+SPUR dmub W DMCUB_REGION3_CW6_BASE_ADDRESS 0x366b 0x66000000
+SPUR dmub W DMCUB_REGION3_CW6_TOP_ADDRESS 0x3673 0x8601a240
+SPUR dmub W DMCUB_REGION6_OFFSET 0x365a 0x053fd900
+SPUR dmub W DMCUB_REGION6_OFFSET_HIGH 0x365b 0x00000080
+SPUR dmub W DMCUB_REGION6_TOP_ADDRESS 0x3663 0x800005ff
+SPUR dmub W DMCUB_OUTBOX0_BASE_ADDRESS 0x3698 0xa0000010
+SPUR dmub W DMCUB_OUTBOX0_SIZE 0x3699 0x00010030
+SPUR dmub W DMCUB_INBOX1_BASE_ADDRESS 0x3694 0x64000000
+SPUR dmub W DMCUB_INBOX1_SIZE 0x3695 0x00002000
+SPUR dmub W DMCUB_OUTBOX1_BASE_ADDRESS 0x369c 0x64002000
+SPUR dmub W DMCUB_OUTBOX1_SIZE 0x369d 0x00002000
+SPUR dmub R HOST_INTERRUPT_CSR 0x36e2 0x00000000
+SPUR dmub W HOST_INTERRUPT_CSR 0x36e2 0x00000001
+SPUR dmub R HOST_INTERRUPT_CSR 0x36e2 0x00000001
+SPUR dmub W HOST_INTERRUPT_CSR 0x36e2 0x00000003
+SPUR dmub W DMCUB_SCRATCH14 0x36b1 0x00000000
+SPUR dmub R DMCUB_SCRATCH14 0x36b1 0x00000000
+SPUR dmub W DMCUB_SCRATCH14 0x36b1 0x00000000
+SPUR dmub R MMHUBBUB_SOFT_RESET 0x3801 0x00000000
+SPUR dmub W MMHUBBUB_SOFT_RESET 0x3801 0x00000000
+SPUR dmub W DMCUB_SCRATCH15 0x36b2 0x00000000
+SPUR dmub R DMCUB_CNTL 0x36b6 0x000800c6
+SPUR dmub W DMCUB_CNTL 0x36b6 0x000900c6
+SPUR dmub R DMCUB_CNTL2 0x36c0 0x00000001
+SPUR dmub W DMCUB_CNTL2 0x36c0 0x00000000
+SPUR dmub WAIT DMCUB_SCRATCH0 0x36a3 mask=0x00000003 is=0x00000003 max=1001 last=0x00000083 reads=43 us=4200
+IH dmub ring0=+0 ring1=+0 self=+0 overflows=+0 failed=+0 faults_gfxhub=+0 faults_mmhub=+0 faults_unread=+0 unclaimed=- taken=- refused=-
+THERMO dmub alarme=+0:+0:+0 (rose above, fell below, power controller)
+WEITER dmub gleich wie Linux
+BLICK state nach=dmub START
+BLICK state nach=dmub Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
+BLICK state nach=dmub gx_bringup card0 state: PASS
+BLICK state nach=dmub writes: 0 register writes (0 failed), 0 refused by the stage's list
+BLICK state nach=dmub psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x1f0 71 0x1000 69 0x1300000 70 0x80
+BLICK state nach=dmub session: next of the chain gcboot; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller started, graphics block powered, running features 0x048cf19e38fffcfb, 7 clock tables, dmub running (SCRATCH0 0x83 after 43 reads), graphics block not started, its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert armed, upper threshold 118 C (the table's software shutdown temperature; offset 0 C for a fan fault); taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures edge 34 C, hotspot 38 C, memory 40 C; reads 1; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=dmub nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
+BLICK state nach=dmub writes=0 us=0
+## Stufe 14 von 23: gcboot (Grafikteil vorbereiten)
+START gcboot nr=14 t_ms=28
 ANTWORT gcboot Grafikkarte 1 (zeigt das Bild): Grafikteil vorbereiten: fertig.
 ANTWORT gcboot gx_bringup card0 gcboot: PASS
 ANTWORT gcboot writes: 34 register writes (0 failed), 0 refused by the stage's list
@@ -2695,12 +2886,12 @@ BLICK state nach=gcboot Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=gcboot gx_bringup card0 state: PASS
 BLICK state nach=gcboot writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=gcboot psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x1f0 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=gcboot session: next of the chain gchub; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller started, graphics block powered, running features 0x048cf19e38fffcfb, 7 clock tables, graphics block started (autoload complete after 1 rounds, GB_ADDR_CONFIG 0x8200545, engines halted), its hub off, command processor halted, mes not run, rings not tested, sdma not run; thermal alert armed, upper threshold 118 C (the table's software shutdown temperature; offset 0 C for a fan fault); taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures edge 34 C, hotspot 38 C, memory 40 C; reads 1; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=gcboot session: next of the chain gchub; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller started, graphics block powered, running features 0x048cf19e38fffcfb, 7 clock tables, dmub running (SCRATCH0 0x83 after 43 reads), graphics block started (autoload complete after 1 rounds, GB_ADDR_CONFIG 0x8200545, engines halted), its hub off, command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert armed, upper threshold 118 C (the table's software shutdown temperature; offset 0 C for a fan fault); taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures edge 34 C, hotspot 38 C, memory 40 C; reads 1; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=gcboot nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=gcboot gc registers: CP_ME_CNTL 0x1500a000, CP_MEC_RS64_CNTL 0x40000000, GCVM_CONTEXT0_CNTL 0x3fffc00
 BLICK state nach=gcboot writes=0 us=0
-## Stufe 14 von 21: gchub (Speicher des Grafikteils einrichten)
-START gchub nr=14 t_ms=28
+## Stufe 15 von 23: gchub (Speicher des Grafikteils einrichten)
+START gchub nr=15 t_ms=30
 ANTWORT gchub Grafikkarte 1 (zeigt das Bild): Speicher des Grafikteils einrichten: fertig.
 ANTWORT gchub gx_bringup card0 gchub: PASS
 ANTWORT gchub writes: 145 register writes (0 failed), 0 refused by the stage's list
@@ -3051,7 +3242,7 @@ BLICK state nach=ende Grafikkarte 1 (zeigt das Bild): Stand zeigen: fertig.
 BLICK state nach=ende gx_bringup card0 state: PASS
 BLICK state nach=ende writes: 0 register writes (0 failed), 0 refused by the stage's list
 BLICK state nach=ende psp: C2PMSG_81 0xe5b5a34, ring registers 67 0x1f0 71 0x1000 69 0x1300000 70 0x80
-BLICK state nach=ende session: next of the chain gccp; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller started, graphics block powered, running features 0x048cf19e38fffcfb, 7 clock tables, graphics block started (autoload complete after 1 rounds, GB_ADDR_CONFIG 0x8200545, engines halted), its hub on (a bind flushes both hubs), command processor halted, mes not run, rings not tested, sdma not run; thermal alert armed, upper threshold 118 C (the table's software shutdown temperature; offset 0 C for a fan fault); taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures edge 34 C, hotspot 38 C, memory 40 C; reads 2; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+BLICK state nach=ende session: next of the chain gccp; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller started, graphics block powered, running features 0x048cf19e38fffcfb, 7 clock tables, dmub running (SCRATCH0 0x83 after 43 reads), graphics block started (autoload complete after 1 rounds, GB_ADDR_CONFIG 0x8200545, engines halted), its hub on (a bind flushes both hubs), command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert armed, upper threshold 118 C (the table's software shutdown temperature; offset 0 C for a fan fault); taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures edge 34 C, hotspot 38 C, memory 40 C; reads 2; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
 BLICK state nach=ende nb registers: doorbell aperture 0x1, MMVM_CONTEXT0_CNTL 0x3fffc01, IH_RB_CNTL 0x40330121 RPTR 0x0 WPTR 0x0, ring 1 CNTL 0x40100221 RPTR 0x0 WPTR 0x0
 BLICK state nach=ende gc registers: CP_ME_CNTL 0x1500a000, CP_MEC_RS64_CNTL 0x40000000, GCVM_CONTEXT0_CNTL 0x3fffc01
 BLICK state nach=ende writes=0 us=0
@@ -3063,11 +3254,11 @@ GPU nachher firmware amdgpu/smu_14_0_3.bin: present, 4352 bytes (NOT the measure
 GPU nachher firmware amdgpu/gc_12_0_1_pfp.bin: present, 10496 bytes (NOT the measured size), header 2.0, ip 0.0, version 0x00000c94
 GPU nachher firmware amdgpu/gc_12_0_1_me.bin: present, 10496 bytes (NOT the measured size), header 2.0, ip 0.0, version 0x00000c26
 GPU nachher firmware amdgpu/gc_12_0_1_mec.bin: present, 10496 bytes (NOT the measured size), header 2.0, ip 0.0, version 0x00000da2
-GPU nachher firmware amdgpu/gc_12_0_1_rlc.bin: present, 6912 bytes (NOT the measured size), header 2.2, ip 0.0, version 0x00010203
-GPU nachher firmware amdgpu/gc_12_0_1_imu.bin: present, 3328 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x00010203
+GPU nachher firmware amdgpu/gc_12_0_1_rlc.bin: present, 6912 bytes (NOT the measured size), header 2.2, ip 0.0, version 0x00be7da0
+GPU nachher firmware amdgpu/gc_12_0_1_imu.bin: present, 3328 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x0c302b00
 GPU nachher firmware amdgpu/gc_12_0_1_uni_mes.bin: present, 5376 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x00010203
-GPU nachher firmware amdgpu/sdma_7_0_1.bin: present, 4352 bytes (NOT the measured size), header 3.0, ip 0.0, version 0x00010203
-GPU nachher firmware amdgpu/dcn_4_0_1_dmcub.bin: present, 9472 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x00010203
-GPU nachher firmware amdgpu/vcn_5_0_0.bin: present, 12544 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x00010203
-GPU nachher stages: next of the chain gccp; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 1 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller started, graphics block powered, running features 0x048cf19e38fffcfb, 7 clock tables, graphics block started (autoload complete after 1 rounds, GB_ADDR_CONFIG 0x8200545, engines halted), its hub on (a bind flushes both hubs), command processor halted, mes not run, rings not tested, sdma not run; thermal alert armed, upper threshold 118 C (the table's software shutdown temperature; offset 0 C for a fan fault); taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures edge 34 C, hotspot 38 C, memory 40 C; reads 2; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
-ENDE nach=gchub t_ms=29 angehalten bei gchub: die Stufe weicht von Linux ab (linuxseq gc-hub: differs: gc-hub.txt line 25 (init.txt line 9214): Linux writes 0x00000003 to GCVM_L2_CNTL2; the stage writes 0x00000013, and no rule declares a difference for GCVM_L2_CNTL2); der PC schaltet sich in 15 Sekunden aus
+GPU nachher firmware amdgpu/sdma_7_0_1.bin: present, 4352 bytes (NOT the measured size), header 3.0, ip 0.0, version 0x00798e96
+GPU nachher firmware amdgpu/dcn_4_0_1_dmcub.bin: present, 9472 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x0a005000
+GPU nachher firmware amdgpu/vcn_5_0_0.bin: present, 12544 bytes (NOT the measured size), header 1.0, ip 0.0, version 0x0910d021
+GPU nachher stages: next of the chain gccp; nbif done (HDP flush at its remapped place), gart on (table at vram 0x5200000, 2 buffers bound), ih on (MSI vector 0x41 on CPU 0 (the model's); ring 0 0 entries (read pointer 0x0), ring 1 0 entries (read pointer 0x0), 0 self-interrupts, 0 overflows, 0 failed reads; no page faults; taken: nothing; no handler for: nothing), window 0x1200000..0x5200000 (mc 0x8000000000), bootloader commands 9 of 9, secure os Some(Loaded { sol: 240867892 }), ring up, reserved Some([Reserved { base: 17043554304, size: 52428800 }, Reserved { base: 17039360000, size: 4194304 }]), toc Some(19922944), tmr true, images 22 (+0 after the autoload), autoload true, trusted applications [TaLoaded { name: "ASD", session: 173867009, status: 0 }, TaLoaded { name: "RAS", session: 2046820353, status: 0 }, TaLoaded { name: "HDCP", session: 2046820354, status: 0 }, TaLoaded { name: "DTM", session: 2046820355, status: 0 }], smu not asked, power controller started, graphics block powered, running features 0x048cf19e38fffcfb, 7 clock tables, dmub running (SCRATCH0 0x83 after 43 reads), graphics block started (autoload complete after 1 rounds, GB_ADDR_CONFIG 0x8200545, engines halted), its hub on (a bind flushes both hubs), command processor halted, mes not run, rings not tested, sdma not run, late init not run; gfxoff: never allowed in this boot, display's word to the power controller: not run; thermal alert armed, upper threshold 118 C (the table's software shutdown temperature; offset 0 C for a fan fault); taken: rose above 0, fell below 0, power controller 0 (none); other thermal sources none; check none pending; 0 checks (0 late); temperatures edge 34 C, hotspot 38 C, memory 40 C; reads 2; waiting acknowledges 0 (0 lost); 0 refused or failed accesses; 0 cancelled by a PMFW reload; last result: none
+ENDE nach=gchub t_ms=31 angehalten bei gchub: die Stufe weicht von Linux ab (linuxseq gc-hub: differs: gc-hub.txt line 25 (init.txt line 9214): Linux writes 0x00000003 to GCVM_L2_CNTL2; the stage writes 0x00000013, and no rule declares a difference for GCVM_L2_CNTL2); der PC schaltet sich in 15 Sekunden aus

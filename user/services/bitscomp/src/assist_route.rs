@@ -3,7 +3,8 @@
 //! Events carry their chat: they go to the popup when it shows that chat, to the sidebar when it does, `desk`
 //! calls to the desktop's tools whatever shows them. A tool's question of a chat no view shows opens the popup on
 //! it (the sidebar keeps what Georg had there). Every question's origin (`by`) is kept per chat: only a chat whose
-//! question came from Georg's hand may act unasked.
+//! question came from Georg's hand may act unasked. The answer to a program's question goes to its program
+//! (pwin/ask.rs), never to a view.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -46,6 +47,7 @@ pub struct Route {
 /// How long a picture waits for the next frame at most.
 pub const SHOT_WAIT: Duration = Duration::from_millis(500);
 
+/// The request in a line bitscomp itself made (always JSON); None for one without an op, which routes nothing.
 fn op_of(line: &str) -> Option<Json> {
     Json::parse(line).ok().filter(|j| j.get("op").is_some())
 }
@@ -101,6 +103,11 @@ impl App {
 
     /// A line of the service: its events to the view of their chat, its replies to who asked.
     pub(crate) fn assist_line_in(&mut self, j: &Json, now: Duration) -> Vec<String> {
+        // A program's question (pwin/ask.rs): its one line goes to the program, never to a view.
+        if j.get("op").and_then(Json::as_str) == Some("program") {
+            self.pwin_answered(j);
+            return Vec::new();
+        }
         if let Some(ev) = j.get("ev").and_then(Json::as_str) {
             let chat = j.get("chat").and_then(Json::as_str).unwrap_or("").to_string();
             return self.assist_event(ev, &chat, j, now);
@@ -119,13 +126,14 @@ impl App {
             };
         }
         // A refusal while the popup waits for its chat: the popup hears it (the sidebar's ask is not started).
+        // A refusal answers the oldest open `new`: it leaves the queue.
         if j.get("ok").and_then(Json::as_bool) == Some(false) && self.db.waits_for_chat() && !self.assist.waits_for_chat() {
-            let _ = self.assist_route.made();
+            self.assist_route.made();
             self.db_refused(j);
             return Vec::new();
         }
         if j.get("ok").and_then(Json::as_bool) == Some(false) && self.assist.waits_for_chat() {
-            let _ = self.assist_route.made();
+            self.assist_route.made();
         }
         self.assist.on(j, now)
     }

@@ -6,7 +6,7 @@
 
 use crate::device::{Aperture, ApertureError, DeviceMap, DeviceOps, DevicePage};
 use crate::dma::{DmaBuffer, DmaCache, DmaConstraints};
-use crate::linux::{madv, Errno, MAP_SHARED, MREMAP_MAYMOVE};
+use crate::linux::{madv, Errno, MmapArgs, MAP_SHARED, MREMAP_MAYMOVE};
 use crate::{AddressSpace, Fill};
 use alloc::format;
 use alloc::string::String;
@@ -70,8 +70,8 @@ fn deferred_io() -> TestResult {
     let map = DeviceMap::new(dev.clone(), alloc::vec![Aperture::Ram(buf.clone())]).map_err(e)?;
     let r = (|| -> TestResult {
         let a = AddressSpace::with_fill(Fill::OnFault).map_err(e)?;
-        kassert!(a.sys_mmap_device(0, 4 * P, RW, 0x02, 0, &f, &map) == Err(uapi::errno::EINVAL), "the device refuses MAP_PRIVATE");
-        let m = a.sys_mmap_device(0, 8 * P, RW, MAP_SHARED, 0, &f, &map).map_err(e)?;
+        kassert!(a.sys_mmap_device(MmapArgs { addr: 0, len: 4 * P, prot: RW, flags: 0x02, off: 0 }, &f, &map) == Err(uapi::errno::EINVAL), "the device refuses MAP_PRIVATE");
+        let m = a.sys_mmap_device(MmapArgs { addr: 0, len: 8 * P, prot: RW, flags: MAP_SHARED, off: 0 }, &f, &map).map_err(e)?;
         kassert!(a.committed_pages() == 0, "device memory is not charged");
         // A read maps the page read-only with the device's memory type.
         kassert!(a.read_u64(m).map_err(e)? == 0);
@@ -102,11 +102,11 @@ fn deferred_io() -> TestResult {
         // madvise and mremap treat it as Linux's VM_PFNMAP/VM_DONTEXPAND.
         kassert!(a.sys_madvise(m, P, madv::DONTNEED) == Err(Errno::Inval), "DONTNEED on a device mapping");
         kassert!(a.sys_madvise(m, P, madv::DOFORK) == Err(Errno::Inval), "DOFORK on a device mapping");
-        kassert!(a.sys_mremap(m, 8 * P, 9 * P, MREMAP_MAYMOVE, 0) == Err(Errno::Fault), "growing a device mapping");
+        kassert!(a.sys_mremap_by(&crate::limits::Caller::KERNEL, m, 8 * P, 9 * P, MREMAP_MAYMOVE, 0) == Err(Errno::Fault), "growing a device mapping");
         let b = a.fork().map_err(e)?;
         kassert!(map.mapped_by() == 2, "the child maps the device too ({})", map.mapped_by());
         kassert!(b.read_u64(m).map_err(e)? == 0x77 && leaf(&b, m).map(|x| x.0) == Some(frames[0]), "the child faults in the same page");
-        let to = a.sys_mremap(m, 8 * P, 8 * P, MREMAP_MAYMOVE | 2, 0x40_0000_0000).map_err(e)?;
+        let to = a.sys_mremap_by(&crate::limits::Caller::KERNEL, m, 8 * P, 8 * P, MREMAP_MAYMOVE | 2, 0x40_0000_0000).map_err(e)?;
         kassert!(leaf(&a, to).map(|x| x.0) == Some(frames[0]) && leaf(&a, m).is_none(), "the move keeps the device page");
         a.sys_munmap(to, 8 * P).map_err(e)?;
         drop(b);
@@ -145,17 +145,17 @@ fn bad_pages() -> TestResult {
     };
     let map = DeviceMap::new(Arc::new(BadDev), alloc::vec![Aperture::Ram(buf.clone())]).map_err(e)?;
     let a = AddressSpace::with_fill(Fill::OnFault).map_err(e)?;
-    let m = a.sys_mmap_device(0, 3 * P, RW, MAP_SHARED, 0, &rw, &map).map_err(e)?;
+    let m = a.sys_mmap_device(MmapArgs { addr: 0, len: 3 * P, prot: RW, flags: MAP_SHARED, off: 0 }, &rw, &map).map_err(e)?;
     kassert!(a.read_u64(m).is_ok() && leaf(&a, m).map(|x| x.0) == Some(buf.phys()), "page 0 is the aperture's");
     kassert!(a.handle_user_fault(m + P, PF_U | PF_W) == Err(crate::FaultReason::Bus), "aperture index past the apertures");
     kassert!(a.handle_user_fault(m + 2 * P, PF_U) == Err(crate::FaultReason::Bus), "page past the aperture");
     kassert!(a.write_u64(m + 2 * P, 1).is_err() && leaf(&a, m + P).is_none() && leaf(&a, m + 2 * P).is_none(), "a bad answer got mapped");
     // MAP_PRIVATE writes the device's frames (no copy-on-write): a read-only fd gets no writes that way either.
-    kassert!(a.sys_mmap_device(0, P, RW, 0x02, 0, &ro, &map) == Err(uapi::errno::EACCES), "MAP_PRIVATE|PROT_WRITE on an O_RDONLY fd");
-    let p = a.sys_mmap_device(0, P, 1, 0x02, 0, &ro, &map).map_err(e)?;
+    kassert!(a.sys_mmap_device(MmapArgs { addr: 0, len: P, prot: RW, flags: 0x02, off: 0 }, &ro, &map) == Err(uapi::errno::EACCES), "MAP_PRIVATE|PROT_WRITE on an O_RDONLY fd");
+    let p = a.sys_mmap_device(MmapArgs { addr: 0, len: P, prot: 1, flags: 0x02, off: 0 }, &ro, &map).map_err(e)?;
     kassert!(a.sys_mprotect(p, P, RW) == Err(Errno::Acces), "mprotect to writable of a private map of an O_RDONLY fd");
-    kassert!(a.sys_mmap_device(0, P, 1, MAP_SHARED, 0, &ro, &map).is_ok(), "a read-only shared map of an O_RDONLY fd is fine");
-    let w = a.sys_mmap_device(0, P, RW, 0x02, 0, &rw, &map).map_err(e)?;
+    kassert!(a.sys_mmap_device(MmapArgs { addr: 0, len: P, prot: 1, flags: MAP_SHARED, off: 0 }, &ro, &map).is_ok(), "a read-only shared map of an O_RDONLY fd is fine");
+    let w = a.sys_mmap_device(MmapArgs { addr: 0, len: P, prot: RW, flags: 0x02, off: 0 }, &rw, &map).map_err(e)?;
     kassert!(a.write_u64(w, 7).is_ok(), "MAP_PRIVATE of an O_RDWR fd may write (as shared)");
     // Apertures: none, empty, unaligned, MMIO over RAM.
     let ops = || -> Arc<dyn DeviceOps> { Arc::new(BadDev) };

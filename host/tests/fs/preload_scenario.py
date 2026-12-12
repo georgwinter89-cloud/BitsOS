@@ -13,6 +13,8 @@ import json
 import re
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, LOG, HTTP, SIZE, EXE_SIZE = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
 BIG = "/boot/BITSOS2/preload-big.bin"
@@ -51,7 +53,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=90)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=90)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fs13-preload", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -120,7 +122,10 @@ def main():
     run_reader(c)
     b1 = msd_bytes(c)
     need(b1 - b0 >= SIZE * 0.9, f"boot 1: the cold read came from the stick ({(b1 - b0) >> 20} MiB for {SIZE >> 20} MiB)")
-    m, _ = wait_for(r"vfs preload\.saved programs=(\d+) pages=(\d+)", start, 60, "boot 1: the record was saved after the window")
+    # The reader's session ends with its own window; a save before that (the boot services' sessions ending while
+    # the reader runs) holds nothing of it, so the save that counts is the first one after the reader's session.
+    _, sess = wait_for(r"vfs preload\.session exe=" + re.escape(EXE) + r" ", start, 60, "boot 1: the reader's session ended")
+    m, _ = wait_for(r"vfs preload\.saved programs=(\d+) pages=(\d+)", sess, 60, "boot 1: the record was saved after the window")
     need(int(m.group(1)) >= 1 and int(m.group(2)) >= SIZE // 4096 * 0.9, f"boot 1: the record holds the file ({m.group(0)})")
     s = status(c)
     need(int(s["record_programs"]) >= 1 and int(s["starts"]) >= 1, f"boot 1 status after the read: {s}")

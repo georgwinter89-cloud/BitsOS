@@ -2,40 +2,19 @@
 //! writes owed) are freed and taken by a file's data written straight to the disk; a cut at every device call, the
 //! unflushed writes lost at random. Neither a replay nor a late home write may put a directory block over the
 //! file's data (revoke records, `journal::State::join`); e2fsck finds nothing.
+use super::direct_reuse::{fill, long};
 use super::disk::*;
-use super::flight::{pattern, read_all, step, MIB};
+use super::flight::{pattern, read_all, step};
 use super::lay::{cut_image, Rng};
 use super::util::*;
 use super::write::file;
-use crate::errno::ENOSPC;
 use crate::inode::ROOT;
 use crate::{Kind, Volume};
 use std::collections::BTreeSet;
 use std::format;
 use std::string::String;
 use std::sync::Arc;
-use std::vec;
 use std::vec::Vec;
-
-fn long(i: usize) -> String {
-    format!("an-entry-with-a-name-long-enough-to-fill-directory-blocks-quickly-{i:05}-{}", "x".repeat(120))
-}
-
-fn fill(v: &Volume, name: &str) -> u32 {
-    let f = file(v, ROOT, name);
-    let junk = vec![0x5Au8; MIB];
-    let mut at = 0u64;
-    for piece in [MIB, 64 << 10, 4096] {
-        loop {
-            match step(v, f, at, &junk[..piece], at + piece as u64) {
-                Ok(()) => at += piece as u64,
-                Err(ENOSPC) => break,
-                Err(e) => panic!("filling the volume: errno {e}"),
-            }
-        }
-    }
-    f
-}
 
 #[test]
 fn directory_blocks_reused_as_file_data_under_a_cut() {

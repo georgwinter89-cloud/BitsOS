@@ -95,10 +95,11 @@ impl Player {
         ev: Events,
         last_path: Option<PathBuf>,
     ) -> Player {
-        let st = Status {
-            last: last_path.as_deref().map(last::load).unwrap_or_default(),
-            ..Status::default()
-        };
+        let (last, unread) = last_path.as_deref().map_or((Last::default(), None), last::load);
+        if let Some(e) = unread {
+            ev.emit(Level::Warn, "last.unreadable", &format!("error={}", q(&e)));
+        }
+        let st = Status { last, ..Status::default() };
         Player {
             sink,
             shared,

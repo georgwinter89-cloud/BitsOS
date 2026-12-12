@@ -1,0 +1,11 @@
+[package]
+name = "yescrypt"
+version = "0.1.0"
+edition = "2024"
+description = "STB: yescrypt password hashes as Arch's /etc/shadow writes them ($y$, libxcrypt 4.5.2), in Rust"
+publish = false
+
+# ring: HMAC-SHA256, PBKDF2-HMAC-SHA256 and SHA-256, the pin the user workspace already has (user/Cargo.lock), no
+# new download. Nothing offline implements yescrypt itself (no crate in the registry cache, musl's crypt() has no $y$).
+[dependencies]
+ring = { version = "=0.17.14", default-features = false }

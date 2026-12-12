@@ -22,6 +22,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mp  # noqa: E402
 
 FLAGS = ("--prepare", "--allow-stick-data", "--selftest")
 VALUES = ("--state", "--label", "--part", "--dir", "--seq-mb", "--rand-mb", "--small", "--runs", "--real", "--ceiling-mb", "--controller")
@@ -102,25 +103,6 @@ def locks(text):
     return out
 
 
-def metrics(text):
-    """metrics -> ({series: last value}, to_seconds)."""
-    vals, to = {}, None
-    for line in text.splitlines():
-        if line.startswith("metrics "):
-            m = re.search(r" to=([0-9.]+)", line)
-            to = float(m.group(1)) if m else None
-            continue
-        f = line.split()
-        if len(f) >= 3 and not line.startswith("time "):
-            last = [v for v in f[2:] if v != "-"]
-            if last:
-                try:
-                    vals[f[0]] = float(last[-1])
-                except ValueError:
-                    pass
-    return vals, to
-
-
 def lexar(state, events, part, window=""):
     """None when /data is the Lexar partition `part`, else why not. `window` is /proc/bitsos/data-window: with the
     console log at "error" the boot's data.mounted event is not kept, the armed window still names the partition."""
@@ -153,7 +135,7 @@ def selftest():
     lk = "locks classes=1 shown=1 checker=off ...\nclass level acquired contended wait_total wait_max hold_avg hold_max try_failed timeouts\nnvme.io leaf:9 100 4 12ms 3.5us 1.0us 2.0us 0 0\n"
     assert locks(lk) == {"nvme.io": (100, 4, 12.0)}, locks(lk)
     mt = "metrics from=1.0 to=9.5 period_s=2 rounds=4 points=1 series=2 more=0\ntime 9.5\nblock.copy_bytes.bounce n 4096\ndisk.nvme1n1.read_bytes B/s - 100\n"
-    assert metrics(mt) == ({"block.copy_bytes.bounce": 4096.0, "disk.nvme1n1.read_bytes": 100.0}, 9.5), metrics(mt)
+    assert mp.metrics(mt) == ({"block.copy_bytes.bounce": 4096.0, "disk.nvme1n1.read_bytes": 100.0}, 9.5), mp.metrics(mt)
     ev = '#12 [3.1] I ext4 data.mounted at=/data pool=true writable=true created=false image=nvme1n1p3 | /data lies on the window partition'
     assert lexar("mounted pool rw\n", ev, "nvme1n1p3") is None
     assert lexar("mounted pool rw on nvme1n1p3\n", "", "nvme1n1p3") is None
@@ -169,8 +151,6 @@ def selftest():
 if "--selftest" in sys.argv:
     selftest()
     sys.exit(0)
-
-import mp  # noqa: E402
 
 OPTS = mp.options(sys.argv[1:], positional=2, flags=FLAGS, values=VALUES)
 V = {k: OPTS.values[k] for k in VALUES}
@@ -255,7 +235,7 @@ def system_ms():
 
 
 def snapshot():
-    m, to = metrics(call("metrics", {"name": ",".join(COUNTERS + ("disk.",)), "last": 4, "max": 1, "agg": "last"}))
+    m, to = mp.metrics(call("metrics", {"name": ",".join(COUNTERS + ("disk.",)), "last": 4, "max": 1, "agg": "last"}))
     return {"threads": threads(call("sched", {"threads": True, "max": 2000})), "locks": locks(call("locks", {"max": 2000, "sort": "name"})), "metrics": m, "to": to,
             "sys_ms": system_ms()}
 
@@ -284,7 +264,7 @@ def measure(what, args):
     disks = {}
     if a["to"] is not None and b["to"] is not None:
         span = {"from": a["to"], "to": b["to"], "max": 1, "agg": "avg", "name": "disk."}
-        disks, _ = metrics(call("metrics", span))
+        disks, _ = mp.metrics(call("metrics", span))
     runs = int(res.get("runs", RUNS) or 1)
     # rand reads `count` blocks of `bs` bytes; the others name their bytes.
     per_run = float(res["count"]) * float(res["bs"]) if res.get("test") == "rand" else float(res.get("bytes", 0) or 0)

@@ -12,7 +12,7 @@ pub const FORMAT_TYPE_I: u8 = 1;
 /// bmFormats bit 0.
 pub const FORMAT_PCM: u32 = 1;
 
-/// wTerminalType (USB Audio Terminal Types 2.0). What Linux's lsusb names on this device.
+/// wTerminalType (USB Audio Terminal Types 2.0). What Linux's lsusb names on this device, kept whole.
 pub mod terminal {
     pub const USB_STREAMING: u16 = 0x0101;
     pub const MICROPHONE: u16 = 0x0201;
@@ -106,17 +106,6 @@ pub struct FeatureUnit {
     /// bmaControls: [0] the master channel, then the logical channels. Two bits per control: bit 0 readable, bit 1
     /// writable; mute is bits 1:0, volume bits 3:2.
     pub controls: Vec<u32>,
-}
-
-impl FeatureUnit {
-    pub fn mute_writable(&self) -> bool {
-        self.controls.first().is_some_and(|c| c & 2 != 0)
-    }
-
-    /// Volume can be set on every logical channel. The headphones' unit here has mute only.
-    pub fn volume_writable(&self) -> bool {
-        self.controls.len() > 1 && self.controls[1..].iter().all(|c| c & 8 != 0)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -54,7 +54,7 @@ fn the_header_walks_left_to_right_and_down_into_the_screen() {
     assert_eq!(go(&items, "pill:start", Left), None);
     assert_eq!(go(&items, "pill:start", Up), None);
     assert_eq!(go(&items, "pill:start", Down).as_deref(), Some("hero"));
-    assert_eq!(go(&items, "menu", Down).as_deref(), Some("card:youtube"));
+    assert_eq!(go(&items, "menu", Down).as_deref(), Some("card:musik"));
 }
 
 #[test]
@@ -62,13 +62,11 @@ fn start_moves_by_the_boards_rows() {
     let items = screen(Screen::Start, lay::start(BW, StartShape { music: true, recent: 4, game: true }, &rough));
     // GM-6b: Details lies on the hero: Right from the hero, Left back; its other moves go as the hero's.
     assert_eq!(go(&items, "hero", Right).as_deref(), Some("hero:details"));
-    assert_eq!(go(&items, "hero:details", Right).as_deref(), Some("card:youtube"));
+    assert_eq!(go(&items, "hero:details", Right).as_deref(), Some("card:musik"));
     assert_eq!(go(&items, "hero:details", Left).as_deref(), Some("hero"));
     assert!(go(&items, "hero:details", Up).unwrap().starts_with("pill:"));
     assert_eq!(go(&items, "hero:details", Down).as_deref(), Some("alle"));
-    assert_eq!(go(&items, "card:youtube", Down).as_deref(), Some("card:musik"));
     assert_eq!(go(&items, "card:musik", Left).as_deref(), Some("hero"));
-    assert_eq!(go(&items, "card:youtube", Left).as_deref(), Some("hero"));
     assert_eq!(go(&items, "hero", Left), None, "no left column on Start, no wrap");
     assert!(go(&items, "hero", Up).unwrap().starts_with("pill:"), "content -> header pills up");
     assert_eq!(go(&items, "tile:0", Up).as_deref(), Some("alle"));
@@ -80,13 +78,13 @@ fn start_moves_by_the_boards_rows() {
     // Without a music player the music card is not there (skipped by the focus).
     let items = screen(Screen::Start, lay::start(BW, StartShape { music: false, recent: 0, game: false }, &rough));
     assert!(index(&items, "card:musik").is_none());
-    assert_eq!(go(&items, "card:youtube", Down).as_deref(), Some("alle"), "down finds the next row whatever its x");
+    assert_eq!(go(&items, "hero", Right), None, "nothing right of the hero without the music card");
     assert_eq!(go(&items, "hero", Down).as_deref(), Some("alle"));
 }
 
 #[test]
 fn the_library_goes_between_its_column_and_its_grid() {
-    let colls = 6;
+    let colls = crate::sofa_model::Coll::LIBRARY.len();
     let items = screen(Screen::Bibliothek, lay::library(BW, BH, colls, 12, 0, &rough));
     assert!(index(&items, "search").is_none(), "no search button on the library (board)");
     assert_eq!(go(&items, "coll:0", Right).as_deref(), Some("tile:0"), "the column -> content right");
@@ -99,8 +97,9 @@ fn the_library_goes_between_its_column_and_its_grid() {
     assert_eq!(go(&items, "tile:7", Down).as_deref(), Some("play"));
     assert!(index(&items, "tile:10").is_none(), "the third row scrolls");
     assert_eq!(go(&items, "play", Right).as_deref(), Some("steam-open"));
-    assert_eq!(walk(&items, "coll:0", &[Down, Down, Down, Down, Down]).as_deref(), Some("coll:5"));
-    assert_eq!(go(&items, "coll:5", Down).as_deref(), Some("sort"));
+    let last = format!("coll:{}", colls - 1);
+    assert_eq!(walk(&items, "coll:0", &vec![Down; colls - 1]).as_deref(), Some(last.as_str()), "the column ends at its last collection");
+    assert_eq!(go(&items, &last, Down).as_deref(), Some("sort"));
     assert!(go(&items, "coll:0", Up).unwrap().starts_with("pill:"));
     assert!(go(&items, "tile:0", Up).unwrap().starts_with("pill:"));
 }
@@ -208,8 +207,8 @@ fn every_element_of_every_screen_is_reachable_and_there_once() {
     let mut screens: Vec<(&str, Vec<Item>)> = vec![
         ("Start", screen(Screen::Start, lay::start(BW, StartShape { music: true, recent: 4, game: true }, &rough))),
         ("Start without music", screen(Screen::Start, lay::start(BW, StartShape { music: false, recent: 0, game: false }, &rough))),
-        ("Bibliothek", screen(Screen::Bibliothek, lay::library(BW, BH, 6, 12, 0, &rough))),
-        ("Medien", screen(Screen::Medien, lay::library(BW, BH, 3, 5, 0, &rough))),
+        ("Bibliothek", screen(Screen::Bibliothek, lay::library(BW, BH, crate::sofa_model::Coll::LIBRARY.len(), 12, 0, &rough))),
+        ("Medien", screen(Screen::Medien, lay::library(BW, BH, crate::sofa_model::Coll::MEDIEN.len(), 5, 0, &rough))),
         ("Schnellmenü", lay::quick(BW, BH, true, &["Fernseher (HDMI)", "Kopfhörer (USB)"], &rough)),
         ("Schnellmenü without a program", lay::quick(BW, BH, false, &["Fernseher (HDMI)"], &rough)),
         ("Suche", screen(Screen::Suche, lay::search(BW, BH, true, 0, 0, lay::Level::Letters, "Suchen"))),

@@ -200,10 +200,10 @@ fn without_names(s: &str) -> String {
 }
 
 ktest!("ab.cred.chpst", Safe, chpst);
-/// The proof Georg's Cobalt start needs: BusyBox `chpst -u 1000:1000 id` as root, and a
+/// The proof a program started as the desktop user needs: BusyBox `chpst -u 1000:1000 id` as root, and a
 /// `su`-like drop from a root shell whose own ids stay root (fork copies, execve keeps the dropped ids).
 fn chpst() -> TestResult {
-    if !crate::ab7_ktests::have("/bin/busybox") {
+    if !crate::ktest_kit::have("/bin/busybox") {
         return ktest::fail("no /bin/busybox in this image");
     }
     let (code, out) = busybox(&["busybox", "chpst", "-u", "1000:1000", "id"], 0)?;
@@ -276,7 +276,7 @@ ktest!("ab.cred.inherit", Safe, inherit);
 /// effective ids differ from the real ones); the program has a second thread, so musl repeats each set*id
 /// in it (`__synccall`) against V2's one set per group.
 fn inherit() -> TestResult {
-    if !crate::ab7_ktests::have("/bin/abi-cred") {
+    if !crate::ktest_kit::have("/bin/abi-cred") {
         return ktest::fail("no /bin/abi-cred in this image (no musl sysroot when it was built)");
     }
     let (code, out) = run("/bin/abi-cred", &["/bin/abi-cred", "root"], 0)?;
@@ -297,7 +297,7 @@ ktest!("ab.cred.files", Safe, files);
 /// File access follows setfsuid, setuid and the supplementary groups without an execve (Linux
 /// fs/namei.c `acl_permission_check`, kernel/groups.c `in_group_p`).
 fn files() -> TestResult {
-    if !crate::ab7_ktests::have("/bin/abi-cred") {
+    if !crate::ktest_kit::have("/bin/abi-cred") {
         return ktest::fail("no /bin/abi-cred in this image (no musl sysroot when it was built)");
     }
     let (code, out) = run("/bin/abi-cred", &["/bin/abi-cred", "files"], 0)?;

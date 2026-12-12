@@ -11,6 +11,8 @@
 //! RTW89_SKIP_FAKE=1 skips (with a line on stderr), but never with BITSOS_GATE or CI set.
 
 mod common;
+#[path = "common/lines.rs"]
+mod lines;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -48,12 +50,6 @@ fn skip(test: &str) -> bool {
         return true;
     }
     false
-}
-
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"))
 }
 
 fn ld<T: std::fmt::Display>(a: &[T]) -> String {
@@ -148,10 +144,10 @@ struct Files {
 }
 
 fn files() -> Files {
-    let fw = std::fs::read(wlan_dir().join("firmware/rtw8852b_fw-2.bin")).expect("fw-2.bin");
+    let fw = std::fs::read(common::wlan_dir().join("firmware/rtw8852b_fw-2.bin")).expect("fw-2.bin");
     Files {
         fw: Rc::new(Firmware::parse(fw, 1, false).expect("rtw89_fw_recognize")),
-        efuse_log: std::fs::read(wlan_dir().join("kit/efuse-log.bin")).expect("efuse-log.bin"),
+        efuse_log: std::fs::read(common::wlan_dir().join("kit/efuse-log.bin")).expect("efuse-log.bin"),
     }
 }
 
@@ -528,7 +524,7 @@ fn inputs(f: &Files, out: &mut Vec<String>) {
                 for ntx in 0..2 {
                     for rs in 0..3 {
                         for bf in 0..2 {
-                            v.push(txpwr::read_txpwr_limit(&t, &r, band, bw, ntx, rs, bf, ch));
+                            v.push(txpwr::read_txpwr_limit(&t, &r, txpwr::LimitKey { band, bw, ntx, rs, bf, ch }));
                         }
                     }
                 }
@@ -888,7 +884,7 @@ fn chan_equals_the_js_module() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake/chan-js.mjs");
     let res = Command::new("node")
         .arg(&script)
-        .env("WLAN_TOOLS", wlan_dir())
+        .env("WLAN_TOOLS", common::wlan_dir())
         .output()
         .expect("node (RTW89_SKIP_FAKE=1 skips this test)");
     assert!(
@@ -903,20 +899,7 @@ fn chan_equals_the_js_module() {
         .map(String::from)
         .collect();
     let ours = rust_side();
-    let mut scen = String::new();
-    for (i, (a, j)) in ours.iter().zip(&js).enumerate() {
-        if j.starts_with("## ") {
-            scen = j.clone();
-        }
-        assert_eq!(
-            a,
-            j,
-            "line {} ({scen}) differs: Rust {a:?}, JS {j:?}\n  Rust before: {:?}",
-            i + 1,
-            &ours[i.saturating_sub(4)..i]
-        );
-    }
-    assert_eq!(ours.len(), js.len(), "line count (Rust vs JS)");
+    lines::compare(&ours, &js);
     let scenarios = js.iter().filter(|l| l.starts_with("## ")).count();
     assert_eq!(scenarios, 94, "the JS side's scenarios");
     // the oracle really switched channels and loaded the tables

@@ -19,6 +19,7 @@
 mod codes;
 
 use std::process::exit;
+use svcevents::q;
 use usys::dev::{ioctl_buf, ioctl_val};
 
 const O_NONBLOCK: usize = 0o4000;
@@ -144,7 +145,7 @@ fn query(dev: &str, ty: u16, code: u16) -> i32 {
         }
     };
     let r = state(fd, ty);
-    let _ = usys::close(fd);
+    close_own(fd);
     match r {
         Ok(set) => {
             if set.contains(&code) {
@@ -245,7 +246,7 @@ fn list(dir: &str) -> i32 {
         let path = format!("{dir}/{n}");
         match open(&path).and_then(|fd| {
             let r = string(fd, 0x06);
-            let _ = usys::close(fd);
+            close_own(fd);
             r
         }) {
             Ok(name) => println!("{path}:\t{name}"),
@@ -304,8 +305,7 @@ fn describe(fd: usize) -> Result<(), usys::Errno> {
 }
 
 fn event_line(e: &[u8]) -> (String, bool) {
-    let i64at = |o: usize| i64::from_le_bytes(e[o..o + 8].try_into().unwrap_or([0; 8]));
-    let (sec, usec) = (i64at(0), i64at(8));
+    let (sec, usec) = (i64_at(e, 0), i64_at(e, 8));
     let ty = u16::from_le_bytes([e[16], e[17]]);
     let code = u16::from_le_bytes([e[18], e[19]]);
     let value = i32::from_le_bytes([e[20], e[21], e[22], e[23]]);
@@ -325,11 +325,39 @@ const SYN_DROPPED: u16 = 3;
 
 /// Reads events until the count or the deadline; Ok(true) when the count was reached (or none was asked).
 /// `clock_bad` counts events whose time lies after the monotonic clock's now (with `--monotonic`).
+/// The 8 bytes at `o` of an event (its time fields).
+fn i64_at(e: &[u8], o: usize) -> i64 {
+    i64::from_le_bytes(std::array::from_fn(|k| e[o + k]))
+}
+
+/// An error the program goes on after (B6): one line to stderr and the journal.
+fn report(name: &str, fields: &str) {
+    svcevents::shared("evtest").emit(svcevents::Level::Warn, name, fields);
+}
+
+/// The first failed write of stdout is reported; the rest are the same state. (A reader that left ends evtest by
+/// SIGPIPE, as the C evtest.)
+fn written(r: std::io::Result<()>, lost: &mut bool) {
+    if let Err(e) = r
+        && !std::mem::replace(lost, true)
+    {
+        report("stdout.failed", &format!("err={}", q(&e.to_string())));
+    }
+}
+
+/// close of an fd this program opened (EBADF cannot be); a device's own error at close is reported.
+fn close_own(fd: usize) {
+    if let Err(e) = usys::close(fd) {
+        report("close.failed", &format!("fd={fd} err={}", e.name()));
+    }
+}
+
 fn read_events(fd: usize, count: Option<u64>, timeout_ns: Option<u64>, monotonic: bool, clock_bad: &mut u64) -> Result<bool, usys::Errno> {
     let end = timeout_ns.map(|ns| usys::mono_ns().saturating_add(ns));
     let mut seen = 0u64;
     let mut buf = vec![0u8; EVENT_SIZE * 64];
     let mut out = std::io::stdout().lock();
+    let mut lost = false;
     use std::io::Write;
     loop {
         if count.is_some_and(|c| seen >= c) {
@@ -363,17 +391,16 @@ fn read_events(fd: usize, count: Option<u64>, timeout_ns: Option<u64>, monotonic
         let now = usys::mono_ns();
         for e in buf[..n].chunks_exact(EVENT_SIZE) {
             let (l, syn) = event_line(e);
-            let _ = writeln!(out, "{l}");
+            written(writeln!(out, "{l}"), &mut lost);
             if monotonic {
-                let i64at = |o: usize| i64::from_le_bytes(e[o..o + 8].try_into().unwrap_or([0; 8]));
-                let t = (i64at(0) as u64).saturating_mul(1_000_000_000).saturating_add(i64at(8) as u64 * 1000);
+                let t = (i64_at(e, 0) as u64).saturating_mul(1_000_000_000).saturating_add(i64_at(e, 8) as u64 * 1000);
                 if t > now {
                     *clock_bad += 1;
-                    let _ = writeln!(out, "  (event time after the monotonic clock's now)");
+                    written(writeln!(out, "  (event time after the monotonic clock's now)"), &mut lost);
                 }
             }
             if syn && u16::from_le_bytes([e[18], e[19]]) == SYN_DROPPED {
-                let _ = writeln!(out, "{}", resync_line(fd));
+                written(writeln!(out, "{}", resync_line(fd)), &mut lost);
             }
             if !syn {
                 seen += 1;
@@ -382,13 +409,13 @@ fn read_events(fd: usize, count: Option<u64>, timeout_ns: Option<u64>, monotonic
                 }
             }
         }
-        let _ = out.flush();
+        written(out.flush(), &mut lost);
     }
 }
 
 fn main() {
     // `evtest ... | head` ends quietly, as the C evtest does (Rust's runtime ignores SIGPIPE).
-    let _ = usys::rt_sigaction_simple(13, false);
+    usys::rt_sigaction_simple(13, false).expect("SIGPIPE's action can always be set");
     let a = args();
     let Some(dev) = a.device.clone() else { exit(list(&a.dir)) };
     if let Some((ty, code)) = a.query {
@@ -425,13 +452,17 @@ fn main() {
     }
     println!("Testing ... (interrupt to exit)");
     use std::io::Write;
-    let _ = std::io::stdout().flush();
+    written(std::io::stdout().flush(), &mut false);
     let mut clock_bad = 0;
     let r = read_events(fd, a.count, a.timeout_ns, a.monotonic, &mut clock_bad);
-    if a.grab {
-        let _ = ioctl_val(fd, EVIOCGRAB, 0);
+    // A device that went away (ENODEV, the read's own end) holds no grab any more.
+    if a.grab
+        && let Err(e) = ioctl_val(fd, EVIOCGRAB, 0)
+        && e.0 != 19
+    {
+        report("ungrab.failed", &format!("dev={} err={}", q(&dev), e.name()));
     }
-    let _ = usys::close(fd);
+    close_own(fd);
     if clock_bad > 0 {
         eprintln!("evtest: {clock_bad} event times after the monotonic clock's now");
         exit(1);

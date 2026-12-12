@@ -311,3 +311,130 @@ fn hooks() -> TestResult {
     Ok(())
 }
 ktest!("rb.trace.hooks", Safe, hooks);
+
+/// The `trace.lock_hold` entries of lock `name` since `t0`, each with its fields (after the entry's head
+/// `~cpu.pos [time] L subsystem name`).
+fn holds_of(name: &str, t0: u64) -> Result<Vec<String>, String> {
+    let got = call_tool("events", &alloc::format!(r#"{{"from":{},"source":"trace","name":"trace.lock_hold","fields":"lock={name}"}}"#, secs(t0)))
+        .map_err(err)?;
+    Ok(got.lines().filter(|l| l.contains(" trace.lock_hold ")).filter_map(|l| l.find("lock=").map(|i| String::from(&l[i..]))).collect())
+}
+
+fn field<'a>(l: &'a str, key: &str) -> Option<&'a str> {
+    klog::fields::value_of(l, key)
+}
+
+/// W67: a kernel thread holds a mutex and sleeps across three slices while this thread waits for it: the waiter's
+/// `trace.lock_hold` entries name the holder's thread id, that it sleeps, the line it took the lock on (this file)
+/// and a hold that grows, and `events` finds them by the lock's name. Then the holder's other states as the
+/// scheduler has them: a holder that itself waits for another mutex is `on_lock` (the priority-passing book), one
+/// that computes is `running` or `ready`. Fails without the long-wait hook, the scheduler's holder state (or with
+/// its states mixed up) or the call site carried through `lock`.
+fn lock_hold() -> TestResult {
+    static M: ksync::Mutex<()> = ksync::Mutex::named("rbtest.hold", ());
+    static HOLDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if !klog::trace::enabled(Kind::LockHold) {
+        return ktest::fail("trace kind hold is off (CONFIG trace=)");
+    }
+    TAKEN.store(false, Ordering::Release);
+    let t0 = klog::now();
+    let line = line!() + 2;
+    let h = sched::spawn("rbtest-holder", sched::Class::Normal, || {
+        let _g = M.lock();
+        HOLDER.store(ksync::thread_id(), Ordering::Release);
+        TAKEN.store(true, Ordering::Release);
+        // Half a slice off the waiter's slice beat: no report meets the holder awake on its way to the release.
+        sched::sleep_ms((3 * ksync::HOLD_SLICE_NS + ksync::HOLD_SLICE_NS / 2) / 1_000_000);
+    })
+    .map_err(|e| alloc::format!("spawn: {e:?}"))?;
+    while !TAKEN.load(Ordering::Acquire) {
+        sched::sleep_ms(1);
+    }
+    drop(M.lock());
+    h.join();
+    let holder = HOLDER.load(Ordering::Acquire);
+    let lines = holds_of("rbtest.hold", t0)?;
+    kassert!(lines.len() >= 2, "a wait of three and a half slices gave {} hold entries: {lines:?}", lines.len());
+    let want = alloc::format!("holder={holder} state=sleeping site={}:{line} held_ms=", file!());
+    for l in &lines {
+        kassert!(l.contains(&want), "{l} lacks {want}");
+    }
+    let held = |l: &String| field(l, "held_ms").and_then(|v| v.parse::<u64>().ok());
+    kassert!(lines.iter().all(|l| held(l).is_some()), "every entry has its held_ms: {lines:?}");
+    kassert!(lines.windows(2).all(|p| held(&p[1]) > held(&p[0])), "the hold grows: {lines:?}");
+    holder_on_lock()?;
+    holder_computing()
+}
+ktest!("rb.trace.lock_hold", Safe, lock_hold);
+
+/// A holder of lock A that waits for lock B (held by a third thread that sleeps four slices) is reported `on_lock`
+/// by A's waiter. The order is A before B, as in every thread here (build rule 10).
+fn holder_on_lock() -> TestResult {
+    static A: ksync::Mutex<()> = ksync::Mutex::named("rbtest.hold_a", ());
+    static B: ksync::Mutex<()> = ksync::Mutex::named("rbtest.hold_b", ());
+    static MIDDLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static B_TAKEN: AtomicBool = AtomicBool::new(false);
+    static A_TAKEN: AtomicBool = AtomicBool::new(false);
+    B_TAKEN.store(false, Ordering::Release);
+    A_TAKEN.store(false, Ordering::Release);
+    let t0 = klog::now();
+    let last = sched::spawn("rbtest-hold-b", sched::Class::Normal, || {
+        let _b = B.lock();
+        B_TAKEN.store(true, Ordering::Release);
+        sched::sleep_ms(4 * ksync::HOLD_SLICE_NS / 1_000_000);
+    })
+    .map_err(|e| alloc::format!("spawn: {e:?}"))?;
+    while !B_TAKEN.load(Ordering::Acquire) {
+        sched::sleep_ms(1);
+    }
+    let middle = sched::spawn("rbtest-hold-ab", sched::Class::Normal, || {
+        let _a = A.lock();
+        MIDDLE.store(ksync::thread_id(), Ordering::Release);
+        A_TAKEN.store(true, Ordering::Release);
+        drop(B.lock());
+    })
+    .map_err(|e| alloc::format!("spawn: {e:?}"))?;
+    while !A_TAKEN.load(Ordering::Acquire) {
+        sched::sleep_ms(1);
+    }
+    // The middle thread is asleep on B by now (it spins at most 20 us on a holder that is not running).
+    sched::sleep_ms(20);
+    drop(A.lock());
+    middle.join();
+    last.join();
+    let id = MIDDLE.load(Ordering::Acquire);
+    let lines = holds_of("rbtest.hold_a", t0)?;
+    let on_lock = lines.iter().filter(|l| field(l, "holder") == Some(&*alloc::format!("{id}")) && field(l, "state") == Some("on_lock")).count();
+    kassert!(on_lock >= 2, "A's waiter named the holder {id} waiting on B in {on_lock} of its entries, want 2: {lines:?}");
+    Ok(())
+}
+
+/// A holder that computes without sleeping for two slices is reported `running` (or `ready`, when the waiter's
+/// report took its CPU), never `sleeping` or `on_lock`.
+fn holder_computing() -> TestResult {
+    static M: ksync::Mutex<()> = ksync::Mutex::named("rbtest.hold_busy", ());
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    TAKEN.store(false, Ordering::Release);
+    let t0 = klog::now();
+    let h = sched::spawn("rbtest-hold-busy", sched::Class::Normal, || {
+        let _g = M.lock();
+        TAKEN.store(true, Ordering::Release);
+        let end = klog::now() + 2 * ksync::HOLD_SLICE_NS + ksync::HOLD_SLICE_NS / 2;
+        while klog::now() < end {
+            core::hint::spin_loop();
+        }
+    })
+    .map_err(|e| alloc::format!("spawn: {e:?}"))?;
+    while !TAKEN.load(Ordering::Acquire) {
+        sched::sleep_ms(1);
+    }
+    drop(M.lock());
+    h.join();
+    let lines = holds_of("rbtest.hold_busy", t0)?;
+    kassert!(lines.len() >= 2, "a wait of two slices gave {} hold entries: {lines:?}", lines.len());
+    for l in &lines {
+        kassert!(matches!(field(l, "state"), Some("running" | "ready")), "a computing holder reported as {l}");
+    }
+    Ok(())
+}

@@ -1,0 +1,46 @@
+# WZ (wave 61, build rule 11): BitsOS's own programs started as the normal user (uid 1000) in QEMU, without a
+# screen: how each ends and what it says on stderr (host/tests/ab/40-user-start.sh, host/tests/ab/user_start.py).
+# Format (user_start.py has it whole): <name> <end> <stderr> <seconds> <program> [args...] [| <text> ...]
+#   end: an exit code, or `ready` (runs on, ended after <seconds>, green when every <text> came); stderr: empty,
+#   some (a usage error) or any. The services init starts as root (settingsd, bitspkgd, bitsjournal, bitsmcp,
+#   bitssnap, bitsinstall, bitsaccess, bitsbench) are checked by their help or usage only: a second copy as uid
+#   1000 would be refused by design; settingsd's client (`status`) is the user's way in and runs whole. The
+#   programs that run as uid 1000 do their real work here.
+procs_list           0 empty 30  procs
+procs_probe          0 empty 30  procs --probe
+procs_selftest       0 empty 60  procs --selftest
+procs_help           0 empty 10  procs --help
+procs_usage          2 some  10  procs --bogus
+fetch_help           0 empty 10  fetch --help
+fetch_version        0 empty 10  fetch --version
+fetch_usage          2 some  10  fetch
+bits_help            0 empty 10  bits --help
+bitsrun_usage        2 some  10  bitsrun --help
+bitssnap_help        0 empty 10  bitssnap --help
+bitssnap_usage       2 some  10  bitssnap bogus
+bitspkg_usage        2 some  10  bitspkg
+evtest_help          0 empty 10  evtest --help
+fbtest_help          0 empty 10  fbtest --help
+memstress_help       0 empty 10  memstress --help
+memstress_touch      0 empty 60  memstress touch
+stress_short         0 any   30  stress -t 1 -s 1 -q
+blkbench_usage       2 some  10  blkbench
+bitsprof_usage       2 some  10  bitsprof
+# STB: the set-uid sudo and passwd as the user: euid 0 from the kernel, sudo's own refusals (no password typed).
+sudo_version         0 empty 10  sudo -V
+sudo_usage           1 some  10  sudo -Q
+sudo_no_password     1 some  20  sudo -n true
+passwd_first         1 some  10  passwd --first
+# Files as the user: his own home and /tmp are his to write (bitspkg's round trip: hard links, flock, read-only
+# folders, a private settingsd); the root-owned /data is not (release 187's Notepad).
+bitspkg_home         0 any   300 bitspkg selftest /data/home/1000/wz-uid-bitspkg
+bitspkg_tmp          0 any   300 bitspkg selftest /tmp/wz-uid-bitspkg
+bitspkg_data_refused 1 some  30  bitspkg selftest /data/wz-uid-refused | Permission denied
+settingsd_status     0 empty 30  settingsd status
+settingsd_usage      2 some  10  settingsd --bogus
+assist_help          0 empty 10  assist --help
+bitsjournal_help     0 empty 10  bitsjournal --help
+bitsmcp_help         0 empty 10  bitsmcp --help
+bitsaccess_help      0 empty 10  bitsaccess --help
+ctxd_help            0 empty 10  ctxd --help
+portald_usage        2 some  10  portald --bogus

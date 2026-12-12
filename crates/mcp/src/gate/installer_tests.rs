@@ -42,9 +42,9 @@ fn someone_else() -> Result<u32, String> {
 }
 
 fn gate(check: fn() -> Result<u32, String>) -> Gate {
-    let mut cfg = ServerConfig::new(TOKEN);
-    cfg.addr.port = 8766;
-    Gate::new(cfg, Arc::new(crate::host::StdEnv), &TOOLS, None, Mode::Both).with_check(check)
+    let mut cfg = Config::new(TOKEN);
+    cfg.port = 8766;
+    Gate::new(cfg, Arc::new(crate::host::StdEnv), &TOOLS, None).with_check(check)
 }
 
 fn authed(g: &Gate) -> AtomicBool {
@@ -77,9 +77,9 @@ fn next(g: &Gate, seat: u64) -> inst::Asked {
 fn only_the_installer_claims_and_only_once() {
     let a = AtomicBool::new(false);
     // The real check without the process layer's hook: nobody is the installer.
-    let mut cfg = ServerConfig::new(TOKEN);
-    cfg.addr.port = 8766;
-    let real = Gate::new(cfg, Arc::new(crate::host::StdEnv), &TOOLS, None, Mode::Both);
+    let mut cfg = Config::new(TOKEN);
+    cfg.port = 8766;
+    let real = Gate::new(cfg, Arc::new(crate::host::StdEnv), &TOOLS, None);
     assert_eq!(real.command_as(5, &a, b"claim"), Err(EPERM));
     assert_eq!(gate(someone_else).command_as(5, &a, b"claim"), Err(EPERM));
     let g = gate(the_installer);
@@ -196,11 +196,17 @@ fn the_action_after_the_answer_waits_for_it() {
         assert!(format!("{r:?}").contains("rebooting once"), "{r:?}");
     });
     assert_eq!(AFTER.load(Ordering::SeqCst), before, "not before the answer had time to travel");
-    while AFTER.load(Ordering::SeqCst) == before && t0.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    moved_past(&AFTER, before);
     assert_eq!(AFTER.load(Ordering::SeqCst), before + 1, "the action ran once");
     assert!(t0.elapsed() >= Duration::from_millis(900), "after the grace: {:?}", t0.elapsed());
+}
+
+/// Waits up to 5 s until `counter` moved past `before` (an action after the answer runs on a thread of its own).
+fn moved_past(counter: &AtomicUsize, before: usize) {
+    let t0 = Instant::now();
+    while counter.load(Ordering::SeqCst) == before && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn req(tool: &str) -> Request {
@@ -232,4 +238,72 @@ fn no_holder_no_queue() {
     assert!(b.release(5));
     assert!(b.ask(req("system_pin")).is_none(), "released: refused at once, not after 300 s");
     assert_eq!(b.waiting(), 0);
+}
+
+/// Every thread the machinery started in `a_confirmed_reboot_and_its_action_run_interactive`, with its class.
+static SPAWNED: std::sync::Mutex<Vec<(String, crate::shared::Urgency)>> = std::sync::Mutex::new(Vec::new());
+
+/// Actions after an answer of `urgent_reboot`.
+static URGENT_AFTER: AtomicUsize = AtomicUsize::new(0);
+
+fn urgent_reboot(ctx: &ToolContext, _: &Json) -> ToolResult {
+    if !ctx.after_answer(alloc::boxed::Box::new(|| {
+        URGENT_AFTER.fetch_add(1, Ordering::SeqCst);
+    })) {
+        return Err(ToolError::Failed(String::from("no answer to wait for")));
+    }
+    Ok(vec![ToolOutput::Text(String::from("rebooting once this answer is out"))])
+}
+
+/// The tools of that test (counters of their own: the tests run side by side).
+static URGENT_TOOLS_T: [ToolEntry; 2] = [
+    ToolEntry { name: "hw_info", description: "Facts.", input_schema: r#"{"type":"object"}"#, owner: "MC", safety: Safety::Read, local: false, handler: facts },
+    ToolEntry { name: "reboot", description: "Reboot.", input_schema: r#"{"type":"object"}"#, owner: "MC", safety: Safety::Change, local: false, handler: urgent_reboot },
+];
+
+/// `StdEnv` that writes down the class of each thread it starts.
+struct Recording;
+
+impl Env for Recording {
+    fn now_ns(&self) -> u64 {
+        crate::host::StdEnv.now_ns()
+    }
+    fn sleep_ns(&self, ns: u64) {
+        crate::host::StdEnv.sleep_ns(ns)
+    }
+    fn spawn(&self, name: &str, urgency: crate::shared::Urgency, f: alloc::boxed::Box<dyn FnOnce() + Send + 'static>) -> Result<(), crate::shared::SpawnFailed> {
+        SPAWNED.lock().unwrap().push((String::from(name), urgency));
+        crate::host::StdEnv.spawn(name, urgency, f)
+    }
+    fn wait(&self, wq: &ksync::WaitQueue, cond: &mut dyn FnMut() -> bool, timeout_ns: u64) -> bool {
+        crate::host::StdEnv.wait(wq, cond, timeout_ns)
+    }
+}
+
+/// W67-1: a confirmed `reboot` runs in a thread of class Interactive of its own (not a pooled Normal worker) and so
+/// does its action after the answer, so the remote reboot gets CPU under a game; every other tool keeps the Normal
+/// workers (B4: they may wait for a disk without a deadline). Without `URGENT_TOOLS` every thread here is Normal.
+#[test]
+fn a_confirmed_reboot_and_its_action_run_interactive() {
+    use crate::shared::Urgency::{Normal, Urgent};
+    let mut cfg = Config::new(TOKEN);
+    cfg.port = 8766;
+    let g = Gate::new(cfg, Arc::new(Recording), &URGENT_TOOLS_T, None).with_check(the_installer);
+    let a = authed(&g);
+    let i = AtomicBool::new(false);
+    g.command_as(5, &i, b"claim").unwrap();
+    let before = URGENT_AFTER.load(Ordering::SeqCst);
+    let plain = wire::encode_call(&Request { tool: "hw_info".into(), args: Json::parse("{}").unwrap(), timeout_ms: 5000, peer: "10.0.2.2:4000".into(), client: String::new() });
+    g.command_as(1, &a, &plain).unwrap();
+    std::thread::scope(|s| {
+        let h = s.spawn(|| g.command_as(1, &a, &install("reboot", "{}")));
+        let x = next(&g, 5);
+        g.command_as(5, &i, &decide(x.id, true, "dialog")).unwrap();
+        h.join().unwrap().unwrap();
+    });
+    moved_past(&URGENT_AFTER, before);
+    let got = SPAWNED.lock().unwrap().clone();
+    let want: Vec<(String, crate::shared::Urgency)> =
+        [("mcp-worker", Normal), (crate::worker::URGENT_WORKER, Urgent), (crate::shared::AFTER_THREAD, Urgent)].iter().map(|(n, u)| (String::from(*n), *u)).collect();
+    assert_eq!(got, want);
 }

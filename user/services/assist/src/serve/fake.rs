@@ -104,7 +104,7 @@ struct FakeTools<'a> {
 }
 
 fn probe() -> ToolSpec {
-    ToolSpec { name: PROBE.into(), description: "Changes nothing (assist-fake-serve).".into(), schema: json::parse(r#"{"type":"object","properties":{"was":{"type":"string"}}}"#).unwrap_or_else(|_| Json::obj()), class: Class::Change }
+    ToolSpec { name: PROBE.into(), description: "Changes nothing (assist-fake-serve).".into(), schema: json::parse(r#"{"type":"object","properties":{"was":{"type":"string"}}}"#).expect("the schema text is JSON"), class: Class::Change }
 }
 
 impl ToolSource for FakeTools<'_> {
@@ -182,7 +182,9 @@ fn serve_model(s: TcpStream, brain: &Mutex<Brain>) {
             return;
         }
         if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            len = v.trim().parse().unwrap_or(0);
+            // A length that is not a number is the client's bug: answered as one, not read as an empty request.
+            let Ok(n) = v.trim().parse() else { return refuse(&mut w, "Content-Length is not a number") };
+            len = n;
         }
         if line == "\r\n" {
             break;
@@ -192,7 +194,8 @@ fn serve_model(s: TcpStream, brain: &Mutex<Brain>) {
     if r.read_exact(&mut body).is_err() {
         return;
     }
-    let req = json::parse(&String::from_utf8_lossy(&body)).unwrap_or_else(|_| Json::obj());
+    // A request that is not JSON would get the unscripted answer and let a test pass for the wrong reason.
+    let Ok(req) = json::parse(&String::from_utf8_lossy(&body)) else { return refuse(&mut w, "the request is not JSON") };
     let last = match req.get("messages") {
         Some(Json::Arr(m)) => m.last().cloned().unwrap_or_else(Json::obj),
         _ => Json::obj(),
@@ -206,7 +209,14 @@ fn serve_model(s: TcpStream, brain: &Mutex<Brain>) {
     std::thread::sleep(Duration::from_millis(round.wait_ms));
     let n = brain.lock().unwrap_or_else(PoisonError::into_inner).n;
     let body = stream(&round, n);
+    // A client that gets no answer fails on its own side.
     let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+}
+
+/// A request the fake provider cannot take: 400 with the reason, which the client's error shows.
+fn refuse(w: &mut impl Write, why: &str) {
+    eprintln!("assist-fake-serve: {why}");
+    let _ = write!(w, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{why}", why.len());
 }
 
 /// The service with `script` on `listen`; the chats in `chats`. Returns when it listens.
@@ -234,14 +244,14 @@ pub fn start(listen: &std::path::Path, chats: PathBuf, script: Script) -> std::i
     ] {
         v.insert(k.to_string(), Json::from(val));
     }
-    let uid = usys::geteuid().ok().and_then(|u| u32::try_from(u).ok()).unwrap_or(0);
-    let gate = Gate { uid, seen: Box::new(move |_| Peer { pid: 1, uid: Some(uid), exe: Some("/boot/BITSOS2/bin/bitscomp".into()), by: Source::Kernel }), holder: Box::new(|| Ok(None)) };
+    let uid = u32::try_from(usys::geteuid().expect("geteuid cannot fail")).expect("a uid fits u32");
+    let gate = Gate { uid, seen: Box::new(move |_| Peer { pid: 1, uid: Some(uid), exe: Some("/boot/BITSOS2/bin/bitscomp".into()), by: Source::Kernel, mcp_run: Some(false) }), holder: Box::new(|| Ok(None)) };
     let parts = Parts {
         settings: Arc::new(Mem(Mutex::new(v))),
         tools: Box::new(|_, seat: Seat<'_>| Box::new(FakeTools { desk: seat.desk.map(|d: &dyn Desk| DeskTools::new(d)) })),
         budget: Box::new(|| 64 << 20),
         gate,
-        events: Events::system(),
+        events: Events::system("assist"),
         question_wait: super::QUESTION_WAIT,
         desk_wait: super::DESK_WAIT,
         stranger_idle: super::conn::STRANGER_IDLE,
@@ -275,5 +285,28 @@ mod tests {
         assert_eq!(b.next("user", "was anderes").text, "Sonst.");
         assert_eq!(b.next("user", "noch was").text, UNSCRIPTED);
         assert!(Script::parse("kein json").is_err());
+    }
+
+    /// The answer of the fake provider to one raw request.
+    fn answer_to(request: &str) -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let brain = Mutex::new(Brain { answers: Vec::new(), rounds: VecDeque::new(), n: 0 });
+        c.write_all(request.as_bytes()).unwrap();
+        serve_model(s, &brain);
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_bad_length_or_a_body_that_is_not_json_is_refused_with_the_reason() {
+        let bad_len = answer_to("POST / HTTP/1.1\r\nContent-Length: viel\r\n\r\n");
+        assert!(bad_len.starts_with("HTTP/1.1 400 ") && bad_len.ends_with("Content-Length is not a number"), "{bad_len}");
+        let not_json = answer_to("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\nnein");
+        assert!(not_json.starts_with("HTTP/1.1 400 ") && not_json.ends_with("the request is not JSON"), "{not_json}");
+        let fine = answer_to("POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(fine.starts_with("HTTP/1.1 200 ") && fine.contains(UNSCRIPTED), "{fine}");
     }
 }

@@ -72,13 +72,6 @@ pub fn path(rundir: &Path) -> PathBuf {
     rundir.join(FILE)
 }
 
-/// Writes `text` to `p` through a temporary file and a rename, so a starting foot never reads half of it.
-pub fn write(p: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = p.with_extension("ini.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, p)
-}
-
 /// Whether `argv` starts foot (its program name, a path to it too).
 pub fn is_foot(argv0: &str) -> bool {
     Path::new(argv0).file_name().is_some_and(|n| n == "foot")
@@ -138,7 +131,8 @@ impl crate::state::App {
         let Some(p) = self.foot.path.clone() else { return };
         let text = ini(&self.settings);
         if text != self.foot.text {
-            match write(&p, &text) {
+            // Written whole, so a starting foot never reads half of it.
+            match crate::swap_file::write(&p, &text) {
                 Ok(()) => {
                     self.foot.ready = true;
                     eprintln!("bitscomp: foot colours written to {}", p.display());
@@ -146,7 +140,7 @@ impl crate::state::App {
                 Err(e) => {
                     // Fallback: foot's own colours (a stale file would show an old theme).
                     self.foot.ready = false;
-                    let _ = std::fs::remove_file(&p);
+                    crate::rundir::remove_if_there(&p, "foot.remove_failed");
                     eprintln!("bitscomp: foot colours: {}: {e} (new terminals use foot's own colours)", p.display());
                 }
             }

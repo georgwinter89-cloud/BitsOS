@@ -46,7 +46,7 @@ enum BuddySrc {
     /// The boot allocator, once the kernel installed it.
     Boot,
     /// A given allocator (host tests).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Fixed(Option<&'static Buddy>),
 }
 
@@ -268,6 +268,7 @@ impl PageSrc {
     fn buddy(&self) -> Option<&'static Buddy> {
         match self.buddy {
             BuddySrc::Boot => boot_buddy(),
+            #[cfg(test)]
             BuddySrc::Fixed(b) => b,
         }
     }

@@ -153,7 +153,9 @@ fn buf(bo: &mut Bump, l: &Layout, size: u64, align: u64) -> Result<Buf, PspError
 /// stage runs on (MCP's 64 KiB).
 static ZEROS: [u8; 0x1_0000] = [0; 0x1_0000];
 
-fn zero(hw: &mut dyn Hw, mc: u64, bytes: u64) -> Result<(), PspError> {
+/// `bytes` of the card's memory at `mc` zeroed: every stage's one clear (the secure processor's buffers, the
+/// applications' shared buffers, the DMUB's windows).
+pub fn zero(hw: &mut dyn Hw, mc: u64, bytes: u64) -> Result<(), PspError> {
     let mut at = 0;
     while at < bytes {
         let n = (bytes - at).min(ZEROS.len() as u64);

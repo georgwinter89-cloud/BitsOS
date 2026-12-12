@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""DB2 through MCP (`run` is uid 1000): the probe's run as bitsaccess answers it (C5 and the MCP tool access_log).
+"""DB2 through MCP (`run` is uid 1000): the probe's run as bitsaccess answers it through the MCP tool access_log
+(the assistant's way); RV-10: the socket refuses `bitsaccess query` that MCP's `run` started (uid 1000, not the
+desktop), and answers root at the console (typed on the USB keyboard through QMP) the same as the tool.
 
-Usage: werhatwas_check.py <mcp host port> <token> <run dir>
+Usage: werhatwas_check.py <mcp host port> <token> <run dir> <qmp socket>
 """
 import http.client
 import json
@@ -10,7 +12,12 @@ import re
 import sys
 import time
 
-PORT, TOKEN, RUN_DIR = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mcp"))
+import root_console  # noqa: E402  (the root console shell through QMP)
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
+
+PORT, TOKEN, RUN_DIR, QMP = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 PROBE = "/bin/access-probe"
 DEVICES = "/dev/snd/pcmC0D0c,/dev/ntsync"
 next_id = 0
@@ -38,7 +45,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "db2", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -51,8 +58,11 @@ def text_of(j):
     return "\n".join(i.get("text", "") for i in j.get("result", {}).get("content", []) if i.get("type") == "text")
 
 
-def run(c, path, args, timeout_ms=60000):
-    j = rpc(c, "tools/call", {"name": "run", "arguments": {"path": path, "args": args, "timeout_ms": timeout_ms}})
+def run(c, path, args, stdin=None, timeout_ms=60000):
+    a = {"path": path, "args": args, "timeout_ms": timeout_ms}
+    if stdin is not None:
+        a["stdin"] = stdin
+    j = rpc(c, "tools/call", {"name": "run", "arguments": a})
     text = text_of(j)
     m = re.match(r"pid \d+ ended: exit (\d+)\n--- stdout \(\d+ bytes\) ---\n(.*)\n?--- stderr \(\d+ bytes\) ---\n(.*)", text, re.S)
     if j.get("result", {}).get("isError") or not m:
@@ -61,11 +71,14 @@ def run(c, path, args, timeout_ms=60000):
 
 
 def query(c, op, **args):
-    code, out, err = run(c, "/bin/bitsaccess", ["query", op] + [f"{k}={v}" for k, v in args.items()])
-    if code != 0:
+    """The MCP tool access_log's answer (bitsaccess's `query::answer`); None while the tool is not registered."""
+    j = rpc(c, "tools/call", {"name": "access_log", "arguments": {"op": op, **args}})
+    if j.get("result", {}).get("isError"):
         return None
-    j = json.loads(out)
-    return j.get("result")
+    try:
+        return json.loads(text_of(j)).get("result")
+    except ValueError:
+        return None
 
 
 def serial():
@@ -83,21 +96,31 @@ def wait(what, secs, test):
 
 
 def settings_set(c, key, value):
+    """A7 (STA): access.* is a system setting: this uid 1000 program is refused, root at the console changes it."""
     code, out, err = run(c, "/bin/settings", ["set", key, value])
+    need(code != 0 and "needs_root" in out + err, f"uid 1000 may not set {key} (needs_root)", out + err)
+    said = root_console.as_root(run, c, QMP, os.path.join(RUN_DIR, "serial.log"), f"/bin/settings set {key} {value}", "abset")
+    code = 0 if said.rstrip().endswith("code=0") else 1
+    out, err = said, ""
     if code != 0:
         # Why settingsd has no such key: bitsaccess's own view and its log lines.
         _, mine, why = run(c, "/bin/bitsaccess", ["settings"])
         logs = text_of(rpc(c, "tools/call", {"name": "log", "arguments": {}}))
         lines = [l for l in logs.splitlines() if "bitsaccess" in l or "settingsd" in l or "bitsjournal" in l]
         print("--- bitsaccess settings:", mine, why, "--- log:", "\n".join(lines[-40:]), sep="\n")
-    need(code == 0, f"settings set {key} {value}", out + err)
+    need(code == 0, f"root's settings set {key} {value}", out + err)
 
 
 def main():
     c = connect(400)
     wait("bitsaccess started", 300, lambda: "started the access log /bin/bitsaccess" in serial())
     wait("bitsaccess keeps the log on /data", 300, lambda: "bitsaccess: /data/system/access:" in serial())
-    wait("bitsaccess answers its socket", 120, lambda: query(c, "summary", since_s=60) is not None)
+    wait("bitsaccess answers the MCP tool access_log", 120, lambda: query(c, "summary", since_s=60) is not None)
+    # RV-10 with the real rights: a command of uid 1000 that MCP's `run` started is not the desktop, so the socket
+    # refuses it at accept (the label's program id), whatever it asks.
+    code, out, err = run(c, "/bin/bitsaccess", ["query", "summary", "since_s=600"])
+    need(code == 0 and "nur für den Desktop und root" in out and "programs" not in out, "the socket refuses a program of uid 1000 that MCP's run started", out + err)
+    wait("bitsaccess says why it refused", 30, lambda: re.search(r"sock\.refused: pid \d+ uid 1000: started by MCP's run", serial()))
     # It reads the kernel only once settingsd answered (Georg may have switched the log off); its first batch then
     # only learns what the boot touched, so the probe must come after it to be "new".
     wait("bitsaccess reads the kernel (settingsd answered)", 120, lambda: "bitsaccess: recording on" in serial())
@@ -128,13 +151,15 @@ def main():
     want_class = "mikrofon" if dev.endswith("c") and "/snd/" in dev else "andere"
     need([(x["class"], x["paths"], x["count"]) for x in p["devices"]] == [(want_class, [dev], 1)], f"one device, {dev}", p["devices"])
     need(p["rights"] == [], "no rights raised", p["rights"])
+    # Root at the console reads the socket itself: the real listener, its peer steps, deadlines and line reader.
+    said = root_console.as_root(run, c, QMP, os.path.join(RUN_DIR, "serial.log"), "/bin/bitsaccess query summary since_s=600 app=access-probe", "abroot")
+    need(said.rstrip().endswith("code=0"), "root's bitsaccess query ran", said)
+    by_root = json.loads(said.splitlines()[0]).get("result", {}).get("programs")
+    need(by_root and [x["app"] for x in by_root] == [PROBE] and by_root[0]["files"] == p["files"] and by_root[0]["net"] == p["net"], "the socket answers root at the console as the tool does", said)
     ev = query(c, "events", since_s=600, app="access-probe", kind="netclose")
     need(ev and len(ev["events"]) == 2 and sorted((e["tx"], e["rx"]) for e in ev["events"]) == [(0, 5), (5, 0)], "events: both closes with their bytes", ev)
     tools = rpc(c, "tools/list")
-    need(any(t["name"] == "access_log" for t in tools["result"]["tools"]), "access_log listed (mcp=kernel: the token opens everything)")
-    j = rpc(c, "tools/call", {"name": "access_log", "arguments": {"op": "summary", "since_s": 600, "app": "access-probe"}})
-    t = json.loads(text_of(j))
-    need(t["result"]["programs"][0]["files"] == p["files"], "access_log answers as the socket", t)
+    need(any(t["name"] == "access_log" for t in tools["result"]["tools"]), "access_log listed (the test image's full access: every tool)")
     code, st, _ = run(c, "/bin/cat", ["/proc/bitsos/access"])
     need(st.startswith("on=1 lost="), "/proc/bitsos/access: on", st)
     # bitsaccess registers its keys once settingsd listens (it asks every second until then).

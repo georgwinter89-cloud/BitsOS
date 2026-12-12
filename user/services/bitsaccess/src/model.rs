@@ -126,7 +126,7 @@ pub const DEVICE_CLASSES: [(&str, &str); 8] = [
 
 /// The class of a device node by its path (Linux's names, which V2 keeps).
 pub fn device_class(path: &str) -> &'static str {
-    let name = path.rsplit('/').next().unwrap_or("");
+    let name = path.rsplit_once('/').map_or(path, |(_, n)| n);
     if let Some(pcm) = path.strip_prefix("/dev/snd/pcm") {
         return if pcm.ends_with('c') { "mikrofon" } else { "ton" };
     }
@@ -158,11 +158,6 @@ pub fn device_name(class: &str) -> &'static str {
 /// The private root `folder` lies in (context.private_roots), if any.
 pub fn private_root<'a>(folder: &str, roots: &'a [String]) -> Option<&'a str> {
     roots.iter().map(|r| r.trim_end_matches('/')).find(|r| !r.is_empty() && (folder == *r || folder.strip_prefix(*r).is_some_and(|rest| rest.starts_with('/')))).map(|r| r as &str)
-}
-
-/// BitsOS's own programs: started by root, or shipped in /bin, /sbin or /usr/lib/bitsos.
-pub fn is_system(exe: &str, uid: u32) -> bool {
-    uid == 0 || is_system_path(exe)
 }
 
 /// Shipped with BitsOS: in /bin, /sbin or /usr/lib/bitsos (or the kernel's own, without a path).

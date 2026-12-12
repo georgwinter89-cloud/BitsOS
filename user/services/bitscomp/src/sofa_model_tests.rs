@@ -54,16 +54,16 @@ pub(crate) fn steam_root(d: &Path) -> PathBuf {
     root
 }
 
-/// Fake stick launchers (vkQuake, Brave, Cobalt, Steam) and the fake Steam root.
+/// Fake stick launchers (vkQuake, Brave, mpv, Steam) and the fake Steam root.
 pub(crate) fn roots(d: &Path) -> Roots {
     use std::os::unix::fs::PermissionsExt;
     let bin = d.join("bin");
-    for (id, name, cats, wm) in [("vkquake", "vkQuake", "Game;ActionGame;", ""), ("brave", "Brave", "Network;", ""), ("cobalt", "Cobalt", "AudioVideo;", ""), ("steam", "Steam", "Game;", "StartupWMClass=steam\n")] {
+    for (id, name, cats, wm) in [("vkquake", "vkQuake", "Game;ActionGame;", ""), ("brave", "Brave", "Network;", ""), ("mpv", "mpv", "AudioVideo;", ""), ("steam", "Steam", "Game;", "StartupWMClass=steam\n")] {
         put(&bin.join(format!("{id}.desktop")), &format!("[Desktop Entry]\nType=Application\nName={name}\nExec={id}\nCategories={cats}\n{wm}"));
         put(&bin.join(id), "#!/bin/sh\nexit 0\n");
         std::fs::set_permissions(bin.join(id), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    Roots { bin, apps: d.join("apps"), path: String::new(), steam: Some(steam_root(d)) }
+    Roots { bin, apps: d.join("apps"), path: String::new(), steam: Some(steam_root(d)), wine: None }
 }
 
 pub(crate) fn index(name: &str) -> Index {
@@ -77,7 +77,7 @@ fn tm(s: i64) -> libc::tm {
 }
 
 fn input<'a>(ix: &'a Index, play: &'a Book, sort: &'a str) -> Input<'a> {
-    Input { index: ix, play, favourites: &[], music: None, windows: false, sort, now: NOW, tm: &tm }
+    Input { index: ix, play, favourites: &[], music: None, sort, now: NOW, tm: &tm }
 }
 
 fn keys(t: &[Tile]) -> Vec<&str> {
@@ -174,26 +174,23 @@ fn the_empty_states_without_any_game_played() {
     let h = hero(&i);
     assert_eq!(h.key, None);
     assert_eq!((h.name.as_str(), h.line.as_str()), ("Bibliothek", "8 Programme · 1 Spiel"));
+    assert!(ix.entries.iter().any(|e| e.id == crate::library::EXPLORER_ID), "the library has the Datei-Explorer");
+    assert!(search_hits(&i, "Datei-Explorer").is_empty(), "the sofa mode neither counts nor finds it");
     assert_eq!(keys(&recent(&i, &h, 4)), ["vkquake"], "the installed games instead");
     assert_eq!(info(Coll::Musik, &[], &i), "Musik: noch nicht da");
     assert!(tiles(Coll::Musik, &i).is_empty());
     assert_eq!(count(Coll::Musik, &i), None);
 }
 
+/// YouTube is a web page in Brave (W67-3): a web favourite becomes a Brave tile that opens it fullscreen, without
+/// Brave one greyed tile; Musik shows the player's lists and albums.
 #[test]
-fn youtube_waits_while_other_windows_exist_and_brave_takes_web_favourites() {
-    let ix = index("yt");
+fn brave_takes_web_favourites_and_musik_the_players_lists() {
+    let ix = index("web");
     let play = Book::default();
     let favs = vec!["programm/terminal".to_string(), "https://www.elster.de/".to_string(), "youtube.com".to_string()];
     let mut i = input(&ix, &play, "az");
     i.favourites = &favs;
-    let yt = &tiles(Coll::YouTube, &i)[0];
-    assert_eq!((yt.greyed, yt.meta.as_str()), (false, "Cobalt"));
-    assert_eq!(yt.act, Act::Start { id: "cobalt".into(), extra: vec![], restore: true });
-    i.windows = true;
-    let yt = &tiles(Coll::YouTube, &i)[0];
-    assert_eq!((yt.greyed, yt.meta.as_str()), (true, "kommt bald"), "decision S1");
-    assert!(matches!(yt.act, Act::Refused(_)));
     let b = tiles(Coll::Brave, &i);
     assert_eq!(keys(&b), ["brave", "web:https://www.elster.de/", "web:youtube.com"]);
     assert_eq!(b[1].name, "elster.de");
@@ -254,10 +251,6 @@ fn the_search_finds_programs_best_first_and_starts_them_as_their_tiles_do() {
     assert!(search_hits(&i, "  ").is_empty(), "spaces find nothing");
     let b = search_hits(&i, "brave");
     assert_eq!(b[0].tile.act, Act::Start { id: "brave".into(), extra: vec!["--".into(), "--start-fullscreen".into()], restore: true }, "Brave fullscreen");
-    // Cobalt as a hit keeps decision S1: refused while windows exist.
-    let w = Input { windows: true, ..input(&ix, &play, "zuletzt") };
-    let c = search_hits(&w, "cobalt");
-    assert!(matches!(c[0].tile.act, Act::Refused(_)) && c[0].tile.greyed, "{:?}", c[0].tile.act);
     let web = brave_search(&i, "dungeon keeper 2");
     let want = vec!["https://search.brave.com/search?q=dungeon%20keeper%202".to_string(), "--".into(), "--start-fullscreen".into()];
     assert_eq!(web.act, Act::Start { id: "brave".into(), extra: want, restore: false });

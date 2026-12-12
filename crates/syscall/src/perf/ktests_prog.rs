@@ -6,14 +6,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use crate::ktest_kit::have;
 use ktest::{TestResult, kassert, ktest};
 
 const SEC: u64 = 1_000_000_000;
 const DIR: &str = "/tmp/so-perf-prof";
-
-fn have(path: &str) -> bool {
-    vfs::root_ns().lookup(path).is_ok()
-}
 
 /// Starts `argv` as `uid` with its output captured.
 fn start(argv: &[&str], uid: u32) -> Result<(Arc<proc::Process>, Arc<proc::stdio::Capture>), String> {

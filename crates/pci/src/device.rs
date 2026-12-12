@@ -252,7 +252,7 @@ pub fn is_enabled(at: Loc) -> bool {
 }
 
 /// A record exists for this function (enabled, saved or bound); `remove` frees it.
-pub fn has_record(at: Loc) -> bool {
+pub(crate) fn has_record(at: Loc) -> bool {
     STATE.lock().contains_key(&at)
 }
 

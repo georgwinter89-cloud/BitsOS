@@ -32,6 +32,13 @@ impl<const N: usize> Buf<N> {
         self.n = 0;
         self.cut = false;
     }
+    /// Formatted text appended. It cannot fail: `write_str` cuts what does not fit, and a value whose `Display`
+    /// refuses counts as cut too (`was_cut`).
+    pub fn put(&mut self, args: fmt::Arguments<'_>) {
+        if fmt::write(self, args).is_err() {
+            self.cut = true;
+        }
+    }
 }
 
 impl<const N: usize> Default for Buf<N> {

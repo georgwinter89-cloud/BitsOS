@@ -11,6 +11,10 @@
 #     it waits while the answer is "grants not loaded yet" and then says full access (exit 0); the kernel took
 #     the first table (access.loaded); the code injected by MCP send_keys and the code written into the real
 #     keyboard's evdev node by a program both neither confirm nor refuse, a real N then refuses.
+# proves: the pairing and access questions on the text console accept only the dialog's code typed on the real keyboard after the arm, never MCP's or an evdev writer's keys
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu -o pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-98-console}"
@@ -19,6 +23,8 @@ RUN_DIR="$(realpath "$RUN_DIR")"
 HERE="$(pwd)/host/tests/mcp"
 # shellcheck source=host/tests/mcp/lib.bash
 . "$HERE/lib.bash"
+# shellcheck source=host/tests/lib/console_dialog.bash
+. "$HERE/../lib/console_dialog.bash"
 LO="${BITSOS_PORT_LO:-25000}"
 KFWD=$((LO + 190))
 export BITSOS_PUSH_PORTS="$((LO + 491))-$((LO + 495))"
@@ -43,11 +49,10 @@ export BITSOS_TOKEN="$TOKEN"
 tcall() { node host/mcp/mcp-call.mjs "127.0.0.1:$KFWD" "$@" --tls "$STORE"; }
 access() { node host/mcp/access.mjs "127.0.0.1:$KFWD" "$@" --tls "$STORE"; }
 pair() { node host/mcp/pair.mjs "127.0.0.1:$KFWD" --store "$STORE" --expect "$FP"; }
-typed() { python3 -I "$HERE/qmp_type.py" "$QMP" "$1"; }
-code() { # the Erlauben code the console dialog shows now, in lower case
-    grep -ao "tippe den Code  [A-Z ]*  (" "$LOG" | tail -1 | sed -e 's/tippe den Code  //' -e 's/  (//' -e 's/ //g' | tr 'A-Z' 'a-z'
-}
+typed() { qmp_typed "$QMP" "$1"; }
+code() { dialog_code "$LOG"; } # the Erlauben code the console dialog shows now
 
+# Wave 65: the pairing and the grant at the keyboard are this scenario's subject: an image without --test-pairing.
 cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;mcp=service;loglevel=info;data_img_mb=64;stick_write=on" | tail -1
 kib=$(( $(du -sk "target/xtask/esp-$NAME" | cut -f1) + 700 * 1024 ))
 rm -f "$IMG"
@@ -78,10 +83,9 @@ wait_log() { # pattern, what, seconds
     for _ in $(seq "${3:-30}"); do grep -aq -- "$1" "$LOG" && return 0; sleep 1; done
     red "$2: no /$1/ in the serial log"
 }
-count() { grep -ac -- "$1" "$LOG" || true; }
-wait_count() { # pattern, more than, what
-    for _ in $(seq 60); do [ "$(count "$1")" -gt "$2" ] && return 0; sleep 0.5; done
-    red "$3: no new /$1/ in the serial log"
+count() { grep -acF -- "$1" "$LOG" || true; }
+wait_count() { # fixed string, more than, what
+    wait_more "$LOG" "$1" "$2" 30 || red "$3: no new /$1/ in the serial log"
 }
 bg() { # runs "$@" in the background, its output in $RUN_DIR/bg.out
     "$@" > "$RUN_DIR/bg.out" 2>&1 &
@@ -98,11 +102,11 @@ bg_end() { # -> exit code of the background command (at most 60 s)
 
 # --- boot 1: no desktop: the text console asks -------------------------------------------------------------
 start 1 1
-wait_log "init: started the console shell" "boot 1: the console shell" 60
+wait_log "init: started the console shell\|init: first start: asking" "boot 1: the console shell" 60
 asks=$(count "BitsOS fragt (Frage")
 bg pair
 wait_count "BitsOS fragt (Frage" "$asks" "boot 1: the pairing dialog on the text console"
-wait_log "Neuen Gaming-PC koppeln" "boot 1: the pairing dialog's title"
+wait_log "Neuen Rechner koppeln" "boot 1: the pairing dialog's title"
 wait_log "no confirmer connected: asking at the text console" "boot 1: bitsinstall says where it asks"
 wait_log "text console: keyboard .*(real, written events filtered, grabbed for the dialog)" "boot 1: the USB keyboard is taken as real, filtered and grabbed"
 typed 'n'
@@ -172,7 +176,7 @@ if echo "$out" | grep -q "grants not loaded yet"; then how="it waited while the 
 ok "boot 2: access status right after bitsmcp served (bitsinstall reported: $early): full access; $how"
 wait_log "mcp access.loaded" "boot 2: the kernel noted the installer's first table"
 out=$(tcall run '{"path":"/bin/sh","args":["-c","echo cold-start-run"]}') && echo "$out" | grep -q "cold-start-run" || red "boot 2: run with the kept grant: $out"
-wait_log "init: started the console shell" "boot 2: the console shell" 60
+wait_log "init: started the console shell\|init: first start: asking" "boot 2: the console shell" 60
 asks=$(count "BitsOS fragt (Frage")
 bg access request --hours 1
 wait_count "BitsOS fragt (Frage" "$asks" "boot 2: the access dialog on the text console"

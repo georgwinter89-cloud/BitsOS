@@ -5,7 +5,8 @@
 //! dma-bufs imported as render targets, the frame is drawn into the hidden one and flipped, and nothing is read back
 //! but on request (`sync_pixels`: `ctl shot`, Durchblick's picture, the bench).
 //!
-//! The effect shaders are compiled when the renderer is made (`create`); the tree's environment is `mesa::set_env`.
+//! The effect shaders are compiled when the renderer is made (`create`), an animation set's before a frame uses it
+//! (`set_compile`); the tree's environment is `mesa::set_env`.
 
 use smithay::backend::allocator::dmabuf::{Dmabuf, DmabufFlags};
 use smithay::backend::allocator::{Format, Fourcc, Modifier};
@@ -49,11 +50,16 @@ struct Direct {
 /// implicit fence never signals must not stop input and every other client). A time, not a count.
 const GPU_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
+static FENCE_WAIT: crate::report::Latch = crate::report::Latch::new();
+static RESET_LOOK: crate::report::Latch = crate::report::Latch::new();
+static CACHE_CLEANUP: crate::report::Latch = crate::report::Latch::new();
+
 /// Waits at most `limit` for `sync` (an EGL fence with a timeout; a point without a fence is reached).
 fn wait_bounded(sync: &smithay::backend::renderer::sync::SyncPoint, limit: std::time::Duration) -> bool {
     use smithay::backend::egl::fence::EGLFence;
     match sync.get::<EGLFence>() {
-        Some(f) => f.client_wait(Some(limit), true).unwrap_or(false),
+        // An EGL error counts as not reached (the frame is late), said once until a wait works again.
+        Some(f) => FENCE_WAIT.check("render.fence_unwaited", f.client_wait(Some(limit), true)).unwrap_or(false),
         None => sync.is_reached(),
     }
 }
@@ -97,7 +103,9 @@ impl CompRenderer for GlesRenderer {
         if !ROBUST.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let status = self.with_context(|gl| if gl.GetGraphicsResetStatus.is_loaded() { unsafe { gl.GetGraphicsResetStatus() } } else { ffi::NO_ERROR }).ok()?;
+        let status = self.with_context(|gl| if gl.GetGraphicsResetStatus.is_loaded() { unsafe { gl.GetGraphicsResetStatus() } } else { ffi::NO_ERROR });
+        // No context to ask: no reset seen this time, said once until asking works again.
+        let status = RESET_LOOK.check("render.reset_unasked", status)?;
         let what = match status {
             ffi::NO_ERROR => return None,
             GUILTY_CONTEXT_RESET => "a reset this context caused",
@@ -133,7 +141,7 @@ impl CompRenderer for GlesRenderer {
     }
 
     fn cleanup(&mut self) {
-        let _ = smithay::backend::renderer::Renderer::cleanup_texture_cache(self);
+        CACHE_CLEANUP.check("render.texture_cache_kept", smithay::backend::renderer::Renderer::cleanup_texture_cache(self));
     }
 
     fn gpu_idle(target: &mut Self::Target) -> bool {
@@ -199,9 +207,13 @@ impl CompRenderer for GlesRenderer {
         }
     }
 
-    fn fx_prepare(&mut self, target: &mut Self::Target, elements: &[CompElement<Self>], scale: smithay::utils::Scale<f64>) {
+    fn fx_prepare(&mut self, target: &mut Self::Target, elements: &[CompElement<Self>], hidden: &[crate::render::Hidden<Self>], scale: smithay::utils::Scale<f64>) {
         let size = (target.w, target.h);
-        crate::fx_gl::prepare(self, elements, scale, size, |r, tex| last_picture(r, target, tex));
+        crate::fx_gl::prepare(self, elements, hidden, scale, size, |r: &mut GlesRenderer, tex: &mut GlesTexture, from, at| last_picture(r, target, tex, from, at));
+    }
+
+    fn set_compile(&mut self, set: &crate::animset::load::Set) -> Result<(), String> {
+        crate::fx_gl::set_compile(self, set)
     }
 
     fn fx_draw(
@@ -218,16 +230,17 @@ impl CompRenderer for GlesRenderer {
     }
 }
 
-/// WY-19c: the last frame on the screen into `tex` (a transition's old picture): the scanout window shown last.
-fn last_picture(r: &mut GlesRenderer, target: &mut GlesPicture, tex: &mut GlesTexture) -> Result<(), String> {
-    let all: Rectangle<i32, Physical> = Rectangle::from_size((target.w, target.h).into());
+/// AS-1: the part `from` of the last frame on the screen (the scanout window shown last) into `tex` at `at`: a
+/// switch's old picture, a closed window's last one.
+fn last_picture(r: &mut GlesRenderer, target: &mut GlesPicture, tex: &mut GlesTexture, from: Rectangle<i32, Physical>, at: smithay::utils::Point<i32, Physical>) -> Result<(), String> {
     let src = match &mut target.direct {
         Some(Direct { bufs, drawn: Some(i), .. }) => r.bind(&mut bufs[*i]),
         _ => return Err("no frame on the screen yet".into()),
     }
     .map_err(|e| format!("bind the last frame: {e}"))?;
-    let mut to = r.bind(tex).map_err(|e| format!("bind the snapshot: {e}"))?;
-    r.blit(&src, &mut to, all, all, TextureFilter::Nearest).map_err(|e| format!("blit the last frame: {e}"))
+    let mut to = r.bind(tex).map_err(|e| format!("bind the picture: {e}"))?;
+    let dst = Rectangle::new(at, from.size);
+    r.blit(&src, &mut to, from, dst, TextureFilter::Nearest).map_err(|e| format!("blit the last frame: {e}"))
 }
 
 /// WY-19: how many frames outlasted their wait (`ctl fx`).
@@ -342,14 +355,16 @@ fn fourcc(order: Order) -> Fourcc {
 
 /// GL_RENDERER and GL_VERSION, for the log: says which driver draws.
 fn gl_strings(r: &mut GlesRenderer) -> String {
-    let get = |gl: &ffi::Gles2, name| {
-        // SAFETY: the context is current inside `with_context`; GetString returns a static NUL-terminated string
-        // or null, which is checked; the text is copied before the closure returns.
-        unsafe {
-            let p = gl.GetString(name);
-            if p.is_null() { "?".to_string() } else { std::ffi::CStr::from_ptr(p.cast()).to_string_lossy().into_owned() }
-        }
-    };
-    r.with_context(|gl| format!("GL_RENDERER={} GL_VERSION={}", get(gl, ffi::RENDERER), get(gl, ffi::VERSION)))
+    r.with_context(|gl| format!("GL_RENDERER={} GL_VERSION={}", gl_string(gl, ffi::RENDERER), gl_string(gl, ffi::VERSION)))
         .unwrap_or_else(|e| format!("GL strings: {e}"))
+}
+
+/// One GL string (`GetString`) of the current context, "?" when GL has none; called inside `with_context`.
+pub(crate) fn gl_string(gl: &ffi::Gles2, name: ffi::types::GLenum) -> String {
+    // SAFETY: the context is current inside `with_context`, the only place a `Gles2` is handed out; GetString returns
+    // a static NUL-terminated string or null, which is checked; the text is copied before returning.
+    unsafe {
+        let p = gl.GetString(name);
+        if p.is_null() { "?".to_string() } else { std::ffi::CStr::from_ptr(p.cast()).to_string_lossy().into_owned() }
+    }
 }

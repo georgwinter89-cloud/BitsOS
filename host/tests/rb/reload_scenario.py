@@ -14,7 +14,8 @@ green. Checks per reload, from the serial log (the mirror of RB-4 does not exist
   new kernel: kexec handover reload=k tsc_from_reload=true initrd_bytes/initrd_fnv of <k>/INITRD,
               time clock.ready source=reload with the first kernel's rate, kernel start reload=k,
               smp done cpus=<cpus> up=<cpus-1> failed=0 (every AP came back from INIT),
-              vfs root.ready files=<base + k>; MCP answers again within 20 s; then from the new kernel's log
+              vfs root.ready files=<base + k>; MCP answers again (the time it took is printed: QEMU judges no
+              wall-clock bound, CONTRACTS section 4; the Mini-PC's check list has it); then from the new kernel's log
               over MCP (`log`, after its own `kernel start reload=k`): kernel config with this CONFIG,
               time tsc.recheck hypervisor=true outcome=kept|hypervisor over >= 1 s (INT-A1e: log only), no
               tsc.rehandover. These three come late, when init and settingsd write to the console too: a
@@ -24,9 +25,18 @@ import http.client
 import json
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
+
+# One wait that ends on progress for every scenario helper (cp/qmp_events.py's): `python3 -I` leaves this folder
+# off the path, so its sibling is named here.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cp"))
+from qmp_events import CEILING_S, QUIET_S, Waiting  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, the real path)
+import mcp_tls  # noqa: E402
 
 # --selftest checks the MCP log parsing offline against canned answers (15-reload-parser.sh, plain gate).
 SELFTEST = sys.argv[1:2] == ["--selftest"]
@@ -36,8 +46,14 @@ if not SELFTEST:
     CPUS = int(sys.argv[6]) if len(sys.argv) > 6 else 1
 else:
     LOG = os.devnull
-MCP_BACK_S = 20
+# Every wait ends on progress, not on a budget (W62 KR, nv/41-window-reload: "MCP back within 20 s (20.3 s)" under
+# host load): red once the serial log has not grown for QUIET_S (a hung guest), the ceiling only guards against a
+# guest that keeps printing forever (both qmp_events.py's, as host/tests/lib-wait.bash).
 next_id = 0
+
+
+def waiting():
+    return Waiting(CEILING_S, QUIET_S, LOG)
 
 
 def need(cond, what, detail=""):
@@ -52,16 +68,22 @@ def need(cond, what, detail=""):
     print(f"ok: {what}", flush=True)
 
 
-def connect(wait_s):
-    end = time.time() + wait_s
+def ledger(name):
+    """A ktest run over MCP prints no `KTEST ok` line on the serial port: the gate's ledger reads this one."""
+    with open(os.path.join(os.path.dirname(LOG), "ledger.txt"), "a") as f:
+        f.write(f"KTEST ok {name} (checked by this script)\n")
+
+
+def connect():
+    w = waiting()
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=60)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "rb5a-scenario", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
-            if time.time() > end:
-                need(False, f"MCP answers on 127.0.0.1:{PORT} within {wait_s} s", str(e))
+            if not w:
+                need(False, f"MCP answers on 127.0.0.1:{PORT} before {w.why}", str(e))
             time.sleep(0.5)
 
 
@@ -78,9 +100,63 @@ def rpc(c, method, params=None):
     return j["result"]
 
 
+STILL = re.compile(r"Still running: \S+ \(call (\d+)\)")
+
+
+def texts(r):
+    return "\n".join(i.get("text", "") for i in r["content"] if i["type"] == "text")
+
+
 def call(c, name, args=None):
+    """A tool call's (error, text). One past MCP's deadline goes on: its result comes from `output {"call": n}`,
+    waited for while the serial log grows (W63 KR, rb/20 in wave 61's gate: the first reload_info outran its
+    deadline while settingsd waited for a stick slowed by the host's load, and was red as an answer)."""
     r = rpc(c, "tools/call", {"name": name, "arguments": args or {}})
-    return r["isError"], "\n".join(i.get("text", "") for i in r["content"] if i["type"] == "text")
+    err, text = r["isError"], texts(r)
+    m = STILL.match(text) if err else None
+    if not m:
+        return err, text
+    n = m.group(1)
+    w = waiting()
+    while w:
+        time.sleep(1)
+        r = rpc(c, "tools/call", {"name": "output", "arguments": {"call": int(n)}})
+        t = texts(r)
+        if re.match(rf"call {n} \S+: finished", t):
+            print(f"note: {name} (call {n}) outran MCP's deadline; its result came by output", flush=True)
+            return r["isError"], t
+    return True, f"{text}\n(still running when the wait ended: {w.why})"
+
+
+def read_text(c, path):
+    """A file's text over MCP (None: not readable, or not there yet)."""
+    err, t = call(c, "read_file", {"path": path, "encoding": "text"})
+    return None if err else json.loads(t).get("text")
+
+
+def root_set(c, k, key, value):
+    """A system setting is root's (A7; MCP's settings_set without the desk's full access is needs_root): set as
+    the settings pages' root helper does, `sudo -S` with the scenarios' password in the console's user shell, after
+    the first start's answer if this boot asks it. Typed again only while settingsd's socket is not there yet (no
+    answer line); any answer that is not ok is red."""
+    screen = lambda: call(c, "screen", {"format": "text"})[1]  # noqa: E731
+    type_line = lambda t: call(c, "send_keys", {"text": t + "\n"})  # noqa: E731
+    sudo_console.first_start(screen, type_line)
+    out = f"/tmp/rb20-set-{k}.json"
+    cmd = " ".join(shlex.quote(a) for a in ["sudo", "-k", "-S", "-p", "", "/bin/settingsd", "--socket",
+                                              "/run/bitsos/settings.sock", "--json", "--source", "rb20-root", "set", key, value])
+    w = waiting()
+    while True:
+        type_line(f"echo {shlex.quote(sudo_console.PASSWORD)} | {cmd} > {out} 2>&1")
+        for _ in range(60):
+            time.sleep(0.5)
+            got = read_text(c, out) or ""
+            answer = next((json.loads(l) for l in got.splitlines() if l.strip().startswith("{") and '"ok"' in l), None)
+            if answer is not None:
+                need(answer.get("ok") is True, f"before reload {k}: root's settings set {key}={value} (settingsd writes the stick's CONFIG.TXT)", got)
+                return
+        if not w:
+            need(False, f"before reload {k}: root's settings set {key}={value} answered before {w.why}", got)
 
 
 def serial():
@@ -88,8 +164,56 @@ def serial():
         return f.read().decode("utf-8", "replace")
 
 
-def wait_for(pattern, start, timeout_s, what):
-    end = time.time() + timeout_s
+# The new kernel's copy check (kexec::boot), one line for the image's read-only part and one for the initramfs:
+# `checked` with the size and hash it found, `differs` (red) or `unchecked`.
+COPY_CHECKED = (r"kexec reload\.copy_(checked|differs|unchecked) reload=(\d+)(?: what=(\w+))?"
+                r"(?: bytes=(\d+) fnv=0x([0-9a-f]+))?")
+
+
+def read_only_image(read):
+    """The image's read-only part as KernelSink stages it (kexec::copycheck::read_only_len bytes from the lowest
+    segment's page): each PT_LOAD's file bytes at p_vaddr - lo, zero everywhere else. Built from the KERNEL file
+    itself (`read(offset, n)`: its bytes), so the copy check's image hash is compared with a reference outside both
+    kernels."""
+    head = read(0, 64)
+    phoff, phentsize, phnum = int.from_bytes(head[32:40], "little"), int.from_bytes(head[54:56], "little"), int.from_bytes(head[56:58], "little")
+    ph = read(phoff, phentsize * phnum)
+    segs = []
+    for i in range(phnum):
+        e = ph[i * phentsize:(i + 1) * phentsize]
+        memsz = int.from_bytes(e[40:48], "little")
+        if int.from_bytes(e[0:4], "little") == 1 and memsz > 0:  # PT_LOAD, as kexec::elf skips empty ones
+            segs.append((int.from_bytes(e[16:24], "little"), memsz, int.from_bytes(e[4:8], "little"),
+                         int.from_bytes(e[8:16], "little"), int.from_bytes(e[32:40], "little")))
+    lo = min(s[0] for s in segs) & ~0xFFF
+    first_w = min([v & ~0xFFF for v, _, fl, _, _ in segs if fl & 2] or [1 << 64])
+    ends = [v + m for v, m, fl, _, _ in segs if not fl & 2 and v + m <= first_w]
+    out = bytearray(max(ends) - lo if ends else 0)
+    for v, _, _, off, filesz in segs:
+        at = v - lo
+        n = max(0, min(filesz, len(out) - at))
+        out[at:at + n] = read(off, n)
+    return bytes(out)
+
+
+_ro_image = {}
+
+
+def read_only_part(kernel):
+    """(length, fnv) of the KERNEL file's read-only image part, read once per file (only the parts it needs: the
+    file carries its debug sections too)."""
+    if kernel not in _ro_image:
+        with open(kernel, "rb") as f:
+            def read(off, n):
+                f.seek(off)
+                return f.read(n)
+            b = read_only_image(read)
+        _ro_image[kernel] = (len(b), fnv1a64(b))
+    return _ro_image[kernel]
+
+
+def wait_for(pattern, start, what):
+    w = waiting()
     rx = re.compile(pattern)
     while True:
         text = serial()[start:]
@@ -98,8 +222,8 @@ def wait_for(pattern, start, timeout_s, what):
         m = rx.search(text)
         if m:
             return m, start + m.end()
-        if time.time() > end:
-            need(False, f"{what} within {timeout_s} s", f"pattern: {pattern}")
+        if not w:
+            need(False, f"{what} before {w.why}", f"pattern: {pattern}")
         time.sleep(0.2)
 
 
@@ -132,15 +256,15 @@ def logged(c, sub, name):
     return parse_log(t, sub, name)
 
 
-def logged_after(c, sub, name, seq, timeout_s, what):
-    """The newest `sub name` record after `seq`, waited for up to `timeout_s`."""
-    end = time.time() + timeout_s
+def logged_after(c, sub, name, seq, what):
+    """The newest `sub name` record after `seq`, waited for while the guest makes progress."""
+    w = waiting()
     while True:
         r = newest_after(logged(c, sub, name), seq)
         if r is not None:
             return r
-        if time.time() > end:
-            need(False, f"{what} within {timeout_s} s", f"no {sub} {name} after #{seq}")
+        if not w:
+            need(False, f"{what} before {w.why}", f"no {sub} {name} after #{seq}")
         time.sleep(0.5)
 
 
@@ -206,7 +330,7 @@ def reload_once(c, k, base_files, hz0, expect_counter, keys=(), source="unchange
     err, t = call(c, "reload", {"url": f"http://10.0.2.2:{GUEST_HTTP}/{k}/", "timeout_ms": 60000})
     need(not err and "reloading once this answer is out" in t and f"Reload counter -> {expect_counter}" in t, f"reload {k}: answered first", t)
     m, pos = wait_for(r"kexec reload\.jump reload=(\d+) devices=(\S*) .*?cpus_stopped=(\d+) by_irq=(\d+) by_nmi=(\d+) "
-                      r"stop_us=\d+ halted=(\d+) init_sent=(\d+) init_failed=(\d+)(.*)", start, 30, f"reload {k}: old kernel quiesced and jumped")
+                      r"stop_us=\d+ halted=(\d+) init_sent=(\d+) init_failed=(\d+)(.*)", start, f"reload {k}: old kernel quiesced and jumped")
     rc = re.search(rf"kexec reload\.config reload={expect_counter} source=(\w+)", serial()[start:pos])
     need(rc and rc.group(1) == source, f"reload {k}: CONFIG.TXT read from the stick again before the jump (source={rc.group(1) if rc else '?'}, want {source})")
     need(int(m.group(1)) == expect_counter and "igc" in m.group(2) and "xhci" in m.group(2),
@@ -221,41 +345,52 @@ def reload_once(c, k, base_files, hz0, expect_counter, keys=(), source="unchange
     rest = m.group(9)
     for want in ("init_refused=false", "init_unused_failed=0", "bus_master_swept=0", "bus_master_refused=0", "lint0_extint=true"):
         need(f" {want} " in rest, f"reload {k}: {want} (INIT from the boot CPU, no function left with bus master, LINT0 back to virtual wire)", rest)
-    _, pos = wait_for(r"BitsOS V2 kernel: entry", pos, 30, f"reload {k}: new kernel entered")
+    _, pos = wait_for(r"BitsOS V2 kernel: entry", pos, f"reload {k}: new kernel entered")
     # RB-11: the old kernel hands the fetched KERNEL file's id to the new one in the crash page's marker.
-    fk, _ = wait_for(r"kexec reload\.fetched what=kernel .*?fnv=(0x[0-9a-f]+)", start, 5, f"reload {k}: the old kernel logged the kernel id it fetched")
-    hk, _ = wait_for(rf"crash kernel_id\.handed kernel_id=(0x[0-9a-f]+) reload={expect_counter}\b", pos, 60, f"reload {k}: the new kernel knows its kernel id")
+    fk, _ = wait_for(r"kexec reload\.fetched what=kernel .*?fnv=(0x[0-9a-f]+)", start, f"reload {k}: the old kernel logged the kernel id it fetched")
+    hk, _ = wait_for(rf"crash kernel_id\.handed kernel_id=(0x[0-9a-f]+) reload={expect_counter}\b", pos, f"reload {k}: the new kernel knows its kernel id")
     need(fk.group(1) == hk.group(1), f"reload {k}: the new kernel's id {hk.group(1)} is the fetched KERNEL file's ({fk.group(1)})")
-    m, pos = wait_for(r"time clock\.ready tsc_hz=(\d+) source=(\w+)", pos, 30, f"reload {k}: clock ready")
+    m, pos = wait_for(r"time clock\.ready tsc_hz=(\d+) source=(\w+)", pos, f"reload {k}: clock ready")
     need(int(m.group(1)) == hz0 and m.group(2) == "reload", f"reload {k}: TSC rate handed on ({m.group(1)} Hz, source={m.group(2)})")
-    m, pos = wait_for(r"kernel start version=\S+ generation=(\d+) reload=(\d+)", pos, 30, f"reload {k}: kernel start line")
+    m, pos = wait_for(r"kernel start version=\S+ generation=(\d+) reload=(\d+)", pos, f"reload {k}: kernel start line")
     need(int(m.group(2)) == expect_counter, f"reload {k}: kernel start reload={m.group(2)}")
-    m, pos = wait_for(r"smp (?:done|not_started) (\S.*)", pos, 60, f"reload {k}: SMP bring-up ran")
+    m, pos = wait_for(r"smp (?:done|not_started) (\S.*)", pos, f"reload {k}: SMP bring-up ran")
     need(CPUS == 1 or (f"cpus={CPUS} " in m.group(1) and f"up={CPUS - 1} failed=0" in m.group(1)),
          f"reload {k}: the new kernel sees all {CPUS} CPUs ({m.group(1)})")
-    m, pos = wait_for(r"kexec handover reload=(\d+) tsc_hz=(\d+) tsc_from_reload=(\w+) initrd_bytes=(\d+) initrd_fnv=0x([0-9a-f]+)", pos, 30, f"reload {k}: handover event")
+    m, pos = wait_for(r"kexec handover reload=(\d+) tsc_hz=(\d+) tsc_from_reload=(\w+) initrd_bytes=(\d+) initrd_fnv=0x([0-9a-f]+)", pos, f"reload {k}: handover event")
     need(int(m.group(1)) == expect_counter and m.group(3) == "true" and int(m.group(4)) == size and int(m.group(5), 16) == fnv,
          f"reload {k}: the new kernel got bundle {k}'s initramfs ({size} bytes, fnv {fnv:#x})", m.group(0))
-    m, pos = wait_for(r"vfs root\.ready fs=\S+ initramfs_bytes=\d+ files=(\d+)", pos, 30, f"reload {k}: VFS unpacked the initramfs")
+    # R-4: the new kernel checked the image's read-only part and the initramfs the stub copied against the hashes
+    # the old kernel staged; both are also compared with the host's own reading of the files (a staging bug would
+    # give the same wrong hash in both kernels).
+    ro, ro_fnv = read_only_part(os.path.join(BUNDLES, "base", "KERNEL"))
+    m, at = wait_for(COPY_CHECKED, pos, f"reload {k}: copy check of the image")
+    need(m.group(1) == "checked" and int(m.group(2)) == expect_counter and m.group(3) == "image" and int(m.group(4) or -1) == ro
+         and int(m.group(5) or "-1", 16) == ro_fnv, f"reload {k}: the copied image is the KERNEL file's ({ro} read-only bytes, fnv {ro_fnv:#x})", m.group(0))
+    m, _ = wait_for(COPY_CHECKED, at, f"reload {k}: copy check of the initramfs")
+    need(m.group(1) == "checked" and int(m.group(2)) == expect_counter and m.group(3) == "initrd" and int(m.group(4) or -1) == size
+         and int(m.group(5) or "-1", 16) == fnv, f"reload {k}: the copied initramfs is the staged one ({size} bytes, fnv {fnv:#x})", m.group(0))
+    m, pos = wait_for(r"vfs root\.ready fs=\S+ initramfs_bytes=\d+ files=(\d+)", pos, f"reload {k}: VFS unpacked the initramfs")
     need(int(m.group(1)) == base_files + k, f"reload {k}: VFS has {m.group(1)} initramfs files (base {base_files} + {k})")
-    c = connect(60)
+    c = connect()
     back = time.time() - t0
     err, t = call(c, "reload_info")
     need(not err and f"reload counter {expect_counter} " in t, f"reload {k}: MCP back after {back:.1f} s, reload_info counter {expect_counter}", t)
-    need(back < MCP_BACK_S, f"reload {k}: MCP back within {MCP_BACK_S} s ({back:.1f} s)")
+    # The time is judged on real hardware only (CONTRACTS section 4; the Mini-PC's check list: within 20 s).
+    print(f"time: reload {k}: MCP back after {back:.1f} s", flush=True)
     # The rest from the new kernel's own log over MCP (RB-fl: on serial a program's console output can split
     # these late lines). Anchored at this kernel's start record, so no older record can answer.
     starts = [r for r in logged(c, "kernel", "start") if re.search(rf"\breload={expect_counter}\b", r[1])]
     need(starts, f"reload {k}: MCP log holds this kernel's start (reload={expect_counter})")
     s0 = starts[-1][0]
-    t = logged_after(c, "kernel", "config", s0, 30, f"reload {k}: CONFIG read")
+    t = logged_after(c, "kernel", "config", s0, f"reload {k}: CONFIG read")
     cfg = config_values(t)
     need(cfg, f"reload {k}: CONFIG handed on ({cfg})", t)
     for kv in keys:
         need(kv in cfg.split(), f"reload {k}: the new kernel's CONFIG has {kv}, written to the stick since the last start", cfg)
     # INT-A1e: the handed-on rate is checked against the HPET one second after the calibration; under QEMU that
     # only logs (hypervisor=true), and the rate stays the first kernel's.
-    t = logged_after(c, "time", "tsc.recheck", s0, 30, f"reload {k}: handed-on TSC rate re-checked")
+    t = logged_after(c, "time", "tsc.recheck", s0, f"reload {k}: handed-on TSC rate re-checked")
     m = re.match(r"outcome=(\w+) handed_hz=(\d+) measured_hz=(\d+) ppm=(-?\d+) span_ms=(\d+) hypervisor=(\w+)", t)
     need(m and m.group(6) == "true" and m.group(1) in ("kept", "hypervisor") and int(m.group(2)) == hz0 and int(m.group(5)) >= 1000,
          f"reload {k}: TSC re-check against the HPET logged only ({m.group(1)}, {m.group(4)} ppm over {m.group(5)} ms)" if m else
@@ -282,7 +417,7 @@ def free_mb(text):
 
 
 def main():
-    c = connect(240)
+    c = connect()
     boot = serial()
     base_files = int(re.search(r"vfs root\.ready fs=\S+ initramfs_bytes=\d+ files=(\d+)", boot).group(1))
     # CP-5: the rate handed on is the HPET calibration's (clock.calibrated), not the first 10 ms PIT rate.
@@ -317,13 +452,7 @@ def main():
         source = "unchanged"
         if k in writes:
             key, value = writes[k]
-            end = time.time() + 60
-            while True:  # settingsd registers its tools a moment after MCP is back
-                err, t = call(c, "settings_set", {"key": key, "value": value})
-                if not err or time.time() > end:
-                    break
-                time.sleep(1)
-            need(not err, f"before reload {k}: settings_set {key}={value} (settingsd writes the stick's CONFIG.TXT)", t)
+            root_set(c, k, key, value)
             err, t = call(c, "read_file", {"path": "/boot/BITSOS2/CONFIG.TXT", "encoding": "text"})
             line = f"{key.split('.', 1)[1]}={value}"
             need(not err and line in t, f"before reload {k}: CONFIG.TXT holds {line}", t)
@@ -331,9 +460,18 @@ def main():
             err, t = call(c, "reload", {"url": f"http://10.0.2.2:{GUEST_HTTP}/{k}/", "dry_run": True, "timeout_ms": 60000})
             need(not err and "CONFIG: the stick's CONFIG.TXT (" in t, f"before reload {k}: the dry run names the stick's newer CONFIG.TXT", t)
             want, source = want + (line,), "stick"
+        if k == 1:
+            # The old kernel's frames go back dirty; the new one must hand none of them out unzeroed (KS, W53).
+            err, t = call(c, "ktest", {"filter": "rb.reload.fill_free", "timeout_ms": 60000})
+            need(not err and "passed=1" in t, "before reload 1: half the free memory filled with a pattern and freed", t)
+            ledger("rb.reload.fill_free")
         t0 = time.time()
         c, _ = reload_once(c, k, base_files, hz0, k, want, source)
         times.append(time.time() - t0)
+        if k == 1:
+            err, t = call(c, "ktest", {"filter": "rb.reload.zeroed", "timeout_ms": 60000})
+            need(not err and "passed=1" in t, "after reload 1: every page a program gets reads zero", t)
+            ledger("rb.reload.zeroed")
     err, t = call(c, "reload", {"url": f"http://10.0.2.2:{GUEST_HTTP}/0/", "dry_run": True, "timeout_ms": 60000})
     need(not err and "CONFIG: unchanged since boot (" in t, "dry run after the ten: CONFIG.TXT unchanged since this kernel's start", t)
     print("ten reloads: MCP back after " + " ".join(f"{x:.1f}" for x in times) + " s (QEMU, not judged)", flush=True)
@@ -347,8 +485,8 @@ def main():
     # 20-reload.sh squeezes to rb_squeeze_mb=$RB_SQUEEZE_MB, 512 (40 until wave 2, 128 until wave 4, 192 until
     # INT-W15, 256 until INT-W27b, 384 until CTX: the test bundle's initramfs grew to ~26 MB, then ~46 MB with WY-1b's
     # foot, ~77 MB with WY-11's Adwaita cursor theme, ~92 MB with SX-3b's bwrap and the whole glibc set, ~145 MB with
-    # ctxd and its llama-server, and it must fit in one piece among the squeeze's leftovers: kexec stages it as a
-    # power-of-two block, 256 MiB from 128 MiB on, while the downloaded pieces are still held).
+    # ctxd and its llama-server; 180.5 MB with the animation sets' boot.png. Since wave 66's repair (R-1) kexec
+    # stages it in single frames anywhere in free memory, so it needs no free piece of its size any more).
     squeeze = int(os.environ.get("RB_SQUEEZE_MB", "512"))
     need(m and int(m.group(1)) < squeeze + 8, f"reload_info: only {m.group(1) if m else '?'} MiB to spare", t)
     c, pos = reload_once(c, 11, base_files, hz0, 11)
@@ -362,7 +500,7 @@ def main():
     start = len(serial())
     err, t = call(c, "reload", {"url": f"http://10.0.2.2:{GUEST_HTTP}/12/", "timeout_ms": 60000})
     need(err and "does not fit" in t, "reload refused: does not fit", t)
-    wait_for(r"kexec reload\.refused", start, 10, "refusal logged")
+    wait_for(r"kexec reload\.refused", start, "refusal logged")
     err, t = call(c, "reload_info")
     need(not err and "reload counter 11 " in t, "the running kernel goes on after the refusal", t)
     err, t = call(c, "version")
@@ -397,7 +535,94 @@ def selftest():
                 'values="mcp_port=8765 tok init: Bit en=***', 'values="mcp_port=8765 token=***" extra=1', None):
         need(config_values(bad) is None, f"config_values: rejects {bad!r}")
     need(parse_log("log next=0 oldest=0 shown=0 missed=0", "kernel", "config") == [], "parse_log: an empty answer has no records")
+    ok = re.search(COPY_CHECKED, "I kexec reload.copy_checked reload=3 what=initrd bytes=180453376 fnv=0x1f2e3d4c5b6a7988")
+    need(ok and ok.groups() == ("checked", "3", "initrd", "180453376", "1f2e3d4c5b6a7988"), "COPY_CHECKED: reads the check's line", repr(ok and ok.groups()))
+    bad = re.search(COPY_CHECKED, "E kexec reload.copy_differs reload=3 what=image want_bytes=1 want_fnv=0x1 got_bytes=1 got_fnv=0x2")
+    need(bad and bad.group(1) == "differs" and bad.group(3) == "image" and bad.group(4) is None,
+         "COPY_CHECKED: a difference is found, never read as checked", repr(bad and bad.groups()))
+    none = re.search(COPY_CHECKED, "W kexec reload.copy_unchecked reload=3 \"the kernel before handed on no hashes\"")
+    need(none and none.group(1) == "unchecked" and none.group(3) is None, "COPY_CHECKED: a Reload without a note", repr(none and none.groups()))
+    image_part_is_built_like_kernelsink()
+    waits_end_on_progress()
+    late_calls_are_followed()
     print("rb reload parser: green")
+
+
+def image_part_is_built_like_kernelsink():
+    """read_only_image on a hand-built ELF: text (file bytes shorter than memory) and rodata one page apart, an empty
+    segment ignored, data (PF_W) left out; gaps zero."""
+    def phdr(flags, off, vaddr, filesz, memsz):
+        return ((1).to_bytes(4, "little") + flags.to_bytes(4, "little") + off.to_bytes(8, "little") + vaddr.to_bytes(8, "little")
+                + vaddr.to_bytes(8, "little") + filesz.to_bytes(8, "little") + memsz.to_bytes(8, "little") + (0x1000).to_bytes(8, "little"))
+    base = 0xFFFFFFFF80000000
+    phs = [phdr(5, 0x1000, base + 0x10, 3, 8), phdr(4, 0x2000, base + 0x1000, 4, 4), phdr(4, 0x3000, base + 0x5000, 0, 0),
+           phdr(6, 0x3000, base + 0x2000, 2, 0x100)]
+    head = bytearray(64)
+    head[32:40] = (64).to_bytes(8, "little")
+    head[54:56] = (56).to_bytes(2, "little")
+    head[56:58] = len(phs).to_bytes(2, "little")
+    elf = bytearray(bytes(head) + b"".join(phs))
+    elf += bytes(0x3100 - len(elf))
+    elf[0x1000:0x1003], elf[0x2000:0x2004], elf[0x3000:0x3002] = b"TXT", b"RODA", b"WD"
+    want = bytes(0x10) + b"TXT" + bytes(0x1000 - 0x13) + b"RODA"
+    got = read_only_image(lambda off, n: bytes(elf[off:off + n]))
+    need(got == want, "read_only_image: text and rodata at their places, data and the empty segment left out", repr(got[:0x20]))
+
+
+def waits_end_on_progress():
+    """wait_for finds a whole line in the log and goes on while the log grows; a silent log ends it red, with why."""
+    global LOG, QUIET_S
+    import tempfile
+    import threading
+    old = (LOG, QUIET_S)
+    with tempfile.TemporaryDirectory() as d:
+        LOG, QUIET_S = os.path.join(d, "serial.log"), 1
+        with open(LOG, "w") as f:
+            f.write("I kernel start reload=1\nI vfs root.ready fs=x initramfs_bytes=1 files=3\nI half a li")
+        m, _ = wait_for(r"root\.ready .* files=(\d+)", 0, "a line already in the log")
+        need(m.group(1) == "3", "wait_for: the line already in the log answers")
+
+        def grow():
+            for i in range(4):
+                time.sleep(0.5)
+                with open(LOG, "a") as f:
+                    f.write(f"ne {i}\n" if i < 3 else "I mcp listen.ready port=8765\n")
+        t = threading.Thread(target=grow)
+        t0 = time.time()
+        t.start()
+        wait_for(r"mcp listen\.ready", 0, "a line that comes after 2 s of a growing log (quiet bound 1 s)")
+        t.join()
+        need(time.time() - t0 >= 1.9, "wait_for: a log that grows is waited for past the quiet bound")
+        try:
+            wait_for(r"never written", 0, "a line that never comes")
+            need(False, "wait_for: a silent log ends the wait")
+        except SystemExit as e:
+            need("before no new serial output for 1 s" in str(e), "wait_for: a silent log ends it red and says why", str(e)[:200])
+    LOG, QUIET_S = old
+
+
+def late_calls_are_followed():
+    """A call past MCP's deadline is asked for by `output` until it finished; its result is the call's answer."""
+    global rpc
+    real = rpc
+    asked = []
+    answers = [
+        (True, "Still running: reload_info (call 4) did not return before its deadline passed. output {\"call\":4} shows ..."),
+        (False, "call 4 reload_info: running after 6.0 s (deadline passed 1.0 s ago)"),
+        (False, "call 4 reload_info: finished after 7.5 s\nreload counter 0 (first kernel)"),
+    ]
+
+    def fake(c, method, params=None):
+        asked.append(params)
+        err, t = answers[len(asked) - 1]
+        return {"isError": err, "content": [{"type": "text", "text": t}]}
+    rpc = fake
+    try:
+        err, t = call(None, "reload_info")
+    finally:
+        rpc = real
+    need(not err and "reload counter 0 " in t, "call: a call past its deadline answers with its result from output", t)
+    need([p["name"] for p in asked] == ["reload_info", "output", "output"] and asked[1]["arguments"] == {"call": 4}, "call: output is asked with the call's number", asked)
 
 
 selftest() if SELFTEST else main()

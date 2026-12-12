@@ -1,0 +1,21 @@
+two owners:
+  X: F_SETLKW F_WRLCK byte 1 = -errno 35
+three owners:
+  X: F_SETLKW F_WRLCK byte 1 = -errno 35
+twelve owners (the walk's last step):
+  X: F_SETLKW F_WRLCK byte 1 = -errno 35
+thirteen owners (beyond the walk):
+  X waits (13 requests wait on the file)
+  X: F_SETLKW F_WRLCK byte 1 = -EINTR
+two owners, X's byte 0 an OFD lock (the request behind it is not followed):
+  X waits (2 requests wait on the file)
+  X: F_SETLKW F_WRLCK byte 1 = -EINTR
+an OFD request behind a circle:
+  /proc/locks with C2 under C1's request:
+  POSIX  ADVISORY  WRITE other F 5 5
+  OFDLCK ADVISORY  WRITE -1 F 0 0
+  -> POSIX  ADVISORY  READ other F 0 0
+   -> POSIX  ADVISORY  WRITE other F 0 0
+  X waits (3 requests wait on the file)
+  X: F_OFD_SETLKW F_WRLCK byte 5 = -EINTR
+fslocks deadlock: done

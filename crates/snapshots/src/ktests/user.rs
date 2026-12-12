@@ -110,8 +110,20 @@ fn user() -> TestResult {
         kassert!(c == 1 && err.contains("errno 13"), "uid 1000: exit {c} {err}");
         // One scheduler round (settings: the defaults, the socket is named away), then one with nothing new.
         ok(&["serve", "--once"])?;
+        // W62 KR (vs/30, red once under load, never alone): whether something wrote /data already between the
+        // first round and here, so a red names a writer after that round's thaw rather than one in the second.
+        let changed = |t: &crate::Target| -> String {
+            match t.pool.lock() {
+                Ok(p) => match p.latest_snapshot(t.vol) {
+                    Some(l) => format!("{:?}", p.changed_since(t.vol, l)),
+                    None => "no snapshot".into(),
+                },
+                Err(x) => format!("pool lock: {x:?}"),
+            }
+        };
+        let between = changed(&t);
         let out = ok(&["serve", "--once"])?;
-        kassert!(out.contains("nothing changed"), "a second round right after: {out}");
+        kassert!(out.contains("nothing changed"), "a second round right after: {out} (/data changed since the first round's snapshot before the second began: {between})");
         // VS-6: the status (this /data is far from 80 % full: no warning, nothing proposed).
         let out = ok(&["status"])?;
         kassert!(out.contains("% full") && out.contains("space: fine") && !out.contains("WARNING"), "status: {out}");

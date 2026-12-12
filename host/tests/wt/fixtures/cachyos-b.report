@@ -1,0 +1,122 @@
+Version 4
+Tests from build 23d161d8c6b7b26ffa23666956bace3adc677976
+Tag: gitlab-debian-wow64
+Build info:
+    Compiler: gcc 14.0.0 (14-win32)
+Operating system version:
+    Platform=i386 (WOW64)
+    bRunningUnderWine=1
+    bRunningOnVisibleDesktop=1
+    Account=admin, not elevated
+    URL=https://gitlab.winehq.org/wine/wine/-/jobs/330291
+    dwMajorVersion=10
+    dwMinorVersion=0
+    dwBuildNumber=19045
+    PlatformId=2
+    szCSDVersion=
+    UBR=5796
+    WineBuild=wine-11.23-33-g23d161d8c6b
+    Host system=Linux
+    Host version=6.12.90+deb13.1-amd64
+    wServicePackMajor=0
+    wServicePackMinor=0
+    wSuiteMask=0
+    wProductType=1
+    wReserved=0
+    SystemDefaultLCID=0409
+    UserDefaultLCID=0409
+    ThreadLocale=0409
+    UserDefaultUILanguage=0409
+    ThreadUILanguage=0409
+    KeyboardLayout=04090409
+    Country=244
+    ACP=1252
+Test output:
+activeds:activeds start dlls/activeds/tests/activeds.c
+0514:activeds: 73 tests executed (0 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+activeds:activeds:0514 done (0) in 0s 89B
+adsldp:ldap start dlls/adsldp/tests/ldap.c
+ldap.c:647: Tests skipped: Computer is not part of an Active Directory Domain
+ldap.c:118: Tests skipped: server is down
+051c:ldap: 21 tests executed (0 marked as todo, 0 as flaky, 0 failures), 2 skipped.
+adsldp:ldap:051c done (0) in 0s 207B
+adsldp:sysinfo start dlls/adsldp/tests/sysinfo.c
+sysinfo.c:127: Test marked todo: got 0x80004001
+sysinfo.c:168: Test marked todo: got 0x80004001
+0530:sysinfo: 20 tests executed (2 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+adsldp:sysinfo:0530 done (0) in 0s 186B
+advapi32:cred start dlls/advapi32/tests/cred.c
+cred.c:800: generic:
+cred.c:806: domain password:
+cred.c:360: Test marked todo: expected CredentialBlobSize of 0 but got 20
+cred.c:360: Test marked todo: expected NULL credentials but got 011507B4
+cred.c:373: Test marked todo: expected CredentialBlobSize of 0 but got 20
+cred.c:373: Test marked todo: expected NULL credentials but got 01150798
+cred.c:812: domain visible password:
+cred.c:814: Tests skipped: CRED_TYPE_DOMAIN_VISIBLE_PASSWORD credentials are not supported or are disabled. Skipping
+0534:cred: 349 tests executed (4 marked as todo, 0 as flaky, 0 failures), 1 skipped.
+advapi32:cred:0534 done (0) in 0s 592B
+advapi32:crypt_lmhash start dlls/advapi32/tests/crypt_lmhash.c
+0544:crypt_lmhash: 75 tests executed (0 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+advapi32:crypt_lmhash:0544 done (0) in 0s 93B
+advapi32:crypt_md4 start dlls/advapi32/tests/crypt_md4.c
+054c:crypt_md4: 11 tests executed (0 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+advapi32:crypt_md4:054c done (0) in 0s 90B
+advapi32:crypt_md5 start dlls/advapi32/tests/crypt_md5.c
+crypt_md5.c:105: Test failed: hash mismatch
+0554:crypt_md5: 5 tests executed (0 marked as todo, 0 as flaky, 1 failures), 0 skipped.
+advapi32:crypt_md5:0554 done (1) in 0s 89B
+advapi32:crypt_sha start dlls/advapi32/tests/crypt_sha.c
+055c:crypt_sha: 1 tests executed (0 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+advapi32:crypt_sha:055c done (0) in 0s 89B
+cmd.exe:batch start programs/cmd/tests/batch.c
+batch.c:496: running TEST_BUILTINS.BAT test...
+batch.c:390: Test marked todo: unexpected char 0x39 position 11 in line 22 (got 'ERRORLEVEL 9009', wanted 'ERRORLEVEL 3')
+batch.c:390: Test marked todo: unexpected char 0x53 position 0 in line 61 (got 'SUCCESS 1', wanted 'FAILURE 1')
+batch.c:390: Test marked todo: unexpected char 0x30 position 8 in line 64 (got 'SUCCESS 0', wanted 'SUCCESS 666')
+batch.c:382: Test marked todo: excess characters on line 170 (got 'SUCCESS 0', wanted 'SUCCESS@space@')
+batch.c:390: Test marked todo: unexpected char 0x46 position 0 in line 179 (got 'FAILURE 1', wanted 'SUCCESS 666')
+batch.c:390: Line has been silenced after 4 occurrences
+batch.c:379: Test marked todo: unexpected end of line 230 (got 'SUCCESS 666', wanted '@formfeed@SUCCESS 666')
+batch.c:379: Test marked todo: unexpected end of line 231 (got 'SUCCESS 666', wanted '@formfeed@SUCCESS 666')
+batch.c:496: running TEST_BUILTINS.CMD test...
+batch.c:382: Test marked todo: excess characters on line 690 (got 'SUCCESS 0', wanted 'SUCCESS@space@')
+batch.c:379: Test marked todo: unexpected end of line 750 (got 'SUCCESS 666', wanted '@formfeed@SUCCESS 666')
+batch.c:379: Test marked todo: unexpected end of line 751 (got 'SUCCESS 666', wanted '@formfeed@SUCCESS 666')
+batch.c:382: Test marked todo: excess characters on line 2050 (got 'cp3 ', wanted 'cp3')
+batch.c:382: Test marked todo: excess characters on line 2181 (got 'ErrLev: 0', wanted 'ErrLev:@space@')
+batch.c:496: running TEST_CMDLINE.CMD test...
+05e0:batch: Silenced 21 todos, 0 skips and 0 traces.
+05e0:batch: 2743 tests executed (12 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+cmd.exe:batch:05e0 done (0) in 28s 1660B
+cmd.exe:console start programs/cmd/tests/console.c
+Can't recognize 'nonexistent' as an internal or external command, or batch script.
+console.c:139: grandchild: test error count: 0
+console.c:147: Test marked todo: got 0x2.
+console.c:160: grandchild no redirect: test error count: 0
+console.c:168: Test marked todo: got 0x2.
+console.c:183: grandchild start: test error count: 0
+console.c:193: Test marked todo: got 0x2.
+console.c:208: grandchild &: test error count: 0
+console.c:208: grandchild &: test error count: 0
+console.c:215: Test marked todo: got 0x2.
+0420:console: 42 tests executed (4 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+cmd.exe:console:0420 done (0) in 0s 606B
+conhost.exe:tty start programs/conhost/tests/tty.c
+tty.c:1394: Test failed: got 22, expected 18
+tty.c:1394: Test failed: unexpected data L"abcdef\0001" L"abcdef\0001"
+tty.c:1394: Test failed: got 22, expected 18
+tty.c:1394: Test failed: unexpected data L"abcdef\0002" L"abcdef\0002"
+tty.c:1394: Test failed: got 22, expected 18
+tty.c:1394: Test failed: unexpected data L"abcdef\0004" L"abcdef\0004"
+tty.c:1394: Test failed: got 22, expected 18
+0754:tty: 2032 tests executed (0 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+073c:tty: 6322 tests executed (4 marked as todo, 0 as flaky, 54 failures), 0 skipped.
+conhost.exe:tty:073c done (54) in 2s 3458B
+cryptext:cryptext start dlls/cryptext/tests/cryptext.c
+cryptext.c:42: Tests skipped: CryptExtOpenCER test needs user interaction
+07e8:cryptext: 0 tests executed (0 marked as todo, 0 as flaky, 0 failures), 1 skipped.
+cryptext:cryptext:07e8 done (0) in 0s 163B
+dnsapi:cache start dlls/dnsapi/tests/cache.c
+05a8:cache: 4 tests executed (0 marked as todo, 0 as flaky, 0 failures), 0 skipped.
+dnsapi:cache:05a8 done (0) in 0s 85B

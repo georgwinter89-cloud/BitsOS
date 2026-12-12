@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use svcevents::q;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Result {
@@ -59,6 +60,11 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
+/// An error the run goes on after (B6): one line to stderr and the journal.
+fn report(name: &str, fields: &str) {
+    svcevents::shared("stress").emit(svcevents::Level::Warn, name, fields);
+}
+
 fn main() {
     let mut threads: Option<usize> = None;
     let mut secs: u64 = 2;
@@ -75,12 +81,18 @@ fn main() {
     // Default: the CPUs in the affinity mask; if sched_getaffinity fails or gives an empty mask, the processor
     // blocks of /proc/cpuinfo.
     let n = threads.unwrap_or_else(|| {
-        let mask = usys::sched_getaffinity(0, 512).unwrap_or_default();
+        let mask = usys::sched_getaffinity(0, 512).unwrap_or_else(|e| {
+            report("affinity.failed", &format!("err={}", e.name()));
+            Vec::new()
+        });
         let from_mask: usize = mask.iter().map(|b| b.count_ones() as usize).sum();
         if from_mask > 0 {
             return from_mask;
         }
-        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_else(|e| {
+            report("cpuinfo.failed", &format!("err={}", q(&e.to_string())));
+            String::new()
+        });
         cpuinfo.lines().filter(|l| l.starts_with("processor")).count().max(1)
     });
     let deadline = usys::mono_ns().saturating_add(secs * 1_000_000_000);

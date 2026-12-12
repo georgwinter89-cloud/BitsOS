@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 mcpreg = { path = "../../lib/mcpreg" }
 usys = { path = "../../tools/usys" }
+# W49: the shared event and line writers (path dependency, std only).
+svcevents = { path = "../../lib/svcevents" }
 
 [dev-dependencies]
 settingsd = { path = "../settingsd" }

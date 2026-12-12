@@ -1,14 +1,19 @@
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary that includes this module uses a part of it")]
 
 use settingsd::change::Who;
 use settingsd::events::Events;
-use settingsd::json::Json;
-use settingsd::peer::{self, Peer};
+use settingsd::json::{Json, parse};
+use settingsd::peer::{self, Peer, Source};
+use settingsd::proto::{self, Reply};
 use settingsd::registry::Registry;
+use settingsd::server::Shared;
 use settingsd::store::Paths;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Env {
     pub root: PathBuf,
@@ -35,7 +40,7 @@ impl Env {
     }
 
     pub fn open(&self) -> (Registry, Arc<Mutex<Vec<String>>>) {
-        let (ev, cap) = Events::capture();
+        let (ev, cap) = Events::capture("settingsd");
         let mut r = Registry::open(self.paths.clone(), ev, Duration::from_millis(500));
         r.set_system_dir(BIN);
         (r, cap)
@@ -81,4 +86,74 @@ pub fn prog(name: &str) -> Peer {
 
 pub fn value(r: &Registry, key: &str) -> Json {
     r.get(key, None, &peer::INSIDE).unwrap().get("value").cloned().unwrap()
+}
+
+/// The session's compositor on BitsOS: the kernel names pid 412 as the holder of the screen
+/// (`holder=412` in the tests' holder file).
+pub fn compositor() -> Peer {
+    Peer { pid: 412, uid: Some(1000), exe: Some("/boot/BITSOS2/bin/bitscomp".into()), by: Source::Kernel, mcp_run: Some(false) }
+}
+
+/// One request through the protocol, as `peer` (no socket).
+pub fn ask(shared: &Shared, peer: &Peer, line: &str) -> Json {
+    match proto::handle(shared, peer, line) {
+        Reply::Line(l) => parse(&l).unwrap(),
+        Reply::Watch(_) => panic!("watch"),
+    }
+}
+
+/// The real daemon on `env`'s places; its events go to `daemon.err` (appended, so a restart keeps the first
+/// run's). Killed when dropped.
+pub struct Daemon {
+    child: Child,
+    err: PathBuf,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    pub fn events(&self) -> String {
+        std::fs::read_to_string(&self.err).unwrap_or_default()
+    }
+}
+
+/// Starts the daemon with `args` beside its places (`--no-mcp`, `--deadline-ms 1000`, `--mcp-socket PATH`).
+pub fn spawn(env: &Env, args: &[&str]) -> Daemon {
+    let p = &env.paths;
+    let err = env.root.join("daemon.err");
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(&err).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_settingsd"))
+        .arg("serve")
+        .args(args)
+        .args([&"--stick".into(), &p.stick, &"--fallback".into(), &p.fallback, &"--sys".into(), &p.sys, &"--socket".into(), &p.socket])
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    Daemon { child, err }
+}
+
+/// [`spawn`], returning once the socket takes connections.
+pub fn start(env: &Env, args: &[&str]) -> Daemon {
+    let d = spawn(env, args);
+    let end = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&env.paths.socket).is_err() {
+        assert!(Instant::now() < end, "settingsd did not listen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    d
+}
+
+/// One request from this test binary over the daemon's socket.
+pub fn me(env: &Env, line: &str) -> Json {
+    let mut w = UnixStream::connect(&env.paths.socket).unwrap();
+    w.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    writeln!(w, "{line}").unwrap();
+    let mut a = String::new();
+    BufReader::new(w).read_line(&mut a).unwrap();
+    parse(a.trim()).unwrap_or_else(|e| panic!("{e}: {a:?}"))
 }

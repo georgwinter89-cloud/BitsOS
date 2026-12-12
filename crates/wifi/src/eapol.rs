@@ -31,6 +31,7 @@ pub const EAPOL_KEY: u8 = 3;
 pub const DESC_RSN: u8 = 2;
 /// The fixed part of an EAPOL-Key frame up to the key data
 pub const KEY_HDR_LEN: usize = 99;
+// Every field's offset in the EAPOL-Key frame (802.11-2020 Figure 12-32), some without a reader.
 pub const OFF_INFO: usize = 5;
 pub const OFF_KEY_LEN: usize = 7;
 pub const OFF_REPLAY: usize = 9;

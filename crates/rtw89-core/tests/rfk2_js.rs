@@ -10,6 +10,10 @@
 //! with BITSOS_GATE or CI set.
 
 mod common;
+#[path = "common/fmt.rs"]
+mod fmt;
+#[path = "common/lines.rs"]
+mod lines;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -32,6 +36,7 @@ use rtw89_core::rfk2::trk::build_from_elm;
 use rtw89_core::rfk2::{self, Rfk2Hooks, Rfk2State, dpk as dp, dpkflow, poll_soft, tssi as ts};
 use rtw89_core::tables::regs::*;
 use rtw89_core::tables::trk::TRK_CFG;
+use fmt::{b01, h, l, lb, ll};
 
 fn skip(test: &str) -> bool {
     use std::io::Write;
@@ -51,32 +56,11 @@ fn skip(test: &str) -> bool {
     false
 }
 
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"))
-}
-
-fn h(v: u32) -> String {
-    format!("{v:#x}")
-}
-fn b01(v: bool) -> &'static str {
-    if v { "1" } else { "0" }
-}
-fn l(a: &[u32]) -> String {
-    a.iter().map(|&v| h(v)).collect::<Vec<_>>().join(",")
-}
 fn ld<T: std::fmt::Display>(a: &[T]) -> String {
     a.iter()
         .map(|v| v.to_string())
         .collect::<Vec<_>>()
         .join(",")
-}
-fn lb(a: &[bool]) -> String {
-    a.iter().map(|&v| b01(v)).collect::<Vec<_>>().join(",")
-}
-fn ll<const N: usize>(a: &[[u32; N]]) -> String {
-    a.iter().map(|x| l(x)).collect::<Vec<_>>().join(";")
 }
 fn lld<T: std::fmt::Display, const N: usize>(a: &[[T; N]]) -> String {
     a.iter().map(|x| ld(x)).collect::<Vec<_>>().join(";")
@@ -388,7 +372,7 @@ fn custom_efuse(base: &Efuse) -> Efuse {
 }
 
 fn rust_side() -> Vec<String> {
-    let wz = wlan_dir();
+    let wz = common::wlan_dir();
     let fw_file = std::fs::read(wz.join("firmware/rtw8852b_fw-2.bin")).expect("fw-2.bin");
     let fw = Firmware::parse(fw_file, 1, false).expect("rtw89_fw_recognize");
     let log = std::fs::read(wz.join("kit/efuse-log.bin")).expect("efuse-log.bin");
@@ -935,7 +919,7 @@ fn rfk2_equals_the_js_module() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake/rfk2-js.mjs");
     let res = Command::new("node")
         .arg(&script)
-        .env("WLAN_TOOLS", wlan_dir())
+        .env("WLAN_TOOLS", common::wlan_dir())
         .output()
         .expect("node (RTW89_SKIP_FAKE=1 skips this test)");
     assert!(
@@ -952,20 +936,7 @@ fn rfk2_equals_the_js_module() {
     let ours = rust_side();
     let scenarios = js.iter().filter(|l| l.starts_with("## ")).count();
     assert_eq!(scenarios, 107, "the JS side's scenarios");
-    let mut scen = String::new();
-    for (i, (a, j)) in ours.iter().zip(&js).enumerate() {
-        if j.starts_with("## ") {
-            scen = j.clone();
-        }
-        assert_eq!(
-            a,
-            j,
-            "line {} ({scen}) differs: Rust {a:?}, JS {j:?}\n  Rust before: {:?}",
-            i + 1,
-            &ours[i.saturating_sub(4)..i]
-        );
-    }
-    assert_eq!(ours.len(), js.len(), "line count (Rust vs JS)");
+    lines::compare(&ours, &js);
     // the oracle really ran the calibrations
     assert!(js.len() > 40_000, "{} lines", js.len());
 }

@@ -1,0 +1,25 @@
+[package]
+name = "permd"
+version = "0.1.0"
+edition = "2024"
+description = "BitsOS permissions service (PM-3): Georg's rules per program as settings keys perm.<program>.*, handed to the kernel; the only answerer of the kernel's asks"
+publish = false
+
+# bitsinstall: the „BitsOS fragt“ parts (the confirmer's place for bitscomp, the text console with real keys only).
+# bitspkg: the package store (names and ids) and settingsd's client. settingsd: its JSON. mcpreg: the read-only MCP
+# tool. usys: SO_PEERCRED of the control socket's callers. uapi: the asks' queue length the kernel shares. All
+# path dependencies, nothing new to download.
+[dependencies]
+bitsinstall = { path = "../bitsinstall" }
+bitspkg = { path = "../../tools/bitspkg" }
+settingsd = { path = "../settingsd" }
+mcpreg = { path = "../../lib/mcpreg" }
+usys = { path = "../../tools/usys" }
+uapi = { path = "../../../crates/uapi" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "permd"
+path = "src/main.rs"

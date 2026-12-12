@@ -51,8 +51,9 @@ impl Bell {
     }
 
     fn check(s: &UnixStream) -> Result<(), String> {
-        let uid = usys::geteuid().ok().and_then(|u| u32::try_from(u).ok()).ok_or("no uid")?;
-        let exe = std::env::current_exe().ok();
+        let uid = usys::geteuid().map(|u| u as u32).expect("geteuid cannot fail");
+        // Without its own path the judge cannot take a peer for this program (fails closed), said.
+        let exe = std::env::current_exe().map_err(|e| crate::report::failed("bell.no_own_path", "current_exe", e)).ok();
         judge(&settingsd::peer::of(s), uid, exe.as_deref(), std::process::id(), &bell::parent, &same_file)
     }
 }
@@ -137,7 +138,7 @@ mod tests {
             _ => None,
         });
         let own = Path::new("/bin/assist");
-        let peer = |pid: u32, uid: u32, exe: Option<&str>| Peer { pid, uid: Some(uid), exe: exe.map(str::to_string), by: Source::Kernel };
+        let peer = |pid: u32, uid: u32, exe: Option<&str>| Peer { pid, uid: Some(uid), exe: exe.map(str::to_string), by: Source::Kernel, mcp_run: Some(false) };
         let same: &Same = &|a, b| a == b;
         assert!(judge(&peer(10, 1000, Some("/bin/assist")), 1000, Some(own), 40, &*parent, same).is_ok());
         let refused = [
@@ -147,7 +148,7 @@ mod tests {
             (peer(40, 1000, Some("/bin/assist")), "this very process"),
             (peer(10, 0, Some("/bin/assist")), "another user's assistant"),
             (peer(10, 1000, None), "a program that could not be told"),
-            (Peer { pid: 0, uid: None, exe: None, by: Source::Given }, "nobody"),
+            (Peer { pid: 0, uid: None, exe: None, by: Source::Given, mcp_run: Some(false) }, "nobody"),
         ];
         for (p, what) in refused {
             assert!(judge(&p, 1000, Some(own), 40, &*parent, same).is_err(), "{what}");

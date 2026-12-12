@@ -276,7 +276,7 @@ fn mknod_sock(ctx: &vfs::Ctx<'_>, path: &[u8]) -> Result<vfs::Path, Errno> {
         let text = alloc::string::String::from_utf8_lossy(&p);
         if let Err(d) = policy::check(&ctx.subject, &policy::Access::Path { path: &text, write: true, create: true }) {
             klog::event!(Info, "net", "unix.policy_refused", pid = ctx.subject.pid, path = &*text, reason = d.reason.as_str());
-            return Err(EACCES);
+            return Err(d.errno(EACCES));
         }
     }
     let sb = dir.dentry.sb.clone();
@@ -291,9 +291,9 @@ fn mknod_sock(ctx: &vfs::Ctx<'_>, path: &[u8]) -> Result<vfs::Path, Errno> {
 fn find(name: &UnixName, ty: UType, net: &Net, ctx: Option<&vfs::Ctx<'_>>, caller: &Caller) -> Result<Arc<UnixSock>, Errno> {
     if let Some(a) = name.abstract_name() {
         if caller.subject != policy::Subject::KERNEL
-            && policy::check(&caller.subject, &policy::Access::NetConnect { proto: policy::NetProto::Unix, addr: policy::IpAddr::V4([0; 4]), port: 0 }).is_err()
+            && let Err(d) = policy::check(&caller.subject, &policy::Access::NetConnect { proto: policy::NetProto::Unix, addr: policy::IpAddr::V4([0; 4]), port: 0 })
         {
-            return Err(EACCES);
+            return Err(d.errno(EACCES));
         }
         let _ = a;
         return names(net).lock().get(&(ty, name.bytes().to_vec())).and_then(|w| w.upgrade()).ok_or(ECONNREFUSED);
@@ -306,8 +306,8 @@ fn find(name: &UnixName, ty: UType, net: &Net, ctx: Option<&vfs::Ctx<'_>>, calle
         // PM-1 CR 5: the canonical path of what the lookup found, not the caller's text (relative, "..").
         let name = ctx.ns.path_of(&ctx.root, &p).unwrap_or_default();
         let text = alloc::string::String::from_utf8_lossy(&name);
-        if policy::check(&ctx.subject, &policy::Access::Path { path: &text, write: true, create: false }).is_err() {
-            return Err(EACCES);
+        if let Err(d) = policy::check(&ctx.subject, &policy::Access::Path { path: &text, write: true, create: false }) {
+            return Err(d.errno(EACCES));
         }
     }
     if p.dentry.inode.meta.mode() & uapi::S_IFMT != vfs::abi::S_IFSOCK {
@@ -493,9 +493,9 @@ impl UnixSock {
             UnixTarget::Auto => self.autobind(),
             UnixTarget::Name(n) if n.is_abstract() => {
                 if ctx.subject != policy::Subject::KERNEL
-                    && policy::check(&ctx.subject, &policy::Access::NetBind { proto: policy::NetProto::Unix, port: 0 }).is_err()
+                    && let Err(d) = policy::check(&ctx.subject, &policy::Access::NetBind { proto: policy::NetProto::Unix, port: 0 })
                 {
-                    return Err(EACCES);
+                    return Err(d.errno(EACCES));
                 }
                 let mut t = names(&self.net).lock();
                 let mut s = self.st.lock();

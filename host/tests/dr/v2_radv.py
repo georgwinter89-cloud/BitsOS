@@ -20,9 +20,9 @@ import sys
 
 sys.dont_write_bytecode = True
 HOSTREF = sys.argv[5]
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "wy"))
-import v2_check as v  # noqa: E402
-from v2_check import call, need  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mcp_client as v  # noqa: E402
+from mcp_client import call, need  # noqa: E402
 
 T = "/boot/BITSOS2/mesa"
 PROBE = "/boot/BITSOS2/drtest/drmprobe"

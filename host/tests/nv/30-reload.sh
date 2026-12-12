@@ -7,8 +7,15 @@
 # every kernel, so each Reload quiesces the controller with a read in flight. Afterwards: every boot logged `nvme ctrl.ready`, no
 # `nvme ctrl.failed`, and both images are byte for byte what they were.
 # Ports: NV's range (BITSOS_PORT_LO, default 19000).
+# proves: ten Reloads with an NVMe controller busy reading each quiesce it cleanly, every kernel brings it up again, and both images stay byte for byte
+# run: fullrun
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
+. host/tests/lib-wait.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nv-30-reload}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -33,11 +40,12 @@ python3 -I "$NV/mkimg.py" pattern "$RUN_DIR/k4.img" $((8 << 20)) 2
 WIN=$(sum "$RUN_DIR/win.img")
 K4=$(sum "$RUN_DIR/k4.img")
 
-# C1 (INT-W27b): squeezed like rb/20-reload.sh, so the test bundle's initramfs still fits in one piece (192 refuses
-# the reload as 256 did in W27b).
+# C1 (INT-W27b): squeezed like rb/20-reload.sh (the same value, see there).
 export RB_SQUEEZE_MB=${RB_SQUEEZE_MB:-512}
 export RB18_PSK="rb18-fake-psk-not-real" # reload_scenario.py expects both made-up secrets (RB-18)
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;wlan_psk=$RB18_PSK;mcp_port=8765;loglevel=info;rb_squeeze_mb=$RB_SQUEEZE_MB;rb_choke_mb=10;ktest_nvme_busy=on"
+# reload_scenario.py's MCP ktests (rb.reload.fill_free, rb.reload.zeroed) are rb/20-reload's.
+export BITSOS_KTEST_RUN=nv/30-reload,rb/20-reload
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;wlan_psk=$RB18_PSK;mcp_port=8765;loglevel=info;rb_squeeze_mb=$RB_SQUEEZE_MB;rb_choke_mb=10;ktest_nvme_busy=on"
 BUNDLES="$RUN_DIR/bundles"
 rm -rf "$BUNDLES"
 mkdir -p "$BUNDLES/base"
@@ -46,7 +54,7 @@ cp "target/xtask/esp-$NAME/BITSOS2/SYS/1/KERNEL" "target/xtask/esp-$NAME/BITSOS2
 python3 -I -m http.server --bind 127.0.0.1 --directory "$BUNDLES" "$HTTP" > "$RUN_DIR/http.log" 2>&1 &
 HPID=$!
 rm -f "$LOG"
-cargo xtask qemu --name "$NAME" --smp "$SMP" --net igb --hostfwd "$MCP_FWD:8765" --timeout 540 --serial-log "$LOG" -- \
+cargo xtask qemu --name "$NAME" --smp "$SMP" --net igb --hostfwd "$MCP_FWD:8765" --timeout "$CEILING_S" --quiet "$QUIET_S" --serial-log "$LOG" -- \
     -drive "if=none,id=n1,format=raw,file=$RUN_DIR/win.img" \
     -drive "if=none,id=n2,format=raw,file=$RUN_DIR/k4.img" \
     -device nvme,id=nvq0,serial=NVQ0 \

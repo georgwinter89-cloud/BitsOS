@@ -42,7 +42,10 @@ fn main() {
             }
         },
         Some("settings") => {
-            let (s, note) = bitsaccess::settings::load(&bitsaccess::settings::socket());
+            let (s, note, bad) = bitsaccess::settings::load(&bitsaccess::settings::socket());
+            for b in bad {
+                eprintln!("bitsaccess: settings.bad_value: {b}");
+            }
             println!("enabled={} keep_days={} max_mb={} ignore={:?} private_roots={:?}", s.enabled, s.keep_days, s.max_mb, s.ignore.join(";"), s.private_roots.join(";"));
             if let Some(n) = note {
                 eprintln!("bitsaccess: settings: {n}");

@@ -39,7 +39,14 @@ pub fn reader(mut input: impl Read + Send + 'static, max: usize) -> std::io::Res
         };
         loop {
             let n = match input.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                // The input ends either way.
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::Interrupted {
+                        crate::report::failed("mcp.read_failed", "stdin", e);
+                    }
+                    break;
+                }
                 Ok(n) => n,
             };
             let mut rest = &chunk[..n];
@@ -65,6 +72,7 @@ pub fn reader(mut input: impl Read + Send + 'static, max: usize) -> std::io::Res
         if (skipping || !line.is_empty()) && !whole(&mut line, &mut skipping) {
             return;
         }
+        // No receiver: the reader of the lines ended first.
         let _ = tx.send(Line::End);
     })?;
     Ok(rx)
@@ -97,6 +105,7 @@ impl Out {
                     return;
                 }
             }
+            // No receiver: nobody waits for the end any more.
             let _ = done_tx.send(());
         })?;
         Ok(Out { tx: Some(tx), done, wait })

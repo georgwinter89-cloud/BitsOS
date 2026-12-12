@@ -64,7 +64,8 @@ impl MsiLayout {
     pub fn mask_off(&self) -> Option<u16> {
         self.maskbit.then(|| self.off(if self.is64 { 0x10 } else { 0x0C }))
     }
-    pub fn pending_off(&self) -> Option<u16> {
+    #[cfg(test)]
+    pub(crate) fn pending_off(&self) -> Option<u16> {
         self.maskbit.then(|| self.off(if self.is64 { 0x14 } else { 0x10 }))
     }
 }
@@ -115,7 +116,8 @@ pub fn msi_write_mask(c: &dyn ConfigAccess, at: Loc, l: &MsiLayout, mask: u32) {
 }
 
 /// Sets or clears one mask bit (read-modify-write); false without per-vector masking.
-pub fn msi_mask_one(c: &dyn ConfigAccess, at: Loc, l: &MsiLayout, index: u16, masked: bool) -> bool {
+#[cfg(test)]
+pub(crate) fn msi_mask_one(c: &dyn ConfigAccess, at: Loc, l: &MsiLayout, index: u16, masked: bool) -> bool {
     let Some(o) = l.mask_off() else { return false };
     let bit = 1u32 << (index & 31);
     c.modify32(at, o, &mut |d| {
@@ -125,7 +127,8 @@ pub fn msi_mask_one(c: &dyn ConfigAccess, at: Loc, l: &MsiLayout, index: u16, ma
     true
 }
 
-pub fn msi_read_mask(c: &dyn ConfigAccess, at: Loc, l: &MsiLayout) -> Option<u32> {
+#[cfg(test)]
+pub(crate) fn msi_read_mask(c: &dyn ConfigAccess, at: Loc, l: &MsiLayout) -> Option<u32> {
     l.mask_off().map(|o| c.read32(at, o))
 }
 

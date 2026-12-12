@@ -105,11 +105,10 @@ pub fn gh_args(o: &Opts, parts: &[String]) -> Vec<String> {
     v
 }
 
-/// The parts' asset names in `out` (sorted).
+/// The parts' asset names in `out` (sorted). An entry that cannot be read is an error: its part would not be uploaded.
 fn part_assets(out: &Path) -> Result<Vec<String>, String> {
-    let mut v: Vec<String> = std::fs::read_dir(out)
-        .map_err(|e| format!("{}: {e}", out.display()))?
-        .flatten()
+    let mut v: Vec<String> = list_dir(out)?
+        .into_iter()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("bin.") || n.starts_with("tree."))
         .collect();
@@ -179,7 +178,8 @@ fn check_out(root: &Path, o: &Opts) -> Result<(), String> {
     let key_dir = absolute(&o.key_dir)?;
     let default = absolute(&xdir(root).join(format!("update-{}", o.version)))?;
     let exists = out.exists();
-    let empty = std::fs::read_dir(&out).map(|mut d| d.next().is_none()).unwrap_or(false);
+    // A folder that cannot be listed counts as not empty (then refused unless it is ours); the error is reported.
+    let empty = exists && report(std::fs::read_dir(&out), || format!("cannot list {}", out.display())).is_some_and(|mut d| d.next().is_none());
     out_ok(&out, &key_dir, &default, exists, empty, out.join(OUT_MARK).is_file())
 }
 
@@ -202,7 +202,8 @@ pub fn publish_key_ok(pubkey: &Path, in_git: &Path, env_override: bool, tracked:
 fn check_publish_key(root: &Path, o: &Opts) -> Result<(), String> {
     let rel = "user/lib/bitsupdate/keys/release.pub";
     let in_git = absolute(&root.join(rel))?;
-    let git = |args: &[&str]| Command::new("git").current_dir(root).args(args).output().map(|o| o.status.success()).unwrap_or(false);
+    // A git that cannot start answers "no", so --publish is refused; reported, the refusal alone would name the wrong cause.
+    let git = |args: &[&str]| report(Command::new("git").current_dir(root).args(args).output(), || "cannot start git".into()).is_some_and(|o| o.status.success());
     let tracked = git(&["ls-files", "--error-unmatch", rel]);
     let unchanged = git(&["diff", "--quiet", "HEAD", "--", rel]);
     publish_key_ok(&absolute(&o.pubkey)?, &in_git, std::env::var_os("BITSOS_UPDATE_PUBKEY_FILE").is_some(), tracked, unchanged)
@@ -228,15 +229,33 @@ fn run_tool(exe: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// Whether the built-in public key file still waits for its key: not there, empty, only comments, or the word
+/// `none`. bitsupdate's build takes only `none` as "no key" and refuses an empty or comment-only file; such a file
+/// holds no key to lose, so filling it with the new key mends it. A file that cannot be read, or holds anything else
+/// that is no key, is an error: the key BitsOS is built with is never replaced on a guess.
+fn pub_placeholder(p: &Path) -> Result<bool, String> {
+    let stop = |why: String| format!("{}: {why}; the release key in it is not replaced", p.display());
+    let Some(text) = absent(std::fs::read_to_string(p)).map_err(|e| stop(format!("cannot be read ({e})")))? else { return Ok(true) };
+    if pub_hex(&text).is_some() {
+        return Ok(false);
+    }
+    match text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) {
+        None | Some("none") => Ok(true),
+        Some(_) => Err(stop("holds neither a key (64 hex digits) nor the word none".into())),
+    }
+}
+
 /// The key pair: made once when missing; the public half must be the one BitsOS is built with.
 fn key(root: &Path, o: &Opts, tool: &Path) -> Result<PathBuf, String> {
     let key = o.key_dir.join("release.key");
     let made_pub = o.key_dir.join("release.pub");
-    if !key.exists() {
+    let have_key = key.try_exists().map_err(|e| format!("{} cannot be read ({e}); no new key is made", key.display()))?;
+    if !have_key {
+        // Before the new key pair: a built-in key that cannot be read stops with nothing made.
+        let placeholder = pub_placeholder(&o.pubkey)?;
         let fp = run_tool(tool, &["keygen", &o.key_dir.display().to_string()])?;
         println!("update-release: {fp} (in {}; the private half never leaves this host)", o.key_dir.display());
-        let built_in = std::fs::read_to_string(&o.pubkey).unwrap_or_default();
-        if pub_hex(&built_in).is_none() {
+        if placeholder {
             std::fs::copy(&made_pub, &o.pubkey).map_err(|e| format!("{}: {e}", o.pubkey.display()))?;
             println!("update-release: {} now holds the public half: commit it, BitsOS is built with it", o.pubkey.strip_prefix(root).unwrap_or(&o.pubkey).display());
         }
@@ -256,6 +275,14 @@ fn key(root: &Path, o: &Opts, tool: &Path) -> Result<PathBuf, String> {
         ));
     }
     Ok(key)
+}
+
+/// `out` emptied and marked as this tool's. An earlier run's files left in it would go out with this release: a
+/// folder that cannot be cleared is an error.
+fn fresh_out(out: &Path) -> Result<(), String> {
+    clear_dir(out)?;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    std::fs::write(out.join(OUT_MARK), "made by cargo xtask update-release; cleared by its next run\n").map_err(|e| e.to_string())
 }
 
 pub fn cmd_update_release(root: &Path, mut a: Args) -> Result<(), String> {
@@ -296,12 +323,12 @@ pub fn cmd_update_release(root: &Path, mut a: Args) -> Result<(), String> {
     }
     run_status(&mut img, "building the image of this version")?;
     let esp = xdir(root).join(format!("esp-{name}"));
+    // Wave 65: never a QEMU test image's pairing or data volume (the child is asked for none; this holds it).
+    crate::test_pairing::refuse_prepared(&esp)?;
 
     // Checked again right before (the key may have been made in this run).
     check_out(root, &o)?;
-    let _ = std::fs::remove_dir_all(&o.out);
-    std::fs::create_dir_all(&o.out).map_err(|e| format!("{}: {e}", o.out.display()))?;
-    std::fs::write(o.out.join(OUT_MARK), "made by cargo xtask update-release; cleared by its next run\n").map_err(|e| e.to_string())?;
+    fresh_out(&o.out)?;
     let k = o.out.join("KERNEL");
     run_status(Command::new("objcopy").arg("--strip-debug").arg(esp.join("BITSOS2/SYS/1/KERNEL")).arg(&k), "objcopy --strip-debug (the release kernel)")?;
     let kb = std::fs::read(&k).map_err(|e| e.to_string())?;
@@ -413,5 +440,73 @@ mod tests {
         let here = std::env::current_dir().unwrap().canonicalize().unwrap();
         assert_eq!(absolute(Path::new("no-such-dir-xyz/a")).unwrap(), here.join("no-such-dir-xyz/a"));
         assert!(absolute(Path::new("no-such-dir-xyz/../../x")).is_err());
+    }
+
+    fn key_opts(dir: &Path) -> Opts {
+        let mut o = parse(dir, &mut Args::new(["--version", "165", "--notes", "n"].map(String::from).to_vec())).unwrap();
+        (o.key_dir, o.pubkey) = (dir.join("keys"), dir.join("release.pub"));
+        o
+    }
+
+    /// A stand-in for `bitsupdate keygen DIR`, written by a shell of its own so this test never holds it open for
+    /// writing while another test starts a program (that would make it busy to run).
+    fn fake_keygen(dir: &Path) -> PathBuf {
+        let tool = dir.join("keygen.sh");
+        let body = format!("#!/bin/sh\nmkdir -p \"$2\" && umask 077 && printf k > \"$2/release.key\" && printf '# test\\n{}\\n' > \"$2/release.pub\" && echo fingerprint\n", "ab".repeat(32));
+        let made = Command::new("sh").arg("-c").arg("cat > \"$0\" && chmod 755 \"$0\"").arg(&tool).stdin(std::process::Stdio::piped()).spawn().and_then(|mut c| {
+            use std::io::Write;
+            c.stdin.take().expect("piped").write_all(body.as_bytes())?;
+            c.wait()
+        });
+        assert!(made.is_ok_and(|s| s.success()), "the stand-in keygen is written");
+        tool
+    }
+
+    /// The built-in public key: not there, empty or a placeholder takes the new key's public half; one that cannot be
+    /// read, or holds something that is no key, stops before a key pair is made.
+    #[test]
+    fn a_public_key_that_cannot_be_read_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("xt-upd-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = key_opts(&dir);
+        // No tool at all: a step that went on to the key pair would fail on starting it, not with these words.
+        let no_tool = dir.join("no-such-bitsupdate");
+        std::fs::create_dir(&o.pubkey).unwrap();
+        let e = key(&dir, &o, &no_tool).unwrap_err();
+        assert!(e.contains("release.pub: cannot be read") && e.ends_with("the release key in it is not replaced"), "{e}");
+        std::fs::remove_dir(&o.pubkey).unwrap();
+        for bad in [&b"\xff\xfe"[..], b"# c\nab12\n", b"none of it\n"] {
+            std::fs::write(&o.pubkey, bad).unwrap();
+            let e = key(&dir, &o, &no_tool).unwrap_err();
+            assert!(e.ends_with("the release key in it is not replaced"), "{bad:?}: {e}");
+            assert_eq!(std::fs::read(&o.pubkey).unwrap(), bad);
+        }
+        assert!(!o.key_dir.exists(), "no key pair was made");
+
+        let tool = fake_keygen(&dir);
+        for placeholder in [None, Some(&b""[..]), Some(b"# comments only\n"), Some(b"# c\nnone\n")] {
+            let _ = std::fs::remove_dir_all(&o.key_dir);
+            let _ = std::fs::remove_file(&o.pubkey);
+            if let Some(p) = placeholder {
+                std::fs::write(&o.pubkey, p).unwrap();
+            }
+            assert_eq!(key(&dir, &o, &tool), Ok(o.key_dir.join("release.key")), "{placeholder:?}");
+            assert_eq!(pub_hex(&std::fs::read_to_string(&o.pubkey).unwrap()), Some("ab".repeat(32)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Made honest: an --out folder that cannot be cleared is an error; its old files would go out with this release.
+    #[test]
+    fn an_out_folder_that_stays_is_an_error() {
+        let out = std::env::temp_dir().join(format!("xt-upd-out-{}", std::process::id()));
+        crate::util::unstick(&out);
+        crate::util::stuck_dir(&out);
+        assert!(fresh_out(&out).unwrap_err().starts_with("cannot clear"));
+        crate::util::unstick(&out);
+        fresh_out(&out).unwrap();
+        assert_eq!(list_dir(&out).unwrap().len(), 1, "only the mark");
+        crate::util::unstick(&out);
     }
 }

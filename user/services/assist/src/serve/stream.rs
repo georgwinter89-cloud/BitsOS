@@ -107,7 +107,7 @@ impl Ui for Stream<'_> {
 
     /// The provider's technical lines are for the journal, not for the sidebar. The engine took the key out.
     fn log(&mut self, line: &str) {
-        self.ctx.parts.events.emit(Level::Info, "ask.log", &format!("chat={} id={} line={}", self.chat, self.id, q(&wrap::inline(line, 300))));
+        self.ctx.parts.events.emit(Level::Info, "serve.ask.log", &format!("chat={} id={} line={}", self.chat, self.id, q(&wrap::inline(line, 300))));
     }
 
     fn ask(&mut self, question: &str) -> Answer {
@@ -167,7 +167,7 @@ impl Ui for Stream<'_> {
             Some(false) => "no",
             None => "none",
         };
-        self.ctx.parts.events.emit(Level::Info, "question", &format!("chat={} id={} ask_id={n} tool={} answer={said}", self.chat, self.id, q(name)));
+        self.ctx.parts.events.emit(Level::Info, "serve.question", &format!("chat={} id={} ask_id={n} tool={} answer={said}", self.chat, self.id, q(name)));
         match answer {
             Some(true) => Answer::Yes,
             None if self.unanswered => Answer::Unanswered,
@@ -191,7 +191,7 @@ impl Ui for Stream<'_> {
         if let Some(state) = line.str("state").filter(|s| matches!(*s, "done" | "refused") && self.ctx.state.meta(&self.chat).is_some()) {
             let r = Record::Tool { name: name.to_string(), state: state.to_string(), line: line.str("line").unwrap_or("").to_string() };
             if let Err(e) = self.ctx.store.add(&self.chat, &r) {
-                self.ctx.parts.events.emit(Level::Warn, "chat.write", &format!("chat={} reason={}", self.chat, q(&e)));
+                self.ctx.parts.events.emit(Level::Warn, "serve.chat.write", &format!("chat={} reason={}", self.chat, q(&e)));
             }
         }
         self.send(line);

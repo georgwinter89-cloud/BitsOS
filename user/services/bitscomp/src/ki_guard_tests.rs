@@ -6,6 +6,7 @@ use smithay::input::keyboard::{Keysym, ModifiersState};
 use super::tests::{PID, SECRET, answer, arm, click, enter, hand, msg, new_app, open_key, sent, set, typed, with_lokal1, yes};
 use super::*;
 use crate::input::{InputEvent, Origin};
+use crate::ki_ask::REAL_INPUT;
 use crate::ki_guard::{IDLE, IDLE_END, LOST};
 use crate::page_app::PageState;
 use crate::settings_write::{Ask, LIST_MOVED, Sure};
@@ -32,7 +33,7 @@ fn injected_input_reaches_nothing_while_a_key_is_typed() {
     app.handle_input_as(InputEvent::Motion { x: 500.0, y: 500.0 }, Origin::Injected);
     app.handle_input_as(InputEvent::Button { code: 0x110, pressed: true }, Origin::Injected);
     app.handle_input_as(InputEvent::Key { code: 30, pressed: true }, Origin::Injected);
-    assert!(app.ki_secret_edit(PID), "injected input ended the key's edit");
+    assert!(app.page_secret_edit(PID), "injected input ended the key's edit");
     // The control socket only reads meanwhile.
     app.ctl_origin = Origin::Injected;
     for cmd in [&["click", "10", "10"][..], &["key", "30"], &["address", "open", "programm/terminal"], &["address", "x"], &["ws", "2"], &["library"], &["page", "clear"], &["set", "ai.providers", "x"], &["sofa"]] {
@@ -137,7 +138,8 @@ fn where_the_key_goes_is_shown_whole_or_the_field_stays_closed() {
     assert_eq!(lines[whole + 1..kind].concat(), address);
     // Narrower still, it would need more lines than the dialog draws: no field, and the page says why.
     let no = key_lines(&p, max / 4, width).unwrap_err();
-    assert!(no.contains("zu lang, um sie hier ganz zu zeigen") && no.contains("assist --key lang"), "{no}");
+    // RV-4: no console way is offered (none is left: only this page changes the AI's settings).
+    assert!(no.contains("zu lang, um sie hier ganz zu zeigen") && !no.contains("assist --key"), "{no}");
     // An address assist would not use takes no key.
     let odd = ki::Provider { address: "https://api.anthropic.com@evil.example/v1".into(), ..p.clone() };
     let why = key_lines(&odd, 4000, width).unwrap_err();
@@ -240,8 +242,8 @@ fn settingsds_own_question_about_a_provider_or_a_key_needs_georgs_yes_too() {
     with_lokal1(&mut app);
     // The general settings page changed the list; settingsd asked for a confirmation.
     app.pages.by_pid.insert(OTHER, PageState::new("einstellungen"));
-    let list = Ask { req: Req::Set { key: "ai.providers".into(), value: Json::str(""), confirmed: true }, key: "ai.providers".into(), to: Json::str("") };
-    let undo = Ask { req: Req::Undo { confirmed: Some(Sure { key: "ai.provider.lokal1.key".into(), seq: Some(4) }) }, key: "ai.provider.lokal1.key".into(), to: Json::Null };
+    let list = Ask { req: Req::Set { key: "ai.providers".into(), value: Json::str(""), confirmed: true }, key: "ai.providers".into(), to: Json::str(""), root: false };
+    let undo = Ask { req: Req::Undo { confirmed: Some(Sure { key: "ai.provider.lokal1.key".into(), seq: Some(4) }) }, key: "ai.provider.lokal1.key".into(), to: Json::Null, root: false };
     for ask in [list, undo] {
         for (pid, origin) in [(OTHER, Origin::Injected), (PID, Origin::Injected)] {
             app.page_ask(pid, ask.clone());
@@ -263,7 +265,7 @@ fn settingsds_own_question_about_a_provider_or_a_key_needs_georgs_yes_too() {
         assert_eq!(sent(&rx), [ask.req.clone()]);
     }
     // Another key's confirmation is as it was (WY-10): the click on "Ändern" counts whoever made it.
-    let other = Ask { req: Req::Set { key: "test.risky".into(), value: Json::Num(2.0), confirmed: true }, key: "test.risky".into(), to: Json::Num(2.0) };
+    let other = Ask { req: Req::Set { key: "test.risky".into(), value: Json::Num(2.0), confirmed: true }, key: "test.risky".into(), to: Json::Num(2.0), root: false };
     app.page_ask(OTHER, other.clone());
     hand(&mut app, Origin::Injected);
     app.page_act(OTHER, Part::DialogOk);

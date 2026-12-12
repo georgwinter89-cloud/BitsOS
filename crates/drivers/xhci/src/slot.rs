@@ -66,7 +66,7 @@ pub struct SlotInfo {
     pub dcbaa_ok: bool,
 }
 
-/// Slot states in the output slot context (dword 3 bits 31:27).
+/// Slot states in the output slot context (dword 3 bits 31:27, xHCI 1.2 Table 6-7), the spec's whole list.
 pub mod slot_state {
     pub const DISABLED: u8 = 0;
     pub const DEFAULT: u8 = 1;
@@ -371,7 +371,7 @@ impl<E: Env> Controller<E> {
     }
 
     /// The output context of a live slot, decoded.
-    pub fn slot_info(&self, h: HcSlot) -> Option<SlotInfo> {
+    pub(crate) fn slot_info(&self, h: HcSlot) -> Option<SlotInfo> {
         let e = self.entry(h).ok()?;
         let op = e.op.lock_timeout(OP_GATE_NS)?;
         let oc = self.ctx_out(&op.out);
@@ -401,7 +401,7 @@ impl<E: Env> Controller<E> {
     }
 
     /// Live slots (ktests: none may survive its device).
-    pub fn live_slots(&self) -> Vec<u8> {
+    pub(crate) fn live_slots(&self) -> Vec<u8> {
         self.slots.lock().iter().flatten().map(|e| e.id).collect()
     }
 }

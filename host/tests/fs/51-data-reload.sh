@@ -7,10 +7,19 @@
 # journal replay), then the writer runs again and QEMU is killed (the cut). The volume taken out of the pool on the
 # host: e2fsck -fy replays the journal and must fix nothing else. Boot 2 (ktest kernel and CONFIG swapped in on the
 # same stick): V2 replays the journal at mount, fs.ext4.data passes, the power-off leaves it clean: e2fsck -fn.
+# Wave 65 (W65-3): boot 1 is the stick's first start with nothing prepared (the kernel makes data.img), so the
+# desk's key is paired and granted at the keyboard (QMP keys, host/tests/lib/mcp.bash) before MCP is used; both
+# outlive the Reloads (the pairing on the stick, the grant on /data).
+# proves: /data agrees with Linux's transcript over MCP, survives three Reloads while written without a journal replay, and a power cut leaves a journal that replays clean
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 export BITSOS_KTEST_RUN=fs/50-data # shares the data volume's tests with fs/50-data
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/fs-51-data-reload}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -48,7 +57,7 @@ check_volume() {
 # The MCP kernel (no ktests) and, for boot 2, a ktest kernel whose KERNEL, INITRD and CONFIG.TXT replace it on the
 # same stick (data.img stays).
 cargo xtask image --name "$NAME-kt" --ktest --config-extra "ktest=fs.ext4.data;data_img_mb=64;loglevel=info"
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;data_img_mb=64"
+cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;mcp=service;loglevel=info;data_img_mb=64"
 kib=$(( $(stat -c %s "$IMG") / 1024 + 700 * 1024 ))
 rm -f "$IMG"
 mkfs.fat -F 32 -n BITSOS -C "$IMG" "$kib" > /dev/null
@@ -62,10 +71,16 @@ HPID=$!
 
 # ---- boot 1: make, probe, Reload x3 with writes in flight, cut ----
 LOG="$RUN_DIR/serial-1.log"
-rm -f "$LOG"
-cargo xtask qemu --name "$NAME" --smp 4 --net igb --hostfwd "$MCP_FWD:8765" --timeout 540 --serial-log "$LOG" > "$RUN_DIR/qemu.out" 2>&1 &
+QMP="$RUN_DIR/qmp-1.sock"
+STORE="$RUN_DIR/desk-keys"
+rm -rf "$LOG" "$QMP" "$STORE" "$STORE".*.txt
+cargo xtask qemu --name "$NAME" --smp 4 --net igb --hostfwd "$MCP_FWD:8765" --timeout 540 --serial-log "$LOG" \
+    -- -machine i8042=off -device qemu-xhci,id=xb -device usb-kbd,bus=xb.0,port=1,id=kbd1 -qmp "unix:$QMP,server=on,wait=off" > "$RUN_DIR/qemu.out" 2>&1 &
 QPID=$!
-python3 -I "$HERE/data_scenario.py" "$MCP_FWD" "$TOKEN" "$LOG" "$HTTP" "$HERE/data-linux.txt"
+mcp_keyboard_pair "$LOG" "$QMP" "$MCP_FWD" "$STORE" || fail "boot 1: pairing at the keyboard"
+mcp_keyboard_grant "$LOG" "$QMP" "$MCP_FWD" "$STORE" || fail "boot 1: full access at the keyboard"
+echo "ok: boot 1: the desk's key paired and granted at the keyboard"
+python3 -I "$HERE/data_scenario.py" "$MCP_FWD" "$TOKEN" "$LOG" "$HTTP" "$HERE/data-linux.txt" "$STORE"
 qemu=$(sed -n 's/^xtask: qemu pid \([0-9]*\).*/\1/p' "$RUN_DIR/qemu.out" | head -1)
 [ -n "$qemu" ] || fail "no QEMU pid from xtask"
 kill -9 "$qemu"

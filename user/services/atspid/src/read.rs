@@ -5,6 +5,7 @@ use crate::atspi::{self, Bus, role, state};
 use futures_util::future::join_all;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use zbus::OwnedObjectPath;
 
@@ -46,13 +47,47 @@ pub struct Reader<'a> {
     pub app: &'a str,
     left: AtomicUsize,
     cut: AtomicBool,
+    /// Calls of this read that failed for real (not an absent thing) and the first one's error, said once when
+    /// the read ends: a walk makes thousands of calls, so nothing is said per call.
+    failed: AtomicUsize,
+    first: OnceLock<String>,
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let n = *self.failed.get_mut();
+        if n > 0 {
+            let first = self.first.get().map_or("", String::as_str);
+            let f = format!("app={} count={n} first={}", svcevents::q(self.app), svcevents::q(first));
+            self.bus.ev.emit(svcevents::Level::Warn, "read.errors", &f);
+        }
+    }
 }
 
 type Boxed<'b> = Pin<Box<dyn Future<Output = Option<Node>> + Send + 'b>>;
 
 impl<'a> Reader<'a> {
     pub fn new(bus: &'a Bus, app: &'a str) -> Self {
-        Reader { bus, app, left: AtomicUsize::new(MAX_NODES), cut: AtomicBool::new(false) }
+        Reader { bus, app, left: AtomicUsize::new(MAX_NODES), cut: AtomicBool::new(false), failed: AtomicUsize::new(0), first: OnceLock::new() }
+    }
+
+    /// `got` for a list or text: none is empty.
+    fn all<T: Default>(&self, r: zbus::Result<T>, method: &str) -> T {
+        self.got(r, method).unwrap_or_default()
+    }
+
+    /// A call's value, None when it gave none: an absent thing (`atspi::absent`) quietly, a real error counted.
+    fn got<T>(&self, r: zbus::Result<T>, method: &str) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if !atspi::absent(&e) {
+                    self.failed.fetch_add(1, Ordering::Relaxed);
+                    let _ = self.first.set(format!("{method}: {e}"));
+                }
+                None
+            }
+        }
     }
 
     /// Whether a bound cut the tree short.
@@ -62,12 +97,12 @@ impl<'a> Reader<'a> {
 
     /// The direct children of `path` as (bus name, path).
     pub async fn children(&self, path: &str) -> Vec<(String, String)> {
-        let v: Vec<(String, OwnedObjectPath)> = self.bus.call(self.app, path, atspi::ACCESSIBLE, "GetChildren", &()).await.unwrap_or_default();
+        let v: Vec<(String, OwnedObjectPath)> = self.all(self.bus.call(self.app, path, atspi::ACCESSIBLE, "GetChildren", &()).await, "GetChildren");
         v.into_iter().map(|(b, p)| (b, p.as_str().to_string())).collect()
     }
 
     pub async fn role(&self, path: &str) -> Option<u32> {
-        self.bus.call(self.app, path, atspi::ACCESSIBLE, "GetRole", &()).await.ok()
+        self.got(self.bus.call(self.app, path, atspi::ACCESSIBLE, "GetRole", &()).await, "GetRole")
     }
 
     /// Children, states and role for a check that must not guess (EINGABE2 focus proof): a failed call is an error.
@@ -82,17 +117,17 @@ impl<'a> Reader<'a> {
     }
 
     pub async fn states(&self, path: &str) -> u64 {
-        let w: Vec<u32> = self.bus.call(self.app, path, atspi::ACCESSIBLE, "GetState", &()).await.unwrap_or_default();
+        let w: Vec<u32> = self.all(self.bus.call(self.app, path, atspi::ACCESSIBLE, "GetState", &()).await, "GetState");
         atspi::state_mask(&w)
     }
 
     pub async fn name(&self, path: &str) -> String {
-        self.bus.prop::<String>(self.app, path, atspi::ACCESSIBLE, "Name").await.unwrap_or_default()
+        self.got(self.bus.prop::<String>(self.app, path, atspi::ACCESSIBLE, "Name").await, "Name").unwrap_or_default()
     }
 
     /// Role, states, name and interfaces of one object.
     async fn head(&self, path: &str) -> Option<Node> {
-        let ifaces = async { self.bus.call::<_, Vec<String>>(self.app, path, atspi::ACCESSIBLE, "GetInterfaces", &()).await.unwrap_or_default() };
+        let ifaces = async { self.got(self.bus.call::<_, Vec<String>>(self.app, path, atspi::ACCESSIBLE, "GetInterfaces", &()).await, "GetInterfaces").unwrap_or_default() };
         let (role, states, name, ifaces) = futures_util::join!(self.role(path), self.states(path), self.name(path), ifaces);
         Some(Node { path: path.to_string(), role: role?, name, states, ifaces, ..Node::default() })
     }
@@ -104,34 +139,34 @@ impl<'a> Reader<'a> {
             if !n.has_iface("Component") {
                 return None;
             }
-            let r: (i32, i32, i32, i32) = self.bus.call(self.app, p, atspi::COMPONENT, "GetExtents", &(atspi::COORD_WINDOW,)).await.ok()?;
+            let r: (i32, i32, i32, i32) = self.got(self.bus.call(self.app, p, atspi::COMPONENT, "GetExtents", &(atspi::COORD_WINDOW,)).await, "GetExtents")?;
             Some([r.0, r.1, r.2, r.3])
         };
         let actions = async {
             if !n.has_iface("Action") {
                 return Vec::new();
             }
-            let a: Vec<(String, String, String)> = self.bus.call(self.app, p, atspi::ACTION, "GetActions", &()).await.unwrap_or_default();
+            let a: Vec<(String, String, String)> = self.all(self.bus.call(self.app, p, atspi::ACTION, "GetActions", &()).await, "GetActions");
             a.into_iter().map(|(name, _, _)| name).collect()
         };
         let text = async {
             if n.role == role::PASSWORD_TEXT || !n.has_iface("Text") || !wants_text(n.role) {
                 return None;
             }
-            let t: String = self.bus.call(self.app, p, atspi::TEXT, "GetText", &(0i32, -1i32)).await.ok()?;
+            let t: String = self.got(self.bus.call(self.app, p, atspi::TEXT, "GetText", &(0i32, -1i32)).await, "GetText")?;
             Some(t.chars().take(MAX_TEXT).collect::<String>())
         };
         let value = async {
             if !n.has_iface("Value") {
                 return None;
             }
-            self.bus.prop::<f64>(self.app, p, atspi::VALUE, "CurrentValue").await.ok()
+            self.got(self.bus.prop::<f64>(self.app, p, atspi::VALUE, "CurrentValue").await, "CurrentValue")
         };
         let attrs = async {
             if !wants_attrs(n.role) {
                 return Vec::new();
             }
-            let a: std::collections::HashMap<String, String> = self.bus.call(self.app, p, atspi::ACCESSIBLE, "GetAttributes", &()).await.unwrap_or_default();
+            let a: std::collections::HashMap<String, String> = self.all(self.bus.call(self.app, p, atspi::ACCESSIBLE, "GetAttributes", &()).await, "GetAttributes");
             let mut v: Vec<(String, String)> = a.into_iter().filter(|(k, _)| ATTRS.contains(&k.as_str())).collect();
             v.sort();
             v

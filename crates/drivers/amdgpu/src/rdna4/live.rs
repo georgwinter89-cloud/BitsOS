@@ -177,14 +177,19 @@ pub fn card_now(dev: &Device) -> Option<&Card> {
     dev.card.get()
 }
 
-/// MCP `gpu` for a card: the snapshot, with the firmware files found on the stick.
+/// MCP `gpu` for a card: the snapshot, with the firmware files found on the stick, the thermal look and the
+/// display look (reads only).
 pub fn answer(dev: &'static Device) -> Result<String, String> {
     let card = card(dev).ok_or_else(|| format!("{} is no RX 9070 XT with a PCI function", dev.card_name()))?;
     let files = fw::on_stick(&fw::wanted(card.facts.device, card.facts.revision), &mut StickSource);
     let mut text = snapshot::text(dev, card, &files);
-    for l in super::liveih::thermal_look(dev).lines {
+    for l in super::liveih::thermal_look(dev).lines.into_iter().chain(super::livedcn::look(dev)) {
         text.push_str(&l);
         text.push('\n');
+    }
+    // Wave 47: the card that shows the picture starts at boot; how that went, and the hang line once it hung.
+    if dev.display {
+        text.push_str(&super::cardboot::answer(dev.key));
     }
     Ok(text)
 }

@@ -74,6 +74,12 @@ impl Paths {
         fs::read_to_string(self.data_state()).is_ok_and(|t| t.split_whitespace().next() == Some("creating"))
     }
 
+    /// The kernel is still deciding whether the boot stick may be written (`/sys/bitsos/stick` says `deciding`,
+    /// crates/fs-fat/src/stick.rs `state_line`): until then the stick is read-only, so a refusal is no fault yet.
+    pub fn stick_deciding(&self) -> bool {
+        fs::read_to_string(self.sys.join("stick")).is_ok_and(|t| t.split_whitespace().next() == Some("deciding"))
+    }
+
     /// Whether the stick's settings directory can be used: `\BITSOS2\` exists and the directory exists or can be
     /// made. Err is the reason (ENODEV without a stick, EROFS read-only, ...).
     pub fn probe_stick(&self) -> Result<(), String> {
@@ -100,13 +106,20 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
     }
+    // What matters is the mode that results, which sync looks at and says (`open_bits`, every load); on the
+    // stick's FAT chmod may not exist at all.
     let _ = fs::set_permissions(dir, fs::Permissions::from_mode(DIR_MODE));
     Ok(())
 }
 
-/// What others (group and everyone) may do with `p`, as the file system shows it: 0 when it is settingsd's alone.
-pub fn open_bits(p: &Path) -> Option<u32> {
-    fs::metadata(p).ok().map(|m| m.permissions().mode() & 0o077)
+/// What others (group and everyone) may do with `p`, as the file system shows it: 0 when it is settingsd's alone;
+/// None when it is not there; Err when it cannot be looked at.
+pub fn open_bits(p: &Path) -> Result<Option<u32>, String> {
+    match fs::metadata(p) {
+        Ok(m) => Ok(Some(m.permissions().mode() & 0o077)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +161,7 @@ pub fn write_atomic(p: &Path, b: &[u8]) -> Result<(), String> {
     f.sync_all().map_err(err)?;
     drop(f);
     fs::rename(&tmp, p).map_err(|e| {
+        // The rename's error is the one returned; a `.new` left here is removed and named at the next load.
         let _ = fs::remove_file(&tmp);
         err(e)
     })
@@ -206,6 +220,8 @@ pub struct Writer {
 pub const SLOW: &str = "slow: ";
 /// Prefix of the fallback's reason when the deadline passed while the stick was busy making the data volume.
 pub const BUSY: &str = "busy: ";
+/// Prefix of the fallback's reason when the stick refused while the kernel still decided about writing to it.
+pub const DECIDING: &str = "deciding: ";
 
 impl Writer {
     pub fn new(deadline: Duration) -> Writer {
@@ -213,7 +229,8 @@ impl Writer {
         let generation = Arc::new(AtomicU64::new(0));
         let busy = Arc::new(AtomicBool::new(false));
         let (g, b) = (generation.clone(), busy.clone());
-        // A failed spawn leaves `rx` dropped: every call then fails and the caller falls back, no panic.
+        // A failed spawn leaves `rx` dropped: every call then fails with "writer thread gone", which each caller
+        // says (`load.failed`, `resync.failed`, a refused change), no panic.
         let _ = std::thread::Builder::new().name("settings-writer".into()).spawn(move || {
             for (task_gen, task) in rx {
                 // A dropped task drops its reply channel: the caller sees "abandoned".
@@ -232,6 +249,7 @@ impl Writer {
         let (rtx, rrx) = mpsc::channel();
         let g = self.generation.load(Ordering::Acquire);
         let task: Task = Box::new(move || {
+            // No receiver: the caller gave up at its deadline and said so.
             let _ = rtx.send(f());
         });
         self.tx.send((g, task)).map_err(|_| "writer thread gone".to_string())?;
@@ -264,51 +282,63 @@ impl Writer {
 pub struct RawPlace {
     pub files: Vec<(PathBuf, Result<String, String>)>,
     pub config: Result<String, String>,
-    pub journal: String,
+    pub journal: Result<String, String>,
     /// `owners.list` (`owners.rs`).
-    pub owners: String,
+    pub owners: Result<String, String>,
     /// What others may do in the directory and with the files in it (the widest seen); None: nothing there.
     pub open_bits: Option<u32>,
     /// `*.new` leftovers of an interrupted or abandoned write that were removed.
     pub cleaned: Vec<PathBuf>,
+    /// What could not be listed, removed or looked at (the place was read without it), for the caller to say.
+    pub trouble: Vec<String>,
+}
+
+/// The entries of `dir`: a folder not there yet has none; one that cannot be listed has none either and goes to
+/// `trouble`.
+fn listing(dir: &Path, trouble: &mut Vec<String>) -> Vec<PathBuf> {
+    match fs::read_dir(dir) {
+        Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            trouble.push(format!("dir.unreadable: {}: {e}", dir.display()));
+            Vec::new()
+        }
+    }
 }
 
 /// Reads a place's group files, CONFIG.TXT and journal; first removes `.new` leftovers of settingsd's own
 /// writes (a cut or an abandoned write; the renamed file is the valid one).
 pub fn read_raw(paths: &Paths, place: &Place) -> RawPlace {
     let dir = paths.dir(place);
-    let mut cleaned = Vec::new();
+    let (mut cleaned, mut trouble) = (Vec::new(), Vec::new());
     let config = paths.config(place);
-    let mut stale: Vec<PathBuf> = fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-                    n.ends_with(".toml.new")
-                        || ["journal.log.new", "pending.new", "config.txt.new", "owners.list.new"].contains(&n.as_str())
-                })
-                .collect()
+    let mut stale: Vec<PathBuf> = listing(&dir, &mut trouble)
+        .into_iter()
+        .filter(|p| {
+            let n = p.file_name().expect("a listed entry has a name").to_string_lossy().to_ascii_lowercase();
+            n.ends_with(".toml.new") || ["journal.log.new", "pending.new", "config.txt.new", "owners.list.new"].contains(&n.as_str())
         })
-        .unwrap_or_default();
+        .collect();
     let mut cfg_new = config.as_os_str().to_owned();
     cfg_new.push(".new");
     stale.push(PathBuf::from(cfg_new));
     for p in stale {
-        if fs::remove_file(&p).is_ok() {
-            cleaned.push(p);
+        match fs::remove_file(&p) {
+            Ok(()) => cleaned.push(p),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => trouble.push(format!("file.cleanup_failed: {}: {e}", p.display())),
         }
     }
-    let mut names: Vec<PathBuf> = fs::read_dir(&dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("toml")))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut names: Vec<PathBuf> = listing(&dir, &mut trouble).into_iter().filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("toml"))).collect();
     names.sort();
-    let open_bits = names.iter().chain([&dir]).filter_map(|p| open_bits(p)).reduce(|a, b| a | b);
+    let open_bits = names
+        .iter()
+        .chain([&dir])
+        .filter_map(|p| open_bits(p).unwrap_or_else(|e| {
+            trouble.push(format!("file.unseen: {e}"));
+            None
+        }))
+        .reduce(|a, b| a | b);
     let files = names.into_iter().map(|p| {
         let t = read_text(&p);
         (p, t)
@@ -316,10 +346,11 @@ pub fn read_raw(paths: &Paths, place: &Place) -> RawPlace {
     RawPlace {
         files: files.collect(),
         config: read_text(&config),
-        journal: read_text(&dir.join("journal.log")).unwrap_or_default(),
-        owners: read_text(&dir.join(crate::owners::FILE)).unwrap_or_default(),
+        journal: read_text(&dir.join("journal.log")),
+        owners: read_text(&dir.join(crate::owners::FILE)),
         open_bits,
         cleaned,
+        trouble,
     }
 }
 

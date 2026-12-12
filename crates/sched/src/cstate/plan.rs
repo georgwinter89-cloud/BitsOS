@@ -45,7 +45,7 @@ pub struct CpuIdle {
 
 impl CpuIdle {
     /// The Mini-PC's Ryzen 7 PRO 8845HS (family 0x19 model 0x75), for tests.
-    pub const ZEN4: CpuIdle = CpuIdle {
+    pub(crate) const ZEN4: CpuIdle = CpuIdle {
         hypervisor: false,
         arat: true,
         invariant_tsc: true,

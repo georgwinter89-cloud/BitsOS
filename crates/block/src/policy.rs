@@ -256,7 +256,7 @@ fn nvme_open_now() -> bool {
 static TICK_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// GP-GUARD: whether a full-access NVMe tick was refused in this boot (ktests, `/proc` texts).
-pub fn nvme_tick_refused() -> bool {
+pub(crate) fn nvme_tick_refused() -> bool {
     TICK_REFUSED.load(Ordering::Acquire)
 }
 

@@ -6,6 +6,10 @@
 # the built kernel's machine code instead (prologues with their probe pages, the direct calls from card::run through
 # rtw89, rtw89_core and wifi, the deepest driver hook on top) and fails above 24 KiB for the path or 8 KiB for one
 # frame. Host only: no QEMU, no ports, no hardware.
+# proves: the rtw89 driver thread's deepest call path in the built kernel stays below 24 KiB of stack and every frame below 8 KiB
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -euo pipefail
 ROOT="${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 cd "$ROOT"

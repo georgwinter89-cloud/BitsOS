@@ -2,10 +2,10 @@
 //! level for every tool and every chat (`ai.level`: answer | ask | auto): a reading tool runs at every level, a
 //! tool that changes something is not offered at `answer`, asks at `ask` and runs at `auto`. On top of it sit the
 //! fixed rules no level and no model output can lift:
-//! - F3: the R8 switches, the guarded CONFIG keys and the kernel's secrets are never touched (settingsd refuses
-//!   them too; this saves Georg a pointless question), and a change to `ai.*` (providers, keys, "Nur lokal",
-//!   this very level) always asks: text that reached the model through a tool result or a page must not be able
-//!   to widen what the model may do;
+//! - F3: the R8 switches, the guarded CONFIG keys and the kernel's secrets are never touched, and neither is
+//!   `ai.*` (providers, keys, "Nur lokal", this very level), tightening or loosening: only Georg changes those, on
+//!   the page „KI“ (RV-4; settingsd refuses every other program, this saves Georg a pointless question), so text
+//!   that reached the model through a tool result or a page cannot change what the model may do;
 //! - F4: `loeschen` asks at every level that offers it;
 //! - the `confirmed` flag of a settings change is set from Georg's answer, never from the model's arguments
 //!   (tools/settings.rs).
@@ -104,9 +104,13 @@ fn locked(key: &str) -> bool {
         || [guard::R8_SWITCHES, guard::GUARDED, guard::KERNEL_SECRETS].iter().any(|l| l.contains(&last.as_str()))
 }
 
-/// The assistant's own leash: providers, keys, "Nur lokal" and the level.
-pub(super) fn own_leash(key: &str) -> bool {
-    key == "ai" || key.starts_with("ai.")
+/// What the model reads for a change of the AI's own settings: Georg's sentence of RV-4, which it passes on.
+fn not_yours(key: &str) -> String {
+    format!(
+        "not_desktop: {}: {} (Tell Georg exactly this sentence; no tool and no command changes the AI's settings, not even to stricter ones.)",
+        plain(key),
+        settingsd::rules::ONLY_YOU
+    )
 }
 
 /// The outcome of the permission step for one call.
@@ -118,9 +122,6 @@ pub struct Verdict {
     /// `settings_undo`: the journal number of the newest change the decision looked at. The call carries it,
     /// and settingsd undoes nothing when a newer change came in between.
     pub pin: Option<u64>,
-    /// The call changes the assistant's own leash (`ai.*`), or what it would change could not be seen. From
-    /// the same look as the decision: a way in without Georg at the keyboard (`assist --mcp`) never runs it.
-    pub leash: bool,
     /// The question comes from a fixed rule (F3, F4, an undo without a journal number), not from the level: it is
     /// asked at every level, also by a bell whose judge applies the chat's level.
     pub must: bool,
@@ -136,13 +137,12 @@ pub fn not_at_answer(name: &str) -> String {
 }
 
 pub fn judge(level: Level, spec: &ToolSpec, args: &Json, settings: &dyn Settings) -> Verdict {
-    let refuse = |why: String| Verdict { decision: Decision::Refuse(why), what: String::new(), pin: None, leash: false, must: false };
+    let refuse = |why: String| Verdict { decision: Decision::Refuse(why), what: String::new(), pin: None, must: false };
     if !offered(level, spec) {
         return refuse(not_at_answer(&spec.name));
     }
     let mut ask = spec.class != Class::Read && level == Level::Ask;
     let mut pin = None;
-    let mut leash = false;
     let mut must = false;
     let what = match spec.name.as_str() {
         "settings_set" => {
@@ -153,26 +153,27 @@ pub fn judge(level: Level, spec: &ToolSpec, args: &Json, settings: &dyn Settings
                     plain(key)
                 ));
             }
-            leash = own_leash(key);
-            ask |= leash;
-            must |= leash;
+            if settingsd::rules::desk_only(key) {
+                return refuse(not_yours(key));
+            }
             describe(spec, args, settings)
         }
         "settings_undo" => match undo_targets(settings, undo_count(args)) {
             Ok(t) if !t.is_empty() => {
-                leash = t.iter().any(|t| own_leash(&t.key));
-                ask |= leash;
+                if let Some(own) = t.iter().find(|t| settingsd::rules::desk_only(&t.key)) {
+                    return refuse(not_yours(&own.key));
+                }
                 pin = t[0].seq;
                 // Without the journal number nothing holds the call to what was looked at.
-                must = leash || pin.is_none();
+                must = pin.is_none();
                 ask |= must;
                 describe_undo(&t)
             }
-            // What it would take back is unknown (the journal was not readable, or is empty right now): it
-            // could be Georg's own change to ai.*, so no level covers it.
+            // What it would take back is unknown (the journal was not readable, or is empty right now): nothing
+            // holds the call to a change Georg could look at, so no level covers it. (A change of ai.* among it
+            // settingsd refuses itself.)
             _ => {
                 ask = true;
-                leash = true;
                 must = true;
                 UNDO_UNSEEN.into()
             }
@@ -190,5 +191,5 @@ pub fn judge(level: Level, spec: &ToolSpec, args: &Json, settings: &dyn Settings
         _ => describe(spec, args, settings),
     };
     let decision = if ask { Decision::Ask(what.clone()) } else { Decision::Run };
-    Verdict { decision, what, pin, leash, must }
+    Verdict { decision, what, pin, must }
 }

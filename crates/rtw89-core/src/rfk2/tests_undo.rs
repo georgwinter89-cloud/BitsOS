@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use super::tests::{CH1, Neigh, chip, phy};
 use super::*;
-use crate::bus::{BusResult, MemWidth, Width, field};
+use crate::bus::{BusResult, Width, field};
 use crate::rfk1::fake::RfFake;
 use crate::rfk1::tests_hostile::{BUDGET, Hostile, Src};
 use crate::tables::rfk1::BACKUP_BB_REGS;
@@ -20,7 +20,8 @@ use crate::trace::{OpKind, TraceEntry};
 type Rule = Box<dyn FnMut(u64, u32) -> bool>;
 
 /// The fake chip with injected failures: `rule(n, addr)` says whether op `n` (from 1, register
-/// ops, polls and delays) on `addr` fails; the failed addresses are kept
+/// ops, polls and delays) on `addr` fails; the failed addresses are kept. chan's tests have a `Faulty` of the
+/// same shape whose rule can also lose the chip (`Gone`).
 struct Faulty {
     b: RfFake,
     n: u64,
@@ -91,33 +92,7 @@ impl Bus for Faulty {
         self.hit(u32::MAX)?;
         self.b.delay_us(us)
     }
-    fn cfg_read(&mut self, off: u16) -> BusResult<u32> {
-        self.b.cfg_read(off)
-    }
-    fn cfg_write(&mut self, off: u16, val: u32) -> BusResult<()> {
-        self.b.cfg_write(off, val)
-    }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.b.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.b.dma_free(addr, size)
-    }
-    fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
-        self.b.mem_write(w, addr, val)
-    }
-    fn mem_read32(&mut self, addr: u32) -> BusResult<u32> {
-        self.b.mem_read32(addr)
-    }
-    fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> BusResult<()> {
-        self.b.mem_write_bytes(addr, data)
-    }
-    fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> BusResult<()> {
-        self.b.mem_read_bytes(addr, out)
-    }
-    fn now_ms(&mut self) -> u64 {
-        self.b.now_ms()
-    }
+    crate::forward_bus!(b: cfg_read, cfg_write, dma_alloc, dma_free, mem_write, mem_read32, mem_write_bytes, mem_read_bytes, now_ms);
 }
 
 fn txen(b: &Faulty) -> u32 {

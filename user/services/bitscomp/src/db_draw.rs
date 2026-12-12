@@ -15,6 +15,7 @@ use crate::db_layout::{self as lay, Button, Content, Geo};
 use crate::layout::Rect;
 use crate::render::{CompElement, CompRenderer};
 use crate::state::App;
+use crate::text::Font;
 use crate::theme::{Theme, alpha};
 
 pub const PLACEHOLDER: &str = "Frag etwas oder sag, was ich tun soll …";
@@ -202,42 +203,9 @@ fn draw(l: &Look, t: &Theme) -> Canvas {
     c.rrect(panel, rad, t.panel);
     c.rrect_line(panel, rad, one, t.line_strong);
     let (sf, mf, btf, bf) = (lay::small_font(t, l.big), lay::mono_font(t, l.big), lay::button_font(t, l.big), lay::body_font(t, l.big));
-    // The head: the ring, the name, what it sees, the key.
-    let hd = p.r(g.head);
-    let cy = hd.y as f32 + hd.h as f32 / 2.0;
-    let ring_x = hd.x as f32 + p.v(13.0);
-    c.ring(ring_x, cy, p.v(11.0), p.v(2.4), t.accent);
-    let name = lay::title_font(t, l.big);
-    let nx = (ring_x + p.v(22.0)) as i32;
-    let nw = c.text_fit(&name, Rect { x: nx, y: hd.y, w: hd.w / 3, h: hd.h }, "Durchblick", t.text);
-    let mono_w = mf.width(&l.sees).min(hd.w / 2);
-    let chip = Rect { x: nx + nw + p.v(12.0) as i32, y: hd.y + hd.h / 2 - p.v(12.0) as i32, w: mono_w + p.v(24.0) as i32, h: p.v(24.0) as i32 };
-    c.rrect(Box2::of(chip), chip.h as f32 / 2.0, t.bg);
-    c.text_fit(&mf, Rect { x: chip.x + p.v(12.0) as i32, w: chip.w - p.v(24.0) as i32, ..chip }, &l.sees, t.muted);
-    c.text_right(&mf, hd, &l.key, t.muted);
-    // The input line (or the asked question) in its frame.
-    let fr = p.r(g.field);
-    let ff = lay::field_font(t, l.big);
-    c.rrect(Box2::of(fr), p.v(14.0), t.bg);
-    if l.editable {
-        let ring = Box2::of(fr).inset(-p.v(4.0));
-        c.rrect_line(ring, p.v(18.0), p.v(2.0), if l.field_focused { t.accent } else { t.line });
-    }
-    let inner = Rect { x: fr.x + p.v(18.0) as i32, w: fr.w - p.v(36.0) as i32, ..fr };
-    let enter_w = mf.width("Enter");
-    let text_band = Rect { w: inner.w - enter_w - p.v(12.0) as i32, ..inner };
-    if l.editable && l.field.is_empty() {
-        c.text_fit(&ff, text_band, PLACEHOLDER, t.muted);
-    } else {
-        c.text_fit(&ff, text_band, &l.field, if l.editable { t.text } else { t.muted });
-    }
-    if l.field_focused {
-        let x = text_band.x + ff.width(&l.before).min(text_band.w);
-        c.fill(x, fr.y + fr.h / 4, p.v(2.0).max(1.0) as i32, fr.h / 2, t.accent);
-    }
-    if l.editable {
-        c.text_right(&mf, inner, "Enter", t.muted);
-    }
+    let ink = Ink { l, t, p: &p };
+    ink.head(&mut c, &mf);
+    ink.field(&mut c, &mf);
     if let (Some(r), Some(hint)) = (g.hint, l.hint.as_ref()) {
         c.text_fit(&sf, p.r(r), hint, t.muted);
     }
@@ -254,52 +222,14 @@ fn draw(l: &Look, t: &Theme) -> Canvas {
     if let (Some(r), Some(title)) = (g.title, l.title.as_ref()) {
         c.text_fit(&sf, p.r(r), title, t.accent);
     }
-    // The text; a cut one says which lines show (the arrows, LB/RB on the pad scroll it).
-    let b = p.r(g.body);
-    let (n, rows) = (g.lines.len(), g.body_rows.max(1));
-    if n > 0 {
-        let line_h = b.h / rows as i32;
-        let cut = n > rows;
-        let shown = if cut { rows - 1 } else { rows };
-        let first = if cut { l.scroll.min(n - shown) } else { 0 };
-        for (i, line) in g.lines.iter().skip(first).take(shown).enumerate() {
-            c.text_fit(&bf, Rect { x: b.x, y: b.y + i as i32 * line_h, w: b.w, h: line_h }, line, t.text);
-        }
-        if cut {
-            let keys = if l.big { "LB/RB" } else { "Pfeiltasten" };
-            let more = format!("{}–{} von {} Zeilen ({keys})", first + 1, first + shown, n);
-            c.text_right(&sf, Rect { x: b.x, y: b.y + shown as i32 * line_h, w: b.w, h: line_h }, &more, t.muted);
-        }
-    }
+    ink.text(&mut c, &bf, &sf);
     if let (Some(nr), Some(n)) = (g.note, l.note.as_ref()) {
         c.text_fit(&sf, p.r(nr), n, t.muted);
     }
     if let (Some(kr), Some(k)) = (g.keys, l.keys.as_ref()) {
         c.text_fit(&sf, p.r(kr), k, t.muted);
     }
-    for (bt, br) in &g.buttons {
-        let r = Box2::of(p.r(*br));
-        let focused = l.focus == Some(*bt);
-        match bt {
-            Button::Close => c.text_right(&sf, p.r(*br), bt.label(), if focused { t.accent } else { t.muted }),
-            Button::Level => {
-                c.rrect_line(r, r.h / 2.0, if focused { p.v(2.5) } else { one }, if focused { t.accent } else { t.line_strong });
-                c.text_mid(&btf, p.r(*br), &l.pill, t.text);
-            }
-            Button::LevelPick(_) => {
-                let on = l.pill.starts_with(bt.label());
-                c.rrect(r, r.h / 2.0, if on { t.accent_soft } else { t.panel2 });
-                c.rrect_line(r, r.h / 2.0, if focused { p.v(2.5) } else { one }, if focused || on { t.accent } else { t.line });
-                c.text_mid(&btf, p.r(*br), bt.label(), t.text);
-            }
-            _ => {
-                let strong = matches!(bt, Button::StepYes | Button::OpenKi);
-                c.rrect(r, r.h / 2.0, if strong { t.accent } else { t.panel2 });
-                c.rrect_line(r, r.h / 2.0, if focused { p.v(2.5) } else { one }, if focused { t.text } else { t.line });
-                c.text_mid(&btf, p.r(*br), bt.label(), if strong { t.on_accent } else { t.text });
-            }
-        }
-    }
+    ink.buttons(&mut c, &btf, &sf);
     if let (Some(cr), Some(cl)) = (g.cloud, l.cloud.as_ref()) {
         let r = p.r(cr);
         let dot = p.v(5.0);
@@ -307,6 +237,109 @@ fn draw(l: &Look, t: &Theme) -> Canvas {
         c.text_fit(&sf, Rect { x: r.x + p.v(16.0) as i32, w: (r.w - p.v(16.0) as i32).max(1), ..r }, cl, t.muted);
     }
     c
+}
+
+/// What the popup's parts draw with.
+struct Ink<'a> {
+    l: &'a Look,
+    t: &'a Theme,
+    p: &'a Px,
+}
+
+impl Ink<'_> {
+    /// The head: the ring, the name, what it sees, the key.
+    fn head(&self, c: &mut Canvas, mf: &Font) {
+        let (l, t, p) = (self.l, self.t, self.p);
+        let hd = p.r(l.geo.head);
+        let cy = hd.y as f32 + hd.h as f32 / 2.0;
+        let ring_x = hd.x as f32 + p.v(13.0);
+        c.ring(ring_x, cy, p.v(11.0), p.v(2.4), t.accent);
+        let name = lay::title_font(t, l.big);
+        let nx = (ring_x + p.v(22.0)) as i32;
+        let nw = c.text_fit(&name, Rect { x: nx, y: hd.y, w: hd.w / 3, h: hd.h }, "Durchblick", t.text);
+        let mono_w = mf.width(&l.sees).min(hd.w / 2);
+        let chip = Rect { x: nx + nw + p.v(12.0) as i32, y: hd.y + hd.h / 2 - p.v(12.0) as i32, w: mono_w + p.v(24.0) as i32, h: p.v(24.0) as i32 };
+        c.rrect(Box2::of(chip), chip.h as f32 / 2.0, t.bg);
+        c.text_fit(mf, Rect { x: chip.x + p.v(12.0) as i32, w: chip.w - p.v(24.0) as i32, ..chip }, &l.sees, t.muted);
+        c.text_right(mf, hd, &l.key, t.muted);
+    }
+
+    /// The input line (or the asked question) in its frame.
+    fn field(&self, c: &mut Canvas, mf: &Font) {
+        let (l, t, p) = (self.l, self.t, self.p);
+        let fr = p.r(l.geo.field);
+        let ff = lay::field_font(t, l.big);
+        c.rrect(Box2::of(fr), p.v(14.0), t.bg);
+        if l.editable {
+            let ring = Box2::of(fr).inset(-p.v(4.0));
+            c.rrect_line(ring, p.v(18.0), p.v(2.0), if l.field_focused { t.accent } else { t.line });
+        }
+        let inner = Rect { x: fr.x + p.v(18.0) as i32, w: fr.w - p.v(36.0) as i32, ..fr };
+        let enter_w = mf.width("Enter");
+        let text_band = Rect { w: inner.w - enter_w - p.v(12.0) as i32, ..inner };
+        if l.editable && l.field.is_empty() {
+            c.text_fit(&ff, text_band, PLACEHOLDER, t.muted);
+        } else {
+            c.text_fit(&ff, text_band, &l.field, if l.editable { t.text } else { t.muted });
+        }
+        if l.field_focused {
+            let x = text_band.x + ff.width(&l.before).min(text_band.w);
+            c.fill(x, fr.y + fr.h / 4, p.v(2.0).max(1.0) as i32, fr.h / 2, t.accent);
+        }
+        if l.editable {
+            c.text_right(mf, inner, "Enter", t.muted);
+        }
+    }
+
+    /// The text; a cut one says which lines show (the arrows, LB/RB on the pad scroll it).
+    fn text(&self, c: &mut Canvas, bf: &Font, sf: &Font) {
+        let (l, t, p, g) = (self.l, self.t, self.p, &self.l.geo);
+        let b = p.r(g.body);
+        let (n, rows) = (g.lines.len(), g.body_rows.max(1));
+        if n == 0 {
+            return;
+        }
+        let line_h = b.h / rows as i32;
+        let cut = n > rows;
+        let shown = if cut { rows - 1 } else { rows };
+        let first = if cut { l.scroll.min(n - shown) } else { 0 };
+        for (i, line) in g.lines.iter().skip(first).take(shown).enumerate() {
+            c.text_fit(bf, Rect { x: b.x, y: b.y + i as i32 * line_h, w: b.w, h: line_h }, line, t.text);
+        }
+        if cut {
+            let keys = if l.big { "LB/RB" } else { "Pfeiltasten" };
+            let more = format!("{}–{} von {} Zeilen ({keys})", first + 1, first + shown, n);
+            c.text_right(sf, Rect { x: b.x, y: b.y + shown as i32 * line_h, w: b.w, h: line_h }, &more, t.muted);
+        }
+    }
+
+    fn buttons(&self, c: &mut Canvas, btf: &Font, sf: &Font) {
+        let (l, t, p) = (self.l, self.t, self.p);
+        let one = p.line();
+        for (bt, br) in &l.geo.buttons {
+            let r = Box2::of(p.r(*br));
+            let focused = l.focus == Some(*bt);
+            match bt {
+                Button::Close => c.text_right(sf, p.r(*br), bt.label(), if focused { t.accent } else { t.muted }),
+                Button::Level => {
+                    c.rrect_line(r, r.h / 2.0, if focused { p.v(2.5) } else { one }, if focused { t.accent } else { t.line_strong });
+                    c.text_mid(btf, p.r(*br), &l.pill, t.text);
+                }
+                Button::LevelPick(_) => {
+                    let on = l.pill.starts_with(bt.label());
+                    c.rrect(r, r.h / 2.0, if on { t.accent_soft } else { t.panel2 });
+                    c.rrect_line(r, r.h / 2.0, if focused { p.v(2.5) } else { one }, if focused || on { t.accent } else { t.line });
+                    c.text_mid(btf, p.r(*br), bt.label(), t.text);
+                }
+                _ => {
+                    let strong = matches!(bt, Button::StepYes | Button::OpenKi);
+                    c.rrect(r, r.h / 2.0, if strong { t.accent } else { t.panel2 });
+                    c.rrect_line(r, r.h / 2.0, if focused { p.v(2.5) } else { one }, if focused { t.text } else { t.line });
+                    c.text_mid(btf, p.r(*br), bt.label(), if strong { t.on_accent } else { t.text });
+                }
+            }
+        }
+    }
 }
 
 /// A frame around `rect` (physical px): its place (logical), its size in pixels, its image.

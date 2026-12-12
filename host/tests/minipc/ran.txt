@@ -1054,7 +1054,6 @@ ul.init.supervisor desktop 2026-11-05 -
 ul.pkg.brave desktop 2026-11-05 -
 ul.pkg.brave_fonts desktop 2026-11-05 -
 ul.pkg.brave_sha desktop 2026-11-05 -
-ul.pkg.cobalt desktop 2026-11-05 -
 ul.pkg.cxx desktop 2026-11-05 -
 ul.pkg.deqp desktop 2026-11-05 -
 ul.pkg.libreoffice desktop 2026-11-05 -

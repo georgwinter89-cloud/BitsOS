@@ -107,8 +107,12 @@ impl App {
         self.apply_layout();
     }
 
-    /// The window a dialog belongs to: an xdg toplevel's parent, an X11 window's WM_TRANSIENT_FOR.
+    /// The window a dialog belongs to: an xdg toplevel's parent, an X11 window's WM_TRANSIENT_FOR, a file
+    /// dialog's program window (wave 62).
     fn parent_of(&self, w: &Window) -> Option<Window> {
+        if let Some(p) = self.dialog_parent(w) {
+            return Some(p);
+        }
         let all = self.all_windows();
         if let Some(x) = w.x11() {
             let t = x.transient_for.get();
@@ -129,5 +133,12 @@ mod tests {
         assert!(answers(0, true, 7), "a dialog of the window, pid unknown");
         assert!(!answers(42, false, 43), "another program");
         assert!(!answers(0, false, 0), "two unknown pids are not the same program");
+    }
+
+    /// A file dialog belongs to its program's window by its own relation, not an xdg parent (wave 62).
+    #[test]
+    fn a_file_dialog_belongs_to_its_programs_window() {
+        let seen = crate::files_dialog_desk::tests::over_its_program(|app, p, d| format!("{:?}", app.parent_of(d).as_ref() == Some(p)));
+        assert_eq!(seen, "true");
     }
 }

@@ -5,19 +5,24 @@
 //!
 //! - `peer`: who may change (root, the compositor grant holder bitscomp) and who only reads;
 //! - `plans`: what `plan` found, kept by id until `do`;
+//! - `fileplan`: a package file (PK-F), read with the asker's rights into the service's copy, then planned;
 //! - `progress`: the library's events and named points as `progress` lines;
 //! - `mcp`: Claude's tools (`programs_search`/`programs_info` read; `program_install`/`program_remove`/
 //!   `programs_refresh` only after the kernel's installer gate, bitsinstall's `Kind::Program`, D6);
-//! - `timer`: D5, the daily look for updates (never installs unless `pkg.updates.install = night`).
+//! - `timer`: D5, the daily look for updates (never installs unless `pkg.updates.install = night`);
+//! - `relay`: the command line's settings registrations, sent from this program (the owner name is its, A2).
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod fileplan;
+pub mod info;
 pub mod mcp;
 pub mod ops;
 pub mod peer;
 pub mod planning;
 pub mod plans;
 pub mod progress;
+pub mod relay;
 pub mod server;
 pub mod timer;
 pub mod update;
@@ -58,7 +63,14 @@ impl Ctx {
     }
     /// How many readers may run at once: eight per CPU (R1: the machine's size, not a fixed count).
     pub fn reader_limit(&self) -> usize {
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).saturating_mul(8)
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or_else(|e| {
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                event("pkg.daemon.cpus_unknown", &[("reason", &e.to_string()), ("counted", "1")]);
+            }
+            1
+        });
+        cpus.saturating_mul(8)
     }
     /// A place for one more reader, None when `reader_limit` run already.
     pub fn reader(&self) -> Option<ReaderSlot> {
@@ -67,11 +79,12 @@ impl Ctx {
         self.readers.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then_some(n + 1)).ok()?;
         Some(ReaderSlot(self.readers.clone()))
     }
+    /// The service speaks to settingsd itself: the owner name `bitspkg` is its program's (`bitspkg::settings`).
     pub fn store(&self) -> Store {
+        use bitspkg::hooks::Hooks;
         let mut st = Store::new(&self.root);
-        if let Some(s) = &self.settings {
-            st.hooks = bitspkg::hooks::Hooks::standard(s.clone());
-        }
+        let socket = self.settings.clone().unwrap_or_else(|| Hooks::settings_for(&self.root));
+        st.hooks = Hooks::with(socket.map(bitspkg::settings::Settings::new), Hooks::permd_for(&self.root));
         st
     }
     /// The sources as bitspkg's command line reads them (settingsd's keys, registered on the way, or the file).
@@ -90,5 +103,11 @@ pub fn event(name: &str, kv: &[(&str, &str)]) {
 }
 
 pub fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    bitspkg::unix_now().as_secs() as i64
+}
+
+/// A local client that hung up (BrokenPipe, ConnectionReset, NotConnected) needs nothing more.
+pub fn peer_gone(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+    matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected)
 }

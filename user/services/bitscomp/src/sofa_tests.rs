@@ -443,10 +443,10 @@ fn the_library_screen_switches_collections_sorts_selects_and_scrolls() {
     assert_eq!(app.sofa.body.first, 0);
     app.sofa_pad(Press::Btn(Btn::B));
     assert_eq!(app.sofa.nav.screen, crate::sofa_focus::Screen::Start);
-    // Medien: YouTube, Brave and Musik only, opened on YouTube.
+    // Medien: Brave and Musik only, opened on Brave.
     app.sofa_activate("pill:medien");
-    assert!(app.sofa_state().contains(" coll=youtube "), "{}", app.sofa_state());
-    assert_eq!(app.sofa_colls().len(), 3);
+    assert!(app.sofa_state().contains(" coll=brave "), "{}", app.sofa_state());
+    assert_eq!(app.sofa_colls(), &[crate::sofa_model::Coll::Brave, crate::sofa_model::Coll::Musik]);
 }
 
 /// GM-6b: a library with more games than its rows scrolls by the D-pad (R1: no fixed count of tiles).
@@ -583,8 +583,8 @@ fn the_wifi_password_goes_only_to_settingsd_and_an_empty_field_writes_nothing() 
     let (w, rx) = Writer::for_test();
     app.settings_writer = Some(w);
     app.settings_live = true;
-    let wifi = |rx: &std::sync::mpsc::Receiver<(u32, Req, std::time::Instant)>| -> Vec<(u32, Req)> {
-        rx.try_iter().filter(|(_, r, _)| matches!(r, Req::Set { key, .. } if key.starts_with("net.wifi."))).map(|(p, r, _)| (p, r)).collect()
+    let wifi = |rx: &std::sync::mpsc::Receiver<(u32, Req, std::time::Instant, bool)>| -> Vec<(u32, Req)> {
+        rx.try_iter().filter(|(_, r, _, _)| matches!(r, Req::Set { key, .. } if key.starts_with("net.wifi."))).map(|(p, r, _, _)| (p, r)).collect()
     };
     // Fertig on the empty password field (and Start, a stray press) is Abbrechen: the stored one stays.
     app.sofa_search_edit("net.wifi.psk");
@@ -690,4 +690,35 @@ fn a_program_in_front_a_question_and_the_learn_screen_keep_the_keys_from_the_sea
     app.sofa.set.learn = None;
     app.sofa_key(Keysym::g, &m);
     assert_eq!((app.sofa.nav.screen, app.sofa.search.field.text.as_str()), (Screen::Suche, "g"), "otherwise a letter opens it");
+}
+
+/// W67-3: each hit card starts and names what it shows: `hit:1` Brave's search, `hit:2` the second match (`hits[1]`,
+/// not the best again), alike in the cards, the desktop list and on A. Fails when a card's index and the hits fall
+/// out of step (sofa_layout::hit_card). Every program points at a path that does not exist, so nothing runs on the
+/// host: the start fails with the note that names the program and the path it would have started.
+#[test]
+fn each_hit_card_starts_and_names_the_program_it_shows() {
+    use smithay::input::keyboard::{Keysym, ModifiersState};
+    let (_d, mut app) = new_app();
+    let mut ix = crate::sofa_model::tests::index("hit-cards");
+    for e in ix.entries.iter_mut().filter(|e| !e.exec.is_empty()) {
+        e.exec = vec![format!("/nonexistent-hit-cards/{}", e.id)];
+    }
+    app.library = std::sync::Arc::new(ix);
+    app.sofa_switch(Way::CtlOn);
+    app.sofa_key(Keysym::e, &ModifiersState::default());
+    let hits: Vec<(String, String)> = app.sofa.search.hits.iter().map(|h| (h.tile.name.clone(), h.tile.key.clone())).collect();
+    assert!(hits.len() >= 3 && hits[0].0 != "Brave" && hits[1].0 != "Brave", "three matches, Brave not among the first two: {hits:?}");
+    let cards: Vec<String> = app.sofa_search_cards().into_iter().map(|c| c.name).collect();
+    assert_eq!(cards[..3], [hits[0].0.clone(), "Im Netz suchen".to_string(), hits[1].0.clone()], "best, Brave, then the second match");
+    assert_eq!(cards.len(), 1 + hits.len(), "every further match has its card once");
+    let ui = app.ui_sofa();
+    let named = |id: &str| ui.iter().find(|e| e.id == id).map(|e| e.name.clone());
+    assert_eq!((named("hit:0"), named("hit:1"), named("hit:2")), (Some(hits[0].0.clone()), Some("Brave-Suche".into()), Some(hits[1].0.clone())));
+    for (id, name, path) in [("hit:1", "Brave", "brave"), ("hit:2", hits[1].0.as_str(), hits[1].1.as_str())] {
+        app.sofa_activate(id);
+        let want = format!("„{name}“ ließ sich nicht starten: /nonexistent-hit-cards/{path} fehlt oder ist nicht ausführbar.");
+        assert_eq!(app.sofa.search.note.as_deref(), Some(want.as_str()), "{id} starts {name}");
+    }
+    assert!(app.lib.starts.is_empty() && app.pending_open.is_empty(), "nothing ran");
 }

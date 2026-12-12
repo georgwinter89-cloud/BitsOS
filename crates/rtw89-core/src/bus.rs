@@ -161,6 +161,70 @@ pub trait Bus {
     }
 }
 
+/// The `Bus` methods a wrapper passes on unchanged to the bus in its field `$inner` (`forward_bus!(mem: cfg_read,
+/// dma_alloc)`): a wrapper writes the methods it intercepts and names the rest, so the pass-through lines are not
+/// copied into every wrapper.
+#[macro_export]
+macro_rules! forward_bus {
+    (@ $i:tt read) => {
+        fn read(&mut self, w: $crate::bus::Width, addr: u32) -> $crate::bus::BusResult<u32> { self.$i.read(w, addr) }
+    };
+    (@ $i:tt write) => {
+        fn write(&mut self, w: $crate::bus::Width, addr: u32, val: u32) -> $crate::bus::BusResult<()> { self.$i.write(w, addr, val) }
+    };
+    (@ $i:tt rmw) => {
+        fn rmw(&mut self, w: $crate::bus::Width, addr: u32, clear: u32, set: u32) -> $crate::bus::BusResult<()> {
+            self.$i.rmw(w, addr, clear, set)
+        }
+    };
+    (@ $i:tt poll) => {
+        fn poll(&mut self, w: $crate::bus::Width, addr: u32, mask: u32, want: u32, timeout_ms: u16) -> $crate::bus::BusResult<()> {
+            self.$i.poll(w, addr, mask, want, timeout_ms)
+        }
+    };
+    (@ $i:tt delay_us) => {
+        fn delay_us(&mut self, us: u32) -> $crate::bus::BusResult<()> { self.$i.delay_us(us) }
+    };
+    (@ $i:tt cfg_read) => {
+        fn cfg_read(&mut self, off: u16) -> $crate::bus::BusResult<u32> { self.$i.cfg_read(off) }
+    };
+    (@ $i:tt cfg_write) => {
+        fn cfg_write(&mut self, off: u16, val: u32) -> $crate::bus::BusResult<()> { self.$i.cfg_write(off, val) }
+    };
+    (@ $i:tt dma_alloc) => {
+        fn dma_alloc(&mut self, size: usize, align: usize) -> $crate::bus::BusResult<u32> { self.$i.dma_alloc(size, align) }
+    };
+    (@ $i:tt dma_free) => {
+        fn dma_free(&mut self, addr: u32, size: usize) -> $crate::bus::BusResult<()> { self.$i.dma_free(addr, size) }
+    };
+    (@ $i:tt mem_write) => {
+        fn mem_write(&mut self, w: $crate::bus::MemWidth, addr: u32, val: u64) -> $crate::bus::BusResult<()> {
+            self.$i.mem_write(w, addr, val)
+        }
+    };
+    (@ $i:tt mem_read32) => {
+        fn mem_read32(&mut self, addr: u32) -> $crate::bus::BusResult<u32> { self.$i.mem_read32(addr) }
+    };
+    (@ $i:tt mem_write_bytes) => {
+        fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> $crate::bus::BusResult<()> { self.$i.mem_write_bytes(addr, data) }
+    };
+    (@ $i:tt mem_read_bytes) => {
+        fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> $crate::bus::BusResult<()> { self.$i.mem_read_bytes(addr, out) }
+    };
+    (@ $i:tt now_ms) => {
+        fn now_ms(&mut self) -> u64 { self.$i.now_ms() }
+    };
+    (@ $i:tt note) => {
+        fn note(&mut self, text: &str) -> $crate::bus::BusResult<()> { self.$i.note(text) }
+    };
+    (@ $i:tt flush) => {
+        fn flush(&mut self) -> $crate::bus::BusResult<()> { self.$i.flush() }
+    };
+    ($inner:tt: $($m:ident),+ $(,)?) => {
+        $($crate::forward_bus!(@ $inner $m);)+
+    };
+}
+
 /// The lowest set bit of `mask` (32 for 0, as kit's `lowbit`)
 pub const fn lowbit(mask: u32) -> u32 {
     mask.trailing_zeros()

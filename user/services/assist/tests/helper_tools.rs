@@ -9,7 +9,6 @@ mod common;
 use assist::conv::Stop;
 use assist::engine::{Answer, Session};
 use assist::json::{self, Json};
-use assist::settings;
 use assist::tools::settings::SettingsTools;
 use common::stage::{Stage, asking};
 use common::{KEY, Rec};
@@ -30,9 +29,9 @@ fn ask(s: &Stage, home: Option<&Path>, answer: Answer) -> (Result<Stop, String>,
     (r, ui)
 }
 
-/// Georg's own hand at the settings: root at the console, confirmed.
+/// Georg's own hand at the settings: the page „KI“ of the desktop, confirmed (RV-4).
 fn georg_sets(s: &Stage, key: &str, value: &str) {
-    let a = s.w.request_as(&Peer::program(0, "/bin/settings"), &Json::obj().with("op", "set").with("key", key).with("value", value).with("confirmed", true));
+    let a = s.w.request_as(&s.w.page, &Json::obj().with("op", "set").with("key", key).with("value", value).with("confirmed", true));
     assert_eq!(a.get("ok").and_then(Json::as_bool), Some(true), "{}", a.to_text());
 }
 
@@ -107,13 +106,19 @@ fn the_level_decides_for_the_helpers_own_tools_and_only_georg_loosens_it() {
     assert_eq!(ui.asked, ["Befehl ausführen: touch x", "Datei schreiben oder ändern: /tmp/x"]);
     let req = json::parse(s.file("request").trim()).unwrap();
     assert_eq!(req.get("allow").map(Json::to_text).as_deref(), Some(r#"{"read":"always","write":"ask","run":"ask","net":"ask","other":"ask"}"#));
-    assert_eq!((req.str("level"), req.get("bitsos_helper").and_then(Json::as_i64)), (Some("ask"), Some(5)));
-    // The assistant's own program cannot loosen the level, confirmed or not; tightening is anyone's.
-    let loosen = Json::obj().with("op", "set").with("key", "ai.level").with("value", "auto").with("confirmed", true);
-    assert_eq!(s.w.request_as(&s.w.me, &loosen).str("error"), Some("not_confirmer"));
-    assert_eq!(settings::set(&s.w, "ai.level", "auto", "test").unwrap_err().code, "not_confirmer");
-    settings::set(&s.w, "ai.level", "answer", "test").unwrap();
-    assert_eq!(settings::set(&s.w, "ai.level", "ask", "test").unwrap_err().code, "not_confirmer", "back up is loosening too");
+    assert_eq!((req.str("level"), req.get("bitsos_helper").and_then(Json::as_i64)), (Some("ask"), Some(6)));
+    // The assistant's own program changes the level in no direction, confirmed or not, and neither does root
+    // (RV-4; before, tightening was anyone's and root's yes loosened).
+    for p in [s.w.me.clone(), Peer::program(0, "/bin/settings")] {
+        let loosen = Json::obj().with("op", "set").with("key", "ai.level").with("value", "auto").with("confirmed", true);
+        assert_eq!(s.w.request_as(&p, &loosen).str("error"), Some("not_desktop"));
+    }
+    assert_eq!(common::set(&s.w, "ai.level", "auto").unwrap_err().code, "not_desktop");
+    assert_eq!(common::set(&s.w, "ai.level", "answer").unwrap_err().code, "not_desktop", "tightening too");
+    // On the page: tightening as he likes, back up only with his yes.
+    let page = |v: &str, confirmed: bool| s.w.request_as(&s.w.page, &Json::obj().with("op", "set").with("key", "ai.level").with("value", v).with("confirmed", confirmed));
+    assert_eq!(page("answer", false).get("ok").and_then(Json::as_bool), Some(true));
+    assert_eq!(page("ask", false).str("error"), Some("needs_confirm"), "back up is loosening too");
     // Nur antworten: no bell, and the helper is told its own tools are off.
     std::fs::remove_file(s.dir.join("reply")).ok();
     let (_, ui) = ask(&s, None, Answer::Yes);

@@ -248,10 +248,18 @@ pub fn load_history(root: &Path) -> Vec<Entry> {
 
 /// Night folders (`YYYY-MM-DD`) beyond the newest KEEP are removed, nothing else in bench/.
 pub fn prune(root: &Path) -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(bench_dir(root)) else { return Vec::new() };
+    let rd = match std::fs::read_dir(bench_dir(root)) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            crate::events::failed("store.unlisted", &bench_dir(root).display().to_string(), e);
+            return Vec::new();
+        }
+    };
     let mut nights: Vec<String> = rd
-        .filter_map(|e| e.ok())
+        .filter_map(|e| e.map_err(|err| crate::events::failed("store.entry_unread", "bench/", err)).ok())
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        // A name that is not UTF-8 is no night's.
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| is_night_name(n))
         .collect();
@@ -259,7 +267,7 @@ pub fn prune(root: &Path) -> Vec<String> {
     let cut = nights.len().saturating_sub(KEEP);
     let gone: Vec<String> = nights.drain(..cut).collect();
     for n in &gone {
-        let _ = std::fs::remove_dir_all(bench_dir(root).join(n));
+        crate::events::tidy_dir(bench_dir(root).join(n));
     }
     gone
 }

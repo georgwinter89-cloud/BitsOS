@@ -6,8 +6,9 @@
 //! a stall) is prepared away. Which output plays (HDMI, jack, USB) is the kernel's choice (`kernel.snd_output`);
 //! the player never opens a control device and never sets a volume.
 
-use crate::events::{Events, Level};
+use crate::events::{Events, Level, q};
 use crate::sink::Sink;
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
@@ -97,6 +98,10 @@ pub struct Alsa {
     file: Option<File>,
     channels: u32,
     written: u64,
+    /// The device's delay could not be read at the last ask (said once until it can again).
+    delay_failing: Cell<bool>,
+    /// The kernel's output files could not be read at the last ask (said once until they can again).
+    output_failing: Cell<bool>,
 }
 
 impl Alsa {
@@ -106,6 +111,8 @@ impl Alsa {
             file: None,
             channels: 2,
             written: 0,
+            delay_failing: Cell::new(false),
+            output_failing: Cell::new(false),
         }
     }
 
@@ -113,11 +120,49 @@ impl Alsa {
         self.file.as_ref().map(|f| f.as_raw_fd() as usize)
     }
 
+    /// Frames the device still holds; None when it is not open or cannot say. In an xrun (EPIPE, ESTRPIPE) it
+    /// cannot, which the xrun's own event says; any other error is said once until a read works again. The
+    /// callers count an unknown delay as 0 (the position may then run ahead by what is buffered).
     fn delay(&self) -> Option<u64> {
         let fd = self.fd()?;
         let mut d = [0u8; 8];
-        usys::dev::ioctl_buf(fd, DELAY, &mut d).ok()?;
-        Some(i64::from_le_bytes(d).max(0) as u64)
+        match usys::dev::ioctl_buf(fd, DELAY, &mut d) {
+            Ok(_) => {
+                self.delay_failing.set(false);
+                Some(i64::from_le_bytes(d).max(0) as u64)
+            }
+            Err(e) => {
+                if !matches!(e.0, EPIPE | ESTRPIPE) && !self.delay_failing.replace(true) {
+                    self.ev.emit(Level::Warn, "pcm.delay_unknown", &format!("error={}", q(&e.to_string())));
+                }
+                None
+            }
+        }
+    }
+
+    /// DROP: what the device holds is thrown away. A failure is said: the old sound then plays out.
+    fn drop_now(&self, fd: usize) {
+        if let Err(e) = usys::dev::ioctl_none(fd, DROP) {
+            self.ev.emit(Level::Warn, "pcm.drop_failed", &format!("error={}", q(&e.to_string())));
+        }
+    }
+
+    /// A file of the kernel's output choice: none (a kernel without it) is the empty text; another error is
+    /// the empty text too, said once until a read works again.
+    fn output_file(&self, path: &str) -> String {
+        match std::fs::read_to_string(path) {
+            Ok(t) => {
+                self.output_failing.set(false);
+                t
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                if !self.output_failing.replace(true) {
+                    self.ev.emit(Level::Warn, "pcm.output_unreadable", &format!("file={path} error={}", q(&e.to_string())));
+                }
+                String::new()
+            }
+        }
     }
 
     fn prepare(&mut self) -> Result<(), String> {
@@ -169,7 +214,7 @@ impl Sink for Alsa {
     fn drop_queued(&mut self) {
         self.written = self.played();
         if let Some(fd) = self.fd() {
-            let _ = usys::dev::ioctl_none(fd, DROP);
+            self.drop_now(fd);
         }
     }
 
@@ -182,18 +227,18 @@ impl Sink for Alsa {
 
     fn close(&mut self) {
         if let Some(fd) = self.fd() {
-            let _ = usys::dev::ioctl_none(fd, DROP);
+            self.drop_now(fd);
         }
         self.file = None;
         self.written = 0;
     }
 
     fn output(&self) -> String {
-        output_word(&std::fs::read_to_string(OUTPUT_STATUS).unwrap_or_default())
+        output_word(&self.output_file(OUTPUT_STATUS))
     }
 
     fn target(&self) -> String {
-        target_word(&std::fs::read_to_string(OUTPUT_TARGET).unwrap_or_default())
+        target_word(&self.output_file(OUTPUT_TARGET))
     }
 }
 
@@ -202,7 +247,7 @@ pub fn target_word(target: &str) -> String {
     let t = target.trim();
     let port = t
         .strip_prefix("fixed:")
-        .map_or(t, |f| f.rsplit('/').next().unwrap_or(""));
+        .map_or(t, |f| f.rsplit_once('/').map_or(f, |(_, p)| p));
     match port {
         "hdmi" | "jack" | "usb" => port.to_string(),
         _ => "auto".to_string(),
@@ -337,6 +382,22 @@ mod tests {
         assert_eq!(iv(8), (0, !0, 0));
     }
 
+    #[test]
+    fn a_device_that_cannot_say_its_delay_or_drop_plays_on_and_says_so_once() {
+        let (ev, log) = Events::capture("bitsmusik");
+        let mut a = Alsa::new(ev);
+        // /dev/null answers every PCM ioctl with ENOTTY.
+        a.file = Some(File::open("/dev/null").unwrap());
+        a.written = 480;
+        assert_eq!((a.played(), a.played()), (480, 480), "an unknown delay counts as 0, as before");
+        a.drop_queued();
+        a.drop_queued();
+        let l = log.lock().unwrap().clone();
+        assert_eq!(l.iter().filter(|e| e.starts_with("bitsmusik pcm.delay_unknown ")).count(), 1, "{l:?}");
+        assert_eq!(l.iter().filter(|e| e.starts_with("bitsmusik pcm.drop_failed ")).count(), 2, "{l:?}");
+        assert_eq!(a.written, 480);
+    }
+
     /// A device by script: each `put` takes the next answer (`Some(n)` bytes taken, `None` an error number).
     /// After the script, every `put` answers `rest`.
     struct Fake {
@@ -376,7 +437,7 @@ mod tests {
 
     #[test]
     fn the_rate_falls_back_to_48k() {
-        let (ev, log) = Events::capture();
+        let (ev, log) = Events::capture("bitsmusik");
         let mut tried = Vec::new();
         let r = negotiate(22050, &ev, |r| {
             tried.push(r);
@@ -399,7 +460,7 @@ mod tests {
 
     #[test]
     fn an_xrun_is_prepared_away_and_the_write_goes_on() {
-        let (ev, log) = Events::capture();
+        let (ev, log) = Events::capture("bitsmusik");
         let mut d = fake(vec![Ok(16), Err(EPIPE), Err(EAGAIN), Ok(1000)], Err(EAGAIN));
         let mut written = 0;
         let r = write_all(
@@ -416,7 +477,7 @@ mod tests {
 
     #[test]
     fn a_device_that_takes_nothing_ends_after_the_deadline() {
-        let (ev, _) = Events::capture();
+        let (ev, _) = Events::capture("bitsmusik");
         let t = Instant::now();
         for rest in [Err(EAGAIN), Ok(0), Err(EPIPE)] {
             let mut d = fake(vec![Ok(8)], rest);

@@ -5,6 +5,10 @@
 # sample (QEMU's default volume 240/255 taken into account). Boot 2: `us.isoch.unplug` streams, says
 # `ktest.iso_streaming`, QMP device_del pulls the usb-audio, the ktest checks that every request ended and the
 # controller runs on; on `ktest.iso_replug` QMP device_add plugs a usb-audio in again and it streams again. Timing is never judged in QEMU.
+# proves: isochronous audio through xHCI into usb-audio arrives sample by sample, and an unplug while streaming ends every request and streams again after replug
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/us-70-isoch}"

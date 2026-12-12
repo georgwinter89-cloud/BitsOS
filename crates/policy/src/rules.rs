@@ -38,7 +38,7 @@ pub mod dirs {
 /// "/home/userx"); "" and "/" cover every path. Matching is textual, so callers pass the canonical absolute
 /// path (vfs: `path_of`). A path that is not canonical (relative, empty, "//", "." or ".." components) is
 /// never trusted to miss a rule: it gets the strictest decision of every path rule of the mode and the class
-/// default, and learned rules do not decide it.
+/// default.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathRule {
     pub prefix: String,
@@ -142,17 +142,6 @@ impl RuleSet {
     pub fn decide(&self, a: &Access<'_>) -> Decision {
         let d = self.defaults[a.class() as usize];
         self.found(a, Some(d)).unwrap_or(d)
-    }
-
-    /// The decision of the rules alone (no class default): Some when rules match every mode the access
-    /// needs. A non-canonical path never matches here.
-    pub fn matched(&self, a: &Access<'_>) -> Option<Decision> {
-        if let Access::Path { path, .. } = *a {
-            if !canonical(path) {
-                return None;
-            }
-        }
-        self.found(a, None)
     }
 
     fn found(&self, a: &Access<'_>, fallback: Option<Decision>) -> Option<Decision> {
@@ -309,25 +298,6 @@ impl Learned {
             Learned::Device(r) => r.decision = d,
             Learned::Signal(r) => r.decision = d,
             Learned::Action(r) | Learned::Scheduling(r) => r.decision = d,
-        }
-    }
-
-    /// Adds the rule; one for the same access (equal but for the decision) is replaced.
-    pub fn add_to(self, s: &mut RuleSet) {
-        fn put<T: Clone + PartialEq>(v: &mut Vec<T>, mut r: T, same: impl Fn(&T, &T) -> bool) {
-            if let Some(old) = v.iter_mut().find(|o| same(o, &r)) {
-                core::mem::swap(old, &mut r);
-            } else {
-                v.push(r);
-            }
-        }
-        match self {
-            Learned::Path(r) => put(&mut s.paths, r, |a, b| a.prefix == b.prefix && a.modes == b.modes),
-            Learned::Net(r) => put(&mut s.net, r, |a, b| a.dirs == b.dirs && a.proto == b.proto && a.addr == b.addr && a.ports == b.ports),
-            Learned::Device(r) => put(&mut s.devices, r, |a, b| a.class == b.class && a.name == b.name),
-            Learned::Signal(r) => put(&mut s.signals, r, |a, b| a.signal == b.signal && a.target_pid == b.target_pid),
-            Learned::Action(r) => put(&mut s.actions, r, |a, b| a.pattern == b.pattern),
-            Learned::Scheduling(r) => put(&mut s.scheduling, r, |a, b| a.pattern == b.pattern),
         }
     }
 }

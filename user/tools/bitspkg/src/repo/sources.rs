@@ -210,7 +210,7 @@ pub fn check_repo_name(n: &str) -> Result<(), String> {
 }
 
 /// D1's defaults for a repository name.
-pub fn default_source(name: &str, level: Level) -> Source {
+pub fn default_source(name: &str) -> Source {
     let (servers, sig_db, keyring) = if name.starts_with("cachyos") {
         let list = match Level::of_repo(name) {
             Level::Generic => "cachyos-mirrorlist",
@@ -223,7 +223,6 @@ pub fn default_source(name: &str, level: Level) -> Source {
     } else {
         (Vec::new(), Sig::Required, "archlinux")
     };
-    let _ = level;
     Source { name: name.to_string(), servers, sig_db, sig_pkg: Sig::Required, keyring: keyring.to_string() }
 }
 
@@ -254,7 +253,7 @@ pub fn expand_order(order: &str, level: Level) -> Result<Vec<String>, String> {
 
 pub fn defaults(origin: &str) -> Config {
     let level = Level::V3;
-    let sources = expand_order(ORDER_DEFAULT, level).unwrap_or_default().iter().map(|n| default_source(n, level)).collect();
+    let sources = expand_order(ORDER_DEFAULT, level).expect("the built-in order is valid").iter().map(|n| default_source(n)).collect();
     Config { level, sources, origin: origin.to_string(), space_max_gb: None, updates: Updates::default() }
 }
 
@@ -290,7 +289,7 @@ pub const SPACE_AUTO: &str = "auto";
 
 /// The keys of `pkg.cpu_level`, `pkg.sources.order`, `pkg.space.max_gb`, `pkg.updates.*`, `pkg.optional.ask` and every source of `order` (with D1's
 /// defaults).
-pub fn keys(names: &[String], level: Level) -> Vec<Setting> {
+pub fn keys(names: &[String]) -> Vec<Setting> {
     let levels = [Level::Generic, Level::V3, Level::V4, Level::Znver4];
     let mut v = vec![
         key(
@@ -337,7 +336,7 @@ pub fn keys(names: &[String], level: Level) -> Vec<Setting> {
         ),
     ];
     for n in names {
-        let d = default_source(n, level);
+        let d = default_source(n);
         v.push(key(
             &format!("pkg.sources.{n}.servers"),
             Type::Text { max: TEXT_MAX },
@@ -380,15 +379,15 @@ fn get(s: &Settings, k: &str) -> Result<Option<String>, String> {
 
 /// Registers the keys (first the two that name the sources, then those of each source) and reads them back.
 pub fn from_settings(s: &Settings) -> Result<Config, String> {
-    s.register(&keys(&[], Level::V3))?;
+    s.register(&keys(&[]))?;
     let level_text = get(s, "pkg.cpu_level")?.unwrap_or_else(|| "v3".into());
     let level = Level::parse(&level_text).ok_or_else(|| format!("pkg.cpu_level {level_text:?} unbekannt"))?;
     let order = get(s, "pkg.sources.order")?.unwrap_or_else(|| ORDER_DEFAULT.into());
     let names = expand_order(&order, level)?;
-    s.register(&keys(&names, level))?;
+    s.register(&keys(&names))?;
     let mut sources = Vec::new();
     for n in &names {
-        let d = default_source(n, level);
+        let d = default_source(n);
         let servers = get(s, &format!("pkg.sources.{n}.servers"))?.map(|t| split_servers(&t)).unwrap_or(d.servers);
         let sig_db = get(s, &format!("pkg.sources.{n}.sig_db"))?.and_then(|t| Sig::parse(&t)).unwrap_or(d.sig_db);
         let keyring = get(s, &format!("pkg.sources.{n}.keyring"))?.unwrap_or(d.keyring);
@@ -399,7 +398,12 @@ pub fn from_settings(s: &Settings) -> Result<Config, String> {
             Some(Json::Int(n)) if *n >= 0 => Some(*n as u64),
             _ => None,
         },
-        Err(_) => None,
+        // Not registered yet is no limit; another refusal of settingsd is said, and no limit holds as before.
+        Err((code, _)) if code == "unknown_key" => None,
+        Err((code, msg)) => {
+            crate::repo::refresh::event("pkg.sources.space_unknown", &[("reason", &format!("{code}: {msg}"))]);
+            None
+        }
     };
     let updates = Updates {
         check: get(s, CHECK_KEY)?.and_then(|t| Check::parse(&t)).unwrap_or_default(),
@@ -427,7 +431,7 @@ pub fn from_file(p: &Path) -> Result<Config, String> {
         }
         let name = str_of(t.get("name")).ok_or_else(|| format!("{}: Zeile {}: name fehlt", p.display(), t.line))?;
         check_repo_name(&name)?;
-        let d = default_source(&name, level);
+        let d = default_source(&name);
         let servers = match t.get("servers") {
             Some(T::Arr(a)) => a.iter().filter_map(|v| if let T::Str(s) = v { Some(s.clone()) } else { None }).collect(),
             Some(T::Str(s)) => split_servers(s),

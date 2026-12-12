@@ -20,7 +20,7 @@ use crate::sofa_header_draw::{self as hd, FooterLook, HeaderLook};
 use crate::sofa_layout::{self as lay, Text};
 use crate::state::App;
 use crate::text::{Font, Typeface, Weight};
-use crate::theme::{DARK, Rgba, alpha, hex};
+use crate::theme::{DARK, Rgba, alpha, palette};
 
 /// The dark tokens the sofa mode draws with (theme/tokens.rs `DARK`, also when the desktop is light).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,7 +39,7 @@ pub struct Ink {
 
 impl Ink {
     pub fn dark() -> Ink {
-        let h = |s: &str| hex(s).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let h = palette;
         Ink {
             bg: h(DARK.bg),
             panel: h(DARK.panel),
@@ -264,10 +264,10 @@ mod tests {
         }
         // GM-6b: the texts of Start, Bibliothek and Medien in their fonts.
         let body = "Zuletzt gespielt heute um 19:40 · 2 Std. 15 Min. Gestern Vor 2 Tagen Letzte Woche Noch nie gespielt wird geladen \
-            Proton Linux über Proton 1,2 GB 238 GB auf /data installiert Titel Listen Alben kommt bald nicht installiert Webseite \
+            Proton Linux über Proton 1,2 GB 238 GB auf /data installiert Titel Listen Alben nicht installiert Webseite \
             Browser „Spiel“ ließ sich nicht starten: steam fehlt oder ist nicht ausführbar. Größe A–Z Zuletzt gespielt Das Spiel wird noch geladen. Brave ist nicht installiert.";
         let mut owned: Vec<(Font, String)> = vec![
-            (crate::sofa_tile_draw::label(k), "WEITERSPIELEN · WINDOWS-SPIEL ÜBER PROTON LINUX-SPIEL SAMMLUNGEN SORTIERT NACH AUSGEWÄHLT YOUTUBE · WEITERSCHAUEN MUSIK · ZULETZT GEHÖRT".into()),
+            (crate::sofa_tile_draw::label(k), "WEITERSPIELEN · WINDOWS-SPIEL ÜBER PROTON LINUX-SPIEL SAMMLUNGEN SORTIERT NACH AUSGEWÄHLT MUSIK · ZULETZT GEHÖRT".into()),
             (font(Typeface::JetBrainsMono, 15.0, Weight::SemiBold, k), "WEITERSPIELEN · WINDOWS-SPIEL ÜBER PROTON BIBLIOTHEK".into()),
             (font(Typeface::Bricolage, 76.0, Weight::SemiBold, k), "Dungeon Keeper 2 KKND2 Bibliothek".into()),
             (font(Typeface::Figtree, 20.0, Weight::Medium, k), body.into()),
@@ -279,7 +279,7 @@ mod tests {
             (font(Typeface::JetBrainsMono, 16.0, Weight::Regular, k), "0123456789".into()),
         ];
         use crate::sofa_start_draw as sd;
-        for t in [sd::YT_TITLE, sd::MUSIC_NONE, sd::MUSIC_LATER, sd::ALL] {
+        for t in [sd::MUSIC_NONE, sd::MUSIC_LATER, sd::ALL] {
             owned.push((font(Typeface::Bricolage, 32.0, Weight::SemiBold, k), t.into()));
             owned.push((font(Typeface::Figtree, 18.0, Weight::Regular, k), t.into()));
         }
@@ -302,12 +302,11 @@ mod tests {
         let ix = crate::sofa_model::tests::index("draw");
         let play = crate::playtime::Book::default();
         let tm = |s: i64| crate::status::tm_of(s, true);
-        let i = Input { index: &ix, play: &play, favourites: &[], music: None, windows: false, sort: "zuletzt", now: crate::sofa_model::tests::NOW, tm: &tm };
+        let i = Input { index: &ix, play: &play, favourites: &[], music: None, sort: "zuletzt", now: crate::sofa_model::tests::NOW, tm: &tm };
         let hero = model::hero(&i);
         let recent = model::recent(&i, &hero, lay::RECENT_MAX);
         let items = lay::start(bw, StartShape { music: false, recent: recent.len(), game: true }, &measure);
-        let youtube = model::tiles(Coll::YouTube, &i).remove(0);
-        let look = crate::sofa_start_draw::StartLook { frame: f, bw, bh, hero: hero.clone(), recent, youtube, music: None, items, focus: Some("hero".into()), note: None, motion: true, passend: Vec::new() };
+        let look = crate::sofa_start_draw::StartLook { frame: f, bw, bh, hero: hero.clone(), recent, music: None, items, focus: Some("hero".into()), note: None, motion: true, passend: Vec::new() };
         let o = f.r(Rect { x: 0, y: lay::HEADER_H, w: bw, h: bh - lay::HEADER_H - lay::FOOTER_H });
         let c = crate::sofa_start_draw::draw_start(&look, o, &ink);
         let h = f.r(lay::HERO);
@@ -315,7 +314,7 @@ mod tests {
         assert_eq!(c.pixel(h.x + 30, h.y - o.y + h.h / 2), crate::canvas::pack(colour), "the hero in its kontext colour");
         assert_eq!(c.pixel(h.x - 7, h.y - o.y + h.h / 2), crate::canvas::pack(ink.accent), "the focus ring 4 px [board] outside");
         let tiles = model::tiles(Coll::Spiele, &i);
-        let items = lay::library(bw, bh, 6, tiles.len(), 0, &measure);
+        let items = lay::library(bw, bh, Coll::LIBRARY.len(), tiles.len(), 0, &measure);
         let look = crate::sofa_library_draw::LibraryLook {
             frame: f, bw, bh, colls: Coll::LIBRARY.iter().map(|c| (c.title(), model::count(*c, &i))).collect(), active: 0, sort: "zuletzt".into(),
             title: "Spiele".into(), info: model::info(Coll::Spiele, &tiles, &i), sel: tiles.first().cloned(), facts: String::new(), tiles, first: 0,

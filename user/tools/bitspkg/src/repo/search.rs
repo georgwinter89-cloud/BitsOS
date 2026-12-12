@@ -20,11 +20,20 @@ pub struct Hit {
 
 /// The loaded indexes in source order; a source not loaded yet is named in `missing`.
 pub fn indexes(root: &Path, cfg: &Config) -> (Vec<(String, Index)>, Vec<String>) {
+    loaded(root, cfg, refresh::load)
+}
+
+/// `indexes` without their file lists (the names and versions only).
+pub fn package_lists(root: &Path, cfg: &Config) -> (Vec<(String, Index)>, Vec<String>) {
+    loaded(root, cfg, refresh::load_bare)
+}
+
+fn loaded(root: &Path, cfg: &Config, load: fn(&Path, &str) -> Result<Index, String>) -> (Vec<(String, Index)>, Vec<String>) {
     let sync = refresh::sync_dir(root);
     let mut v = Vec::new();
     let mut missing = Vec::new();
     for s in &cfg.sources {
-        match refresh::load(&sync, &s.name) {
+        match load(&sync, &s.name) {
             Ok(i) => v.push((s.name.clone(), i)),
             Err(e) => missing.push(e),
         }
@@ -62,6 +71,11 @@ pub fn search(idx: &[(String, Index)], query: &str) -> Vec<Hit> {
     }
     hits.sort_by(|a, b| (a.0, a.1, a.2, &a.3.pkg.name).cmp(&(b.0, b.1, b.2, &b.3.pkg.name)));
     hits.into_iter().map(|h| h.3).collect()
+}
+
+/// The package `name` of source `repo` (a plan's part looked up again in the indexes it was made from).
+pub fn pkg<'a>(idx: &'a [(String, Index)], repo: &str, name: &str) -> Option<&'a Pkg> {
+    idx.iter().find(|(r, _)| r == repo).and_then(|(_, i)| i.pkgs.get(name))
 }
 
 /// `NAME` (the first source that has it) or `REPO/NAME`.

@@ -8,10 +8,14 @@
 //!   written by the CPU, never by SDMA.
 //! - [`walk`]: a software walker that translates a GPU address like the hardware; the tests' oracle.
 //! - [`ids`]: VMID manager (a scheduling-time resource) and PASID allocator.
+//! - [`pte12`], [`vm12`], [`walk12`], [`ids12`]: the same for a GFX 12 client VM (the RX 9070 XT, wave 45): Linux
+//!   7.3.1's entries, its page-table update line by line, the walker, the per-hub VMID managers and the cyclic
+//!   PASID allocator.
 //! - [`gart`]: the flat GART table of VMID 0.
 //! - [`pm4`], [`sdma`]: GFX 11 PM4 and SDMA 6.0 packet encoders and decoders.
 //! - [`sdma7`]: the two packet forms of SDMA 7.0 that differ from 6.0 (the RX 9070 XT).
 //! - [`gfx12`]: the PM4 packets of GFX 12 that differ from GFX 11, and the list Linux emits (the RX 9070 XT).
+//! - [`jobframe`]: `amdgpu_ib_schedule`'s job frame over a ring's emit functions (GFX 12 and SDMA 7, wave 45).
 //! - [`ring`]: ring geometry, reservation, NOP padding, IB padding, IB and fence frames.
 //! - [`fence`]: 64-bit fence timelines with wrapping comparison; [`wb`]: writeback slots.
 //! - [`sim`]: the interpreters (the fake GPU's CP and SDMA engines) on an abstract [`bus`].
@@ -43,8 +47,11 @@ pub mod gart;
 pub mod gfx12;
 pub mod hang;
 pub mod ids;
+pub mod ids12;
+pub mod jobframe;
 pub mod pm4;
 pub mod pte;
+pub mod pte12;
 pub mod recover;
 pub mod ring;
 pub mod sdma;
@@ -54,7 +61,9 @@ pub mod store;
 pub mod told;
 pub mod vcn;
 pub mod vm;
+pub mod vm12;
 pub mod walk;
+pub mod walk12;
 pub mod watch;
 pub mod wb;
 

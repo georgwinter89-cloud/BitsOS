@@ -5,6 +5,10 @@
 #     path, no Intel RAPL in a guest (cp.cpu.vendor_paths), uniform cores at full capacity.
 #  2. -cpu Skylake-Client-v4,-tsc-deadline -smp 4: the same CPU without TSC-deadline takes the one-shot timer.
 # Hybrid P/E cores cannot be shown here (QEMU hides CPUID 7 EDX[15]); host tests and the Gaming-PC check them.
+# proves: under a Skylake model the Intel paths take TSC-deadline and no AMD MSR or RAPL, and without TSC-deadline the one-shot timer
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

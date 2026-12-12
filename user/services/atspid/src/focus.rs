@@ -82,7 +82,7 @@ pub async fn proof(r: &Reader<'_>, frame: &str, target: &str) -> Proof {
     match walk(r, frame, target).await {
         Ok(p) => p,
         Err(c) => {
-            eprintln!("atspid: focus proof: no proof ({c:?})");
+            r.bus.ev.emit(svcevents::Level::Info, "focus.no_proof", &format!("cut={c:?}"));
             Proof::Unknown
         }
     }

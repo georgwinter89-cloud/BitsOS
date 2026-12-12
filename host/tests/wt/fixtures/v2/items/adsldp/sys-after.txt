@@ -1,0 +1,6 @@
+   0 read                 calls=2000 errors=3
+ 334 rseq                 calls=9 errors=9 ENOSYS
+ 425 io_uring_setup       calls=1 errors=1 ENOSYS
+gap ioctl cmd=0x5401 ENOTTY count=4
+gap sockopt level=6 optname=3 ENOPROTOOPT count=3
+usercopy fast_path=20 fast_faults=0 resolved=0 walks=0 hook_replaced=0 nofault_short=0; user interrupts=0

@@ -6,7 +6,7 @@ use std::vec;
 use std::vec::Vec;
 
 use crate::bus::{Bus, BusError, MemWidth, Width};
-use crate::tracebus::TraceBus;
+use crate::tracebus::{FakeState, TraceBus};
 
 /// A stream with canned replies; the writer takes `accept` bytes, then fails
 struct Pipe {
@@ -60,6 +60,16 @@ fn a_read_gets_its_dword() {
     let mut b = bus(&0x1234_5678u32.to_le_bytes(), usize::MAX);
     assert_eq!(b.r32(0x3F0), Ok(0x1234_5678));
     assert_eq!(b.lines(), vec!["rd32 0x000003F0 0x00000000 0x00000000"]);
+}
+
+#[test]
+fn the_fakes_own_ops_are_no_lines_of_the_trace() {
+    let mut b = bus(&[0; 8], usize::MAX);
+    b.sync().unwrap();
+    b.peek(0x10).unwrap();
+    b.state(FakeState::Chan, 6).unwrap();
+    b.drop_queued().unwrap();
+    assert!(b.lines().is_empty(), "{:?}", b.lines());
 }
 
 #[test]

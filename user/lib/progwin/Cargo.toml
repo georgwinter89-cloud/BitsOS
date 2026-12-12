@@ -1,0 +1,13 @@
+[package]
+name = "progwin"
+version = "0.1.0"
+edition = "2024"
+description = "Program windows (FP-1): the parts a program describes and bitscomp draws, the line's messages and frames, and the client half a program links"
+publish = false
+
+# Both ends use it: bitscomp (glibc, its own workspace) and the programs (static musl), so std only beside these.
+# serde and serde_json: the pins uilist and ctxd lock already (no download). bitsact: its base64 for image bytes.
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+bitsact = { path = "../bitsact" }

@@ -26,8 +26,18 @@ fn spawn(cmd: &[String], log: &std::path::Path, kids: &Kids) -> Result<Group, St
     Group::spawn(&mut c, kids).map_err(|e| format!("{}: {e}", cmd[0]))
 }
 
-fn window(comp: &Comp, want: &str) -> bool {
-    comp.windows().ok().is_some_and(|l| !crate::comp::window_ids(&l, &|a: &str| is_steam(a, want)).is_empty())
+/// Whether Steam's window is up; a window list that cannot be had counts as no window, said once per wait
+/// (`said`).
+fn window(comp: &Comp, want: &str, said: &mut bool) -> bool {
+    match comp.windows() {
+        Ok(l) => !crate::comp::window_ids(&l, &|a: &str| is_steam(a, want)).is_empty(),
+        Err(e) => {
+            if !std::mem::replace(said, true) {
+                crate::events::failed("steam.windows_failed", "the compositor's window list", e);
+            }
+            false
+        }
+    }
 }
 
 /// Asks Steam to end with the stop command and waits for that command (it ends Steam itself on BitsOS); another
@@ -39,9 +49,10 @@ fn stop(ctx: &Ctx, comp: &Comp, steam: &mut Group, log: &std::path::Path) {
     }
     let Ok(mut stop) = spawn(&ctx.cfg.steam_stop, log, ctx.kids) else { return };
     let end = Instant::now() + STOP_LIMIT;
+    let mut said = false;
     while Instant::now() < end {
         let stopping = matches!(stop.child().try_wait(), Ok(None));
-        let up = matches!(steam.child().try_wait(), Ok(None)) && window(comp, &ctx.cfg.steam_window);
+        let up = matches!(steam.child().try_wait(), Ok(None)) && window(comp, &ctx.cfg.steam_window, &mut said);
         if !stopping && !up {
             break;
         }
@@ -60,11 +71,12 @@ fn one(ctx: &Ctx, i: usize) -> Result<f64, Fail> {
     let log = ctx.log(&format!("steam-{i}"));
     let t0 = Instant::now();
     let mut child = spawn(&ctx.cfg.steam, &log, ctx.kids).map_err(|e| Fail::Missing(format!("Steam startet nicht ({e})")))?;
+    let mut said = false;
     let r = loop {
         if let Err(f) = ctx.check() {
             break Err(f);
         }
-        if window(comp, want) {
+        if window(comp, want, &mut said) {
             break Ok(ms(t0.elapsed()));
         }
         if t0.elapsed() >= LIMIT {

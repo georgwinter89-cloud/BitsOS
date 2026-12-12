@@ -185,7 +185,7 @@ fn what_the_start_learned_stays_in_the_session_for_the_stages_after_it() {
     let (d, m) = pmfw(&rig, &mut s, m);
     assert!(d.pass);
     // The graphics block has power once EnableAllSmuFeatures was answered: on the card and in the session.
-    assert!(m.gc_powered() && s.pmfw.gc_powered() && s.passed(Stage::Pmfw) && s.next() == Some(Stage::GcBoot));
+    assert!(m.gc_powered() && s.pmfw.gc_powered() && s.passed(Stage::Pmfw) && s.next() == Some(Stage::Dmub));
     let f = &s.pmfw.facts;
     assert_eq!((f.fw_if, f.version, f.supported, f.dpm_running), (Some(0x33), Some(0x0068_5000), Some(FEATURES), Some(true)));
     // The clocks' levels as the card answered Linux (MHz), GFXCLK's top capped to the table's GameClockAc.

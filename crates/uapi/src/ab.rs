@@ -1,4 +1,5 @@
-//! AB's constants (signals, clone flags, ...). Lane file.
+//! AB's constants (signals, clone flags, ...). Lane file. Each module mirrors a Linux uapi table (the header is
+//! named at it) and is kept whole as a mirror of the ABI: not every value has a user.
 
 pub mod clone {
     pub const CLONE_VM: u64 = 0x100;
@@ -196,16 +197,12 @@ pub mod exec {
     }
 }
 
-/// Auxiliary vector entries the `uapi::auxv` module does not name yet (Linux `include/uapi/linux/auxvec.h`).
-pub mod auxv_more {
-    pub const AT_IGNORE: u64 = 1;
-    pub const AT_EXECFD: u64 = 2;
-    pub const AT_NOTELF: u64 = 10;
-    pub const AT_BASE_PLATFORM: u64 = 24;
-    pub const AT_RSEQ_FEATURE_SIZE: u64 = 27;
-    pub const AT_RSEQ_ALIGN: u64 = 28;
-    pub const AT_HWCAP3: u64 = 29;
-    pub const AT_HWCAP4: u64 = 30;
+/// personality(2) flags (linux-7.3.1/include/uapi/linux/personality.h).
+pub mod personality {
+    /// Exec places nothing at random (`setarch -R`).
+    pub const ADDR_NO_RANDOMIZE: u32 = 0x0040000;
+    /// The bits a set-id exec clears: READ_IMPLIES_EXEC, ADDR_NO_RANDOMIZE, ADDR_COMPAT_LAYOUT, MMAP_PAGE_ZERO.
+    pub const PER_CLEAR_ON_SETID: u32 = 0x0400000 | ADDR_NO_RANDOMIZE | 0x0200000 | 0x0100000;
 }
 
 /// Signal ABI values (linux-7.3.1/arch/x86/include/uapi/asm/signal.h:64, include/uapi/asm-generic/signal-defs.h,
@@ -682,6 +679,11 @@ pub mod prctl {
     pub const PR_SPEC_STORE_BYPASS: u64 = 0;
     pub const PR_SPEC_INDIRECT_BRANCH: u64 = 1;
     pub const PR_SPEC_L1D_FLUSH: u64 = 2;
+    /// The PR_GET/SET_SPECULATION_CTRL states BitsOS answers with (include/uapi/linux/prctl.h:228-233).
+    pub const PR_SPEC_NOT_AFFECTED: i64 = 0;
+    pub const PR_SPEC_ENABLE: i64 = 1 << 1;
+    pub const PR_SPEC_DISABLE: i64 = 1 << 2;
+    pub const PR_SPEC_FORCE_DISABLE: i64 = 1 << 3;
     pub const PR_SYS_DISPATCH_OFF: u64 = 0;
     pub const PR_SYS_DISPATCH_ON: u64 = 1;
 }

@@ -1,4 +1,5 @@
-//! x86-64 Linux syscall numbers (syscall_64.tbl) of waves A-E; lanes add more here by change request.
+//! x86-64 Linux syscall numbers (syscall_64.tbl) of waves A-E; lanes add more here by change request. A mirror of
+//! the table: a number stays even while no handler names it.
 
 pub const READ: usize = 0;
 pub const WRITE: usize = 1;
@@ -397,6 +398,7 @@ pub fn name(nr: usize) -> Option<&'static str> {
         316 => "renameat2",
         318 => "getrandom",
         319 => "memfd_create",
+        323 => "userfaultfd",
         329 => "pkey_mprotect",
         330 => "pkey_alloc",
         331 => "pkey_free",
@@ -406,4 +408,15 @@ pub fn name(nr: usize) -> Option<&'static str> {
         439 => "faccessat2",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// The calls Wine meets and V2 leaves unanswered on purpose are named by their syscall_64.tbl numbers: an unnamed
+    /// number shows as "?" in /proc/bitsos/syscalls and never matches the Wine ktest's ACCEPTED list.
+    #[test]
+    fn wines_accepted_calls_have_their_linux_names() {
+        assert_eq!(super::name(323), Some("userfaultfd"));
+        assert_eq!(super::name(334), Some("rseq"));
+    }
 }

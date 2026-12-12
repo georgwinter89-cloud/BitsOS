@@ -87,3 +87,25 @@ fn the_page_holds_the_rows_after_the_keys_and_draws_the_charts() {
     assert!(!model(&[s("theme.mode", Ty::Choice(vec!["dark".into()]))]).rows.iter().any(|r| is_own(&r.key)), "no runner, no rows");
     assert_eq!(crate::page::prefix_of("leistung"), "leistung", "einstellungen/leistung scrolls to them");
 }
+
+#[test]
+fn broken_files_leave_their_part_empty_and_are_reported() {
+    let c = crate::report::tests::capture();
+    let root = tmp("broken");
+    std::fs::write(root.join("bench/history.json"), "{nights").unwrap();
+    std::fs::write(root.join("bench/report.json"), "not json").unwrap();
+    let d = load(&root);
+    assert!(d.history.is_empty() && d.report.is_none() && d.cachyos.is_none(), "as before: the parts stay empty");
+    let said = crate::report::tests::lines(&c);
+    for f in ["history.json", "report.json"] {
+        assert!(said.iter().any(|l| l.starts_with(&format!("bitscomp leistung.bad_file file={f} "))), "{f}: {said:?}");
+    }
+    assert!(!said.iter().any(|l| l.contains("cachyos")), "a missing file is no event: {said:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_generation_line_gives_its_number() {
+    assert_eq!(parse_generation("generation=130 reason=NEWEST_OK reload=0 version=0.1.0\n"), Some(130));
+    assert_eq!(parse_generation("nothing"), None);
+}

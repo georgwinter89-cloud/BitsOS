@@ -5,6 +5,8 @@
 mod msg;
 mod sem;
 mod shm;
+// `sx.ipc.shm_noreserve` writes the overcommit sysctls through mm's ktest guard (ktest builds only).
+#[cfg(not(bitsos_no_ktests))]
 mod sx_ipc_ktests;
 
 use crate::SysCtx;

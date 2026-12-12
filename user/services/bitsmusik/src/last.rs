@@ -54,15 +54,18 @@ pub fn parse(text: &str) -> Last {
     l
 }
 
-pub fn load(p: &Path) -> Last {
+/// The last choice kept at `p`: none yet (no file) is the default; a file that cannot be read gives what was
+/// read of it (the default when nothing) and the error, for the caller to say.
+pub fn load(p: &Path) -> (Last, Option<String>) {
     use std::io::Read;
     let mut b = Vec::new();
     match std::fs::File::open(p) {
         Ok(f) => {
-            let _ = f.take(BYTES_MAX).read_to_end(&mut b);
-            parse(&String::from_utf8_lossy(&b))
+            let read = f.take(BYTES_MAX).read_to_end(&mut b);
+            (parse(&String::from_utf8_lossy(&b)), read.err().map(|e| format!("{}: {e}", p.display())))
         }
-        Err(_) => Last::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Last::default(), None),
+        Err(e) => (Last::default(), Some(format!("{}: {e}", p.display()))),
     }
 }
 
@@ -101,6 +104,10 @@ mod tests {
             (back.kind.as_str(), back.name.as_str(), back.output.as_str()),
             ("list", "Abend mit Zeile", "hdmi")
         );
+        assert_eq!(load(Path::new("/nonexistent/bitsmusik-last")), (Last::default(), None), "no file yet: nothing to say");
+        let (l, why) = load(Path::new("/"));
+        assert_eq!(l, Last::default(), "an unreadable file is the default as before");
+        assert!(why.is_some_and(|w| w.starts_with("/: ")));
         assert_eq!(parse("kind=boese\nname=x\n"), Last::default());
         assert_eq!(parse("\u{0}\u{ff}==\n=\nname"), Last::default());
         assert_eq!(

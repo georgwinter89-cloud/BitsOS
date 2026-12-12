@@ -113,6 +113,10 @@ impl BoManager {
     pub fn free_bytes(&self) -> u64 {
         self.free.iter().map(|(s, e)| e - s).sum()
     }
+    /// Whether one BO's range holds all of `r` (reserved ranges hold nothing here).
+    pub fn holds(&self, r: &Range<u64>) -> bool {
+        self.bos.values().any(|b| b.range.start <= r.start && r.end <= b.range.end)
+    }
 
     /// GX-8a: `r` joins the free list (a sub-allocator over slabs of another manager: it starts with everything
     /// reserved and gets its slabs here). `r` must be neither free nor in a BO.

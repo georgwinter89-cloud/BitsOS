@@ -4,7 +4,7 @@
 mod common;
 use common::*;
 use ctxd::config::Config;
-use ctxd::engine::{Engine, EngineOpts};
+use ctxd::engine::{Engine, EngineOpts, Worker};
 use ctxd::habits::Habits;
 use ctxd::habits_rules::{self as rules, Apply};
 use serde_json::{Value, json};
@@ -197,7 +197,7 @@ fn the_ops_list_forget_and_switch_through_the_engine() {
     let d = tmp("hab-ops");
     let mut cfg = Config::default();
     cfg.context.embedder.kind = "none".into();
-    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker_exe: None }).unwrap();
+    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker: Worker::InProcess }).unwrap();
     let call = |op: &str, a: Value| ctxd::habits_ops::call(&e, op, &a, true).unwrap();
     for _ in 0..3 {
         call("habit_event", json!({"kind": "window_close", "app": "habtest", "state": "maximised", "name": "Prüfprogramm"})).unwrap();

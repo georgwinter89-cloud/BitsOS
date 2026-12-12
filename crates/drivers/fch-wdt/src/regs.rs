@@ -147,10 +147,6 @@ impl Fake {
         f.pm[PM_ISACONTROL].store(PM4_MMIOEN, Ordering::Relaxed);
         f
     }
-    /// The decode bit does not stay set (a chip that refuses: `enable` must report it).
-    pub fn refuse_decode(&self) {
-        self.decode_sticks.store(false, Ordering::Relaxed);
-    }
     pub fn kicks(&self) -> u64 {
         self.kicks.load(Ordering::Acquire)
     }
@@ -164,22 +160,31 @@ impl Fake {
     pub fn count(&self) -> u32 {
         self.count.load(Ordering::Acquire)
     }
-    /// The last value written to the count register (the next kick loads it).
-    pub fn reload_value(&self) -> u32 {
-        self.reload.load(Ordering::Acquire)
-    }
     pub fn writes(&self) -> u64 {
         self.writes.load(Ordering::Acquire)
     }
     pub fn pm(&self, off: usize) -> u8 {
         self.pm[off].load(Ordering::Acquire)
     }
-    /// The real chip would have reset the machine by `now`: running, and no kick for longer than its count.
-    pub fn would_fire(&self, now_ns: u64) -> bool {
-        self.running() && now_ns.saturating_sub(self.last_kick_ns.load(Ordering::Acquire)) > self.count() as u64 * 1_000_000_000
-    }
     fn now(&self) -> u64 {
         self.clock.map_or(0, |c| c())
+    }
+}
+
+/// What only the host tests ask the fake chip.
+#[cfg(test)]
+impl Fake {
+    /// The decode bit does not stay set (a chip that refuses: `enable` must report it).
+    pub(crate) fn refuse_decode(&self) {
+        self.decode_sticks.store(false, Ordering::Relaxed);
+    }
+    /// The last value written to the count register (the next kick loads it).
+    pub(crate) fn reload_value(&self) -> u32 {
+        self.reload.load(Ordering::Acquire)
+    }
+    /// The real chip would have reset the machine by `now`: running, and no kick for longer than its count.
+    pub(crate) fn would_fire(&self, now_ns: u64) -> bool {
+        self.running() && now_ns.saturating_sub(self.last_kick_ns.load(Ordering::Acquire)) > self.count() as u64 * 1_000_000_000
     }
 }
 

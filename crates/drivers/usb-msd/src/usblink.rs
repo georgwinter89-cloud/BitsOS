@@ -55,7 +55,7 @@ impl UsbLink {
         (self.ep_in, self.ep_out)
     }
     /// ktests: the next `bot` Bulk-Only resets and `port` port resets fail without touching the device.
-    pub fn inject_reset_failures(&self, bot: u32, port: u32) {
+    pub(crate) fn inject_reset_failures(&self, bot: u32, port: u32) {
         self.fail_bot_resets.store(bot, Ordering::Release);
         self.fail_port_resets.store(port, Ordering::Release);
     }

@@ -34,4 +34,6 @@ pub mod vendor;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
+mod stick_unread_tests;
+#[cfg(test)]
 mod tests;

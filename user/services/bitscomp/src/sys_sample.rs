@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use crate::report::text::shape;
 use crate::sys_parse as parse;
 use crate::sys_snap::{Cpu, Disk, Facts, Kernel, Memory, Mount, Net, Proc, Snapshot};
 use crate::sys_sources::{self as src, Root};
@@ -54,12 +55,15 @@ pub struct Sampler {
 
 /// statfs(2) of a real mount point: (used, total) bytes.
 pub fn statfs_real(_: &Root, at: &str) -> Option<(u64, u64)> {
+    // A mount point of /proc/mounts holds no NUL (the kernel writes it escaped).
     let c = std::ffi::CString::new(at).ok()?;
     // SAFETY: statvfs writes into `s`, a plain struct that outlives the call; `c` is a valid C string.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return None;
+        return crate::report::text::found(std::path::Path::new(at), Err(std::io::Error::last_os_error()));
     }
+    // A mount that failed before is reported again when it fails after this.
+    crate::report::text::works(at);
     let f = s.f_frsize as u64;
     Some(((s.f_blocks as u64).saturating_sub(s.f_bfree as u64) * f, s.f_blocks as u64 * f))
 }
@@ -113,7 +117,7 @@ impl Sampler {
             self.disks = src::disks(&r);
             self.facts_at = Some(t);
         }
-        let stat = r.read("/proc/stat").as_deref().and_then(parse::stat);
+        let stat = r.read("/proc/stat").and_then(|t| shape("/proc/stat", parse::stat(&t)));
         let cpu = self.cpu(&r, stat.as_ref(), dt);
         let (mut heat, sclk) = src::hwmon(&r);
         let mut gpu = src::drm(&r);
@@ -135,7 +139,7 @@ impl Sampler {
             t: t as u64,
             wall,
             cpu,
-            mem: Memory { mem: r.read("/proc/meminfo").as_deref().and_then(parse::meminfo) },
+            mem: Memory { mem: r.read("/proc/meminfo").and_then(|t| shape("/proc/meminfo", parse::meminfo(&t))) },
             gpu,
             disks: self.disks(&r, dt),
             mounts: self.mounts(&r),
@@ -159,8 +163,7 @@ impl Sampler {
                 self.gpu_at = Some(t);
             }
             for p in &mut snap.procs {
-                if let Some((start, g, f)) = self.gpu.get(&p.pid).filter(|(s, _, _)| *s == p.start) {
-                    let _ = start;
+                if let Some((_, g, f)) = self.gpu.get(&p.pid).filter(|(s, _, _)| *s == p.start) {
                     p.gpu_mem = *g;
                     p.files = *f;
                 }
@@ -180,7 +183,7 @@ impl Sampler {
         let mut c = Cpu::default();
         let threads = self.facts.threads.unwrap_or(1) as usize;
         (c.cur_khz, c.max_khz) = src::cpufreq(r, threads);
-        if let Some((a, b, cc, run, all)) = r.read("/proc/loadavg").as_deref().and_then(parse::loadavg) {
+        if let Some((a, b, cc, run, all)) = r.read("/proc/loadavg").and_then(|t| shape("/proc/loadavg", parse::loadavg(&t))) {
             c.load = Some((a, b, cc));
             c.all_threads = Some(all);
             c.running = Some(run);
@@ -256,10 +259,10 @@ impl Sampler {
     }
 
     fn kernel(&mut self, r: &Root, dt: f64, wall: i64, m: &[(String, f64, String)]) -> Kernel {
-        let uptime = r.read("/proc/uptime").as_deref().and_then(parse::uptime);
+        let uptime = r.read("/proc/uptime").and_then(|t| shape("/proc/uptime", parse::uptime(&t)));
         let calls = r.read("/proc/bitsos/syscalls").as_deref().and_then(parse::syscalls);
         let k = Kernel {
-            generation: r.read("/proc/bitsos/generation").as_deref().and_then(parse::generation),
+            generation: r.read("/proc/bitsos/generation").and_then(|t| shape("/proc/bitsos/generation", parse::generation(&t))),
             boot_ms: r.read("/proc/bitsos/boot").as_deref().and_then(parse::boot_ms),
             boot_wall: uptime.map(|u| wall - u as i64),
             uptime,
@@ -284,12 +287,13 @@ impl Sampler {
         let mut seen = HashMap::new();
         for d in r.list("/proc").into_iter().filter(|d| d.bytes().all(|b| b.is_ascii_digit())) {
             let base = format!("/proc/{d}");
-            let Some(st) = r.read(&format!("{base}/stat")).as_deref().and_then(parse::pid_stat) else { continue };
-            let status = r.read(&format!("{base}/status")).as_deref().and_then(parse::pid_status);
-            let io = r.read(&format!("{base}/io")).as_deref().and_then(parse::pid_io).map(|(a, b)| a + b);
+            let Some(st) = r.read(&format!("{base}/stat")).and_then(|t| shape("/proc/PID/stat", parse::pid_stat(&t))) else { continue };
+            let status = r.read(&format!("{base}/status")).and_then(|t| shape("/proc/PID/status", parse::pid_status(&t)));
+            let io = r.read(&format!("{base}/io")).and_then(|t| shape("/proc/PID/io", parse::pid_io(&t))).map(|(a, b)| a + b);
             let key = (st.pid, st.start);
             if !self.argv.contains_key(&key) {
-                let argv = std::fs::read(r.path(&format!("{base}/cmdline"))).ok().and_then(|b| crate::ending::split_cmdline(&b)).unwrap_or_default();
+                // A kernel thread has no command line: its argv stays empty.
+                let argv = crate::report::text::read_bytes(&r.path(&format!("{base}/cmdline")), u64::MAX).and_then(|b| crate::ending::split_cmdline(&b)).unwrap_or_default();
                 self.argv.insert(key, argv);
             }
             let ticks = st.utime + st.stime;

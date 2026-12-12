@@ -1,32 +1,31 @@
 #!/usr/bin/env python3
-"""MC-8a scenario client: the user-space MCP service bitsmcp against the kernel's own server.
+"""MC-8a scenario client: the user-space MCP service bitsmcp, the one MCP of BitsOS (wave 65).
 
 Usage:
-  service_check.py both <kernel port> <service port> <token>      compare tool by tool, then kill the service
-  service_check.py service <service port> <token>                  mcp=service: only the service answers
+  service_check.py granted <service port> <token>   the test image's client (paired, full access): 401 for a wrong
+                   token, every call journaled, uid 961 under seccomp, oom_score_adj -1000 and the class Interactive
+                   (W67 MR), the filter probe, killed and started again (protected and granted again, the old grant gone)
+  service_check.py service <service port> <token>   plain HTTP with the token opens nothing (403)
   service_check.py kill <service port> <token> <qmp socket> <serial log>
-                   mcp=service: the service killed from the console shell (QEMU's USB keyboard), init starts it again
-Every step prints one line; exit status 0 = green. The service's answers must equal the kernel server's for
-each tool the service offers (texts with numbers that move between two calls are compared with the numbers
-masked); dropped tools are refused with their reason, installer tools with EPERM (no installer) or the
-installer's refusal (MC-9a: nobody confirmed)."""
+                   the service killed from the console shell (QEMU's USB keyboard), init starts it again; a root copy
+                   of /bin/bitsmcp gets no 'remote' grant at its hello (W67 MR)
+Every step prints one line; exit status 0 = green. (Until wave 65 a first mode compared every answer with the
+kernel's own plain server; that server is gone, MR's item.)"""
 import http.client
 import json
 import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
+import qmp_type  # noqa: E402  (QEMU's keys pressed together, host/tests/mcp)
+import mcp_tls  # noqa: E402
+from mcp_scenario import need  # noqa: E402
 
 MODE = sys.argv[1]
 next_id = 0
-OFFERED = ["events", "gpu", "hw_info", "ktest", "log", "metrics", "output", "reload_info", "stop", "system_list", "version"]
-INSTALLER = ["install_kernel", "install_system", "reboot", "reload", "system_pin"]
-
-
-def need(cond, what, detail=""):
-    if not cond:
-        raise SystemExit(f"RED: {what}\n{str(detail)[:3000]}")
-    print(f"ok: {what}")
 
 
 class Client:
@@ -35,7 +34,7 @@ class Client:
         end = time.time() + wait_s
         while True:
             try:
-                self.c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+                self.c = mcp_tls.Qemu("127.0.0.1", port, timeout=60)
                 self.init = self.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "mc8a", "version": "1"}})
                 return
             except (OSError, http.client.HTTPException, ValueError) as e:
@@ -74,61 +73,6 @@ class Client:
         return {t["name"]: t for t in self.rpc("tools/list")["tools"]}
 
 
-def masked(t):
-    return re.sub(r"\d+", "#", t)
-
-
-# (tool, arguments, how to compare): exact, or masked (numbers that change between two calls), or head (the
-# first line masked: event and log lists move on between the two calls).
-CALLS = [
-    ("version", {}, "exact"),
-    ("hw_info", {"section": "cpu"}, "masked"),
-    ("hw_info", {"section": "firmware"}, "masked"),
-    ("hw_info", {"section": "kernel"}, "masked"),
-    ("hw_info", {"section": "pci"}, "masked"),
-    ("reload_info", {}, "masked"),
-    ("system_list", {}, "masked"),
-    ("metrics", {}, "head"),
-    ("events", {"max": 3, "subsystem": "kernel"}, "masked"),
-    ("log", {}, "head"),
-    ("ktest", {"filter": "kreg.mcp_tools_unique"}, "masked"),
-    ("output", {}, "head"),
-    ("hw_info", {"section": "nonesuch"}, "exact"),
-]
-
-
-def compare(k, s):
-    kt, st = k.tools(), s.tools()
-    want = sorted(n for n in kt if n in OFFERED or n in INSTALLER or (kt[n]["annotations"].get("service_pid") and kt[n]["annotations"].get("verified")))
-    # MC-10: the service's own two tools (no kernel tool) come on top.
-    own = ["access_status", "request_access"]
-    need(sorted(st) == sorted(want + own), "the service lists exactly the narrow set, the installer's tools and its own access tools", f"service {sorted(st)}\nwant    {sorted(want + own)}")
-    e, t = s.call("access_status", {})
-    need(e and "only for a paired client over TLS" in t, "access_status over plain HTTP is refused", t)
-    for n in (x for x in st if x not in own):
-        need(json.dumps(st[n], sort_keys=True) == json.dumps(kt[n], sort_keys=True), f"tools/list entry of {n} is the kernel's", f"{st[n]}\n{kt[n]}")
-    need(s.init["protocolVersion"] == k.init["protocolVersion"] and s.init["serverInfo"] == k.init["serverInfo"], "initialize: the same protocol and server", f"{s.init}\n{k.init}")
-    need("user-space service bitsmcp" in s.init["instructions"], "initialize says it is the user-space service")
-    for tool, args, how in CALLS:
-        ke, ktext = k.call(tool, args)
-        se, stext = s.call(tool, args)
-        if how == "exact":
-            same = (ke, ktext) == (se, stext)
-        elif how == "masked":
-            same = ke == se and masked(ktext) == masked(stext)
-        else:
-            same = ke == se and masked(ktext.split("\n")[0]) == masked(stext.split("\n")[0])
-        need(same, f"{tool} {json.dumps(args)} answers alike ({how})", f"kernel ({ke}):\n{ktext[:1500]}\nservice ({se}):\n{stext[:1500]}")
-    for tool, args in [("run", {"path": "/bin/true"}), ("read_phys", {"addr": 0, "len": 16}), ("write_file", {"path": "/tmp/x", "data": "eA=="}), ("send_keys", {"text": "x"}), ("sched", {})]:
-        e, t = s.call(tool, args)
-        need(e and t.startswith(f"Refused: {tool} is not offered by the user-space MCP service"), f"{tool} is refused with its reason", t)
-    e, t = s.call("reload", {"url": "http://10.0.2.2:1/"})
-    # MC-9a: EPERM while no installer runs; with one (init's glue) and nobody to confirm, its refusal.
-    need(e and (("goes to the installer" in t and "EPERM" in t) or "reload was not done" in t), "reload goes to the installer: refused", t)
-    e, t = s.call("stop", {"pid": 1, "confirm": True})
-    need(e and "pid" in t and "not reached" in t, "stop by pid is not reached through the service", t)
-
-
 def wait_journal(k):
     end = time.time() + 180
     while "journal" not in k.tools():
@@ -161,7 +105,7 @@ def service_pid(k):
 
 
 def wrong_token(port, header="Bearer wrong-token-0000"):
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c = mcp_tls.Qemu("127.0.0.1", port, timeout=30)
     h = {"Content-Type": "application/json"}
     if header is not None:
         h["Authorization"] = header
@@ -183,47 +127,64 @@ def filter_probe(k):
         need("returned" not in t and "signal 31 (SIGSYS)" in lines[0], f"filter-probe {last}: ended by SIGSYS", t)
 
 
-def both(kport, sport, token):
-    k = Client(kport, token, wait_s=150)
-    s = Client(sport, token, wait_s=120)
+def has_remote(grants, pid):
+    """Whether the sched tool's `grants=` value ("42:compositor,focus,77:input") gives group `pid` 'remote'."""
+    return re.search(rf"(?:^|,){pid}:(?:[a-z]+,)*remote(?:,|$)", grants) is not None
+
+
+def protected(s, pid, when):
+    """W67 MR: bitsmcp is never the OOM killer's choice (oom_score_adj -1000, written by itself while root) and its
+    process holds the gate's `remote` grant, so every thread of it runs in the class Interactive (W67-1)."""
+    e, t = s.call("read_file", {"path": f"/proc/{pid}/oom_score_adj", "encoding": "text"})
+    t = json.loads(t).get("text", "") if t.startswith("{") else t
+    need(not e and t.strip() == "-1000", f"{when}: the service (pid {pid}) has oom_score_adj -1000", t)
+    e, t = s.call("sched", {"threads": True, "max": 10000})
+    need(not e, f"{when}: the sched tool answers", t)
+    grants = re.search(r"^interactive .*grants=(\S+)", t, re.M)
+    need(grants is not None and has_remote(grants.group(1), pid), f"{when}: the gate granted pid {pid} 'remote'", grants.group(0) if grants else t[:2000])
+    rows = [r.split() for r in t.splitlines() if re.match(r"^\d+ ", r)]
+    mine = [r for r in rows if len(r) >= 19 and r[17] == str(pid)]
+    need(mine and all(r[2] == "interactive" for r in mine), f"{when}: all {len(mine)} threads of pid {pid} run in the class Interactive", "\n".join(" ".join(r) for r in mine) or t[:2000])
+    return grants.group(1)
+
+
+def granted(sport, token):
+    """Wave 65: the service alone (the kernel's server is gone), the client paired and granted by the test image:
+    every check of the former mcp=both boot that does not compare with the kernel's server, through the service."""
+    s = Client(sport, token, wait_s=150)
     need(wrong_token(sport) == 401, "a wrong token gets 401 from the service")
     need(wrong_token(sport, None) == 401, "no token gets 401 from the service")
-    wait_journal(k)
-    compare(k, s)
+    need("user-space service bitsmcp" in s.init["instructions"], "initialize says it is the user-space service")
+    e, t = s.call("access_status", {})
+    need(not e and t.startswith("full access"), "the test image's client has full access", t)
+    e, t = s.call("hw_info", {"section": "cpu"})
+    need(not e and "cpu vendor=" in t, "hw_info through the service", t)
+    wait_journal(s)
     # Every action through the service is in the journal: tool, the caller's address, the result.
     calls = {"subsystem": "mcp", "name": "svc.call", "fields": "tool=hw_info", "since": "1"}
-    journaled(k, "kernel server", calls, ["tool=hw_info", "peer=10.0.2.2:", "result=ok"])
     journaled(s, "service", calls, ["tool=hw_info", "peer=10.0.2.2:", "result=ok"])
-    e, t = s.call("ktest", {"filter": "mcp.class_probe.display"})
-    need("not Safe" in t, "a test that is not Safe is skipped through the service", t)
-    # MC-9a: refused before anyone was asked (no installer), or decided no by the installer (init's glue).
-    end = time.time() + 40
-    while True:
-        found = [n for n in ("svc.install_refused", "svc.install_decided") if (lambda r: not r[0] and r[1].startswith("journal events ") and "tool=reload" in r[1] and "peer=10.0.2.2:" in r[1])(k.call("events", {"subsystem": "mcp", "name": n, "since": "1"}))]
-        if found:
-            print(f"ok: kernel server: the journal has {found[0]} with tool=reload")
-            break
-        if time.time() > end:
-            raise SystemExit("RED: kernel server: neither svc.install_refused nor svc.install_decided for reload in the journal")
-        time.sleep(1)
-    pid, line = service_pid(k)
+    pid, line = service_pid(s)
     need(pid is not None, "ps shows bitsmcp serve", line)
-    e, st = k.call("read_file", {"path": f"/proc/{pid}/status", "encoding": "text"})
+    e, st = s.call("read_file", {"path": f"/proc/{pid}/status", "encoding": "text"})
     st = json.loads(st).get("text", "") if st.startswith("{") else st
     need(re.search(r"^Uid:\s+961\s+961\s+961", st, re.M) is not None, "the service runs as uid 961", st)
     need(re.search(r"^Seccomp:\s+2", st, re.M) is not None, "the service runs under a seccomp filter", st)
     need(re.search(r"^NoNewPrivs:\s+1", st, re.M) is not None or "NoNewPrivs" not in st, "no_new_privs is set", st)
-    filter_probe(k)
-    e, t = k.call("kill", {"pid": pid, "signal": "SIGKILL"})
-    need(not e, f"killed the service (pid {pid})", t)
-    time.sleep(0.5)
-    e, t = k.call("version", {})
-    need(not e and t.startswith("BitsOS V2 kernel"), "the kernel answers after the service was killed", t)
+    protected(s, pid, "first start")
+    filter_probe(s)
+    # The kill goes through the service it kills: its answer may not come back.
+    try:
+        e, t = s.call("kill", {"pid": pid, "signal": "SIGKILL"})
+        need(not e, f"killed the service (pid {pid})", t)
+    except (OSError, http.client.HTTPException, ValueError) as x:
+        print(f"ok: the service (pid {pid}) went down with its own kill's answer ({x})")
     s2 = Client(sport, token, wait_s=30)
     e, t = s2.call("hw_info", {"section": "cpu"})
     need(not e, "the service answers again after its restart", t)
-    pid2, line = service_pid(k)
+    pid2, line = service_pid(s2)
     need(pid2 is not None and pid2 != pid, f"init started a new service (pid {pid2})", line)
+    g = protected(s2, pid2, "after the restart")
+    need(not has_remote(g, pid), f"the killed service's grant (pid {pid}) ended with it", g)
     print(f"killed={pid} restarted={pid2}")
 
 
@@ -232,6 +193,7 @@ def plain_status(port, token, method="initialize", wait_s=0):
     end = time.time() + wait_s
     while True:
         try:
+            # Plain on purpose: this asks whether plain HTTP opens anything (it must not).
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
             c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}}), {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
             r = c.getresponse()
@@ -243,11 +205,24 @@ def plain_status(port, token, method="initialize", wait_s=0):
             time.sleep(1)
 
 
+def answers(sport, wait_s):
+    """The service answers over TLS (a wrong token's 401) within wait_s."""
+    end = time.time() + wait_s
+    while True:
+        try:
+            return wrong_token(sport) == 401
+        except (OSError, http.client.HTTPException):
+            if time.time() > end:
+                return False
+            time.sleep(1)
+
+
 def service(sport, token):
-    # MC-10: under mcp=service a token over plain HTTP opens nothing but the pairing (403); the full checks of
-    # this mode over TLS are host/tests/mcp/95-access.sh's.
+    # MC-10: under mcp=service with a client paired (the test image's), plain HTTP gets nothing back, not even with
+    # the right token; before any pairing it carries only the pairing (403: host/tests/mcp/80-tls.sh, boot 1).
+    need(answers(sport, 150), "the service answers over TLS")
     for m in ("initialize", "tools/list", "tools/call"):
-        need(plain_status(sport, token, m, wait_s=150 if m == "initialize" else 10) == 403, f"plain HTTP with the right token: 403 for {m} (mcp=service)")
+        need(plain_status(sport, token, m) is None, f"plain HTTP with the right token gets no answer for {m} (mcp=service, a client paired)")
     need(wrong_token(sport) == 401, "a wrong token gets 401")
     need(wrong_token(sport, None) == 401, "no token gets 401")
 
@@ -296,22 +271,25 @@ def serial(path):
 
 
 def started_pids(path):
-    return [int(p) for p in re.findall(r"^init: started the MCP service \S+ \(pid (\d+)\)", serial(path), re.M)]
+    return [int(p) for p in re.findall(r"init: started the MCP service \S+ \(pid (\d+)\)", serial(path))]
 
 
 def kill(sport, token, qmp_path, log):
     # mcp=service has no second way in through MCP: the console shell (root) kills the service by pid.
-    need(plain_status(sport, token, wait_s=60) == 403, "the service answers (403 for plain HTTP)")
+    need(answers(sport, 60), "the service answers over TLS")
     pids = started_pids(log)
     need(pids, "init started the service", "")
     pid = pids[-1]
     end = time.time() + 120
-    while "init: started the console shell" not in serial(log):
+    while not re.search(r"init: (started the console shell|first start: asking)", serial(log)):
         if time.time() > end:
             raise SystemExit("RED: no console shell to type into")
         time.sleep(1)
     q = Qmp(qmp_path)
-    ended = re.compile(rf"^init: bitsmcp \(pid {pid}\) ended", re.M)
+    # STB: no MCP answers here (mcp=service): the serial log's console and QEMU's keyboard answer the first start
+    # and make the console root's through Alt+Up and sudo.
+    sudo_console.to_root_qmp(lambda: serial(log), lambda names: qmp_type.press(q.cmd, names), q.type)
+    ended = re.compile(rf"init: bitsmcp \(pid {pid}\) ended")
     for _ in range(3):
         q.type("\n")
         q.type(f"kill -9 {pid}\n")
@@ -321,18 +299,38 @@ def kill(sport, token, qmp_path, log):
         if ended.search(serial(log)):
             break
     need(ended.search(serial(log)) is not None, f"the console shell killed the service (pid {pid}) and init saw it end")
-    need(plain_status(sport, token, wait_s=60) == 403, "the service answers again after its restart (403 for plain HTTP)")
+    need(answers(sport, 60), "the service answers again after its restart (over TLS)")
     new = [p for p in started_pids(log) if p != pid]
     need(new, f"init started a new service (pid {new[-1] if new else '?'})")
     print(f"killed={pid} restarted={new[-1]}")
+    copy_gets_no_grant(q, log)
 
 
-if MODE == "both":
-    both(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
+def copy_gets_no_grant(q, log):
+    """W67 MR: the gate's hello gives 'remote' (the class Interactive) only to the boot's own /bin/bitsmcp. A root
+    copy reads the keys, opens the gate and says hello, gets its answer without the grant (the kernel says why),
+    and ends at bind (the service holds port 8765)."""
+    mark = len(serial(log))
+    qmp_type.type_text(q.cmd, "cp /bin/bitsmcp /tmp/bm\n")
+    time.sleep(1)
+    qmp_type.type_text(q.cmd, "/tmp/bm serve\n")
+    end = time.time() + 30
+    refused = re.compile(r"mcp svc\.class_refused .*does not run the boot's /bin/bitsmcp")
+    ended = re.compile(r"bitsmcp: listen on port 8765 with the reserve: ")
+    while time.time() < end and not (refused.search(serial(log), mark) and ended.search(serial(log), mark)):
+        time.sleep(0.5)
+    tail = "\n".join(serial(log)[mark:].splitlines()[-30:])
+    need(refused.search(serial(log), mark) is not None, "a root copy of /bin/bitsmcp gets its hello answered without 'remote' (the kernel says why)", tail)
+    need(ended.search(serial(log), mark) is not None, "the copy got past its hello and ended at bind (port 8765 is the service's)", tail)
+    need(re.search(r"mcp svc\.class pid=", serial(log)[mark:]) is None, "no process was granted 'remote' since", tail)
+
+
+if MODE == "granted":
+    granted(int(sys.argv[2]), sys.argv[3])
 elif MODE == "service":
     service(int(sys.argv[2]), sys.argv[3])
 elif MODE == "kill":
     kill(int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5])
 else:
-    raise SystemExit("usage: service_check.py both KPORT SPORT TOKEN | service SPORT TOKEN | kill SPORT TOKEN QMP SERIAL")
+    raise SystemExit("usage: service_check.py granted SPORT TOKEN | service SPORT TOKEN | kill SPORT TOKEN QMP SERIAL")
 print(f"service check {MODE}: green")

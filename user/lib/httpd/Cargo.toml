@@ -1,0 +1,18 @@
+[package]
+name = "httpd"
+version = "0.1.0"
+edition = "2024"
+description = "The one HTTP/1.1 server of BitsOS's programs (UL-H): routes, bounded bodies, static bytes with ETag, connection and time limits, private peers only, plain HTTP or TLS (rustls); ctxd's MCP listener runs on it"
+publish = false
+
+# Only crates user/Cargo.lock already locks (UL-H: builds stay offline); the pins as httpc's.
+[dependencies]
+# The request head's split, the bearer token's compare, the reason phrases and a connection's place (`slot`):
+# the code bitsmcp's listener uses too, so both read a head alike.
+mcp-wire = { path = "../../../crates/mcp-wire" }
+# Which peers are private (VP-1): one rule with the client's plain-http check.
+httpc = { path = "../httpc" }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "=1.15.1", features = ["std"] }
+# The ETag of static bytes (SHA-256).
+ring = { version = "=0.17.14", default-features = false }

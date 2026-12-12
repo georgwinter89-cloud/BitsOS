@@ -31,7 +31,7 @@ impl App {
 
     /// The circle menu centred at `at` (PK-L1c: the pad's X on a tile, `held` false: no button to release).
     pub(crate) fn open_menu_at(&mut self, target: Option<Window>, items: menu::Items, entry: Option<String>, at: (f64, f64), held: bool) {
-        let centre = menu::clamp_centre(at.0, at.1, self.area(), &self.theme);
+        let centre = menu::clamp_centre(at.0, at.1, self.area(), &items, &self.theme);
         self.anim.menu_opened(crate::pacer::now());
         let opened_at = (self.pointer.x, self.pointer.y);
         self.menu = Some(Menu { centre, target, items, hover: None, held, opened_at, entry });
@@ -64,10 +64,7 @@ impl App {
         match self.menu_pick() {
             MenuHit::Item(d) => self.run_menu_item(d),
             MenuHit::Centre => {}
-            MenuHit::Outside => {
-                self.menu = None;
-                self.needs_frame = true;
-            }
+            MenuHit::Outside => self.menu_close(),
         }
     }
 
@@ -82,6 +79,43 @@ impl App {
         m.held = false;
         if (p.x - m.opened_at.0).hypot(p.y - m.opened_at.1) >= threshold {
             self.menu_press();
+        }
+    }
+
+    /// The pad or the keyboard lights the item in direction `dir` (0 up, 2 right, 4 down, 6 left), when there is one.
+    pub(crate) fn menu_light(&mut self, dir: usize) {
+        let Some(m) = self.menu.as_mut() else { return };
+        if m.items[dir].is_some() && m.hover != Some(dir) {
+            m.hover = Some(dir);
+            self.needs_frame = true;
+        }
+    }
+
+    /// The pad's A or the keyboard's Enter: runs the lit item, when one is lit.
+    pub(crate) fn menu_run_hover(&mut self) {
+        if let Some(d) = self.menu.as_ref().and_then(|m| m.hover) {
+            self.run_menu_item(d);
+        }
+    }
+
+    pub(crate) fn menu_close(&mut self) {
+        self.menu = None;
+        self.needs_frame = true;
+    }
+
+    /// A key while the circle menu is open from the keyboard (the library's Menu key or Shift+F10): the arrows light
+    /// the item in their direction, as the pad's, Enter runs it, Esc or the Menu key again closes the menu. Other
+    /// keys do nothing while it is open.
+    pub(crate) fn menu_key(&mut self, sym: smithay::input::keyboard::Keysym) {
+        use smithay::input::keyboard::Keysym as K;
+        match sym {
+            K::Up | K::KP_Up => self.menu_light(0),
+            K::Right | K::KP_Right => self.menu_light(2),
+            K::Down | K::KP_Down => self.menu_light(4),
+            K::Left | K::KP_Left => self.menu_light(6),
+            K::Return | K::KP_Enter => self.menu_run_hover(),
+            K::Escape | K::Menu => self.menu_close(),
+            _ => {}
         }
     }
 

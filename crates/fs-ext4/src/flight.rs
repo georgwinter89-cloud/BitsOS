@@ -170,6 +170,37 @@ impl State {
         self.free_blocks().saturating_sub(self.flights.claimed + self.flights.late_free)
     }
 
+    /// W67: what `write_begin` reads for the blocks [first, first + n) of `ino`, read without a change
+    /// (`Volume::write_step` runs it through `preread` first, with the volume lock released for each block the
+    /// device's cache lacks): the inode, the extent tree on the way, and the block bitmap of the first group with
+    /// free blocks from where a hole's blocks would come. A file `write_begin` refuses is left to it.
+    pub fn write_probe(&self, ino: u32, first: u64, n: u64) -> Result<(), i64> {
+        let di = self.inode(None, ino)?;
+        if !di.is_reg() || !extent::uses_extents(&di) || di.flags() & FL_INLINE_DATA != 0 {
+            return Ok(());
+        }
+        let mut goal = self.file_goal(&di, first)?;
+        let mut l = first;
+        while l < first + n {
+            match self.map_at(None, &di, l)? {
+                Ok((p, m, _)) => {
+                    goal = p + m;
+                    l += m.max(1);
+                }
+                Err(_) => {
+                    // The first hole's blocks come from the first group `free_run` searches, and so do the next
+                    // ones' as a rule.
+                    let (geo, (_, g0)) = (&self.geo, self.geo.goal_group(goal));
+                    if let Some(g) = (0..geo.groups).map(|k| (g0 + k) % geo.groups).find(|&g| self.gd.free_blocks(g) != 0) {
+                        self.block_bitmap(None, g)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Part 1 of a step: maps `len` bytes at `off` (block aligned) of regular file `ino` and claims blocks for the
     /// holes. `keep`: blocks other files' cached data was promised. The file must have no step in flight
     /// (`Volume::lock_file`).

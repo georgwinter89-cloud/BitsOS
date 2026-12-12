@@ -145,6 +145,25 @@ pub fn learned_of(r: &Json) -> Learned {
     Learned { loaded: true, enabled: r.get("enabled").and_then(Json::as_bool).unwrap_or(true), parts, entries }
 }
 
+/// ctxd's refusal of a question asked every half minute: the page keeps what it showed, the event comes once per
+/// change (a forget has its own line).
+static REFUSED: crate::report::Latch = crate::report::Latch::new();
+
+fn asked(tag: &Tag, ok: bool, reply: &Json) {
+    let what = match tag {
+        Tag::Rules => "habit_rules",
+        Tag::Suggest => "suggest",
+        Tag::Learned => "learned_list",
+        Tag::Forget(..) => return,
+    };
+    if ok {
+        REFUSED.works(what);
+    } else {
+        let why = reply.get("error").map(|e| s(e, "message")).unwrap_or_default();
+        REFUSED.fail(what, "habit.refused", || format!("op={what} err={}", svcevents::q(&why)));
+    }
+}
+
 /// Marks a window of a restored session (`place_new`).
 pub struct Restored;
 
@@ -160,7 +179,7 @@ pub fn hour() -> u64 {
 /// A dialog or another child window of a program (an xdg parent, an X11 transient_for): only main windows
 /// teach and get imitated, a program's "Speichern unter" keeps its place.
 pub fn is_child(w: &Window) -> bool {
-    w.toplevel().is_some_and(|t| t.parent().is_some()) || w.x11().is_some_and(|x| x.transient_for.get() != 0)
+    w.toplevel().is_some_and(|t| t.parent().is_some()) || w.x11().is_some_and(|x| x.transient_for.get() != 0) || crate::files_dialog_desk::is_dialog(w)
 }
 
 /// What bitscomp knows about a window as it closes.
@@ -247,6 +266,7 @@ impl App {
         };
         let ok = reply.get("ok").and_then(Json::as_bool) == Some(true);
         let result = reply.get("result").cloned().unwrap_or(Json::Null);
+        asked(&tag, ok, &reply);
         match tag {
             Tag::Rules if ok => {
                 let (rules, ranks) = rules_of(&result);
@@ -509,6 +529,20 @@ mod tests {
         assert_eq!(p[0].app.as_deref(), Some("steam"));
         let l = learned_of(&Json::parse(r#"{"enabled":true,"parts":[{"part":"fenster","name":"F","on":false}],"entries":[{"id":"a:b","part":"a","title":"T","reason":"R","state":"gelernt"}]}"#).unwrap());
         assert_eq!((l.parts[0].2, l.entries[0].title.as_str()), (false, "T"));
+    }
+
+    #[test]
+    fn a_refusal_of_ctxd_is_reported_once_until_it_answers_again() {
+        let c = crate::report::tests::capture();
+        let no = Json::parse(r#"{"ok":false,"error":{"message":"busy"}}"#).unwrap();
+        let yes = Json::parse(r#"{"ok":true,"result":{}}"#).unwrap();
+        asked(&Tag::Learned, false, &no);
+        asked(&Tag::Learned, false, &no);
+        asked(&Tag::Forget(0, "a".into()), false, &no);
+        asked(&Tag::Learned, true, &yes);
+        asked(&Tag::Learned, false, &no);
+        let said = crate::report::tests::lines(&c);
+        assert_eq!(said, ["bitscomp habit.refused op=learned_list err=busy"; 2], "a forget has its own line");
     }
 
     #[test]

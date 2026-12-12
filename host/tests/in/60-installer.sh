@@ -5,6 +5,10 @@
 # assets with every answer as a flag; QEMU boots it (generation 1 confirmed, the stick writable; QEMU has no desktop,
 # Georg 18.11.: it draws only on the GPU). Then
 # --update adds the release once more: generation 2 gets its one try (TRY), CONFIG.TXT and data.img stay.
+# proves: the installer writes a bootable stick from the release assets that QEMU starts with generation 1 confirmed, and --update gives generation 2 its one try keeping CONFIG.TXT and data.img
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/in-60-installer}"

@@ -11,7 +11,6 @@ pub const RING_ALIGN: usize = 256; // M:5090
 /// in BitsOS would catch an overrun. 2 KiB buffers on this chip are unverified.
 pub const RX_BUF_SIZE: u32 = 16 * 1024 - 1; // M:73
 pub const RX_MAX_SIZE: u16 = (RX_BUF_SIZE + 1) as u16; // M:2802
-pub const RX_MEMORY: usize = NUM_RX as usize * (RX_BUF_SIZE as usize + 1);
 
 pub const DESC_OWN: u32 = 1 << 31; // M:583
 pub const RING_END: u32 = 1 << 30; // M:584
@@ -59,12 +58,6 @@ pub const fn rx_init(entry: u32, buf_addr: u64) -> Desc {
     Desc { opts1: DESC_OWN | ring_end(entry, NUM_RX) | RX_BUF_SIZE, opts2: 0, addr: buf_addr }
 }
 
-/// `rtl8169_mark_to_asic` (M:4151-4159): `addr` stays as it is (Linux reads it back at M:4830, so the chip does not
-/// overwrite it), `opts2` is zeroed first, and only the ring-end bit survives from the old value.
-pub const fn rx_rearm_opts1(old_opts1: u32) -> u32 {
-    DESC_OWN | (old_opts1 & RING_END) | RX_BUF_SIZE
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rx {
     /// Still the chip's.
@@ -78,7 +71,7 @@ pub enum Rx {
     TooShort,
 }
 
-/// `rtl_rx`'s look at one descriptor (M:4782-4821). Everything but `Owned` is given back with `rx_rearm_opts1`.
+/// `rtl_rx`'s look at one descriptor (M:4782-4821). Everything but `Owned` is given back by `RxRing::arm`.
 pub const fn rx_decode(opts1: u32) -> Rx {
     if opts1 & DESC_OWN != 0 {
         return Rx::Owned;

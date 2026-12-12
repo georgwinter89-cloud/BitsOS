@@ -55,6 +55,8 @@ pub struct TaskPrctl {
     /// GM-2a CR 4: `current->personality` (personality(2), /proc/<pid>/personality).
     personality: AtomicU32,
     seccomp: seccomp::TaskSeccomp,
+    /// RV-8: Linux's PF_NPROC_EXCEEDED (`nproc`).
+    nproc_exceeded: AtomicBool,
 }
 
 impl Default for TaskPrctl {
@@ -77,6 +79,7 @@ impl TaskPrctl {
             cap_bset: AtomicU64::new(CAP_FULL_SET),
             personality: AtomicU32::new(0),
             seccomp: seccomp::TaskSeccomp::new(),
+            nproc_exceeded: AtomicBool::new(false),
         }
     }
     /// A new task made by `from` (fork/clone): everything but the parent-death signal; the default slack is
@@ -94,6 +97,14 @@ impl TaskPrctl {
         self.cap_bset.store(from.cap_bset(), Ordering::Relaxed);
         self.personality.store(from.personality(), Ordering::Relaxed);
         self.seccomp.inherit(&from.seccomp);
+        self.nproc_exceeded.store(from.nproc_exceeded(), Ordering::Relaxed);
+    }
+    /// RV-8: PF_NPROC_EXCEEDED (`nproc`).
+    pub fn nproc_exceeded(&self) -> bool {
+        self.nproc_exceeded.load(Ordering::Relaxed)
+    }
+    pub fn set_nproc_exceeded(&self, on: bool) {
+        self.nproc_exceeded.store(on, Ordering::Relaxed);
     }
     /// SX-1: `Group::add_thread` under `proc.threads`: the creator's no_new_privs and seccomp stack again, in
     /// case a TSYNC synced the creator between `inherit` and the insertion. True when the stack changed.

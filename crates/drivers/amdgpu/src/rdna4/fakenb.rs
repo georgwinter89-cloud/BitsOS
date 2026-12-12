@@ -26,6 +26,7 @@
 
 use super::fakemodel::Model;
 use super::nbregs::NbRegs;
+use crate::bo::PAGE;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -80,6 +81,8 @@ pub struct FakeNb {
     pub host_changes: Vec<&'static str>,
     pub(super) sys: BTreeMap<u64, Box<[u8; 4096]>>,
     pub sys_given: Vec<Range<u64>>,
+    /// Programs' GTT objects: system pages that are not `sys`'s.
+    pub(super) prog: super::fakeprogpages::SysPages,
     pub next_page: u64,
     // IH: per ring, what was written before the enable (base, base hi, a control with a size), and the pointers.
     pub(super) ring_set: [u8; 2],
@@ -89,6 +92,9 @@ pub struct FakeNb {
     pub(super) armed: bool,
     /// Messages the card sent on its MSI vector.
     pub msi_sent: u64,
+    /// Bytes of a program's object the model could not read or write through it (MS's rig; none can be, as each
+    /// route lies inside its object, so any is a fault of the rig and `gx.rdna4.ms.down` says so).
+    pub prog_refused: core::sync::atomic::AtomicU64,
 }
 
 pub(super) fn idx(ring: Ring) -> usize {
@@ -169,6 +175,8 @@ impl FakeNb {
             msi_refused: false,
             host_changes: Vec::new(),
             sys: BTreeMap::new(),
+            prog: Default::default(),
+            prog_refused: Default::default(),
             sys_given: Vec::new(),
             next_page: SYS_BASE,
             ring_set: [0; 2],
@@ -197,18 +205,46 @@ impl FakeNb {
         self.sys_given.iter().any(|r| at >= r.start && at.saturating_add(bytes) <= r.end)
     }
 
-    pub(super) fn sys_peek(&self, at: u64, buf: &mut [u8]) {
-        for (i, b) in buf.iter_mut().enumerate() {
-            let a = at + i as u64;
-            *b = self.sys.get(&(a >> 12)).map_or(0, |p| p[(a & 0xFFF) as usize]);
+    pub(crate) fn sys_peek(&self, at: u64, buf: &mut [u8]) {
+        let mut done = 0;
+        while done < buf.len() {
+            let a = at + done as u64;
+            let (page, off) = (a / PAGE, (a % PAGE) as usize);
+            let n = (PAGE as usize - off).min(buf.len() - done);
+            let out = &mut buf[done..done + n];
+            if !self.prog.read(page, off as u64, out, &self.prog_refused) {
+                match self.sys.get(&page) {
+                    Some(p) => out.copy_from_slice(&p[off..off + n]),
+                    None => out.fill(0),
+                }
+            }
+            done += n;
         }
     }
 
-    pub(super) fn sys_poke(&mut self, at: u64, data: &[u8]) {
-        for (i, b) in data.iter().enumerate() {
-            let a = at + i as u64;
-            self.sys.entry(a >> 12).or_insert_with(|| Box::new([0; 4096]))[(a & 0xFFF) as usize] = *b;
+    pub(crate) fn sys_poke(&mut self, at: u64, data: &[u8]) {
+        let mut done = 0;
+        while done < data.len() {
+            let a = at + done as u64;
+            let (page, off) = (a / PAGE, (a % PAGE) as usize);
+            let n = (PAGE as usize - off).min(data.len() - done);
+            let src = &data[done..done + n];
+            if !self.prog.write(page, off as u64, src, &self.prog_refused) {
+                self.sys.entry(page).or_insert_with(|| Box::new([0; 4096]))[off..off + n].copy_from_slice(src);
+            }
+            done += n;
         }
+    }
+
+    /// `mem`'s pages are a program's GTT object the model reaches through it; refused when a page has no address or
+    /// is one of the model's own made-up system memory.
+    pub fn adopt_sys(&mut self, mem: &alloc::sync::Arc<dyn drm::dma_buf::Exporter>) -> bool {
+        let Some(phys) = (0..mem.size() / PAGE).map(|k| mem.page_phys(k)).collect::<Option<Vec<u64>>>() else { return false };
+        if phys.iter().any(|p| self.in_sys(*p, PAGE)) {
+            return false;
+        }
+        self.prog.route(mem, &phys);
+        true
     }
 
     /// The GART table's VRAM offset, once CONTEXT0's base was written.
@@ -247,7 +283,10 @@ impl Model {
             return Some(u32::from(!nb.sem_never));
         }
         if Some(byte) == eng(hub41::INVALIDATE_ENG0_ACK) {
-            return Some(if nb.acked && !nb.ack_never { 0x0001_0001 } else { 0 });
+            // Wave 45: a client VMID's request answers with its bit, the semaphore's bit 16 held (`fakevm12`).
+            let client = self.gc.vm.take_ack17(hub41::Kind::Mm);
+            let nb = &self.nb;
+            return Some(if nb.ack_never { 0 } else if client != 0 { client | 0x0001_0000 } else if nb.acked { 0x0001_0001 } else { 0 });
         }
         for (i, ring) in [Ring::Ring0, Ring::Ring1].into_iter().enumerate() {
             let [_, _, _, rptr, wptr] = FakeNb::ring_regs(ring);
@@ -356,8 +395,9 @@ impl Model {
             if !self.nb.context0 {
                 return Some(self.refuse(String::from("an invalidation request before context 0 is on")));
             }
-            if v != hub41::invalidate_req(0) {
-                return Some(self.refuse(format!("invalidation request {v:#x}: Linux flushes VMID 0 with {:#x}", hub41::invalidate_req(0))));
+            // Wave 45: a client VMID's flush by the CPU (`fakevm12`).
+            if let Some(reached) = self.vm_cpu_request(hub41::Kind::Mm, v) {
+                return Some(reached);
             }
             (self.nb.acked, self.nb.tlb_flushes) = (true, self.nb.tlb_flushes + 1);
             self.nb.tlb_emptied();

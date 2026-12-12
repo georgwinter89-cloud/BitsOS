@@ -1,0 +1,2 @@
+wine: starting /data/wt/winetest64.exe -c -t bitsos -o items/dnsapi/report.txt dnsapi
+wine: Wine ended (code 1) after 2 s

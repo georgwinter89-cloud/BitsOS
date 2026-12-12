@@ -12,12 +12,15 @@
 //!   answered, 0 into it, the argument 5 (`metrics14::TRANSFER_ARG`), the message TransferTableSmu2Dram 0x12,
 //!   the answer; then the driver table may be read.
 //!
+//! - wave 50, one message of Linux's power management on the running card (`Power`, `refuse::SMU_POWER`): the
+//!   same five accesses as the sensors' read, with that message and exactly Linux's argument.
+//!
 //! Every other write is refused, a message on the never list first of all (SetPptLimit 0x32 among them),
 //! whatever the action. The gate opens nothing for limits, fans, voltages or clocks.
 
 use crate::metrics14;
 use crate::refuse::{self, Verdict};
-use crate::regmap::{self, Reg};
+use crate::regmap::{self, Reg, same};
 use crate::smu14::{self, Resp, msg};
 use crate::thm14;
 
@@ -28,6 +31,30 @@ pub enum Action {
     Ack { ctx: u32, high: Option<u32> },
     /// One read of the PMFW's metrics table.
     Metrics,
+    /// Wave 50: one message of Linux's power management.
+    Power(Power),
+}
+
+/// The messages of `refuse::SMU_POWER` with the argument Linux's source computes; nothing else can be named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    /// `smu_v14_0_gfx_off_control(smu, true)` (smu_v14_0.c:637-640): `smu_cmn_send_smc_msg`, argument 0.
+    AllowGfxOff,
+    DisallowGfxOff,
+}
+
+impl Power {
+    pub const fn message(self) -> u16 {
+        match self {
+            Power::AllowGfxOff => msg::ALLOW_GFXOFF,
+            Power::DisallowGfxOff => msg::DISALLOW_GFXOFF,
+        }
+    }
+
+    /// `smu_cmn_send_smc_msg` sends argument 0.
+    pub const fn argument(self) -> u32 {
+        0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,10 +78,6 @@ pub struct Gate {
     answer: Option<u32>,
 }
 
-fn same(a: Reg, b: Reg) -> bool {
-    a.hw_id == b.hw_id && a.base_index == b.base_index && a.offset == b.offset
-}
-
 /// The registers any of the handler's actions reads or writes.
 pub const REGS: [Reg; 5] = [thm14::MP1_IH_SW_INT_CTRL, thm14::THERMAL_INT_CTRL, regmap::SMU_ANSWER, regmap::SMU_ARGUMENT, regmap::SMU_MESSAGE];
 
@@ -62,7 +85,7 @@ impl Gate {
     pub fn new(action: Action) -> Gate {
         let step = match action {
             Action::Ack { .. } => Step::ReadAck,
-            Action::Metrics => Step::PollAnswer,
+            Action::Metrics | Action::Power(_) => Step::PollAnswer,
         };
         Gate { action, step, answer: None }
     }
@@ -79,6 +102,8 @@ impl Gate {
             return match (self.action, self.step) {
                 (Action::Metrics, Step::Message) if value == u32::from(msg::TRANSFER_TABLE_SMU2DRAM) => Ok(()),
                 (Action::Metrics, Step::Message) => Err("the thermal handler sends TransferTableSmu2Dram and no other message"),
+                (Action::Power(p), Step::Message) if value == u32::from(p.message()) => Ok(()),
+                (Action::Power(_), Step::Message) => Err("not the one power message this gate was opened for"),
                 _ => Err("an SMU message outside the sensors' read, or before its answer register and argument"),
             };
         }
@@ -90,9 +115,11 @@ impl Gate {
             };
         }
         if same(reg, regmap::SMU_ARGUMENT) {
-            return match self.step {
-                Step::Argue if value == metrics14::TRANSFER_ARG => Ok(()),
-                Step::Argue => Err("not the metrics table's argument (5) Linux's source computes"),
+            return match (self.action, self.step) {
+                (Action::Power(p), Step::Argue) if p.argument() == value => Ok(()),
+                (Action::Power(_), Step::Argue) => Err("not the argument Linux's source computes for this power message"),
+                (_, Step::Argue) if value == metrics14::TRANSFER_ARG => Ok(()),
+                (_, Step::Argue) => Err("not the metrics table's argument (5) Linux's source computes"),
                 _ => Err("the SMU's argument outside the sensors' read, or before 0 went into the answer register"),
             };
         }
@@ -146,7 +173,7 @@ impl Gate {
     pub fn may_read(&self, reg: Reg) -> bool {
         match self.action {
             Action::Ack { high, .. } => same(reg, thm14::MP1_IH_SW_INT_CTRL) || (high.is_some() && same(reg, thm14::THERMAL_INT_CTRL)),
-            Action::Metrics => same(reg, regmap::SMU_ANSWER),
+            Action::Metrics | Action::Power(_) => same(reg, regmap::SMU_ANSWER),
         }
     }
 

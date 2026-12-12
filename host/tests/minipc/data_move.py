@@ -6,7 +6,8 @@ Only with a valid window: /proc/bitsos/data-window armed, /data read-write, /sti
 tool `data_move` starts `cp -a` as root (BusyBox: hard links, symlinks, modes, owners and times kept), then every entry
 is compared in both trees (type, mode, owner, size of files, content hash, link target, hard-link groups, mtime in
 seconds; BusyBox's cp keeps no time on a symlink itself, so that one is not compared), and the marker written. A second
-run refuses. /stickdata is only read. A file with a time since the copy's start was written by a running service (the journal): named, not a difference.
+run refuses. /stickdata is only read. A file with a time since the copy's start was written by a running service (the journal): named, not a difference;
+so is one that differs only in its time inside a folder written since the start (a service put it in place again).
 Exit 0 = green. The two lists stay in <out dir>."""
 import base64
 import json
@@ -17,9 +18,9 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mp  # noqa: E402
+from mp import need  # noqa: E402
 
-OPTS = mp.options(sys.argv[1:], positional=2)
-OUT = OPTS.rest[1]
+OPTS = OUT = None  # set by main()
 DIR = "/run/bitsos/data-move"
 LONG_S = 3600
 
@@ -27,12 +28,6 @@ LONG_S = 3600
 def sh(cmd, ms=120_000):
     err, text, _ = mp.call(OPTS, "run", {"path": "/bin/sh", "args": ["-c", cmd], "timeout_ms": ms}, timeout=ms // 1000 + 60)
     return err, text
-
-
-def need(cond, what, detail=""):
-    if not cond:
-        raise SystemExit(f"RED: {what}\n{detail}")
-    print(f"ok: {what}", flush=True)
 
 
 def read_all(path):
@@ -90,7 +85,35 @@ def read_text(path):
     return None if err else json.loads(text).get("text", "")
 
 
-def main():
+def same_but_mtime(a, b):
+    """Facts that differ in nothing but the time."""
+    return {k: v for k, v in a.items() if k != "mtime"} == {k: v for k, v in b.items() if k != "mtime"}
+
+
+def compare(src, dst, start):
+    """(bad, live): the differences between the two manifests, and those a running service made after the copy's
+    start. `cp -a` keeps the old times: what on /data has a time since the start, a running service wrote afterwards
+    (the journal does); a file gone from a folder written since the start was rotated away by one; and one that
+    differs only in its time in such a folder was put in place again by one (ctxd's `write_atomic` renames a temp
+    file over it, whose time lies before the start: wave 61's gate)."""
+    fresh = lambda e: e is not None and int(e[0].get("mtime", "0")) >= start
+    bad, live = [], []
+    for p, (f, _) in src.items():
+        if p == ".":
+            continue
+        have = dst.get(p)
+        parent_fresh = fresh(dst.get(os.path.dirname(p)))
+        if have is None:
+            (live if parent_fresh else bad).append(f"{p}: missing")
+        elif have[0] != f:
+            (live if fresh(have) or (parent_fresh and same_but_mtime(have[0], f)) else bad).append(f"{p}: {f} != {have[0]}")
+    return bad, live
+
+
+def main(argv=None):
+    global OPTS, OUT
+    OPTS = mp.options(sys.argv[1:] if argv is None else argv, positional=2)
+    OUT = OPTS.rest[1]
     t = read_text("/proc/bitsos/data-window") or ""
     need("window=armed" in t, "the window is armed", t)
     end = time.time() + 120
@@ -117,18 +140,7 @@ def main():
     need(src == src_before, "/stickdata did not change")
     dst = manifest("data")
     start = int(re.search(r"start=(\d+)", log).group(1))
-    # `cp -a` keeps the old times: what on /data has a time since the start, a running service wrote afterwards (the
-    # journal does); a file gone from a folder written since the start was rotated away by one.
-    fresh = lambda e: e is not None and int(e[0].get("mtime", "0")) >= start
-    bad, live = [], []
-    for p, (f, _) in src.items():
-        if p == ".":
-            continue
-        have = dst.get(p)
-        if have is None:
-            (live if fresh(dst.get(os.path.dirname(p))) else bad).append(f"{p}: missing")
-        elif have[0] != f:
-            (live if fresh(have) else bad).append(f"{p}: {f} != {have[0]}")
+    bad, live = compare(src, dst, start)
     if live:
         print(f"note: {len(live)} entries changed by running services after the copy: " + ", ".join(x.split(":")[0] for x in live[:20]), flush=True)
     need(not bad, f"all {len(src)} entries are the same on /data", "\n".join(bad[:50]))

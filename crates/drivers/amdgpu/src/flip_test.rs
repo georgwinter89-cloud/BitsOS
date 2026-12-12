@@ -1,9 +1,10 @@
 //! GX-3's hardware checks as code (generic over the register owner and clock, so the host tests run them on the
 //! fake engine): `pace` = V1's FlipPace (a vertical bar moving fast, one flip per frame: 180 flips take 3 s, none
 //! late; with `copy` the bar is copied into the shown buffer instead, which tears: the before/after picture),
-//! `crc` = the OTG CRC follows the buffer shown (V1: "changes with A1 and returns with A0").
+//! `crc` = the OTG CRC follows the buffer shown (V1: "changes with A1 and returns with A0"). `pace` runs on any
+//! engine's sequences (the RX 9070 XT's too), `crc` switches the 780M's CRC on.
 
-use crate::flip::{self, Rw};
+use crate::flip::{self, Rw, Seq};
 use crate::scanout::{Clock, Scanout};
 use alloc::vec::Vec;
 use devmodel::display::DisplayDevice;
@@ -72,8 +73,8 @@ fn union(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> (u32, u32, u32, u3
 /// `flips` frames of the moving bar over `base` (a full `w` x `h` frame); `src` is scratch of the same size and
 /// ends equal to `base`'s picture with the last bar. `copy`: present into the shown buffer and sleep to the next
 /// vblank (the old path). `stop` is asked between frames (the MCP call's stop).
-pub fn pace<R: Rw, C: Clock>(
-    s: &Scanout<R, C>,
+pub fn pace<R: Rw, C: Clock, S: Seq<R>>(
+    s: &Scanout<R, C, S>,
     clock: &dyn Fn() -> u64,
     sleep: &dyn Fn(u64),
     base: &[u32],

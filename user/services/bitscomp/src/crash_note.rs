@@ -77,7 +77,7 @@ impl App {
         if mono < w.next {
             return;
         }
-        let file = std::fs::read_to_string(PROC).ok();
+        let file = crate::report::text::read(std::path::Path::new(PROC), u64::MAX);
         let note = match step(file.as_deref(), mono, w.until) {
             Err(next) => {
                 w.next = next;
@@ -91,7 +91,10 @@ impl App {
         if std::fs::read_to_string(&mark).is_ok_and(|k| k == n.key) {
             return;
         }
-        let _ = std::fs::write(&mark, &n.key);
+        // Without the mark the note shows again at the next start.
+        if let Err(e) = std::fs::write(&mark, &n.key) {
+            crate::report::failed("crash_note.mark_failed", &mark.to_string_lossy(), &e);
+        }
         eprintln!("bitscomp: crash note: {}", n.key);
         self.notice_for(n.text, SHOW_FOR);
     }

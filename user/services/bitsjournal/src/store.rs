@@ -42,11 +42,13 @@ impl BlockHead {
     }
 
     pub fn decode(h: &[u8]) -> Option<BlockHead> {
-        if h.len() < HEAD || h[..4] != MAGIC {
+        let h = h.first_chunk::<HEAD>()?;
+        if h[..4] != MAGIC {
             return None;
         }
-        let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap_or_default());
-        let u64_at = |i: usize| u64::from_le_bytes(h[i..i + 8].try_into().unwrap_or_default());
+        // Every field lies inside the HEAD bytes.
+        let u32_at = |i: usize| u32::from_le_bytes(std::array::from_fn(|k| h[i + k]));
+        let u64_at = |i: usize| u64::from_le_bytes(std::array::from_fn(|k| h[i + k]));
         let b = BlockHead { raw_len: u32_at(4), comp_len: u32_at(8), lines: u32_at(12), boot: u64_at(16), first_ms: u64_at(24), last_ms: u64_at(32) };
         (b.raw_len as usize <= RAW_MAX && b.comp_len as usize <= RAW_MAX + RAW_MAX / 8 + 64).then_some(b)
     }
@@ -120,8 +122,17 @@ pub fn segments(dir: &Path) -> io::Result<Vec<Segment>> {
         let e = e?;
         let name = e.file_name();
         let Some(start_s) = name.to_str().and_then(start_of) else { continue };
-        let m = e.metadata().ok();
+        // Gone since the listing: nothing to say; else said, and the segment counts as 0 bytes of unknown age.
+        let m = match e.metadata() {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                crate::log_warn(&format!("store.stat_failed: {}: {err}; counted as 0 bytes", e.path().display()));
+                None
+            }
+        };
         let bytes = m.as_ref().map_or(0, |m| m.len());
+        // No mtime on this file system, or one before 1970: unknown (0), the next segment's start stands in.
         let mtime_s = m.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
         v.push(Segment { path: e.path(), start_s, bytes, mtime_s });
     }

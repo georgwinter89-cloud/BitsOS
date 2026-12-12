@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 use super::fake::RfFake;
 use super::iqkstep::{IqkType, iqk_one_shot, iqk_rxclk_setting, lok_finetune_check, rxk_group_sel};
 use super::*;
+pub(crate) use crate::testutil::Src;
+use crate::testutil::{xorshift64, Noise};
 use crate::bus::{BusError, BusResult, MemWidth, Width};
 use crate::phy::{Band, Chan, Phy};
 
@@ -18,17 +20,10 @@ use crate::phy::{Band, Chan, Phy};
 /// poll ends after ~10 k 1 us steps on a frozen clock, all else is far below
 pub(crate) const BUDGET: u64 = 3_000_000;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Src {
-    Const(u32),
-    Rand,
-    /// the chip model, one access in `n` faulty
-    Flaky(u64),
-}
-
+/// phy's tests_hostile has the same shape over its `ChipBus`; the good chips differ in type and in what a trace
+/// clear resets, and only a flaky chip here fails a poll.
 pub(crate) struct Hostile {
-    pub(crate) src: Src,
-    rng: u64,
+    noise: Noise,
     pub(crate) good: RfFake,
     pub(crate) ops: u64,
 }
@@ -36,28 +31,9 @@ pub(crate) struct Hostile {
 impl Hostile {
     pub(crate) fn new(src: Src, seed: u64) -> Hostile {
         Hostile {
-            src,
-            rng: seed | 1,
+            noise: Noise::new(src, seed),
             good: RfFake::fresh(),
             ops: 0,
-        }
-    }
-    fn rand(&mut self) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
-    }
-    fn fault(&mut self) -> bool {
-        match self.src {
-            Src::Flaky(n) => self.rand().is_multiple_of(n),
-            _ => true,
-        }
-    }
-    fn garbage(&mut self) -> u32 {
-        match self.src {
-            Src::Const(v) => v,
-            _ => (self.rand() >> 16) as u32,
         }
     }
     fn op(&mut self) -> BusResult<()> {
@@ -77,8 +53,8 @@ impl Bus for Hostile {
     fn read(&mut self, w: Width, addr: u32) -> BusResult<u32> {
         self.op()?;
         let v = self.good.read(w, addr)?;
-        Ok(if self.fault() {
-            self.garbage() & w.mask()
+        Ok(if self.noise.fault() {
+            self.noise.garbage() & w.mask()
         } else {
             v
         })
@@ -94,8 +70,8 @@ impl Bus for Hostile {
     fn poll(&mut self, w: Width, addr: u32, mask: u32, want: u32, ms: u16) -> BusResult<()> {
         self.op()?;
         let r = self.good.poll(w, addr, mask, want, ms);
-        if matches!(self.src, Src::Flaky(_)) && self.fault() {
-            let last = self.garbage();
+        if matches!(self.noise.src, Src::Flaky(_)) && self.noise.fault() {
+            let last = self.noise.garbage();
             return Err(BusError::PollTimeout {
                 addr,
                 width: w,
@@ -111,17 +87,11 @@ impl Bus for Hostile {
     }
     fn cfg_read(&mut self, _off: u16) -> BusResult<u32> {
         self.op()?;
-        Ok(self.garbage())
+        Ok(self.noise.garbage())
     }
     fn cfg_write(&mut self, off: u16, val: u32) -> BusResult<()> {
         self.op()?;
         self.good.cfg_write(off, val)
-    }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.good.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.good.dma_free(addr, size)
     }
     fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
         self.op()?;
@@ -129,17 +99,12 @@ impl Bus for Hostile {
     }
     fn mem_read32(&mut self, _addr: u32) -> BusResult<u32> {
         self.op()?;
-        Ok(self.garbage())
-    }
-    fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> BusResult<()> {
-        self.good.mem_write_bytes(addr, data)
-    }
-    fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> BusResult<()> {
-        self.good.mem_read_bytes(addr, out)
+        Ok(self.noise.garbage())
     }
     fn now_ms(&mut self) -> u64 {
         0
     }
+    crate::forward_bus!(good: dma_alloc, dma_free, mem_write_bytes, mem_read_bytes);
 }
 
 /// Neighbours that do nothing but read the scheduler's TX enables (from the hostile chip)
@@ -268,12 +233,7 @@ fn every_entry_survives_a_hostile_chip() {
 #[test]
 fn hostile_state_is_refused_or_harmless() {
     let mut rng = 0x1234_5678_9abc_def1u64;
-    let mut next = move || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng
-    };
+    let mut next = move || xorshift64(&mut rng);
     for _ in 0..300 {
         let mut b = RfFake::fresh();
         let mut st = RfkState::new();

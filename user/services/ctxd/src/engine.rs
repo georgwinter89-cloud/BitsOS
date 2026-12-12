@@ -13,6 +13,7 @@ use crate::vindex::VecIndex;
 use crate::workspace::WorkspaceStore;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -98,6 +99,13 @@ pub struct SearchReq {
     pub anchors: Vec<String>,
 }
 
+/// The candidates of one search and their ranks in the vector and the keyword list.
+struct Candidates {
+    cands: HashMap<u32, Hit>,
+    v_rank: HashMap<u32, usize>,
+    b_rank: HashMap<u32, usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub doc: u32,
@@ -126,9 +134,19 @@ pub struct SearchOut {
     pub qkey: Option<crate::learn::QKey>,
 }
 
+/// Where the engine extracts.
+pub enum Worker {
+    /// In child processes of the binary that serves `extract-worker`, each with its limits.
+    Exe(PathBuf),
+    /// In this process, without limits: only in the test build, so the shipped service cannot extract unlimited.
+    #[cfg(any(test, feature = "test-knobs"))]
+    InProcess,
+    /// No limited worker can start (this program's path is unknown, why): nothing is extracted.
+    Unknown(String),
+}
+
 pub struct EngineOpts {
-    /// The binary that serves `extract-worker` (None: extraction in this process).
-    pub worker_exe: Option<PathBuf>,
+    pub worker: Worker,
 }
 
 pub struct Engine {
@@ -147,6 +165,8 @@ pub struct Engine {
     pub habits: crate::habits::Habits,
     wake: (Mutex<bool>, Condvar),
     index_lock: Mutex<()>,
+    /// The keyword index failed at the last search (said once until it answers again).
+    keyword_failing: AtomicBool,
 }
 
 pub fn start_embedder(cfg: &Context, data: &Path) -> (Option<Arc<dyn Embedder>>, Option<String>) {
@@ -171,9 +191,11 @@ impl Engine {
         crate::event::open_sink(data);
         let (embedder, embedder_error) = start_embedder(&cfg, data);
         let limits = Limits { max_text_bytes: (cfg.index.max_file_mb.max(1) << 20) as usize };
-        let iso = match opts.worker_exe {
-            Some(exe) => Isolation::Process { exe, mem_mb: cfg.index.extract_mem_mb },
-            None => Isolation::InProcess,
+        let iso = match opts.worker {
+            Worker::Exe(exe) => Isolation::Process { exe, mem_mb: cfg.index.extract_mem_mb },
+            #[cfg(any(test, feature = "test-knobs"))]
+            Worker::InProcess => Isolation::InProcess,
+            Worker::Unknown(why) => Isolation::Unbound(format!("no worker program: {why}")),
         };
         let pool = Pool::new(iso, cfg.index.threads, Duration::from_secs(cfg.index.extract_seconds.max(1)), limits);
         let current = match Generation::load(&store, cfg.index.hnsw_min_chunks) {
@@ -201,11 +223,32 @@ impl Engine {
             habits,
             wake: (Mutex::new(false), Condvar::new()),
             index_lock: Mutex::new(()),
+            keyword_failing: AtomicBool::new(false),
         })
     }
 
     pub fn generation(&self) -> Option<Arc<Generation>> {
+        // Poisoned only by a panic, which its message reported.
         self.current.read().ok().and_then(|g| g.clone())
+    }
+
+    /// The keyword index's hits; one that fails answers none (the search goes on with the vectors) and is said
+    /// once until it answers again (decision for Georg, cleanup-survey.md: the list then looks empty).
+    fn keyword_hits(&self, g: &Generation, query: &str, want: usize) -> Vec<(u32, f32)> {
+        match g.kidx.search(query, want) {
+            Ok(h) => {
+                if self.keyword_failing.load(Ordering::Relaxed) {
+                    self.keyword_failing.store(false, Ordering::Relaxed);
+                }
+                h
+            }
+            Err(e) => {
+                if !self.keyword_failing.swap(true, Ordering::Relaxed) {
+                    crate::event!("warn", "search.keyword_failed", error = e.to_string());
+                }
+                Vec::new()
+            }
+        }
     }
 
     /// One indexing run; swaps in the new generation when there is one.
@@ -233,7 +276,11 @@ impl Engine {
     pub fn query_vec(&self, q: &str) -> Option<Vec<f32>> {
         let g = self.generation()?;
         let emb = self.embedder.as_ref().filter(|m| g.cat.embedder.as_deref() == Some(m.id()))?;
-        emb.embed(EmbedKind::Query, &[q], Duration::from_millis(300)).ok()?.pop()
+        // A model that does not answer in time gives no key: the dismissal then holds for the words alone.
+        emb.embed(EmbedKind::Query, &[q], Duration::from_millis(300))
+            .map_err(|e| crate::event!("info", "dismiss.no_query_vector", error = e.to_string()))
+            .ok()?
+            .pop()
     }
 
     /// Wake the indexer thread now (after a `reindex` request or `forget index`).
@@ -263,11 +310,13 @@ impl Engine {
                 Ok(_) => retry = 0,
                 Err(e) => crate::event!("warn", "index.retry_later", reason = e),
             }
+            // Poisoned only by a panic, which its message reported; the loop ends with it.
             let Ok(mut w) = self.wake.0.lock() else { return };
             let wait = Duration::from_secs(if retry > 0 { retry.min(rescan) } else { rescan });
             if !*w {
                 w = match self.wake.1.wait_timeout(w, wait) {
                     Ok((g, _)) => g,
+                    // Poisoned, as above.
                     Err(_) => return,
                 };
             }
@@ -334,9 +383,41 @@ impl Engine {
         let rc = &self.cfg.rank;
         let k = rc.candidates.max(req.limit.saturating_mul(5)).max(1);
         let allow = |d: u32| self.allowed(&g, req, d) || Some(d) == req.force_doc;
-        let calib = g.cat.calib;
+        let (qvec, partial) = self.query_vector(&g, req, t0);
+        let mut c = self.candidates(&g, req, &qvec, k, &allow);
+        let (mut scored, w, qkey) = self.score(&g, req, &qvec, &mut c);
+        let mut cands = c.cands;
+        let n_cands = cands.len();
+        rank::sort(&mut scored);
+        let mut hits: Vec<Hit> = Vec::with_capacity(req.limit.min(scored.len()));
+        for (i, s) in scored.into_iter().enumerate() {
+            if (i < req.limit || Some(s.doc) == req.force_doc)
+                && let Some(h) = cands.remove(&s.doc)
+            {
+                hits.push(h);
+            }
+        }
+        let took = t0.elapsed().as_millis() as u64;
+        let m = &crate::event::METRICS;
+        m.searches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        m.search_ms_total.fetch_add(took, std::sync::atomic::Ordering::Relaxed);
+        if partial.is_some() {
+            m.search_partial.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        crate::event!("info", "search", took_ms = took, results = hits.len(), partial = partial.is_some());
+        SearchOut {
+            hits,
+            partial,
+            took_ms: took,
+            embedder: g.cat.embedder.clone(),
+            weights: Some(w),
+            candidates: n_cands,
+            qkey: Some(qkey),
+        }
+    }
 
-        // Query vector within the deadline; without it the result is partial (keyword part only).
+    /// The query's vector within the deadline; without it the second value says why the result is partial.
+    fn query_vector(&self, g: &Generation, req: &SearchReq, t0: Instant) -> (Option<Vec<f32>>, Option<String>) {
         let mut partial = None;
         let qvec = match (&self.embedder, &g.vec) {
             (Some(emb), Some(_)) if g.cat.embedder.as_deref() == Some(emb.id()) => {
@@ -361,8 +442,14 @@ impl Engine {
                 None
             }
         };
+        (qvec, partial)
+    }
 
-        // Candidates: top K documents of each list, chunks collapsed per document before the cut.
+    /// The candidates: the top K documents of each list (chunks collapsed per document before the cut), the
+    /// forced document, and the vector part of the keyword-only ones; with each list's ranks.
+    fn candidates(&self, g: &Generation, req: &SearchReq, qvec: &Option<Vec<f32>>, k: usize, allow: &dyn Fn(u32) -> bool) -> Candidates {
+        let calib = g.cat.calib;
+        let rc = &self.cfg.rank;
         let mut cands: HashMap<u32, Hit> = HashMap::new();
         let new_hit = |doc| Hit {
             doc,
@@ -380,7 +467,7 @@ impl Engine {
         let match_cos = calib.floor + rc.v_min * (calib.ceil - calib.floor);
         let mut v_rank: HashMap<u32, usize> = HashMap::new();
         if let (Some(q), Some(vi)) = (&qvec, &g.vec) {
-            for (i, h) in vi.top_docs(q, k, match_cos, &allow).into_iter().enumerate() {
+            for (i, h) in vi.top_docs(q, k, match_cos, allow).into_iter().enumerate() {
                 let e = cands.entry(h.doc).or_insert_with(|| new_hit(h.doc));
                 e.cos = Some(h.cos);
                 e.v_chunk = Some(h.chunk);
@@ -391,7 +478,7 @@ impl Engine {
         let mut b_rank: HashMap<u32, usize> = HashMap::new();
         let mut want = k * 4;
         loop {
-            let hits = g.kidx.search(&req.query, want).unwrap_or_default();
+            let hits = self.keyword_hits(g, &req.query, want);
             let mut per: HashMap<u32, (f32, u32, u32)> = HashMap::new();
             for (c, s) in &hits {
                 let Some(&(d, _, _)) = g.chunks.get(*c as usize) else { continue };
@@ -434,7 +521,15 @@ impl Engine {
                 }
             }
         }
+        Candidates { cands, v_rank, b_rank }
+    }
 
+    /// Every candidate scored (CX-3's anchors for C); those past the gate (and the forced one) as `Scored`,
+    /// with the weights used and the query's key.
+    fn score(&self, g: &Generation, req: &SearchReq, qvec: &Option<Vec<f32>>, c: &mut Candidates) -> (Vec<Scored>, rank::Weights, crate::learn::QKey) {
+        let rc = &self.cfg.rank;
+        let calib = g.cat.calib;
+        let (cands, v_rank, b_rank) = (&mut c.cands, &c.v_rank, &c.b_rank);
         let max_b = cands.values().map(|h| h.bm25).fold(0.0f32, f32::max);
         // CX-3: the anchors of C (the workspace's documents, else those opened after similar queries).
         let qkey = self.learn.qkey(&req.query, qvec.as_deref());
@@ -472,32 +567,6 @@ impl Engine {
                 scored.push(Scored { doc: h.doc, s: h.s, matching: h.matching, r: h.parts.r });
             }
         }
-        let n_cands = cands.len();
-        rank::sort(&mut scored);
-        let mut hits: Vec<Hit> = Vec::with_capacity(req.limit.min(scored.len()));
-        for (i, s) in scored.into_iter().enumerate() {
-            if (i < req.limit || Some(s.doc) == req.force_doc)
-                && let Some(h) = cands.remove(&s.doc)
-            {
-                hits.push(h);
-            }
-        }
-        let took = t0.elapsed().as_millis() as u64;
-        let m = &crate::event::METRICS;
-        m.searches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        m.search_ms_total.fetch_add(took, std::sync::atomic::Ordering::Relaxed);
-        if partial.is_some() {
-            m.search_partial.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        crate::event!("info", "search", took_ms = took, results = hits.len(), partial = partial.is_some());
-        SearchOut {
-            hits,
-            partial,
-            took_ms: took,
-            embedder: g.cat.embedder.clone(),
-            weights: Some(w),
-            candidates: n_cands,
-            qkey: Some(qkey),
-        }
+        (scored, w, qkey)
     }
 }

@@ -3,7 +3,9 @@
 build host's glibc, as a per-program root tree root/usr + root/etc) installs into a scratch store as uid 1000 and
 starts through /bin/bitsrun: it sees only its view, writes outside its data folder (and the wanted Downloads)
 fail, its own ld.so is the interpreter (inode of the tree's file), a re-exec through /proc/self/exe works, the
-environment is bitsrun's, no mount is left in the caller's view; `--root TREE -- CMD`, a refusal, removal.
+environment is bitsrun's, no mount is left in the caller's view; `--root TREE -- CMD`, a refusal, removal. PK-F:
+a program-window socket (`*.prog`) in the runtime folder, one WAYLAND_DISPLAY does not name, is covered with
+/dev/null in the view of a program whose `.desktop` names no window (bwrap's bind over a socket on this kernel).
 
 Usage: pk_bitsrun_check.py <host port> <token> <tar of pkg/>
 Exit status 0 = green."""
@@ -12,6 +14,8 @@ import http.client
 import json
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, TAR = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 BP, BR, BB = "/bin/bitspkg", "/bin/bitsrun", "/bin/busybox"
@@ -39,7 +43,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "pk3", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -93,6 +97,25 @@ def mounts(c):
 def listing(c, d):
     st, out, err = run(c, [BB, "find", d])
     return sorted(out.splitlines()) if ok(st) else None
+
+
+def prog_window(c):
+    """PK-F: a `*.prog` socket made before the start is /dev/null in the view of a program without the window key."""
+    rt = "/run/user/1000"
+    sock = rt + "/wayland-9.prog"
+    st, out, err = run(c, [BB, "stat", "-c", "%u %F", rt])
+    need(ok(st) and out.strip() == "1000 directory", f"{rt} is uid 1000's runtime folder (bitsrun binds it into the view)", f"{st}\n{out}{err}")
+    run(c, [BB, "rm", "-f", sock])
+    st, out, err = run(c, [BR, "--root", f"{R}/apps/probe/1/root", "--", "probe", "sock", sock], ENV)
+    need(ok(st) and f"sock {sock} = ok" in out, "a program-window socket is made in the runtime folder", f"{st}\n{out}{err}")
+    st, out, err = run(c, [BB, "stat", "-c", "%F", sock])
+    need(ok(st) and out.strip() == "socket", "outside the view it is a socket", f"{st}\n{out}{err}")
+    env = [e for e in ENV if not e.startswith("WAYLAND_DISPLAY=")] + ["WAYLAND_DISPLAY=wayland-1"]
+    st, out, err = run(c, [BR, "--store", R, "--plan", "probe"], env)
+    need(ok(st) and f"ro-bind /dev/null -> {sock}" in out, "the plan covers every *.prog socket, also one WAYLAND_DISPLAY does not name", f"{st}\n{out}{err}")
+    st, out, err = run(c, [BR, "--store", R, "probe", "kind", sock], env)
+    need(ok(st) and f"kind {sock} = chr" in out, "in the view of a program without X-BitsOS-Window it is /dev/null", f"{st}\n{out}{err}")
+    run(c, [BB, "rm", "-f", sock])
 
 
 def main():
@@ -170,6 +193,7 @@ def main():
     need(before is not None and mounts(c) == before, "no mount is left in the caller's view", f"{before}")
     st, out, err = run(c, [BR, "--root", f"{R}/apps/probe/1/root", "--", "probe", "child"], ENV)
     need(ok(st) and "child = ok" in out, "bitsrun --root TREE -- CMD", f"{st}\n{out}{err}")
+    prog_window(c)
     st, out, err = run(c, [BR, "--store", R, "nosuch"], ENV)
     need(not ok(st) and "nicht installiert" in err and "event=pkg.run.refused" in err, "an unknown program is refused in German", f"{st}\n{err}")
     for args, want in [(["../x"], "Programmname"), (["a/b"], "Programmname"), (["--version", "../1", "probe"], "Version"),

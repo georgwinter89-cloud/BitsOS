@@ -42,6 +42,11 @@ pub fn decide(i: &Installed) -> Ask {
         // The kernel writes the answer; if that fails the question stands again, so the screens keep looking.
         return Ask::Later("die Antwort wird gerade geschrieben");
     }
+    if !i.asks && i.state == "pending" && !i.writable && i.medium_deciding {
+        // The medium opens for writes a moment after the screens' first look: never giving up then is what keeps
+        // the question on the Gaming-PC, whose NVMe opens about two seconds after its desktop.
+        return Ask::Later("der Startdatenträger wird noch geprüft");
+    }
     if !i.asks {
         return Ask::Never(match i.state.as_str() {
             "confirmed" | "writing" => "die Version ist schon bestätigt",

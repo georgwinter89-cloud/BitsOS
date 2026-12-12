@@ -326,6 +326,25 @@ pub fn register_at(driver: Arc<dyn Driver>, index: Option<u32>) -> Result<Arc<De
     Ok(dev)
 }
 
+/// A blocking wait inside the device: while it lives, `unplug` wakes `cb` (`Device::on_unplug`), and the wait,
+/// looking at `unplugged`, ends with ENODEV and leaves the device at once.
+pub struct UnplugHook<'a> {
+    dev: &'a Device,
+    id: u64,
+}
+
+impl<'a> UnplugHook<'a> {
+    pub fn new(dev: &'a Device, cb: Arc<dyn crate::fence::FenceCb>) -> UnplugHook<'a> {
+        UnplugHook { dev, id: dev.on_unplug(cb) }
+    }
+}
+
+impl Drop for UnplugHook<'_> {
+    fn drop(&mut self) {
+        self.dev.off_unplug(self.id);
+    }
+}
+
 /// `drm_dev_unplug`: open files answer ENODEV from now on; waits (bounded) for the calls still inside the device.
 /// The minor stays taken until `release_minor`, so the node can go first (`drm::remove_device`).
 /// False when the device was unplugged already (nothing done).

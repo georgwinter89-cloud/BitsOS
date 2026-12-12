@@ -65,6 +65,7 @@ impl Buddy {
     }
 
     /// The reserve of each zone in frames.
+    /// Ktest seam: used by mm's ktests.
     pub fn reserve_frames(&self) -> [u64; ZONES] {
         core::array::from_fn(|z| self.reserve[z].load(Relaxed))
     }

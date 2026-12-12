@@ -31,11 +31,9 @@ fn denies(s: &Subject, a: &Access<'_>) -> bool {
 
 const P: u32 = 0x504D_0000;
 
+/// BitsOS's own programs without rules of their own are allowed everything, whatever default permd installed
+/// for foreign programs (PM-3); a foreign program without rules of its own follows that default.
 fn defaults() -> TestResult {
-    let s = subj(P + 1);
-    if rules_of(s.program) != RuleSet::allow_all() {
-        return ktest::fail("default rules for foreign programs are installed (permd)");
-    }
     let accesses = [
         Access::Path { path: "/pm-ktest/x", write: true, create: true },
         Access::NetConnect { proto: NetProto::Tcp, addr: IpAddr::V4([10, 0, 2, 2]), port: 443 },
@@ -44,12 +42,23 @@ fn defaults() -> TestResult {
         Access::McpAction { tool: "app.pm.ktest" },
         Access::Scheduling { grant: "compositor" },
     ];
+    // An own id no real program has (0 the system, 1 Claude, 2 the console).
+    let own = subj(ProgramId::FIRST_PACKAGE - 7);
+    kassert!(own.program.is_own() && rules_of(own.program) == RuleSet::allow_all(), "an own program has rules");
     for a in &accesses {
         let before = counts()[a.class() as usize].1;
-        kassert!(check(&s, a).is_ok(), "default refused {a:?}");
+        kassert!(check(&own, a).is_ok(), "own program refused {a:?}");
         kassert!(counts()[a.class() as usize].1 > before, "{a:?} not counted");
     }
-    kassert!(check(&Subject { program: ProgramId::SYSTEM, pid: 1, uid: 0, tree: 0 }, &accesses[0]).is_ok(), "BitsOS's own programs allow");
+    kassert!(check(&Subject { program: ProgramId::SYSTEM, pid: 1, uid: 0, tree: 0 }, &accesses[0]).is_ok(), "BitsOS itself allows");
+    // A foreign program: everything but the microphone, the camera and screen capture is allowed, with or
+    // without permd's default (those three ask with it; pm.node.default checks the default itself).
+    let foreign = subj(P + 1);
+    kassert!(!foreign.program.is_own());
+    let speaker = Access::Device { class: DeviceClass::Audio, name: "/dev/snd/pcmC0D0p" };
+    for a in accesses.iter().chain([&speaker]).filter(|a| !matches!(a, Access::Device { class: DeviceClass::Microphone | DeviceClass::Camera | DeviceClass::ScreenCapture, .. })) {
+        kassert!(check(&foreign, a).is_ok(), "a foreign program was refused {a:?}");
+    }
     Ok(())
 }
 ktest!("pm.default.allow", Safe, defaults);
@@ -127,11 +136,11 @@ fn action_and_scheduling_class() -> TestResult {
 ktest!("pm.class.action", Safe, action_and_scheduling_class);
 
 /// Answers the first request of `program` from a second thread (as permd will).
-fn answer_from_thread(program: ProgramId, d: Decision, always: bool) -> Result<sched::JoinHandle, alloc::string::String> {
+fn answer_from_thread(program: ProgramId, d: Decision) -> Result<sched::JoinHandle, alloc::string::String> {
     sched::spawn("pm.ktest.answer", sched::Class::Normal, move || {
         for _ in 0..4000 {
             if let Some(a) = pending_asks().into_iter().find(|a| a.subject.program == program) {
-                answer(a.id, d, always);
+                answer(a.id, d);
                 return;
             }
             sched::sleep_ns(1_000_000);
@@ -147,17 +156,15 @@ fn ask_answered() -> TestResult {
     let _g = Rules::set(P + 7, r);
     let s = subj(P + 7);
     let cam = Access::Device { class: DeviceClass::Camera, name: "video0" };
-    let h = answer_from_thread(s.program, Decision::Allow, false)?;
+    let h = answer_from_thread(s.program, Decision::Allow)?;
     kassert!(check(&s, &cam).is_ok(), "answered allow");
     h.join();
-    let h = answer_from_thread(s.program, Decision::Deny, true)?;
+    let h = answer_from_thread(s.program, Decision::Deny)?;
     let e = check(&s, &cam);
     h.join();
-    kassert!(e.as_ref().is_err_and(|e| e.reason.contains("Regel: nie")), "answered deny: {e:?}");
-    // "always": the learned rule decides now, nothing is asked (no answerer runs, the deadline is 5 s).
-    let t0 = ksync::now_ns().unwrap_or(0);
-    kassert!(denies(&s, &cam));
-    kassert!(ksync::now_ns().unwrap_or(0) - t0 < 1_000_000_000, "asked again after an always answer");
+    kassert!(e.as_ref().is_err_and(|e| e.reason.contains("Regel: nie") && !e.interrupted), "answered deny: {e:?}");
+    // Each answer was for its request only: the rules still ask (permd keeps "immer" and "nie" as rules).
+    kassert!(rules_of(s.program).decide(&cam) == Decision::Ask, "an answer changed the program's rules");
     kassert!(pending_asks().iter().all(|a| a.subject.program != s.program));
     Ok(())
 }
@@ -284,6 +291,39 @@ fn cost() -> TestResult {
     Ok(())
 }
 ktest!("pm.cost.check", Safe, cost);
+
+/// The cost of a device check once PM-3's default is installed (reported, never judged): the default makes
+/// the device class conditional for every program, so an own program's open takes the table path too; beside
+/// the fast path before it. QemuOnly: it replaces the default permd installed (and puts it back).
+fn device_cost() -> TestResult {
+    const N: u64 = 100_000;
+    let a = Access::Device { class: DeviceClass::Audio, name: "/dev/snd/pcmC0D0p" };
+    let time = |s: &Subject| {
+        let t0 = ksync::now_ns().unwrap_or(0);
+        for _ in 0..N {
+            let _ = core::hint::black_box(check(s, &a));
+        }
+        (ksync::now_ns().unwrap_or(0) - t0) / N
+    };
+    let (own, foreign) = (subj(ProgramId::FIRST_PACKAGE - 8), subj(P + 22));
+    let before = default_rules();
+    set_default_rules(None);
+    let fast_ok = table::all_allow(AccessClass::Device);
+    let fast_ns = time(&own);
+    let out = (|| -> TestResult {
+        let set = text::parse_set("ask device microphone\nask device camera\nask device screen_capture").map_err(|e| alloc::format!("the default: {e}"))?;
+        set_default_rules(Some(set));
+        kassert!(!table::all_allow(AccessClass::Device), "the default left the device class on the fast path");
+        let own_ns = time(&own);
+        let foreign_ns = time(&foreign);
+        klog::event!(Info, "pm", "device_cost", fast_path = fast_ok, fast_ns = fast_ns, own_ns = own_ns, foreign_ns = foreign_ns);
+        kassert!(check(&own, &a).is_ok() && check(&foreign, &a).is_ok(), "the speaker was refused");
+        Ok(())
+    })();
+    set_default_rules(before);
+    out
+}
+ktest!("pm.cost.device", QemuOnly, device_cost);
 
 /// QemuOnly: it pushes the real connection history out of the ring.
 fn conn_ring() -> TestResult {

@@ -8,13 +8,21 @@
 //! Every decision and grant change goes into the journal (`log`, kernel events). The kernel runs the tool only
 //! after the yes; this service never acts by itself.
 //!
+//! `auth` (STB): the sudo password's store and its first setting from the desktop's page.
+//!
 //! `link`: the gate session; `filter`: the seccomp deny list it runs under after its setup; `console` (MC-11): the
-//! text console asks when no confirmer is connected (real keyboard only).
+//! text console asks when no confirmer is connected (real keyboard only; `console_tty` its devices).
+//!
+//! PM-3: permd asks Georg through the same parts (`hub::Hub::for_perm`, `console::Fallback::ask_perm`), so a
+//! program's question looks and answers as the installer's does.
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod auth;
 pub mod confirm;
 pub mod console;
+pub mod console_tty;
+pub mod datawait;
 pub mod decide;
 pub mod filter;
 pub mod gate_loop;
@@ -34,6 +42,22 @@ pub const CONFIRMER_UIDS: [u32; 2] = [0, 1000];
 /// INT-W17 (MC-9b CR 2): the kernel names the holder of fb0's compositor grant here (gopfb
 /// fbdev/compositor.rs), so only the session's real compositor is taken as the confirmer.
 pub const COMPOSITOR_HOLDER: &str = "/proc/bitsos/compositor";
+
+/// The real check of a confirmer at `hub::Hub`: SO_PEERCRED, then [`judge_peer`] with its /proc/<pid>/exe and
+/// the kernel's compositor holder. bitsinstall's and permd's place both take a confirmer by it.
+pub fn peer_check(exes: &'static [&'static str]) -> hub::PeerCheck {
+    Box::new(move |s: &std::os::unix::net::UnixStream| {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(s);
+        let (pid, uid, _) = usys::peer_cred(fd as usize).map_err(|e| format!("SO_PEERCRED: errno {}", e.0))?;
+        let got = std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| format!("pid {pid}: /proc/{pid}/exe: {e}"))?;
+        let holder = match std::fs::read_to_string(COMPOSITOR_HOLDER) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{COMPOSITOR_HOLDER}: {e}")),
+        };
+        judge_peer(exes, pid, uid, &got, holder.as_deref())
+    })
+}
 
 /// The peer check after SO_PEERCRED: `uid` must be a confirmer's, `exe` (the peer's /proc/PID/exe) one of `allowed`,
 /// and for a compositor build (`CONFIRMERS`) the process `holder` names (the text of `COMPOSITOR_HOLDER`, None when

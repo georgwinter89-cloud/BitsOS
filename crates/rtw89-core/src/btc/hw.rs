@@ -317,8 +317,7 @@ pub fn btc_get_bt_rssi(val: i32) -> i8 {
     s8(v + 100)
 }
 
-// Linux: __rtw8852bx_btc_update_bt_cnt (rtw8852b_common.c:1878): moved to the firmware
-pub fn btc_update_bt_cnt() {}
+// Linux: __rtw8852bx_btc_update_bt_cnt (rtw8852b_common.c:1878) is empty (moved to the firmware): no port.
 
 // Linux: __rtw8852bx_btc_wl_s1_standby (rtw8852b_common.c:1883)
 pub fn btc_wl_s1_standby<B: Bus + ?Sized>(bus: &mut B, state: bool) -> Rtw89Result<()> {

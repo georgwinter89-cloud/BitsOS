@@ -50,6 +50,7 @@ fn sos_file(c: &Ctx, files: &mut dyn FwSource) -> Result<(&'static str, Vec<u8>,
     Ok((name, bytes, parsed))
 }
 
+#[inline(never)]
 pub(super) fn ring(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, r: &Regs14, files: &mut dyn FwSource, out: &mut Vec<String>) -> Step {
     match s.ring.as_ref() {
         // The chain's next stage is `ring` again then (`Session::passed`), and `toc` is told so: say what to do.
@@ -138,6 +139,7 @@ pub(super) fn ring(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, r: &Regs14, files:
     Ok(Some(n))
 }
 
+#[inline(never)]
 pub(super) fn toc(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, files: &mut dyn FwSource, out: &mut Vec<String>) -> Result<(), Stop> {
     if s.tmr_size.is_some() {
         return Err(stop("Reihenfolge stimmt nicht", "toc ran for this ring: once per ring"));
@@ -162,6 +164,7 @@ pub(super) fn toc(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, files: &mut dyn FwS
 
 /// 14.0.3 sets `boot_time_tmr` and `autoload_supported` (amdgpu_psp.c:184-185, not cleared at :268-271): no TMR is
 /// allocated (:917) and `psp_tmr_load` sends nothing (`psp_skip_tmr` :931-939). The stage only checks the order.
+#[inline(never)]
 pub(super) fn tmr(s: &mut Session, out: &mut Vec<String>) -> Result<(), Stop> {
     if s.tmr_done {
         return Err(stop("Reihenfolge stimmt nicht", "tmr ran for this ring: once per ring"));
@@ -171,6 +174,7 @@ pub(super) fn tmr(s: &mut Session, out: &mut Vec<String>) -> Result<(), Stop> {
     Ok(())
 }
 
+#[inline(never)]
 pub(super) fn destroy(s: &mut Session, hw: &mut dyn Hw, r: &Regs14, out: &mut Vec<String>) -> Result<StopNote, Stop> {
     let had = s.ring.is_some();
     if !had && ring_regs(hw, r)[1] == 0 {

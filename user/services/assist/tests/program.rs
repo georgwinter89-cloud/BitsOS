@@ -57,7 +57,7 @@ echo '{{"text":" (zu spät)"}}'"#
     let first = s.file("request.1");
     assert_eq!(first.matches('\n').count(), 1, "one line, then the end of stdin");
     let req = json::parse(first.trim()).unwrap();
-    assert_eq!((req.get("bitsos_helper").and_then(Json::as_i64), req.str("provider"), req.str("model")), (Some(5), Some("h"), Some("")));
+    assert_eq!((req.get("bitsos_helper").and_then(Json::as_i64), req.str("provider"), req.str("model")), (Some(6), Some("h"), Some("")));
     assert_eq!(req.get("max_tokens").and_then(Json::as_i64), Some(64_000));
     // The one prompt without its paragraph about the tools: that one is `tools_system`, for a helper that hands
     // them on.
@@ -294,7 +294,7 @@ fn an_address_is_the_full_path_of_a_program() {
     // The place is still Georg's to say.
     s.w.set("ai.provider.h.address", good.to_str().unwrap());
     s.w.set("ai.provider.h.place", "unset");
-    assert!(ask(&s.w, "x").0.unwrap_err().contains("cloud|local"));
+    assert!(ask(&s.w, "x").0.unwrap_err().contains("in der Cloud oder lokal"));
 }
 
 #[test]
@@ -314,9 +314,9 @@ fn the_real_program_with_a_helper() {
 
     let (code, stdout, _) = run(&["--providers"], "");
     assert!(code == 0 && stdout.contains(&format!("h: program · lokal · {} · Modell nicht genannt · Schlüssel nicht gesetzt", helper.display())), "{stdout}");
-    // A helper gets no key, so none is taken for it.
+    // No key is taken at the console at all (RV-4: only on the page „KI“; a helper gets none anyway).
     let (code, stdout, stderr) = run(&["--key", "h"], "sk-not-for-a-helper\n");
-    assert!(code == 2 && stdout.is_empty() && stderr.contains("keinen Schlüssel"), "{stderr}");
+    assert!(code == 2 && stdout.is_empty() && stderr.contains("Das kannst nur du auf der Seite KI ändern"), "{stderr}");
     assert!(!s.w.everything_settingsd_kept().contains("sk-not-for-a-helper"));
     // The help and the first-run text name the kind in one line each.
     let (_, help, _) = run(&["--help"], "");

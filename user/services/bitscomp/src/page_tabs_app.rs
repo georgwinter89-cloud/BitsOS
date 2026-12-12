@@ -86,6 +86,7 @@ impl App {
         let programs = self.page_programs();
         let value = |r: &Row| value_of(self, r);
         let has = |k: &str| known.contains(k);
+        let sets = self.page_anim_sets(pid);
         let cx = crate::page_view::Ctx {
             tab: s.tab,
             query: &s.query,
@@ -96,6 +97,7 @@ impl App {
             known: &has,
             providers: &providers,
             programs: &programs,
+            sets: &sets,
         };
         let view = crate::page_view::build(&self.page_model, &cx);
         let Some(s) = self.pages.by_pid.get_mut(&pid) else { return };
@@ -215,7 +217,7 @@ impl App {
                 let loosens = page_join::loosens(&x.key, &self.page_sub_value(&x.key), &x.default);
                 if x.confirm || loosens {
                     let req = Req::Reset { key: x.key.clone(), confirmed: true };
-                    self.page_ask(pid, Ask { req, key: x.key.clone(), to: Json::str(&x.default) });
+                    self.page_ask(pid, Ask { req, key: x.key.clone(), to: Json::str(&x.default), root: false });
                 } else {
                     self.page_send(pid, Req::Reset { key: x.key, confirmed: false });
                 }
@@ -229,6 +231,9 @@ impl App {
                 } else {
                     self.page_edit_begin(pid, part, now);
                 }
+            }
+            Part::SetLoop(..) | Part::SetPick(..) | Part::SetPlay(..) => {
+                self.page_anim_act(pid, part);
             }
             _ => return false,
         }

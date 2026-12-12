@@ -47,14 +47,17 @@ impl AsCore {
         // L7-VFS: guards are copied with the page tables (VM_MAYBE_GUARD is in VM_COPY_ON_FORK), except in WIPEONFORK
         // VMAs, whose tables the child does not get.
         let guards = g.guards.for_child(kept.iter().filter(|v| !v.flags.wipeonfork).map(|v| (v.start, v.end))).map_err(|_| MmError::NoMemory)?;
-        let charge: u64 = kept.iter().filter(|v| v.flags.account).map(|v| v.pages()).sum();
-        if g.limit.is_some_and(|l| charge > l) {
-            commit::refused_by_space(charge);
-            return Err(MmError::NoMemory);
-        }
-        if !commit::charge(charge) {
-            klog::event!(Info, "mm", "as.fork_refused", pages = charge; "fork refused: the child's private writable memory does not fit the commit");
-            return Err(MmError::NoMemory);
+        // `dup_mmap` charges every VM_ACCOUNT VMA on its own (kernel/fork.c `security_vm_enough_memory_mm(oldmm,
+        // len)`): in mode 0 each one alone is held against RAM, never their sum.
+        let mut charge = 0;
+        for v in kept.iter().filter(|v| v.flags.account) {
+            if g.charge(v.pages()).is_err() {
+                commit::uncharge(charge);
+                klog::event!(Info, "mm", "as.fork_refused", pages = v.pages(), charged = charge;
+                    "fork refused: a private writable mapping of the child does not fit the overcommit policy");
+                return Err(MmError::NoMemory);
+            }
+            charge += v.pages();
         }
         let root = match paging::new_user_root(crate::kernel_root(), &mut super::alloc_root_block) {
             Some(r) => r,
@@ -65,7 +68,6 @@ impl AsCore {
         };
         let mut c = Inner::new(g.fill);
         c.guards = guards;
-        c.limit = g.limit;
         c.space.brk_start = g.space.brk_start;
         c.space.brk = g.space.brk;
         c.space.mmap_top = g.space.mmap_top;

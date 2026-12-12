@@ -13,6 +13,8 @@ import json
 import struct
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, EXPECTED = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 next_id = 0
@@ -35,7 +37,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "sn9-capture", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:

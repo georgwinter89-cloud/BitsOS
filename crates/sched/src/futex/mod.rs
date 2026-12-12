@@ -9,11 +9,15 @@
 //!   the lock: `ksync::user_word` through the direct map; on a fault the lock is dropped, the page faulted in and
 //!   the whole setup repeated), compare, queue, unlock, sleep. A waker changes the word first and takes the
 //!   bucket lock after, so it either finds the waiter queued or the waiter sees the new value: no lost wake-up.
-//! - **Waking** takes waiters off under the bucket lock, marks them woken and wakes their threads
-//!   (`run::wake_thread`; the scheduler lock sits inside every subsystem lock).
+//! - **Waking** takes waiters off under the bucket lock, marks them woken (their slot's bucket cleared: Linux's
+//!   `lock_ptr = NULL`, so the woken waiter never takes the bucket lock again) and queues them on a
+//!   `ksync::WakeQ`, which wakes their threads after the unlock (Linux `wake_up_q`, waitwake.c:178-226): a woken
+//!   waiter never finds the bucket held by its waker. A FUTEX_WAKE sees from the bucket's count whether anyone
+//!   waits at all and skips the lock when nobody does (`bucket`).
 //! - A waiter's own state is in its `Thread` (`ThreadState`, no allocation per wait): `woken`, and per slot the
 //!   bucket its entry is in now (a requeue moves entries between buckets under both locks and updates it, so the
-//!   waiter always finds and takes off its own entry: Linux's `lock_ptr` retry in `futex_unqueue`).
+//!   waiter always finds and takes off its own entry: Linux's `lock_ptr` retry in `futex_unqueue`). Slot 0, the
+//!   only one of a plain wait, is an atomic (no lock).
 //! - Two buckets (requeue, wake_op) are locked lower index first; the second with `try_lock` in a loop, so the
 //!   lock checker does not see two locks of one class nested (the index order makes it deadlock-free).
 //! - Timeouts are absolute on the monotonic clock or on CLOCK_REALTIME (converted to a monotonic deadline at
@@ -38,6 +42,7 @@
 //!
 //! Errors are positive errno values (`uapi::errno`); the syscall layer negates them.
 
+mod bucket;
 mod hash_ktests;
 mod ktests;
 mod ops;
@@ -45,15 +50,19 @@ pub mod pi;
 mod pi_ktests;
 pub mod robust;
 pub mod table;
+// RV-15: it reads the lock statistics, which only the test kernel keeps.
+#[cfg(feature = "lockstat")]
+mod wake_ktests;
 
 use crate::{State, Thread};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering, fence};
+use bucket::Bucket;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering, fence};
 use ksync::user_word::{WordError, WordOp};
-use ksync::{SchedHooks, SpinLock, SpinLockGuard};
+use ksync::{SchedHooks, SpinLock, SpinLockGuard, WakeNode, WakeQ};
 pub use ops::{WaitvItem, requeue, wait_multiple, wake_op};
 pub use table::{Key, KeyKind};
 use uapi::errno::{EAGAIN, EFAULT, EINVAL, ENOMEM, ETIMEDOUT};
@@ -178,48 +187,79 @@ pub trait Space {
     }
 }
 
+/// A slot that is in no bucket (never queued, taken off, or woken).
+const NO_BUCKET: u32 = u32::MAX;
+
 /// A thread's futex state (part of `Thread`).
 pub(crate) struct ThreadState {
     /// A waker took one of this thread's entries off (since the start of its current wait).
     woken: AtomicBool,
-    /// The bucket each slot's entry is in (index = slot). Changed under the bucket locks by requeue.
+    /// The bucket slot 0's entry is in (`NO_BUCKET`: none): every plain wait's only slot, read and written without
+    /// a lock (Linux's `q->lock_ptr`). Changed under the bucket locks.
+    loc0: AtomicU32,
+    /// The buckets of slots 1.. of a futex_waitv (index = slot - 1). Changed under the bucket locks.
     locs: SpinLock<Vec<u32>>,
     /// SC-7b: a PI lock was handed to this waiter by its owner's exit: it writes its TID into the word itself.
     pi_fixup: AtomicBool,
     /// SC-7b: Linux's `futex_state` (`pi::RUNNING`, `EXITING`, `DEAD`), written under `sched::pi`'s lock.
     pi_exit: AtomicU8,
+    /// Its link on a waker's wake queue (`wake_entry`).
+    wake_node: WakeNode,
 }
 
 impl ThreadState {
     pub(crate) const fn new() -> Self {
         ThreadState {
             woken: AtomicBool::new(false),
+            loc0: AtomicU32::new(NO_BUCKET),
             locs: SpinLock::named("futex.thread", Vec::new()),
             pi_fixup: AtomicBool::new(false),
             pi_exit: AtomicU8::new(pi::RUNNING),
+            wake_node: WakeNode::new(),
         }
     }
     fn loc(&self, slot: u32) -> u32 {
-        self.locs.lock().get(slot as usize).copied().unwrap_or(u32::MAX)
-    }
-    fn set_loc(&self, slot: u32, bucket: u32) {
-        if let Some(l) = self.locs.lock().get_mut(slot as usize) {
-            *l = bucket;
+        match slot {
+            0 => self.loc0.load(Ordering::Acquire),
+            _ => self.locs.lock().get(slot as usize - 1).copied().unwrap_or(NO_BUCKET),
         }
     }
-    /// Room for `n` slots (outside any bucket lock).
+    fn set_loc(&self, slot: u32, bucket: u32) {
+        match slot {
+            0 => self.loc0.store(bucket, Ordering::Release),
+            _ => {
+                if let Some(l) = self.locs.lock().get_mut(slot as usize - 1) {
+                    *l = bucket;
+                }
+            }
+        }
+    }
+    /// Room for `n` slots (outside any bucket lock; slot 0 needs none).
     fn reserve(&self, n: usize) -> Result<(), i64> {
-        if self.locs.lock().len() >= n {
+        let more = n.saturating_sub(1);
+        if more == 0 || self.locs.lock().len() >= more {
             return Ok(());
         }
         let mut fresh: Vec<u32> = Vec::new();
-        fresh.try_reserve_exact(n).map_err(|_| ENOMEM)?;
-        fresh.resize(n, u32::MAX);
+        fresh.try_reserve_exact(more).map_err(|_| ENOMEM)?;
+        fresh.resize(more, NO_BUCKET);
         let old = core::mem::replace(&mut *self.locs.lock(), fresh);
         drop(old);
         Ok(())
     }
 }
+
+impl ksync::Wakeable for Thread {
+    fn wake_node(&self) -> &WakeNode {
+        &self.futex.wake_node
+    }
+    fn wake_up(this: Arc<Self>) {
+        crate::run::wake_thread(&this, false);
+    }
+}
+
+/// The threads a futex operation wakes after its bucket locks (declare it before the guards).
+pub(crate) type Woken = WakeQ<Thread>;
 
 pub(crate) type FEntry = table::Entry<Arc<Thread>>;
 
@@ -277,7 +317,7 @@ pub(crate) fn rooms_held() -> usize {
 
 /// The hash table.
 pub(crate) struct Table {
-    buckets: Vec<SpinLock<Vec<FEntry>>>,
+    buckets: Vec<Bucket>,
     mask: usize,
     /// The CPU count it was sized for.
     cpus: usize,
@@ -318,18 +358,21 @@ impl Table {
     }
     /// A table of `n` buckets (a power of two).
     pub(crate) fn with_buckets(n: usize) -> Result<Box<Table>, i64> {
-        let mut v: Vec<SpinLock<Vec<FEntry>>> = Vec::new();
+        let mut v: Vec<Bucket> = Vec::new();
         if v.try_reserve_exact(n).is_err() {
             klog::event!(Error, "futex", "table.no_memory", buckets = n; "no memory for the futex hash table (ENOMEM; retried at the next call)");
             return Err(ENOMEM);
         }
         for _ in 0..n {
-            v.push(SpinLock::named("futex.bucket", Vec::new()));
+            v.push(Bucket::new());
         }
         Ok(Box::new(Table { buckets: v, mask: n - 1, cpus: 0 }))
     }
     pub(crate) fn index(&self, k: &Key) -> u32 {
         (k.hash() as usize & self.mask) as u32
+    }
+    pub(crate) fn bucket(&self, i: u32) -> &Bucket {
+        &self.buckets[i as usize]
     }
     pub(crate) fn lock(&self, i: u32) -> SpinLockGuard<'_, Vec<FEntry>> {
         self.buckets[i as usize].lock()
@@ -356,11 +399,19 @@ impl Table {
     }
 }
 
-/// Marks an entry's thread woken and wakes it (bucket lock held).
-pub(crate) fn wake_entry(e: FEntry) {
+/// `futex_wake_mark`: an entry taken off bucket `b` (its lock held): its thread is marked woken, its slot is in
+/// no bucket any more (Linux's `lock_ptr = NULL`: the waiter does not lock the bucket again), and it goes on `wq`,
+/// which wakes it after the unlock.
+pub(crate) fn wake_entry(b: &Bucket, e: FEntry, wq: &mut Woken) {
+    b.left(1);
     e.who.futex.woken.store(true, Ordering::Release);
     WAKES.inc();
-    crate::run::wake_thread(&e.who, false);
+    // The slot's clear is the last write to the waiter's wait state (Linux's `smp_store_release(&q->lock_ptr,
+    // NULL)`): a waiter that sees it without the lock (`unqueue_then`) may return and start its next futex call
+    // at once, and a `woken` stored after it would mark that new wait (a PI lock never handed over). So every
+    // waiter, the PI one included (`pi::wait_granted`), decides from the slot, never from `woken` alone.
+    e.who.futex.set_loc(e.slot, NO_BUCKET);
+    wq.add(e.who);
 }
 
 /// Monotonic deadline of `d` now (CLOCK_REALTIME: the distance on the wall clock from now).
@@ -431,19 +482,29 @@ pub(crate) fn sleep(me: &Thread, sp: &dyn Space, d: Option<Deadline>) {
 
 /// Takes `slot` of `me` off its bucket; false when a waker took it (it was woken).
 pub(crate) fn unqueue(t: &Table, me: &Arc<Thread>, slot: u32) -> bool {
+    unqueue_then(t, me, slot, || ()).is_some()
+}
+
+/// `futex_unqueue`: takes `slot` of `me` off its bucket and runs `also` under the bucket lock (PI: out of the
+/// book in the same step); None when a waker took it, seen without any lock when the waker cleared the slot.
+pub(crate) fn unqueue_then<R>(t: &Table, me: &Arc<Thread>, slot: u32, also: impl FnOnce() -> R) -> Option<R> {
     loop {
         let bi = me.futex.loc(slot);
-        if bi == u32::MAX {
-            return false;
+        if bi == NO_BUCKET {
+            return None;
         }
-        let mut q = t.lock(bi);
+        let b = t.bucket(bi);
+        let mut q = b.lock();
         if me.futex.loc(slot) != bi {
-            // A requeue moved it meanwhile.
+            // A requeue moved it, or a waker took it, meanwhile.
             continue;
         }
-        let gone = table::remove(&mut q, slot, &|w: &Arc<Thread>| Arc::ptr_eq(w, me));
+        table::remove(&mut q, slot, &|w: &Arc<Thread>| Arc::ptr_eq(w, me))?;
+        b.left(1);
+        me.futex.set_loc(slot, NO_BUCKET);
+        let r = also();
         drop(q);
-        return gone.is_some();
+        return Some(r);
     }
 }
 
@@ -468,10 +529,13 @@ pub fn wait(sp: &dyn Space, addr: u64, flags: impl Into<Flags>, val: u32, bitset
         // setup
         loop {
             let bi = t.index(&kr.key);
-            let mut q = t.lock(bi);
+            let b = t.bucket(bi);
+            let mut arrival = b.arrive();
+            let mut q = b.lock();
             if !room.fits(&mut q, 1) {
                 // Nothing is queued and the word is not read yet: the setup simply starts later.
                 drop(q);
+                drop(arrival);
                 room.grow()?;
                 continue;
             }
@@ -480,6 +544,7 @@ pub fn wait(sp: &dyn Space, addr: u64, flags: impl Into<Flags>, val: u32, bitset
                 Ok(_) => {
                     begin(&me);
                     enqueue(&mut q, bi, &me, kr.key, bitset, 0);
+                    arrival.queued();
                     break;
                 }
                 Err(WordError::NotLoaded) => {
@@ -537,9 +602,16 @@ pub fn wake_unlock(sp: &dyn Space, addr: u64, f: Flags, nr_wake: i32, bitset: u3
         return Ok(0);
     }
     let t = buckets()?;
-    let mut q = t.lock(t.index(&kr.key));
-    let n = table::wake(&mut q, &kr.key, nr_wake, bitset, &mut wake_entry);
+    let b = t.bucket(t.index(&kr.key));
+    // waitwake.c:201: nobody waits nor is on the way in, after the caller's change of the word: no lock.
+    if !b.pending() {
+        return Ok(0);
+    }
+    let mut wq = Woken::new();
+    let mut q = b.lock();
+    let n = table::wake(&mut q, &kr.key, nr_wake, bitset, &mut |e| wake_entry(b, e, &mut wq));
     drop(q);
+    wq.wake_all();
     drop(kr);
     n
 }

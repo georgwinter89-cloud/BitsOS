@@ -7,7 +7,6 @@ use crate::elf::{self, ET_DYN, ET_EXEC, PF_R, PF_W, PF_X, PT_GNU_STACK, PT_LOAD,
 use crate::stdio::Capture;
 use crate::wait::Select;
 use crate::{ExitStatus, Process, SpawnError, SpawnOptions, load, stack};
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -15,14 +14,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use hal::entry::test_programs;
 use ktest::{TestResult, kassert, ktest};
-use mcp::Json;
-use net::{Ipv4, SockAddr, TcpStream};
 use policy::ProgramId;
 use uapi::ab::signal::*;
 use uapi::auxv::*;
 use vfs::File;
 
 pub(crate) const SEC: u64 = 1_000_000_000;
+/// Linux's stack top without randomization.
+const TOP: u64 = hal::USER_TOP;
 pub(crate) const PROG: ProgramId = ProgramId(1);
 const PHNUM: usize = 4;
 const HDRS: u64 = 64 + 56 * PHNUM as u64;
@@ -76,10 +75,11 @@ pub(crate) fn need(code: &'static [u8]) -> Result<&'static [u8], String> {
 }
 
 pub(crate) fn start(name: &str, img: &[u8], argv: &[&str], parent: Option<&Arc<Process>>, held: bool) -> Result<(Arc<Process>, Arc<Capture>), String> {
-    start_as(name, img, argv, parent, held, SpawnOptions::new(&[], &[], PROG).uid)
+    start_as(name, img, argv, parent, held, SpawnOptions::new(&[], &[], PROG).uid, 0)
 }
 
-pub(crate) fn start_as(name: &str, img: &[u8], argv: &[&str], parent: Option<&Arc<Process>>, held: bool, uid: u32) -> Result<(Arc<Process>, Arc<Capture>), String> {
+/// `start` as `uid` with the first thread's personality(2).
+pub(crate) fn start_as(name: &str, img: &[u8], argv: &[&str], parent: Option<&Arc<Process>>, held: bool, uid: u32, personality: u32) -> Result<(Arc<Process>, Arc<Capture>), String> {
     let out = Capture::new(1 << 16);
     let env = ["HOME=/", "AB2=yes"];
     let mut o = SpawnOptions::new(argv, &env, PROG);
@@ -87,6 +87,7 @@ pub(crate) fn start_as(name: &str, img: &[u8], argv: &[&str], parent: Option<&Ar
     o.parent = parent;
     o.held = held;
     o.uid = uid;
+    o.personality = personality;
     let p = crate::spawn_image_with(name, img, &o).map_err(|e| format!("spawn {name}: {e}"))?;
     Ok((p, out))
 }
@@ -106,19 +107,22 @@ fn initial_stack(pie: bool) -> TestResult {
     // The PIE one runs as uid 0 (init's case): auxv carries the process's own ids.
     let uid = if pie { 0 } else { 1000 };
     // Held before its first instruction: the stack is read now, because the memory goes when the program ends
-    // (Linux's exit_mm, AB-4). The loader's layout is deterministic, so the expected rsp is computed here.
-    let (p, out) = start_as(path, &img, &argv, None, true, uid)?;
+    // (Linux's exit_mm, AB-4). With ADDR_NO_RANDOMIZE the loader's layout is Linux's fixed one (`setarch -R`),
+    // so the expected rsp is computed here.
+    let (p, out) = start_as(path, &img, &argv, None, true, uid, uapi::ab::personality::ADDR_NO_RANDOMIZE)?;
     let e = elf::Elf::parse(&img, hal::USER_TOP)?;
-    let plan = load::plan(&e, mm::MMAP_TOP, crate::STACK_TOP - crate::STACK_SIZE - crate::image::STACK_GAP)?;
+    let mmap_top = crate::aslr::mmap_base(0, crate::STACK_SIZE, false);
+    kassert!(mmap_top == 0x7fff_f7ff_f000, "Linux's mmap base without randomization: {mmap_top:#x}");
+    let plan = load::plan(&e, mmap_top, TOP - crate::STACK_SIZE - crate::image::STACK_GAP, load::ELF_ET_DYN_BASE)?;
     // AB-14: the vDSO's address is mm's choice (the first free slot below the program); the list needs it.
     let vdso = p.saved_auxv.lock().chunks(2).find(|c| c.first() == Some(&AT_SYSINFO_EHDR)).and_then(|c| c.get(1).copied());
     kassert!(vdso.is_some(), "no AT_SYSINFO_EHDR");
-    let aux_list = crate::image::auxv(&e, &plan, 0, vdso, &crate::cred::Cred::new(uid, uid));
+    let aux_list = crate::image::auxv(&e, &plan, 0, vdso, &crate::cred::Cred::new(uid, uid), false);
     let a: Vec<&[u8]> = argv.iter().map(|s| s.as_bytes()).collect();
     let env: [&[u8]; 2] = [b"HOME=/", b"AB2=yes"];
-    let rsp = stack::build(crate::STACK_TOP, crate::STACK_SIZE, &a, &env, path.as_bytes(), [0; 16], &aux_list).map_err(|_| "stack build")?.rsp;
+    let rsp = stack::build(TOP, crate::STACK_SIZE, &a, &env, path.as_bytes(), |p| p & !15, [0; 16], &aux_list).map_err(|_| "stack build")?.rsp;
     kassert!(rsp % 16 == 0, "rsp {rsp:#x} not 16-byte aligned at entry");
-    kassert!(rsp < crate::STACK_TOP && rsp > crate::STACK_TOP - 4096, "rsp {rsp:#x} not in the top stack page");
+    kassert!(rsp < TOP && rsp > TOP - 4096, "rsp {rsp:#x} not in the top stack page");
     let mm = &p.mm;
     let mut mem = |a: u64, n: usize| -> Option<Vec<u8>> {
         let mut b = vec![0u8; n];
@@ -139,7 +143,7 @@ fn initial_stack(pie: bool) -> TestResult {
     let base = if pie { 0 } else { 0x40_0000 };
     // A static-PIE lands top-down below the mmap base (Linux's placement): its last page ends there.
     let image_end = base + 0x20_0000 + (HDRS + code.len() as u64).next_multiple_of(4096) + (DATA.len() as u64 + BSS).next_multiple_of(4096);
-    let bias = if pie { mm::MMAP_TOP - image_end } else { 0 };
+    let bias = if pie { mmap_top - image_end } else { 0 };
     kassert!(aux(AT_ENTRY) == bias + base + HDRS, "AT_ENTRY {:#x}", aux(AT_ENTRY));
     kassert!(aux(AT_PHDR) == bias + base + 64, "AT_PHDR {:#x}", aux(AT_PHDR));
     kassert!(aux(AT_PHENT) == 56 && aux(AT_PHNUM) == PHNUM as u64 && aux(AT_PAGESZ) == 4096 && aux(AT_CLKTCK) == 100);
@@ -156,11 +160,11 @@ fn initial_stack(pie: bool) -> TestResult {
     kassert!(s(aux(AT_EXECFN), path.len() + 1) == [path.as_bytes(), b"\0"].concat(), "AT_EXECFN");
     kassert!(s(aux(AT_PLATFORM), 7) == b"x86_64\0", "AT_PLATFORM");
     let rnd = aux(AT_RANDOM);
-    kassert!(rnd > rsp && rnd + 16 <= crate::STACK_TOP && s(rnd, 16).len() == 16, "AT_RANDOM {rnd:#x}");
+    kassert!(rnd > rsp && rnd + 16 <= TOP && s(rnd, 16).len() == 16, "AT_RANDOM {rnd:#x}");
     kassert!(s(rnd, 16) != [0u8; 16], "AT_RANDOM is all zero");
     // Linux's string order: argv[0] lowest, the file name last, 8 zero bytes at the very top.
-    kassert!(s(crate::STACK_TOP - 8, 8) == [0u8; 8]);
-    kassert!(aux(AT_EXECFN) == crate::STACK_TOP - 8 - path.len() as u64 - 1, "AT_EXECFN not at the top");
+    kassert!(s(TOP - 8, 8) == [0u8; 8]);
+    kassert!(aux(AT_EXECFN) == TOP - 8 - path.len() as u64 - 1, "AT_EXECFN not at the top");
     // Segments: data copied, bss zero, protections as asked, the break right after the image.
     let data_va = bias + base + 0x20_0000 + (HDRS + code.len() as u64).next_multiple_of(4096);
     kassert!(s(data_va, DATA.len()) == DATA, "data segment");
@@ -170,7 +174,7 @@ fn initial_stack(pie: bool) -> TestResult {
     kassert!(text.prot.read && text.prot.exec && !text.prot.write, "text {:?}", text.prot);
     let data = vmas.iter().find(|v| v.start <= data_va && data_va < v.end).ok_or("no data mapping")?;
     kassert!(data.prot.write && !data.prot.exec, "data {:?}", data.prot);
-    let stackv = vmas.iter().find(|v| v.end == crate::STACK_TOP).ok_or("no stack mapping")?;
+    let stackv = vmas.iter().find(|v| v.end == TOP).ok_or("no stack mapping")?;
     kassert!(stackv.end - stackv.start == crate::STACK_SIZE && !stackv.prot.exec, "stack {:?}", stackv);
     let want_brk = if pie { load::PIE_BRK } else { (data_va + DATA.len() as u64 + BSS).next_multiple_of(4096) };
     kassert!(mm.current_brk() == want_brk, "brk {:#x}, want {want_brk:#x}", mm.current_brk());
@@ -452,76 +456,9 @@ fn spawn_refusals() -> TestResult {
 ktest!("ab.proc.spawn_refusals", Safe, spawn_refusals);
 
 // ---------------------------------------------------------------------------------------------------------
-// The run tool over the kernel loopback (a server of its own on 127.0.0.1, port in AB's range).
-
-const RUN_PORT: u16 = 23510;
-const TOKEN: &str = "ab2-ktest-token";
-
-struct Client {
-    sock: &'static dyn net::KSocket,
-    conn: Option<Box<dyn TcpStream>>,
-    id: u64,
-}
-
-struct Reply {
-    error: bool,
-    rpc_error: Option<i64>,
-    text: String,
-}
-
-impl Client {
-    fn answer(s: &dyn TcpStream) -> Result<String, String> {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let end = time::now_ns() + 20 * SEC;
-        loop {
-            if let Some(h) = mcp::http::head_end(&buf, 0) {
-                let head = String::from_utf8_lossy(&buf[..h]).into_owned();
-                let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
-                if buf.len() >= h + len {
-                    return Ok(String::from_utf8_lossy(&buf[h..h + len]).into_owned());
-                }
-            }
-            let now = time::now_ns();
-            if now >= end {
-                return Err(format!("no whole answer after 20 s ({} bytes)", buf.len()));
-            }
-            match s.read(&mut chunk, Some(end - now)) {
-                Ok(0) => return Err(String::from("closed before the answer")),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(e) => return Err(format!("read: {e:?}")),
-            }
-        }
-    }
-    fn call(&mut self, name: &str, args: &str) -> Result<Reply, String> {
-        if self.conn.is_none() {
-            let to = SockAddr { ip: Ipv4::LOCALHOST, port: RUN_PORT };
-            self.conn = Some(self.sock.tcp_connect(to, Some(SEC)).map_err(|e| format!("connect: {e:?}"))?);
-        }
-        self.id += 1;
-        let body = format!(r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#, self.id);
-        let req = format!("POST /mcp HTTP/1.1\r\nHost: bitsos\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-        let c = self.conn.as_deref().ok_or("no connection")?;
-        c.write_all(req.as_bytes(), Some(5 * SEC)).map_err(|e| format!("write: {e:?}"))?;
-        let b = Self::answer(c)?;
-        let j = Json::parse(&b).map_err(|_| format!("answer is no JSON: {b}"))?;
-        let rpc_error = j.get("error").and_then(|e| e.get("code")).and_then(Json::as_i64);
-        let r = j.get("result");
-        let items = r.and_then(|r| r.get("content")).and_then(Json::as_array).unwrap_or(&[]);
-        let text = items.iter().filter_map(|i| i.get("text").and_then(Json::as_str)).collect::<Vec<_>>().join("\n");
-        Ok(Reply { error: r.and_then(|r| r.get("isError")).and_then(Json::as_bool) == Some(true), rpc_error, text })
-    }
-    fn ok(&mut self, args: &str) -> Result<String, String> {
-        let r = self.call("run", args)?;
-        if r.error || r.rpc_error.is_some() {
-            return Err(format!("run {args}: error {:?} {}", r.rpc_error, r.text));
-        }
-        Ok(r.text)
-    }
-}
+// The run tool through the kernel's call machinery (`mcp::testclient`).
 
 fn run_tool() -> TestResult {
-    let sock = net::stack().ok_or("no socket stack")?;
     let t = mcp::find("run").ok_or("run not registered")?;
     kassert!(t.owner == "AB" && t.safety == mcp::Safety::Change);
     let ns = vfs::root_ns();
@@ -530,33 +467,29 @@ fn run_tool() -> TestResult {
     ns.create_file("/ab-ktest/faults", 0o755, faults).map_err(|e| format!("create: {e}"))?;
     ns.create_file("/ab-ktest/sleep", 0o755, sleeper).map_err(|e| format!("create: {e}"))?;
     ns.create_file("/ab-ktest/flood", 0o755, image(need(test_programs::flood())?, true)).map_err(|e| format!("create: {e}"))?;
-    let mut cfg = mcp::ServerConfig::new(TOKEN);
-    cfg.addr = SockAddr { ip: Ipv4::LOCALHOST, port: RUN_PORT };
-    let srv = mcp::server::start(sock, Arc::new(mcp::KernelEnv), cfg, mcp::TOOLS.entries()).map_err(|e| format!("start: {e:?}"))?;
-    let mut c = Client { sock, conn: None, id: 0 };
-    let r = (|| -> TestResult {
-        let t = c.ok(r#"{"path":"hello"}"#)?;
+    mcp::testclient::with_tools(mcp::TOOLS.entries(), |c| {
+        let t = c.ok("run", r#"{"path":"hello"}"#)?;
         kassert!(t.starts_with("pid ") && t.contains(" ended: exit 0\n") && t.contains("--- stdout (31 bytes) ---\nhello from musl C on BitsOS V2\n--- stderr (0 bytes) ---"), "hello: {t}");
-        let t = c.ok(r#"{"path":"/bin/hello-rs","args":["a","b"],"env":{"X":"1"}}"#)?;
+        let t = c.ok("run", r#"{"path":"/bin/hello-rs","args":["a","b"],"env":{"X":"1"}}"#)?;
         kassert!(t.contains("ended: exit 0") && t.contains("hello from Rust std on BitsOS V2, sum=10"), "hello-rs: {t}");
         // 3 MiB of output: the first MiB is kept, the rest counted, and the program never blocks.
-        let t = c.ok(r#"{"path":"/ab-ktest/flood","args":["b","c"]}"#)?;
+        let t = c.ok("run", r#"{"path":"/ab-ktest/flood","args":["b","c"]}"#)?;
         let head = format!("--- stdout ({} bytes, last {} not kept) ---\n", 3 << 20, 2 << 20);
         kassert!(t.contains("ended: exit 0\n") && t.contains(&head), "flood: {}", t.get(..300).unwrap_or(&t));
         let kept = t.split(&head).nth(1).map(|r| r.bytes().take_while(|&b| b == b'A').count()).unwrap_or(0);
         kassert!(kept == crate::mcp_run::OUTPUT_CAP, "flood: {kept} bytes kept");
-        let t = c.ok(r#"{"path":"/ab-ktest/faults"}"#)?;
+        let t = c.ok("run", r#"{"path":"/ab-ktest/faults"}"#)?;
         kassert!(t.contains("ended: signal 11 (SIGSEGV), code 139\nProgram faults (pid ") && t.contains("Page fault at 0x0: not mapped"), "fault: {t}");
-        let t = c.ok(r#"{"path":"/ab-ktest/sleep","args":["1","2"]}"#)?;
+        let t = c.ok("run", r#"{"path":"/ab-ktest/sleep","args":["1","2"]}"#)?;
         kassert!(t.contains("ended: exit 3"), "sleep: {t}");
         let forever = format!(r#"{{"path":"/ab-ktest/sleep","args":[{}],"kill_after_ms":200}}"#, (0..120).map(|_| "\"z\"").collect::<Vec<_>>().join(","));
-        let t = c.ok(&forever)?;
+        let t = c.ok("run", &forever)?;
         kassert!(t.contains("ended: signal 9 (SIGKILL), code 137\nkilled after kill_after_ms=200"), "kill_after: {t}");
         // Past the call's deadline: "Still running (call n)", then stop ends the program.
         let late = format!(r#"{{"path":"/ab-ktest/sleep","args":[{}],"timeout_ms":300}}"#, (0..120).map(|_| "\"z\"").collect::<Vec<_>>().join(","));
         let r = c.call("run", &late)?;
         kassert!(r.error && r.text.starts_with("Still running"), "late: {}", r.text);
-        let n: u64 = r.text.split("(call ").nth(1).and_then(|s| s.split(')').next()).and_then(|s| s.parse().ok()).ok_or_else(|| format!("no call number in {}", r.text))?;
+        let n = mcp::testclient::call_number(&r.text)?;
         let s = c.call("stop", &format!(r#"{{"call":{n}}}"#))?;
         kassert!(s.text.contains("signal 9 (SIGKILL)") && s.text.contains("stopped by the stop tool"), "stop: {}", s.text);
         let r = c.call("run", r#"{"path":"/no/such"}"#)?;
@@ -573,15 +506,6 @@ fn run_tool() -> TestResult {
             kassert!(r.rpc_error == Some(-32602), "{bad}: {:?} {}", r.rpc_error, r.text);
         }
         Ok(())
-    })();
-    if let Some(s) = c.conn.take() {
-        s.close();
-    }
-    srv.stop();
-    let stopped = srv.wait_stopped(5 * SEC);
-    sched::reap();
-    r?;
-    kassert!(stopped, "server threads did not end");
-    Ok(())
+    })
 }
 ktest!("ab.proc.run_tool", Safe, run_tool);

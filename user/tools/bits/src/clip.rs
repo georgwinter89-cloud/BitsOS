@@ -42,11 +42,11 @@ fn setzen(a: &[String]) -> R {
     let path = sock::runtime_dir().join(format!(".bits-clip-{}-{}", std::process::id(), nanos()));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|e| Fail::failed(format!("{}: {e}", path.display())))?;
     let r = f.write_all(text.as_bytes()).map_err(|e| Fail::failed(e.to_string())).and_then(|()| frage::changing(&format!("bits-clip-set {}", path.display())));
-    let _ = std::fs::remove_file(&path);
+    crate::remove_tmp(&path);
     r?;
     Ok(Done::new(format!("In der Zwischenablage: {} Zeichen.", text.chars().count())).with("chars", text.chars().count()))
 }
 
 pub fn nanos() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+    bitspkg::unix_now().as_nanos()
 }

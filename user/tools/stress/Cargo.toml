@@ -5,4 +5,5 @@ edition = "2024"
 description = "Counting threads: N workers count for S seconds and print their counts and the CPUs they ran on (UL-2)"
 
 [dependencies]
+svcevents = { path = "../../lib/svcevents" }
 usys = { path = "../usys" }

@@ -338,7 +338,7 @@ fn apply(g: &mut State, op: &PtOp, gone: &mut Vec<Piece>) -> Result<(), vfs::Err
                 gone.push(old);
             }
         }
-        PtOp::Map { va, pages, mem, first, place, uswc, flags } => {
+        PtOp::Map { va, pages, mem, first, place, uswc, flags, .. } => {
             let len = pages.checked_mul(4096).ok_or(EIO)?;
             let n = usize::try_from(*pages).map_err(|_| ENOMEM)?;
             let mut phys = Vec::new();

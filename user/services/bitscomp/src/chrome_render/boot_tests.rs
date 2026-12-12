@@ -4,10 +4,10 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use super::boot::eligible;
+use super::boot::{Restyle, chosen, eligible, restyle, start_of};
 use super::boot_art::Frame;
 use super::boot_draw::{Art, HINT, RING_CENTRE, Scene, State, View, px, row_top, rows_shown};
-use super::boot_model::{Own, Steps, label, own, seconds};
+use super::boot_model::{Own, Steps, label, own, progress, seconds};
 
 const KERNEL: &str = "bitsos-boot 1\nseq 14\ndrawn 14\nscreen handed\ngeneration 49\n\
 step kernel done 120 version 0.1.0 · generation 49\nstep memory done 140 31 gb frei\nstep cpus done 280 16 kerne\n\
@@ -207,4 +207,75 @@ fn rows_say_what_they_wait_for_and_long_details_are_cut() {
     assert_eq!(view(&KERNEL.replace("generation 49\n", "generation 0\n")).header, "BITSOS V2");
     // The hint at the bottom says what a key does here.
     assert!(HINT.contains("ARBEITSFLÄCHE"));
+}
+
+/// AS-4: the kernel names the set its boot screen showed; a kernel without the line names none, and the rest of the
+/// file reads as before.
+#[test]
+fn the_kernels_set_is_read_from_its_line() {
+    assert_eq!(Steps::parse(KERNEL).unwrap().set, None);
+    let s = Steps::parse(&format!("{KERNEL}set absicht shown\n")).unwrap();
+    assert_eq!(s.set, Some(("absicht".to_string(), "shown".to_string())));
+    assert_eq!(s.steps.len(), 10);
+    let missing = Steps::parse(&format!("{KERNEL}set licht missing Startbild von „licht“ fehlt: nicht im Startabbild.\n")).unwrap();
+    assert_eq!(missing.set, Some(("licht".to_string(), "missing".to_string())), "the screen's line after the state is not the set's");
+}
+
+/// AS-4: u_progress: the kernel's steps but the desktop's and bitscomp's three own parts, each one share once final
+/// (skipped and failed count: a step that is not there is over); ready is 1; never back, never above 1.
+#[test]
+fn the_start_s_progress_is_its_steps_in_fixed_shares() {
+    let k = Steps::parse(KERNEL).unwrap();
+    // 9 kernel steps, 7 final (gpu skipped among them), + bitscomp's 1 of 3.
+    assert_eq!(progress(0.0, &k, Own::Services), 8.0 / 12.0);
+    assert_eq!(progress(0.0, &k, Own::Window), 9.0 / 12.0);
+    assert_eq!(progress(0.0, &k, Own::Ready), 1.0);
+    let failed = Steps::parse(&KERNEL.replace("step network running", "step network failed")).unwrap();
+    assert_eq!(progress(0.0, &failed, Own::Services), 9.0 / 12.0, "a failed step is over too");
+    // The desktop step is bitscomp's own: a kernel list without it has the same shares.
+    let without: String = KERNEL.lines().filter(|l| !l.starts_with("step desktop")).map(|l| format!("{l}\n")).collect();
+    assert_eq!(progress(0.0, &Steps::parse(&without).unwrap(), Own::Services), 8.0 / 12.0);
+    // A step that flaps back to running does not take the progress back.
+    let flapped = Steps::parse(&KERNEL.replace("step storage done", "step storage running")).unwrap();
+    assert_eq!(progress(0.0, &flapped, Own::Services), 7.0 / 12.0);
+    assert_eq!(progress(8.0 / 12.0, &flapped, Own::Services), 8.0 / 12.0);
+    let all_done = Steps::parse(&KERNEL.replace("running", "done")).unwrap();
+    let p = progress(0.0, &all_done, Own::Window);
+    assert!(p.is_finite() && p < 1.0 && p == 11.0 / 12.0, "{p}");
+}
+
+/// AS-4: a set whose start screen stands keeps bitscomp's scene (the kernel's picture); any other set's boot event
+/// draws the start; no set, or one without a boot, is no start screen at all (never another set's).
+#[test]
+fn the_start_goes_on_in_the_set_that_plays() {
+    assert_eq!(start_of(Some(("absicht", Some(true)))), Ok(true));
+    assert_eq!(start_of(Some(("licht", Some(false)))), Ok(false));
+    assert!(start_of(Some(("licht", None))).unwrap_err().contains("licht has no start screen"));
+    assert_eq!(start_of(None), Err("no animation set plays".to_string()));
+}
+
+/// AS-4: until settingsd answers, the set the kernel showed (CONFIG.TXT's, written from the setting) is the choice;
+/// the setting wins once it is there; neither is the default.
+#[test]
+fn the_kernels_set_is_the_choice_until_the_setting_answers() {
+    assert_eq!(chosen(None, Some("absicht".into()), "licht"), "absicht");
+    assert_eq!(chosen(Some("licht"), Some("absicht".into()), "licht"), "licht");
+    assert_eq!(chosen(Some(" absicht "), None, "licht"), "absicht");
+    assert_eq!(chosen(Some("  "), None, "licht"), "licht");
+    assert_eq!(chosen(None, None, "licht"), "licht");
+}
+
+/// AS-4: a setting that comes while the start is up (spec §7.4) moves the start screen into the set that plays now:
+/// licht to absicht builds bitscomp's scene (absicht's start screen stands, its boot draws nothing while starting),
+/// absicht to licht drops it (licht's boot event draws the start, nothing of bitscomp's over it), a set without a
+/// boot ends the start; the same kind of set keeps what is up.
+#[test]
+fn a_late_setting_moves_the_start_into_the_new_set() {
+    assert_eq!(restyle(false, Some(("absicht", Some(true)))), Restyle::BuildScene);
+    assert_eq!(restyle(true, Some(("licht", Some(false)))), Restyle::DropScene);
+    assert_eq!(restyle(true, Some(("absicht", Some(true)))), Restyle::Keep);
+    assert_eq!(restyle(false, Some(("licht", Some(false)))), Restyle::Keep);
+    let Restyle::End(why) = restyle(true, Some(("leer", None))) else { panic!("a set without a boot ends the start") };
+    assert!(why.contains("leer has no start screen"), "{why}");
+    assert_eq!(restyle(false, None), Restyle::End("no animation set plays".to_string()));
 }

@@ -45,10 +45,12 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use ksync::{IrqSpinLock, Mutex, SpinLock, WaitQueue};
+use ksync::{Mutex, SpinLock, WaitQueue};
 use uapi::errno::*;
 
+mod harvest;
 mod nest;
+use harvest::ReadyList;
 use nest::{loop_check, reverse_path_check};
 
 pub const EPOLL_CTL_ADD: i32 = 1;
@@ -169,8 +171,8 @@ impl EventSink for Vec<(u32, u64)> {
 pub(crate) struct EpInner {
     /// `ep->mtx` + the rb-tree: items sorted by key.
     items: Mutex<Vec<Arc<EpItem>>>,
-    /// `ep->rdllist` under `ep->lock`.
-    ready: IrqSpinLock<VecDeque<Arc<EpItem>>>,
+    /// `ep->rdllist` under `ep->lock`, its length readable without the lock (`harvest`).
+    ready: ReadyList,
     /// A callback found no room on the ready list (should not happen: room is kept); the next harvest looks at
     /// every item.
     lost: AtomicBool,
@@ -232,10 +234,6 @@ impl EpInner {
         self.wq.wake_one();
         self.pq.wake_nested(Events::IN, depth + 1);
         had
-    }
-
-    fn has_ready(&self) -> bool {
-        !self.ready.lock().is_empty() || self.lost.load(Ordering::SeqCst)
     }
 
     /// Room on the ready list for `n` items (and a few being taken out meanwhile), made outside its lock.
@@ -402,136 +400,6 @@ impl EpInner {
             }
         }
     }
-
-    /// `ep_send_events` (the caller checked the arguments): reports up to `max` events into `sink`.
-    fn send_events(&self, sink: &mut dyn EventSink, max: usize, interrupted: &dyn Fn() -> bool) -> Result<usize, Errno> {
-        if interrupted() {
-            return Err(EINTR);
-        }
-        let items = self.items.lock();
-        // ep_start_scan: every queued item (all of them after a lost wake) moves to the scan list. Room for what
-        // is queued now (all items after a lost wake), made outside the ready lock; items queued after this look
-        // stay on the list behind the scanned ones, where Linux's ovflist would put them too.
-        let queued = self.ready.lock().len();
-        let lost_before = self.lost.load(Ordering::SeqCst);
-        let room = if lost_before { queued + items.len() } else { queued } + 8;
-        let mut tx: Vec<Arc<EpItem>> = Vec::new();
-        if tx.try_reserve_exact(room).is_err() {
-            return Err(ENOMEM);
-        }
-        let lost_room;
-        {
-            let mut r = self.ready.lock();
-            self.in_scan.store(true, Ordering::SeqCst);
-            self.scan_gen.fetch_add(1, Ordering::SeqCst);
-            // A lost wake found after the room was measured waits for the next harvest (it stays set).
-            let all = self.lost.load(Ordering::SeqCst) && tx.capacity() >= r.len() + items.len();
-            if all {
-                self.lost.store(false, Ordering::SeqCst);
-            }
-            lost_room = all;
-            while tx.len() < tx.capacity() {
-                let Some(it) = r.pop_front() else { break };
-                it.state.store(SCAN, Ordering::SeqCst);
-                it.rearm.store(false, Ordering::SeqCst);
-                tx.push(it);
-            }
-            if all {
-                for it in items.iter().filter(|it| it.state.load(Ordering::SeqCst) == IDLE) {
-                    it.state.store(SCAN, Ordering::SeqCst);
-                    it.rearm.store(false, Ordering::SeqCst);
-                    tx.push(it.clone());
-                }
-            }
-        }
-        if lost_room {
-            // Logged here, not in the callback (which may run in an interrupt handler).
-            klog::event!(Warn, "vfs", "epoll.lost_room", items = items.len(); "a wake found no room on the ready list: every item is looked at");
-        }
-        let mut res = 0usize;
-        let mut fault = false;
-        let mut done = 0usize;
-        // Per processed item: whether it goes back on the list after the scan (level-triggered) or leaves it.
-        let mut keep: Vec<bool> = Vec::new();
-        if keep.try_reserve_exact(tx.len()).is_err() {
-            self.done_scan(&tx, 0, &[], false);
-            drop(items);
-            return Err(ENOMEM);
-        }
-        for it in &tx {
-            if res >= max {
-                break;
-            }
-            if it.dead.load(Ordering::SeqCst) {
-                keep.push(false);
-                done += 1;
-                continue;
-            }
-            let revents = it.poll();
-            if revents == 0 {
-                keep.push(false);
-                done += 1;
-                continue;
-            }
-            if !sink.put(revents, it.data.load(Ordering::SeqCst)) {
-                fault = true;
-                break;
-            }
-            res += 1;
-            done += 1;
-            let ev = it.events.load(Ordering::SeqCst);
-            if ev & EPOLLONESHOT != 0 {
-                it.events.store(ev & PRIVATE, Ordering::SeqCst);
-                keep.push(false);
-            } else {
-                keep.push(ev & EPOLLET == 0);
-            }
-        }
-        self.done_scan(&tx, done, &keep, true);
-        drop(items);
-        // Items taken out meanwhile may hold the last references to their files: dropped with no lock held.
-        drop(tx);
-        if fault && res == 0 {
-            return Err(EFAULT);
-        }
-        Ok(res)
-    }
-
-    /// `ep_done_scan`: unprocessed items (from `done` on) go back in front, items woken during the scan behind
-    /// what callbacks queued meanwhile, level-triggered ones at the end.
-    fn done_scan(&self, tx: &[Arc<EpItem>], done: usize, keep: &[bool], wake: bool) {
-        let mut r = self.ready.lock();
-        for it in tx[done..].iter().rev() {
-            self.requeue(&mut r, it, true);
-        }
-        for (it, _) in tx[..done].iter().zip(keep).filter(|(it, k)| !**k && it.rearm.load(Ordering::SeqCst)) {
-            self.requeue(&mut r, it, false);
-        }
-        for (it, k) in tx[..done].iter().zip(keep) {
-            if it.state.load(Ordering::SeqCst) != SCAN {
-                continue;
-            }
-            if *k {
-                self.requeue(&mut r, it, false);
-            } else {
-                it.state.store(IDLE, Ordering::SeqCst);
-            }
-        }
-        self.in_scan.store(false, Ordering::SeqCst);
-        self.scan_gen.fetch_add(1, Ordering::SeqCst);
-        let owed = self.owed.swap(false, Ordering::SeqCst);
-        let more = !r.is_empty() || self.lost.load(Ordering::SeqCst);
-        drop(r);
-        if more {
-            if wake {
-                self.wq.wake_one();
-            }
-            if owed {
-                // Someone looked at this epoll during the scan and was told "not ready" (`readiness`).
-                self.pq.wake_nested(Events::IN, 1);
-            }
-        }
-    }
 }
 
 /// The epoll object behind an epoll fd.
@@ -539,8 +407,25 @@ pub struct Epoll {
     inner: Arc<EpInner>,
 }
 
-/// One item taken out of an epoll under its mutex, detached and released after every lock (`detach`).
-struct Removed(Arc<EpItem>);
+/// What a ctl lets go only after every lock: files kept alive (a last reference dropped under a lock could
+/// re-enter) and the item it took out of the epoll under its mutex, detached then (`detach`).
+#[derive(Default)]
+struct Deferred {
+    keep: Vec<Arc<OpenFile>>,
+    removed: Option<Arc<EpItem>>,
+}
+
+/// The watched file and the number it was added under (Linux `struct epoll_filefd`): an item's key.
+struct FileFd<'a> {
+    file: &'a Arc<OpenFile>,
+    fd: i32,
+}
+
+impl FileFd<'_> {
+    fn key(&self) -> (usize, i32) {
+        (Arc::as_ptr(self.file) as usize, self.fd)
+    }
+}
 
 impl Epoll {
     pub fn new() -> Arc<Epoll> {
@@ -548,7 +433,7 @@ impl Epoll {
         Arc::new(Epoll {
             inner: Arc::new(EpInner {
                 items: Mutex::named("vfs.epoll", Vec::new()),
-                ready: IrqSpinLock::named("vfs.epoll.ready", VecDeque::new()),
+                ready: ReadyList::new(),
                 lost: AtomicBool::new(false),
                 wq: WaitQueue::new(),
                 pq: PollQueue::new(),
@@ -584,19 +469,18 @@ impl Epoll {
     /// `do_epoll_ctl` after the fds were looked up: `me` is the epoll's open file, `tf` the target's, `fd` its
     /// number; `event` = (events, data) for ADD and MOD; `root` = CAP_BLOCK_SUSPEND for EPOLLWAKEUP.
     pub fn ctl(me: &Arc<OpenFile>, op: i32, tf: &Arc<OpenFile>, fd: i32, event: (u32, u64), root: bool) -> Result<(), Errno> {
-        // Files kept alive until every lock is let go (a last reference dropped under a lock could re-enter).
-        let mut keep: Vec<Arc<OpenFile>> = Vec::new();
-        let mut removed: Option<Removed> = None;
-        let r = Self::ctl_locked(me, op, tf, fd, event, root, &mut keep, &mut removed);
-        if let Some(Removed(it)) = removed {
+        let mut later = Deferred::default();
+        let r = Self::ctl_locked(me, op, FileFd { file: tf, fd }, event, root, &mut later);
+        let Deferred { mut keep, removed } = later;
+        if let Some(it) = removed {
             detach(&it, &mut keep);
         }
         drop(keep);
         r
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn ctl_locked(me: &Arc<OpenFile>, op: i32, tf: &Arc<OpenFile>, fd: i32, event: (u32, u64), root: bool, keep: &mut Vec<Arc<OpenFile>>, removed: &mut Option<Removed>) -> Result<(), Errno> {
+    fn ctl_locked(me: &Arc<OpenFile>, op: i32, target: FileFd<'_>, event: (u32, u64), root: bool, later: &mut Deferred) -> Result<(), Errno> {
+        let tf = target.file;
         if !tf.file.can_poll() {
             return Err(EPERM);
         }
@@ -634,7 +518,7 @@ impl Epoll {
                 let visit = LOOP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
                 if loop_check(inner, &t.inner, visit, &mut check_files).is_err() {
                     klog::event!(Debug, "vfs", "epoll.loop_refused"; "an epoll inside another would close a loop or nest too deep: ELOOP");
-                    keep.append(&mut check_files);
+                    later.keep.append(&mut check_files);
                     return Err(ELOOP);
                 }
             }
@@ -646,20 +530,19 @@ impl Epoll {
             }
             break (nest, items);
         };
-        let key = (Arc::as_ptr(tf) as usize, fd);
-        let at = EpInner::find(&items, key);
+        let at = EpInner::find(&items, target.key());
         let r = match (op, at) {
             (EPOLL_CTL_ADD, Ok(_)) => Err(EEXIST),
             (EPOLL_CTL_ADD, Err(pos)) => {
                 if full_check && target_ep.is_none() {
                     check_files.push(tf.clone());
                 }
-                Self::insert(inner, &mut items, pos, tf, key, (events | Events::ERR | Events::HUP, data), &check_files, keep, removed)
+                Self::insert(inner, &mut items, pos, &target, (events | Events::ERR | Events::HUP, data), &check_files, later)
             }
             (EPOLL_CTL_DEL, Ok(pos)) => {
                 let it = items.remove(pos);
                 it.dead.store(true, Ordering::SeqCst);
-                *removed = Some(Removed(it));
+                later.removed = Some(it);
                 Ok(())
             }
             (EPOLL_CTL_MOD, Ok(pos)) => {
@@ -675,13 +558,13 @@ impl Epoll {
             _ => Err(EINVAL),
         };
         drop(items);
-        keep.append(&mut check_files);
+        later.keep.append(&mut check_files);
         r
     }
 
     /// `ep_insert` (under `ep->mtx`; `pos` is the key's place).
-    #[allow(clippy::too_many_arguments)]
-    fn insert(inner: &Arc<EpInner>, items: &mut Vec<Arc<EpItem>>, pos: usize, tf: &Arc<OpenFile>, key: (usize, i32), event: (u32, u64), check_files: &[Arc<OpenFile>], keep: &mut Vec<Arc<OpenFile>>, removed: &mut Option<Removed>) -> Result<(), Errno> {
+    fn insert(inner: &Arc<EpInner>, items: &mut Vec<Arc<EpItem>>, pos: usize, target: &FileFd<'_>, event: (u32, u64), check_files: &[Arc<OpenFile>], later: &mut Deferred) -> Result<(), Errno> {
+        let tf = target.file;
         inner.reserve_ready(items.len() + 1)?;
         items.try_reserve(1).map_err(|_| ENOMEM)?;
         let mut queues = false;
@@ -693,7 +576,7 @@ impl Epoll {
         let it = Arc::new_cyclic(|me| EpItem {
             ep: inner.clone(),
             me: me.clone(),
-            key,
+            key: target.key(),
             file: tf.file.clone(),
             owner: Arc::downgrade(tf),
             id: poll::new_sub_id(),
@@ -714,11 +597,11 @@ impl Epoll {
             inner.legacy.fetch_add(1, Ordering::SeqCst);
         }
         // reverse_path_check (with the new link in place, as Linux).
-        if !check_files.is_empty() && reverse_path_check(check_files, keep).is_err() {
+        if !check_files.is_empty() && reverse_path_check(check_files, &mut later.keep).is_err() {
             klog::event!(Debug, "vfs", "epoll.paths_refused"; "too many or too deep wake-up paths through nested epolls: EINVAL");
             let it = items.remove(pos);
             it.dead.store(true, Ordering::SeqCst);
-            *removed = Some(Removed(it));
+            later.removed = Some(it);
             return Err(EINVAL);
         }
         // Hang on the file's queues, then look at it (no lost wake-up: poll module doc).
@@ -735,7 +618,7 @@ impl Epoll {
         if let Some(e) = err {
             let it = items.remove(pos);
             it.dead.store(true, Ordering::SeqCst);
-            *removed = Some(Removed(it));
+            later.removed = Some(it);
             return Err(e);
         }
         // `ep_item_poll` with the item's events as the key.
@@ -796,9 +679,7 @@ impl Epoll {
             if end.is_some_and(|e| now >= e) {
                 timed_out = true;
             } else {
-                let slice = if legacy() { poll::LEGACY_SLICE_NS } else { poll::KILL_SLICE_NS };
-                let t = end.map_or(slice, |e| (e - now).min(slice));
-                inner.wq.wait_until_timeout(|| inner.has_ready() || interrupted() || signal(), t);
+                poll::sleep_on(&inner.wq, || inner.has_ready() || interrupted() || signal(), end, legacy());
                 timed_out = end.is_some_and(|e| poll::now() >= e);
             }
             if legacy() {

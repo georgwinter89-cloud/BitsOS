@@ -14,6 +14,8 @@ use crate::state::App;
 
 pub struct Fake {
     rx: Receiver<String>,
+    /// Lines the writer has not taken yet (`queued` looked at them).
+    unread: Vec<String>,
     chats: Vec<(String, String)>,
     /// Request lines the fake does not answer itself (ask, answer, cancel, desk_result, remove ...).
     pub seen: Vec<Json>,
@@ -28,7 +30,7 @@ pub fn app() -> (Display<App>, App, Fake) {
     a.db.tx = Some(tx);
     let (client, rx) = Client::detached();
     a.assist_client = Some(client);
-    let mut f = Fake { rx, chats: Vec::new(), seen: Vec::new(), place: "cloud" };
+    let mut f = Fake { rx, unread: Vec::new(), chats: Vec::new(), seen: Vec::new(), place: "cloud" };
     a.assist_msg(Msg::Up);
     f.pump(&mut a);
     (d, a, f)
@@ -42,11 +44,15 @@ impl Fake {
     /// Answers what the App asked for until nothing new comes.
     pub fn pump(&mut self, a: &mut App) {
         for _ in 0..20 {
-            let lines: Vec<String> = self.rx.try_iter().collect();
+            let lines: Vec<String> = self.unread.drain(..).chain(self.rx.try_iter()).collect();
             if lines.is_empty() {
                 return;
             }
             for l in lines {
+                // Taken as the writer takes a line: held program lines go on once the backlog is within its bound.
+                if a.assist_client.as_ref().is_some_and(|c| c.backlog.taken(crate::assist_client::weight(&l))) {
+                    a.assist_msg(Msg::Drained);
+                }
                 let j = Json::parse(&l).expect("the App sends JSON lines");
                 match j.get("op").and_then(Json::as_str) {
                     Some("status") => {
@@ -72,6 +78,12 @@ impl Fake {
                 }
             }
         }
+    }
+
+    /// How many request lines wait for the writer (none is taken).
+    pub fn queued(&mut self) -> usize {
+        self.unread.extend(self.rx.try_iter());
+        self.unread.len()
     }
 
     /// The request lines of `op` sent so far (taken out).

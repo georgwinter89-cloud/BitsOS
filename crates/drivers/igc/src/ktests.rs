@@ -87,48 +87,8 @@ fn wait_link(d: &Igc, up: bool, limit_ns: u64) -> bool {
     true
 }
 
-/// Receives until `want` accepts a frame or `WAIT_NS` passes; `resend` runs at the start and every `every_ns`.
-fn exchange(d: &Igc, every_ns: u64, mut resend: impl FnMut() -> Result<(), DevError>, mut want: impl FnMut(&[u8]) -> bool) -> Result<bool, String> {
-    let start = time::now_ns();
-    let mut next = start;
-    let mut buf = alloc::vec![0u8; 2048];
-    while time::now_ns() - start < WAIT_NS {
-        if time::now_ns() >= next {
-            match resend() {
-                Ok(()) | Err(DevError::Timeout) => {}
-                Err(e) => return Err(format!("send failed: {e:?}")),
-            }
-            next = time::now_ns() + every_ns;
-        }
-        while let Some(n) = d.receive(&mut buf) {
-            if want(&buf[..n]) {
-                return Ok(true);
-            }
-        }
-        d.poll();
-        hal::cpu::spin_hint();
-    }
-    Ok(false)
-}
-
 fn arp_gateway(d: &Igc, emergency: bool) -> Result<[u8; 6], String> {
-    let mac = d.mac_bytes();
-    let req = frames::arp_request(mac, GUEST_IP, GATEWAY);
-    let mut gw = None;
-    let got = exchange(d, 500_000_000, || {
-        if emergency {
-            if d.poll_tx(&req) { Ok(()) } else { Err(DevError::Io) }
-        } else {
-            d.transmit(&req)
-        }
-    }, |f| {
-        gw = frames::parse_arp_reply(f, mac, GATEWAY);
-        gw.is_some()
-    })?;
-    if !got {
-        return Err("no ARP reply from 10.0.2.2 within 5 s".into());
-    }
-    gw.ok_or_else(|| "ARP reply without MAC".into())
+    frames::arp_gateway(d, GUEST_IP, GATEWAY, WAIT_NS, emergency)
 }
 
 fn probe() -> TestResult {
@@ -253,7 +213,7 @@ fn dhcp() -> TestResult {
     let disc = frames::dhcp_discover(mac, xid);
     let mut offer = None;
     let mut tries = 0u32;
-    let got = exchange(&d, 1_000_000_000, || {
+    let got = frames::exchange(&*d, WAIT_NS, 1_000_000_000, || {
         tries += 1;
         d.transmit(&disc)
     }, |f| {

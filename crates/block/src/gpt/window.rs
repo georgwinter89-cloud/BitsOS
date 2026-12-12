@@ -352,10 +352,9 @@ pub fn port_rule(window: Option<(u64, u64)>, boot: Option<(u64, u64)>, port: (u6
 /// May the boot volume bitsboot came from, the partition of `start..start + blocks` on an NVMe disk, be written
 /// (pure; fs-fat asks it before /boot there takes writes)? Only when it is exactly the EFI System partition
 /// `nvme_boot=` names on the disk that holds `nvme_data=`'s armed window, and the table still passes that window's
-/// check with both keys. `keys`: `boot_keys()`, `esp`: `esp_key()`, `armed`: the disk's window, `named`: the ESP it
-/// was armed with. Err: the first rule that failed.
-#[allow(clippy::too_many_arguments)]
-pub fn boot_esp(keys: &Result<Key, Why>, esp: &Result<Option<Key>, Why>, armed: Option<(u64, u64)>, named: Option<(u64, u64)>, total: u64, scan: &Scan, start: u64, blocks: u64) -> Result<(), &'static str> {
+/// check with both keys. `keys`: `boot_keys()`, `esp`: `esp_key()`. Err: the first rule that failed.
+pub fn boot_esp(keys: &Result<Key, Why>, esp: &Result<Option<Key>, Why>, disk: &BootDisk<'_>, start: u64, blocks: u64) -> Result<(), &'static str> {
+    let BootDisk { armed, named, total, scan } = *disk;
     let key = match keys {
         Ok(k) => k,
         Err(Why::NoWriteKey) => return Err("CONFIG.TXT has no nvme_write=on"),
@@ -386,6 +385,16 @@ pub fn boot_esp(keys: &Result<Key, Why>, esp: &Result<Option<Key>, Why>, armed: 
         return Err("the boot volume is not the EFI System partition nvme_boot= names");
     }
     Ok(())
+}
+
+/// The disk a boot volume lies on, as `boot_esp` checks it: its armed window, the ESP that window was armed
+/// with, its size in blocks and its partition table now.
+#[derive(Clone, Copy)]
+pub struct BootDisk<'a> {
+    pub armed: Option<(u64, u64)>,
+    pub named: Option<(u64, u64)>,
+    pub total: u64,
+    pub scan: &'a Scan,
 }
 
 /// `lba..lba + n` lies inside `(first, blocks)`, and it is not empty.
@@ -602,7 +611,7 @@ mod tests {
     fn the_boot_volume_on_the_disk_is_only_the_named_esp() {
         let (scan, data, esp) = lexar();
         let (armed, named) = (Some((20_000, 20_000)), Some((10_000, 10_000)));
-        let rule = |keys: Result<Key, Why>, e: Result<Option<Key>, Why>, armed, named, start, blocks| boot_esp(&keys, &e, armed, named, 40_100, &scan, start, blocks);
+        let rule = |keys: Result<Key, Why>, e: Result<Option<Key>, Why>, armed, named, start, blocks| boot_esp(&keys, &e, &BootDisk { armed, named, total: 40_100, scan: &scan }, start, blocks);
         assert_eq!(rule(Ok(data.clone()), Ok(Some(esp.clone())), armed, named, 10_000, 10_000), Ok(()));
         let cases: Vec<(Result<Key, Why>, Result<Option<Key>, Why>, Option<(u64, u64)>, Option<(u64, u64)>, u64, u64, &str)> = vec![
             (Err(Why::NoWriteKey), Ok(Some(esp.clone())), armed, named, 10_000, 10_000, "nvme_write=on"),

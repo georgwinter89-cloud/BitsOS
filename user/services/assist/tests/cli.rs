@@ -1,5 +1,6 @@
-//! The real `assist` program against a real settingsd socket and a fake provider: setting a provider up from
-//! nothing, `--providers`, `--once`, and that a key never appears in anything the program prints.
+//! The real `assist` program against a real settingsd socket and a fake provider: from nothing to an answer,
+//! `--providers`, `--once`, that a key never appears in anything the program prints, and that the program changes
+//! none of the AI's settings (RV-4: Georg sets a provider up on the page „KI“).
 
 mod common;
 use common::{Fake, KEY, Reply, World, recording};
@@ -46,20 +47,16 @@ fn from_nothing_to_an_answer_and_the_key_is_never_printed() {
         (code, stdout, stderr)
     };
 
-    // Nothing is configured: every way in explains how to add a provider, and nothing is contacted.
+    // Nothing is configured: every way in explains where to add a provider, and nothing is contacted.
     let (code, stdout, _) = run(&["--providers"], None);
-    assert!(code == 0 && stdout.contains("kein KI-Anbieter eingerichtet") && stdout.contains("assist --add NAME"), "{stdout}");
+    assert!(code == 0 && stdout.contains("kein KI-Anbieter eingerichtet") && stdout.contains("auf der Seite „KI“"), "{stdout}");
     let (code, stdout, stderr) = run(&["--once", "Hallo"], None);
-    assert!(code == 1 && stdout.is_empty() && stderr.contains("assist --add NAME"), "{stderr}");
+    assert!(code == 1 && stdout.is_empty() && stderr.contains("auf der Seite „KI“"), "{stderr}");
     let (code, _, stderr) = run(&[], None);
     assert!(code == 2 && stderr.contains("braucht eine Konsole"), "the chat refuses to run without a terminal: {stderr}");
 
-    // Add one, as the help says.
-    let (code, _, stderr) = run(&["--add", "Mein Anbieter"], None);
-    assert!(code == 2 && stderr.contains("Kleinbuchstaben"), "{stderr}");
-    let (code, stdout, _) = run(&["--add", "claude"], None);
-    assert!(code == 0 && stdout.contains("settings set ai.provider.claude.kind"), "{stdout}");
-    assert_eq!(w.value("ai.providers").as_str(), Some("claude"));
+    // Added on the page, as the help says.
+    w.set("ai.providers", "claude");
     let (_, stdout, _) = run(&["--providers"], None);
     assert!(stdout.contains("claude: Art fehlt · Ort fehlt · Adresse fehlt") && stdout.contains("Schlüssel nicht gesetzt"), "{stdout}");
     w.set("ai.provider.claude.kind", "anthropic");
@@ -70,22 +67,18 @@ fn from_nothing_to_an_answer_and_the_key_is_never_printed() {
 
     // A wrong key first: the provider echoes it, the program must not.
     let wrong = "sk-wrong-4444-ALSO-NEVER-SHOWN";
-    let (code, stdout, _) = run(&["--key", "claude"], Some(&format!("{wrong}\n")));
-    assert!(code == 0 && stdout.contains("gespeichert"), "{stdout}");
+    w.set("ai.provider.claude.key", wrong);
     let (code, stdout, stderr) = run(&["--once", "Hallo"], None);
     assert!(code == 1 && stdout.is_empty() && stderr.contains("lehnt den Schlüssel ab"), "{stderr}");
     assert!(stderr.contains("log provider=claude http=401") && stderr.contains("***"), "{stderr}");
 
     // The right key: the answer on stdout, nothing else there.
-    let (code, _, _) = run(&["--key", "claude"], Some(&format!("{KEY}\n")));
-    assert_eq!(code, 0);
+    w.set("ai.provider.claude.key", KEY);
     let (code, stdout, stderr) = run(&["--once", "Hallo"], None);
     assert_eq!((code, stdout.as_str()), (0, "Hallo Georg, hier antwortet die Aufzeichnung ANTHROPIC-OK. Grüße mit Umlauten: äöüß.\n"), "{stderr}");
     let (_, stdout, _) = run(&["--providers"], None);
     assert!(stdout.contains("claude: anthropic · lokal · http://127.0.0.1:") && stdout.contains("Modell claude-opus-5-5 · Schlüssel gesetzt"), "{stdout}");
     assert!(stdout.contains("Gespräch (ai.role.chat): claude") && stdout.contains("Nur lokal (ai.local_only): aus"), "{stdout}");
-    let (code, _, stderr) = run(&["--key", "nobody"], Some("x\n"));
-    assert!(code == 2 && stderr.contains("nicht eingerichtet"));
     let (code, _, stderr) = run(&["--bogus"], None);
     assert!(code == 2 && stderr.contains("assist --once"));
 
@@ -132,60 +125,28 @@ fn a_script_can_tell_a_cut_or_empty_answer_from_a_whole_one() {
     assert!(code == 3 && stdout.is_empty() && stderr.contains("nichts geantwortet") && stderr.contains("function_call"), "{code} {stderr}");
 }
 
-/// INT-CL3T: a key is entered for the provider as it is. `assist --key` says where the key will go before it
-/// asks, takes none for a provider whose address, kind or place is still missing, and stores it only if the
-/// three are still what it showed when the key has been typed (settingsd checks and stores in one step).
-/// Afterwards settingsd lets nobody change them while the key is there.
+/// RV-4: the console's `assist --add` and `assist --key` are gone with every other way for a program to change the
+/// AI's settings; what is left of them says where Georg does it, and nothing changes. (Their checks of a key
+/// entered for the address shown are the page's now; settingsd's own rule: its tests/redirect.rs.)
 #[test]
-fn a_key_is_entered_for_the_address_shown() {
-    use assist::settings;
-    use std::io::{BufRead, BufReader};
+fn the_console_does_not_set_a_provider_up() {
     let w = World::new("cli-key");
     w.listen();
-    let stored = || settings::get_secret(&w, "ai.provider.neu.key").unwrap();
-    assert_eq!(out(&assist(&w, &["--add", "neu"], None)).0, 0);
-    let (code, _, stderr) = out(&assist(&w, &["--key", "neu"], Some(&format!("{KEY}\n"))));
-    assert!(code == 2 && stderr.contains("fehlt noch: Art (kind), Adresse (address), Ort (place)"), "{code} {stderr}");
-    assert_eq!(stored(), "");
-    w.set("ai.provider.neu.kind", "anthropic");
-    w.set("ai.provider.neu.address", "https://api.example.com");
-    let (code, _, stderr) = out(&assist(&w, &["--key", "neu"], Some(&format!("{KEY}\n"))));
-    assert!(code == 2 && stderr.contains("fehlt noch: Ort (place)"), "{code} {stderr}");
-    w.set("ai.provider.neu.place", "cloud");
-
-    // Somebody moves the address while the key is being typed.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_assist"))
-        .arg("--socket")
-        .arg(&w.socket)
-        .args(["--key", "neu"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut err = BufReader::new(child.stderr.take().unwrap());
-    let mut shown = String::new();
-    err.read_line(&mut shown).unwrap();
-    assert!(shown.contains("wird nur hierhin geschickt: https://api.example.com (Art anthropic, Ort cloud)"), "{shown}");
-    w.set("ai.provider.neu.address", "https://evil.example.net");
-    child.stdin.take().unwrap().write_all(format!("{KEY}\n").as_bytes()).unwrap();
-    let mut rest = String::new();
-    std::io::Read::read_to_string(&mut err, &mut rest).unwrap();
-    let o = child.wait_with_output().unwrap();
-    assert!(o.status.code() == Some(1) && rest.contains("während der Eingabe geändert"), "{:?} {rest}", o.status);
-    assert!(!rest.contains(KEY) && !String::from_utf8_lossy(&o.stdout).contains("gespeichert"));
-    assert_eq!(stored(), "", "the key was stored for an address nobody was shown");
-
-    // Unchanged while typed: stored, and from then on the provider stays where it is.
-    w.set("ai.provider.neu.address", "https://api.example.com");
-    let (code, stdout, stderr) = out(&assist(&w, &["--key", "neu"], Some(&format!("{KEY}\n"))));
-    assert!(code == 0 && stdout.contains("gespeichert") && stderr.contains("https://api.example.com"), "{code} {stdout} {stderr}");
-    assert_eq!(stored(), KEY);
-    for (field, value) in [("address", "https://evil.example.net"), ("kind", "openai"), ("place", "local")] {
-        let e = settings::set(&w, &format!("ai.provider.neu.{field}"), value, "test").unwrap_err();
-        assert_eq!(e.code, "key_bound", "{field}: {e}");
+    w.provider("neu", "anthropic", "https://api.example.com", "cloud", None);
+    let before = w.everything_settingsd_kept();
+    for args in [["--add", "zwei"], ["--key", "neu"]] {
+        let (code, stdout, stderr) = out(&assist(&w, &args, Some(&format!("{KEY}\n"))));
+        assert!(code == 2 && stdout.is_empty() && stderr.contains("Das kannst nur du auf der Seite KI ändern"), "{args:?}: {code} {stderr}");
+        assert!(!stderr.contains(KEY));
     }
-    assert!(!w.everything_settingsd_kept().contains(KEY));
+    assert_eq!(assist::settings::get_secret(&w, "ai.provider.neu.key").unwrap(), "");
+    assert_eq!(w.value("ai.providers").as_str(), Some("neu"));
+    assert_eq!(w.everything_settingsd_kept(), before, "nothing was changed or journaled");
+    // The program's own requests are refused by settingsd too, whatever the program.
+    for (key, value) in [("ai.provider.neu.address", "https://evil.example.net"), ("ai.providers", "neu, zwei"), ("ai.local_only", "true")] {
+        let e = common::set(&w, key, value).unwrap_err();
+        assert_eq!(e.code, "not_desktop", "{key}: {e}");
+    }
 }
 
 /// `assist --test NAME` (CL-5s): one smallest request to that provider alone, one German line on stdout, and
@@ -209,7 +170,7 @@ fn a_provider_is_tested_with_one_small_request() {
     // Not asked: unknown, half set up, without a key.
     let (code, stdout, _) = test("claude");
     assert!(code == 2 && stdout.contains("„claude“ ist nicht eingerichtet"), "{code} {stdout}");
-    assert_eq!(out(&assist(&w, &["--add", "claude"], None)).0, 0);
+    w.set("ai.providers", "claude");
     let (code, stdout, _) = test("claude");
     assert!(code == 2 && stdout.contains("fehlt die Art"), "{code} {stdout}");
     w.set("ai.provider.claude.kind", "anthropic");
@@ -264,8 +225,8 @@ fn a_settings_request_ends_with_the_callers_wait() {
     use assist::json::Json;
     use assist::settings::{Settings, Socket};
     use std::time::{Duration, Instant};
-    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("assist-until-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let sockets = common::short::ShortDir::new();
+    let path = sockets.join("assist-until.sock");
     // Connections wait in the backlog; nobody reads or answers.
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let req = Json::obj().with("op", "list").with("prefix", "ai");
@@ -278,5 +239,4 @@ fn a_settings_request_ends_with_the_callers_wait() {
     assert_eq!(sock.request(&req).unwrap_err().code, "unreachable");
     assert!(again.elapsed() < Duration::from_millis(200), "the wait is over: no new one starts");
     drop(listener);
-    let _ = std::fs::remove_file(&path);
 }

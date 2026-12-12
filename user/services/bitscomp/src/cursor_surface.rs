@@ -17,13 +17,17 @@ use smithay::wayland::shm::with_buffer_contents;
 use crate::cursor_theme::{CursorImage, scale_nearest};
 use crate::hwcursor::{HW_MAX, Want};
 
-/// The surface's hotspot (surface-local, logical), as the client last set it.
+/// A panic under smithay's lock of a cursor surface's data would have ended bitscomp's loop (one thread runs every
+/// Wayland handler), so a running bitscomp never meets that lock poisoned.
+pub const HOTSPOT_LOCK: &str = "the cursor surface's data is never left locked by a panic";
+
+/// The surface's hotspot (surface-local, logical), as the client last set it; (0, 0) before it set one.
 pub fn hotspot(surface: &WlSurface) -> (i32, i32) {
     with_states(surface, |st| {
-        st.data_map
-            .get::<CursorImageSurfaceData>()
-            .map(|d| d.lock().map(|a| (a.hotspot.x, a.hotspot.y)).unwrap_or_default())
-            .unwrap_or_default()
+        st.data_map.get::<CursorImageSurfaceData>().map_or((0, 0), |d| {
+            let a = d.lock().expect(HOTSPOT_LOCK);
+            (a.hotspot.x, a.hotspot.y)
+        })
     })
 }
 

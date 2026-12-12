@@ -296,11 +296,11 @@ fn iqk_failures_become_events() {
 #[test]
 fn the_event_log_is_capped() {
     let mut st = RfkState::new();
-    st.set_event_cap(2);
+    st.events.set_cap(2);
     for path in 0..5 {
         st.push(RfkEvent::MsbkTimeout { path });
     }
-    assert_eq!(st.events_dropped(), 3);
+    assert_eq!(st.events.dropped(), 3);
     assert_eq!(
         st.take_events(),
         [

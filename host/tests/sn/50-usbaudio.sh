@@ -6,6 +6,10 @@
 #  B: sn.usb.unplug (usb_audio_unplug_test=on): QMP device_del pulls the usb-audio while a client plays, the
 #     mixer goes back to the jack, device_add plugs one in again (its own WAV), the mixer follows ->
 #     usbcheck.py unplug: headset, jack, headset in order, nothing twice, nothing garbled.
+# proves: USB audio plays every frame once in order through the mixer, and an unplug while playing moves to the jack and back without loss or garbage
+# run: gate
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 LANE="${BITSOS_LANE:-sn}"

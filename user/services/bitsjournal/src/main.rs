@@ -8,7 +8,9 @@ use std::process::exit;
 
 const USAGE: &str = "usage: bitsjournal COMMAND
   serve [--once]            the service init starts: keeps /dev/bitsos/events in /data/system/journal
-  query [key=value ...]     events (or kind=metrics) from the journal, keys as the MCP tool journal takes them:
+  query [--dir D] [key=value ...]
+                            events (or kind=metrics) from the journal (or a copy of it in D, as the host's
+                            datalese.sh makes it), keys as the MCP tool journal takes them:
                             since=/until= (unix seconds), level= subsystem= name= fields='a=1 b>2' source= boot=
                             order=newest max= agg=
   segments                  the journal's files, oldest first";
@@ -18,8 +20,19 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("serve") => exit(serve::serve(args.get(1).map(String::as_str) == Some("--once"))),
         Some("query") => {
+            let (dir, keys) = match args.get(1).map(String::as_str) {
+                Some("--dir") => match args.get(2) {
+                    Some(d) => (d.as_str(), &args[3..]),
+                    None => {
+                        eprintln!("{USAGE}");
+                        exit(2)
+                    }
+                },
+                _ => (DIR, &args[1..]),
+            };
+            let dir = Path::new(dir);
             let mut pairs: Vec<(String, Json)> = Vec::new();
-            for a in &args[1..] {
+            for a in keys {
                 let Some((k, v)) = a.split_once('=') else {
                     eprintln!("{USAGE}");
                     exit(2)
@@ -35,10 +48,24 @@ fn main() {
                 eprintln!("bitsjournal: {e}");
                 exit(2)
             });
-            let off = std::fs::read_to_string(Path::new(DIR).join("state")).ok().and_then(|t| serve::State::parse(&t)).map_or(60, |s| s.off_min);
+            // Without the service's state file (or with one it cannot use) Europe/Berlin's standard offset.
+            let off = match std::fs::read_to_string(dir.join("state")) {
+                Ok(t) => serve::State::parse(&t).map_or_else(
+                    || {
+                        eprintln!("bitsjournal: {}/state: not understood; times in UTC+1", dir.display());
+                        serve::DEFAULT_OFF_MIN
+                    },
+                    |s| s.off_min,
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => serve::DEFAULT_OFF_MIN,
+                Err(e) => {
+                    eprintln!("bitsjournal: {}/state: {e}; times in UTC+1", dir.display());
+                    serve::DEFAULT_OFF_MIN
+                }
+            };
             let out = match q.kind {
-                query::Kind::Events => query::events(&q, Path::new(DIR), &[], off),
-                query::Kind::Metrics => query::metrics(&q, Path::new(DIR), &[], off),
+                query::Kind::Events => query::events(&q, dir, &[], off),
+                query::Kind::Metrics => query::metrics(&q, dir, &[], off),
             };
             println!("{out}");
         }

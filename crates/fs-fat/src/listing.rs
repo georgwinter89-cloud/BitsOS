@@ -6,7 +6,7 @@
 //! - the first entry whose first byte is 0x00 ends the directory: entries behind it are not shown;
 //! - deleted entries (0xE5) and half-deleted sets are skipped; the volume label lives only in the root.
 
-use crate::dirent::{self, Entry, ATTR_LFN, ATTR_VOLUME, DELETED, ENTRY};
+use crate::dirent::{self, Entry, ATTR_DIR, ATTR_LFN, ATTR_VOLUME, DELETED, ENTRY};
 use crate::name;
 use alloc::vec::Vec;
 
@@ -78,7 +78,10 @@ pub fn parse(raw: &[u8]) -> Listing {
         }
         let a = acc.take();
         if attr & ATTR_VOLUME != 0 {
-            if out.label.is_none() {
+            // blkid's search_fat_label (libblkid/src/superblocks/vfat.c): only a plain volume entry, not one that
+            // is also a directory, and none that points at a cluster.
+            let plain = attr & (ATTR_VOLUME | ATTR_DIR) == ATTR_VOLUME && e[20..22] == [0, 0] && e[26..28] == [0, 0];
+            if plain && out.label.is_none() {
                 let mut l = [0u8; 11];
                 l.copy_from_slice(&e[..11]);
                 out.label = Some(l);
@@ -172,6 +175,19 @@ mod tests {
         assert_eq!(names(&[lab, dot, nt]), ["demo.asm"]);
         let b: Vec<u8> = [lab].iter().flatten().copied().collect();
         assert_eq!(parse(&b).label, Some(*b"BITSOS     "));
+        // blkid's rule: a volume entry that is also a directory, or points at a cluster, is no label.
+        let mut voldir = short(b"VOLDIR     ");
+        voldir[11] = ATTR_VOLUME | ATTR_DIR;
+        let mut clus = short(b"CLUSTER    ");
+        clus[11] = ATTR_VOLUME;
+        clus[26] = 5;
+        let mut high = short(b"HIGH       ");
+        high[11] = ATTR_VOLUME;
+        high[20] = 1;
+        let b: Vec<u8> = [voldir, clus, high, lab, nt].iter().flatten().copied().collect();
+        let l = parse(&b);
+        assert_eq!(l.label, Some(*b"BITSOS     "));
+        assert_eq!(l.items.len(), 1, "no volume entry is shown as a file");
         // a long name with '/' falls back to the short one
         assert_eq!(names(&long("a/b", b"AB~1       ")), ["AB~1"]);
         assert!(names(&vec![]).is_empty());

@@ -27,8 +27,9 @@ impl Linux {
     }
 }
 
+/// A sysfs attribute; one a device does not have is empty, one that cannot be read is noted and empty too.
 fn read_trim(p: &Path) -> String {
-    std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
+    crate::ui::report_absent(std::fs::read_to_string(p), || format!("cannot read {}", p.display())).map(|s| s.trim().to_string()).unwrap_or_default()
 }
 
 /// A mountinfo field with its octal escapes (`\040` for a space) undone.
@@ -38,7 +39,9 @@ fn unescape(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
-            out.push(u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 4]).unwrap_or("0"), 8).unwrap_or(b'?'));
+            let v = b[i + 1..i + 4].iter().fold(0u16, |v, c| v * 8 + u16::from(c - b'0'));
+            // Above \377 is no byte: the table is not the kernel's.
+            out.push(u8::try_from(v).unwrap_or(b'?'));
             i += 4;
         } else {
             out.push(b[i]);
@@ -64,44 +67,74 @@ fn mounts(text: &str) -> Vec<Mount> {
         .collect()
 }
 
-/// Names of the block devices that are this disk, its partitions, and everything stacked on them.
-fn family(sys_block: &Path, disk_node: &Path, name: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+/// Something of sysfs that may not be there (a kernel without the attribute): NotFound is `None`, any other error is
+/// one, with the path.
+fn strict<T>(r: io::Result<T>, p: &Path) -> Result<Option<T>, String> {
+    crate::ui::absent(r).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// The entries of a sysfs folder; one that is not there has none, one that cannot be listed is an error.
+fn entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
+    let Some(rd) = strict(std::fs::read_dir(dir), dir)? else { return Ok(Vec::new()) };
+    rd.map(|e| e.map_err(|e| format!("{}: {e}", dir.display()))).collect()
+}
+
+/// The disk's entry at `path` (its type `kind`) is a partition: a folder with a `partition` file (the disk's other
+/// entries are attributes and folders).
+fn is_partition(kind: io::Result<std::fs::FileType>, path: &Path) -> Result<bool, String> {
+    if !kind.map_err(|x| format!("{}: {x}", path.display()))?.is_dir() {
+        return Ok(false);
+    }
+    let p = path.join("partition");
+    Ok(strict(std::fs::metadata(&p), &p)?.is_some_and(|m| m.is_file()))
+}
+
+/// Devices a disk's family may have (partitions and what is stacked on them, the disk itself counted).
+const MAX_FAMILY: usize = 256;
+
+/// Names of the block devices that are this disk, its partitions, and everything stacked on them, and their
+/// major:minor numbers. What cannot be read is an error: a disk in use could look free.
+fn family(sys_block: &Path, disk_node: &Path, name: &str) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
     let mut names = BTreeSet::from([name.to_string()]);
     let mut devs = BTreeSet::new();
     let mut todo: Vec<PathBuf> = vec![disk_node.to_path_buf()];
-    if let Ok(rd) = std::fs::read_dir(disk_node) {
-        for e in rd.flatten() {
-            if e.path().join("partition").is_file() {
-                names.insert(e.file_name().to_string_lossy().into_owned());
-                todo.push(e.path());
-            }
+    for e in entries(disk_node)? {
+        if is_partition(e.file_type(), &e.path())? {
+            names.insert(e.file_name().to_string_lossy().into_owned());
+            todo.push(e.path());
         }
     }
     let mut seen = BTreeSet::new();
     while let Some(n) = todo.pop() {
-        if !seen.insert(n.clone()) || seen.len() > 256 {
+        if !seen.insert(n.clone()) {
             continue;
         }
-        let dev = read_trim(&n.join("dev"));
-        if !dev.is_empty() {
-            devs.insert(dev);
+        // A family this large is no stick's; judged on a part of it, a disk in use could look free.
+        if seen.len() > MAX_FAMILY {
+            return Err(format!("more than {MAX_FAMILY} devices sit on {name}"));
         }
-        if let Ok(rd) = std::fs::read_dir(n.join("holders")) {
-            for h in rd.flatten() {
-                let hn = h.file_name().to_string_lossy().into_owned();
-                names.insert(hn.clone());
-                todo.push(sys_block.join(&hn));
+        let dev = n.join("dev");
+        if let Some(d) = strict(std::fs::read_to_string(&dev), &dev)? {
+            let d = d.trim();
+            if !d.is_empty() {
+                devs.insert(d.to_string());
             }
         }
+        for h in entries(&n.join("holders"))? {
+            let hn = h.file_name().to_string_lossy().into_owned();
+            names.insert(hn.clone());
+            todo.push(sys_block.join(&hn));
+        }
     }
-    (names, devs)
+    Ok((names, devs))
 }
 
 impl Linux {
     fn disk(&self, name: &str, mounts: &[Mount], swaps: &[String]) -> Option<Disk> {
         let sys_block = self.p("sys/block");
         let link = sys_block.join(name);
-        let node = std::fs::canonicalize(&link).ok()?;
+        // A disk gone since the folder was listed is not listed; another error is noted and the disk is left out too.
+        let node = crate::ui::report_absent(std::fs::canonicalize(&link), || format!("cannot resolve {}", link.display()))?;
         node.join("device").exists().then_some(())?;
         let size = read_trim(&node.join("size")).parse::<u64>().ok()? * 512;
         let removable = read_trim(&node.join("removable")) == "1";
@@ -122,10 +155,16 @@ impl Linux {
                 model = read_trim(&u.join("product"));
             }
         }
-        let (names, devs) = family(&sys_block, &node, name);
-        let ours = |m: &Mount| devs.contains(&m.dev) || m.source.strip_prefix("/dev/").is_some_and(|s| names.contains(s) || names.contains(s.trim_start_matches("mapper/")));
         let mut system = None;
         let mut mounted = Vec::new();
+        let (names, devs) = match family(&sys_block, &node, name) {
+            Ok(f) => f,
+            Err(e) => {
+                system = Some(format!("its partitions or what is stacked on them cannot be read ({e})"));
+                Default::default()
+            }
+        };
+        let ours = |m: &Mount| devs.contains(&m.dev) || m.source.strip_prefix("/dev/").is_some_and(|s| names.contains(s) || names.contains(s.trim_start_matches("mapper/")));
         for m in mounts.iter().filter(|m| ours(m)) {
             if SYSTEM_MOUNTS.contains(&m.point.as_str()) {
                 system.get_or_insert(format!("it holds the running system's {} ({})", m.point, m.source));
@@ -157,8 +196,12 @@ impl Devices for Linux {
         let sys_block = self.p("sys/block");
         let rd = std::fs::read_dir(&sys_block).map_err(|e| format!("{}: {e}", sys_block.display()))?;
         let ms = mounts(&std::fs::read_to_string(self.p("proc/self/mountinfo")).map_err(|e| format!("mountinfo: {e}"))?);
-        let swaps: Vec<String> = std::fs::read_to_string(self.p("proc/swaps")).unwrap_or_default().lines().skip(1).filter_map(|l| l.split_whitespace().next().map(unescape)).collect();
-        let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        // No /proc/swaps is a kernel without swap; one that cannot be read offers no disk, as the Windows scan does.
+        let swaps_file = self.p("proc/swaps");
+        let swaps = strict(std::fs::read_to_string(&swaps_file), &swaps_file).map_err(|e| format!("{e}; no disk is offered"))?.unwrap_or_default();
+        let swaps: Vec<String> = swaps.lines().skip(1).filter_map(|l| l.split_whitespace().next().map(unescape)).collect();
+        // An entry that cannot be read is noted; its disk is not listed, as before.
+        let mut names: Vec<String> = rd.filter_map(|e| crate::ui::report(e, || format!("cannot list {}", sys_block.display()))).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         // USB disks that say "fixed" are listed too, as not offered, so a stick that does is not simply missing.
         Ok(names.iter().filter_map(|n| self.disk(n, &ms, &swaps)).filter(|d| d.usb).collect())
@@ -232,7 +275,7 @@ impl BlockDev for DevFile {
 
 /// Once the writes are on the stick, the device's cached pages go, so the read-back that follows reads the stick
 /// itself: a stick that is smaller than it says, or flash that fails, shows there instead of in RAM.
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "the one ioctl BLKFLSBUF, which std has no call for")]
 fn drop_cache(f: &std::fs::File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     // _IO(0x12, 97): write back and invalidate the block device's buffer cache (needs CAP_SYS_ADMIN, as writing does).

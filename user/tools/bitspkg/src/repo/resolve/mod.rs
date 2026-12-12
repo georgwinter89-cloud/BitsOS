@@ -9,20 +9,26 @@
 //! - Providers: the table (data/providers.txt), then the previous version's provider (pacman returns an
 //!   installed provider early, deps.c:719), then the first in repository order (pacman --noconfirm).
 //! - System packages and parts that are no program are refused (policy.rs); %OPTDEPENDS% are listed, never pulled.
+//! - A package below the top level that is only system services (its source's file list, files.rs) stays out of
+//!   the closure with what only it needed, as pacman's --assume-installed would count it, and so does an empty
+//!   package that only needed left-out ones (left_out.rs).
 //!
 //! `Closure::pacman` is the same walk without BitsOS's rules and table: it must equal `pacman -Sp`.
 
 pub mod dep;
+mod left_out;
 pub mod order;
 pub mod plan;
 pub mod policy;
 
+use super::files::Listed;
 use super::index::Index;
 use super::refresh::event;
 use super::sources::{self, Level};
 use super::syncdb::{self, Pkg};
+use crate::kind::{Kind, Refusal};
 use dep::Dep;
-pub use plan::{Choice, Optional, Plan, Planned, Rule};
+pub use plan::{Choice, LeftOut, Optional, Plan, Planned, Rule};
 use policy::{Prefs, Want};
 use std::collections::{HashMap, HashSet};
 
@@ -36,6 +42,8 @@ pub struct Entry<'a> {
     pub optdepends: Vec<Dep>,
     /// A field bitspkg cannot read: the package is refused when a closure needs it.
     pub broken: Option<String>,
+    /// What the source's file list says (files.rs), before anything is downloaded.
+    pub files: Listed,
 }
 
 /// The packages of the loaded sources a closure may use, in pacman's order: source order, then name
@@ -47,6 +55,8 @@ pub struct Universe<'a> {
     by_name: HashMap<&'a str, Vec<usize>>,
     by_provide: HashMap<String, Vec<usize>>,
     other_arch: HashMap<&'a str, (usize, &'a str)>,
+    /// Per source without file lists, why (the plan names it when one of its packages is in a closure).
+    pub lists_missing: Vec<Option<String>>,
 }
 
 fn deps(v: &[String], what: &str, broken: &mut Option<String>) -> Vec<Dep> {
@@ -64,7 +74,8 @@ fn deps(v: &[String], what: &str, broken: &mut Option<String>) -> Vec<Dep> {
 impl<'a> Universe<'a> {
     pub fn new(indexes: &'a [(String, Index)], level: Level) -> Universe<'a> {
         let arches = sources::arches(level);
-        let mut u = Universe { repos: indexes.iter().map(|(r, _)| r.clone()).collect(), level, entries: Vec::new(), by_name: HashMap::new(), by_provide: HashMap::new(), other_arch: HashMap::new() };
+        let lists_missing = indexes.iter().map(|(_, i)| i.files.as_ref().err().cloned()).collect();
+        let mut u = Universe { repos: indexes.iter().map(|(r, _)| r.clone()).collect(), level, entries: Vec::new(), by_name: HashMap::new(), by_provide: HashMap::new(), other_arch: HashMap::new(), lists_missing };
         for (ri, (_, idx)) in indexes.iter().enumerate() {
             for p in idx.pkgs.values() {
                 if !arches.contains(&p.arch.as_str()) {
@@ -83,7 +94,8 @@ impl<'a> Universe<'a> {
                 let optdepends = deps(&p.optdepends, "%OPTDEPENDS%", &mut opt_broken);
                 let i = u.entries.len();
                 u.by_name.entry(p.name.as_str()).or_default().push(i);
-                u.entries.push(Entry { repo: ri, pkg: p, depends, provides, conflicts, replaces, optdepends, broken });
+                let files = idx.files.as_ref().map_or(Listed::Unknown, |f| f.of(p));
+                u.entries.push(Entry { repo: ri, pkg: p, depends, provides, conflicts, replaces, optdepends, broken, files });
             }
         }
         for (i, e) in u.entries.iter().enumerate() {
@@ -164,13 +176,39 @@ impl Closure {
     /// One program's plan (plan 1.5). `what` is NAME or REPO/NAME; `previous` names the packages of the
     /// program's previous version (its provider choices are kept).
     pub fn resolve(what: &str, u: &Universe, prefs: &Prefs, previous: &[String]) -> Plan {
-        let p = Run::new(u, prefs, previous, true).plan(what);
-        event("pkg.resolve.done", &[("target", what), ("packages", &p.packages.len().to_string()), ("download", &p.download.to_string()), ("refused", &p.refused.len().to_string())]);
+        Self::resolve_with(what, &[], u, prefs, previous)
+    }
+    /// `resolve` with the Zusätze asked for (`with`, CR-PK-7a-2): each must be the text of one of the program's
+    /// %OPTDEPENDS% (`Optional::dep`, the version constraint included) and joins the closure with what it needs;
+    /// `Plan::with` names those taken.
+    pub fn resolve_with(what: &str, with: &[String], u: &Universe, prefs: &Prefs, previous: &[String]) -> Plan {
+        let p = Run::new(u, prefs, previous, true).plan(what, with);
+        event("pkg.resolve.done", &[("target", what), ("packages", &p.packages.len().to_string()), ("download", &p.download.to_string()), ("refused", &p.refused.len().to_string()), ("with", &p.with.len().to_string())]);
         p
     }
     /// pacman's closure alone: no table, no system or program rules (the comparison with `pacman -Sp`).
     pub fn pacman(what: &str, u: &Universe) -> Plan {
-        Run::new(u, &Prefs::none(), &[], false).plan(what)
+        Run::new(u, &Prefs::none(), &[], false).plan(what, &[])
+    }
+}
+
+/// Why a package is in the closure: data, so the shadow walk of left_out.rs reads the needer, never the text.
+#[derive(Clone, Copy, Debug)]
+enum Why<'a> {
+    Program,
+    /// A Zusatz of the named program.
+    Extra(&'a str),
+    /// A dependency of the named package.
+    Needed(&'a str),
+}
+
+impl std::fmt::Display for Why<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::Program => f.write_str("Programm"),
+            Why::Extra(t) => write!(f, "Zusatz (für {t})"),
+            Why::Needed(by) => write!(f, "gebraucht von {by}"),
+        }
     }
 }
 
@@ -179,22 +217,40 @@ struct Run<'u, 'a> {
     prefs: &'u Prefs,
     previous: HashSet<&'u str>,
     policy: bool,
+    /// The shadow walk of left_out.rs: its choices and refusals are no part of the plan, so no events.
+    quiet: bool,
     set: Vec<usize>,
     names: HashMap<&'a str, usize>,
     provs: HashMap<&'u str, Vec<usize>>,
-    why: HashMap<usize, String>,
+    why: HashMap<usize, Why<'a>>,
+    /// The packages left out (only system services), each with the packages that needed it.
+    left: Vec<(usize, Vec<String>)>,
     plan: Plan,
 }
 
 impl<'u, 'a> Run<'u, 'a> {
     fn new(u: &'u Universe<'a>, prefs: &'u Prefs, previous: &'u [String], policy: bool) -> Self {
-        Run { u, prefs, previous: previous.iter().map(String::as_str).collect(), policy, set: Vec::new(), names: HashMap::new(), provs: HashMap::new(), why: HashMap::new(), plan: Plan::default() }
+        Run {
+            u,
+            prefs,
+            previous: previous.iter().map(String::as_str).collect(),
+            policy,
+            quiet: false,
+            set: Vec::new(),
+            names: HashMap::new(),
+            provs: HashMap::new(),
+            why: HashMap::new(),
+            left: Vec::new(),
+            plan: Plan::default(),
+        }
     }
 
-    fn refuse(&mut self, name: &str, reason: String) {
+    fn refuse(&mut self, name: &str, kind: Kind, reason: String) {
         let name = dep::short(name);
-        event("pkg.resolve.refused", &[("name", &name), ("reason", &reason)]);
-        self.plan.refused.push((name, reason));
+        if !self.quiet {
+            event("pkg.resolve.refused", &[("name", &name), ("kind", kind.word()), ("reason", &reason)]);
+        }
+        self.plan.refused.push((name, Refusal::new(kind, reason)));
     }
 
     fn add(&mut self, e: usize) {
@@ -251,12 +307,14 @@ impl<'u, 'a> Run<'u, 'a> {
         let others = cands.iter().filter(|&&e| e != pick).map(|&e| format!("{}/{}", u.repo(e), u.name(e))).collect();
         let first = format!("{}/{}", u.repo(cands[0]), u.name(cands[0]));
         let c = Choice { dep: d.text(), needed_by: needed_by.to_string(), chosen: u.name(pick).to_string(), repo: u.repo(pick).to_string(), rule, others, first };
-        event("pkg.resolve.choice", &[("dep", &c.dep), ("chosen", &c.chosen), ("rule", rule.name()), ("needed_by", needed_by)]);
+        if !self.quiet {
+            event("pkg.resolve.choice", &[("dep", &c.dep), ("chosen", &c.chosen), ("rule", rule.name()), ("needed_by", needed_by)]);
+        }
         self.plan.choices.push(c);
         pick
     }
 
-    fn plan(mut self, what: &str) -> Plan {
+    fn plan(mut self, what: &str, with: &[String]) -> Plan {
         self.plan.target = what.to_string();
         let rules = policy::system_rules();
         let (repo, name) = match what.split_once('/') {
@@ -264,24 +322,24 @@ impl<'u, 'a> Run<'u, 'a> {
             None => (None, what),
         };
         if what.len() > NAME_MAX {
-            self.refuse(what, format!("Name länger als {NAME_MAX} Zeichen"));
+            self.refuse(what, Kind::NotFound, format!("Name länger als {NAME_MAX} Zeichen"));
             return self.plan;
         }
         if let Err(e) = syncdb::check_name(name) {
-            self.refuse(what, e);
+            self.refuse(what, Kind::NotFound, e);
             return self.plan;
         }
         if self.policy
             && let Some(r) = policy::system(&rules, name, true)
         {
-            self.refuse(name, format!("Das ist ein Systemteil, kein Programm: {r}"));
+            self.refuse(name, Kind::Policy, format!("Das ist ein Systemteil, kein Programm: {r}"));
             return self.plan;
         }
         let u = self.u;
         let top = match repo {
             Some(r) => match u.repos.iter().position(|x| x == r) {
                 None => {
-                    self.refuse(what, format!("die Quelle {r} ist nicht eingeschaltet ({})", u.repos.join(" ")));
+                    self.refuse(what, Kind::Policy, format!("die Quelle {r} ist nicht eingeschaltet ({})", u.repos.join(" ")));
                     return self.plan;
                 }
                 Some(ri) => u.by_name.get(name).and_then(|v| v.iter().copied().find(|&e| u.entries[e].repo == ri)),
@@ -290,29 +348,33 @@ impl<'u, 'a> Run<'u, 'a> {
         };
         let Some(top) = top else {
             let members = u.group(name);
-            let m = if members.is_empty() {
-                u.missing(&Dep::any(name))
+            let (kind, m) = if members.is_empty() {
+                (Kind::NotFound, u.missing(&Dep::any(name)))
             } else {
                 let more = if members.len() > GROUP_SHOWN { format!(" und {} weitere", members.len() - GROUP_SHOWN) } else { String::new() };
-                format!("{name} ist eine Paketgruppe, kein Programm ({} Pakete: {}{more}); bitte ein Programm daraus wählen", members.len(), members[..members.len().min(GROUP_SHOWN)].join(", "))
+                (Kind::Policy, format!("{name} ist eine Paketgruppe, kein Programm ({} Pakete: {}{more}); bitte ein Programm daraus wählen", members.len(), members[..members.len().min(GROUP_SHOWN)].join(", ")))
             };
-            self.refuse(name, m);
+            self.refuse(name, kind, m);
             return self.plan;
         };
         let tname = u.name(top);
         // walk() checks the packages it pulls in; the program's own fields are checked here (pacman never drops
         // a dependency silently, and deps() could not read this one).
         if let Some(b) = &u.entries[top].broken {
-            self.refuse(tname, format!("Das Paket hat ein unlesbares Feld: {b}"));
+            self.refuse(tname, Kind::Package, format!("Das Paket hat ein unlesbares Feld: {b}"));
             return self.plan;
         }
         if self.policy {
             if let Some(r) = policy::system(&rules, tname, true) {
-                self.refuse(tname, format!("Das ist ein Systemteil, kein Programm: {r}"));
+                self.refuse(tname, Kind::Policy, format!("Das ist ein Systemteil, kein Programm: {r}"));
                 return self.plan;
             }
             if let Some(kind) = policy::not_program(u.entries[top].pkg) {
-                self.refuse(tname, format!("Das ist kein Programm, nur ein Teil davon ({kind})"));
+                self.refuse(tname, Kind::Policy, format!("Das ist kein Programm, nur ein Teil davon ({kind})"));
+                return self.plan;
+            }
+            if let Listed::System(sys) = u.entries[top].files {
+                self.refuse(tname, Kind::Policy, format!("Das ist ein Systempaket, kein Programm ({sys})"));
                 return self.plan;
             }
             if policy::own_part(tname) {
@@ -321,18 +383,23 @@ impl<'u, 'a> Run<'u, 'a> {
                 self.plan.notes.push("Ob es ein Programm ist (Datei in usr/bin oder Eintrag in usr/share/applications), prüft bitspkg nach dem Laden an der Dateiliste".into());
             }
         }
-        self.why.insert(top, "Programm".into());
+        self.why.insert(top, Why::Program);
         self.walk(top);
         if !self.plan.refused.is_empty() {
             return self.finish_refused();
         }
+        self.extras(top, with);
+        if !self.plan.refused.is_empty() {
+            return self.finish_refused();
+        }
+        self.leave_out_empty();
         self.check_parts(&rules);
         let removed = self.conflicts();
         if !self.plan.refused.is_empty() {
             return self.finish_refused();
         }
         if removed.contains(&top) {
-            self.refuse(tname, "fällt durch einen Konflikt innerhalb des Programms weg".into());
+            self.refuse(tname, Kind::Conflict, "fällt durch einen Konflikt innerhalb des Programms weg".into());
             return self.finish_refused();
         }
         self.set.retain(|e| !removed.contains(e));
@@ -342,14 +409,63 @@ impl<'u, 'a> Run<'u, 'a> {
         if !self.plan.refused.is_empty() {
             return self.finish_refused();
         }
+        self.name_left_out();
         self.finish(top)
+    }
+
+    /// The Zusätze asked for: a name the program does not list is refused, never matched loosely (O9: the whole
+    /// text, constraint included); one already inside the closure counts as taken. pacman never pulls an
+    /// optional dependency into a transaction (`pacman -S pkg dep` takes it as a target of its own); in BitsOS
+    /// each program is its own closure (D8), so an extra lives in the program's tree.
+    fn extras(&mut self, top: usize, with: &[String]) {
+        let u = self.u;
+        let tname = u.name(top);
+        for w in with {
+            if self.plan.with.contains(w) {
+                continue;
+            }
+            let Some(d) = u.entries[top].optdepends.iter().find(|d| d.text() == *w) else {
+                let offered: Vec<String> = u.entries[top].optdepends.iter().map(Dep::text).collect();
+                let list = if offered.is_empty() { "keine".to_string() } else { offered.join(", ") };
+                self.refuse(w, Kind::Policy, format!("{w} ist kein Zusatz von {tname} (Zusätze: {list})"));
+                continue;
+            };
+            if !self.have(d) {
+                match self.resolvedep(d, "Zusatz") {
+                    Some(s) => {
+                        if let Some(b) = &u.entries[s].broken {
+                            let r = format!("Zusatz für {tname}, aber unlesbar: {b}");
+                            self.refuse(u.name(s), Kind::Package, r);
+                        }
+                        // Asked for by name: never left out quietly, refused with the reason.
+                        if let Listed::System(sys) = u.entries[s].files {
+                            self.refuse(u.name(s), Kind::Policy, format!("Zusatz für {tname}: ein Systempaket ({sys})"));
+                            continue;
+                        }
+                        self.why.insert(s, Why::Extra(tname));
+                        self.walk(s);
+                    }
+                    None => {
+                        let r = format!("Zusatz für {tname}: {}", u.missing(d));
+                        self.refuse(w, Kind::NotFound, r);
+                        continue;
+                    }
+                }
+            }
+            self.plan.with.push(w.clone());
+        }
     }
 
     /// deps.c:788 _alpm_resolvedeps, as a loop (no recursion: a hostile database's chain cannot overflow the
     /// stack). A package enters the closure before its dependencies, as in pacman's `resolved` list.
     fn walk(&mut self, top: usize) {
-        let u = self.u;
         self.add(top);
+        self.walk_from(top);
+    }
+
+    /// The dependencies below `top` (already in the set).
+    fn walk_from(&mut self, top: usize) {
+        let u = self.u;
         let mut stack: Vec<(usize, usize)> = vec![(top, 0)];
         while let Some(&mut (e, ref mut i)) = stack.last_mut() {
             let ds = &u.entries[e].depends;
@@ -364,19 +480,25 @@ impl<'u, 'a> Run<'u, 'a> {
                 continue;
             }
             let by = u.name(e);
+            if self.left_met(d, by) {
+                continue;
+            }
             match self.resolvedep(d, by) {
                 Some(s) => {
+                    if self.stays_out(s, by) {
+                        continue;
+                    }
                     if let Some(b) = &u.entries[s].broken {
                         let r = format!("gebraucht von {by}, aber unlesbar: {b}");
-                        self.refuse(u.name(s), r);
+                        self.refuse(u.name(s), Kind::Package, r);
                     }
-                    self.why.insert(s, format!("gebraucht von {by}"));
+                    self.why.insert(s, Why::Needed(by));
                     self.add(s);
                     stack.push((s, 0));
                 }
                 None => {
                     let r = format!("gebraucht von {by}: {}", u.missing(d));
-                    self.refuse(&d.text(), r);
+                    self.refuse(&d.text(), Kind::NotFound, r);
                 }
             }
         }
@@ -391,8 +513,8 @@ impl<'u, 'a> Run<'u, 'a> {
         for &e in self.set.clone().iter().skip(1) {
             let n = u.name(e);
             if let Some(r) = policy::system(rules, n, false) {
-                let w = self.why.get(&e).cloned().unwrap_or_default();
-                self.refuse(n, format!("{w}; {r}"));
+                let w = self.why.get(&e).map(Why::to_string).unwrap_or_default();
+                self.refuse(n, Kind::Policy, format!("{w}; {r}"));
             } else if n == "systemd" {
                 self.plan.notes.push("systemd kommt als Bibliotheksträger in den Programmbaum mit; es läuft dort nie als Init".into());
             }
@@ -439,7 +561,7 @@ impl<'u, 'a> Run<'u, 'a> {
                 self.plan.notes.push(format!("{na} fällt weg: {nb} bietet es selbst und verträgt sich nicht damit ({why})"));
                 event("pkg.resolve.conflict", &[("kept", nb), ("dropped", na), ("by", &why)]);
             } else {
-                self.refuse(na, format!("verträgt sich nicht mit {nb} ({why}); beide gehören zu diesem Programm"));
+                self.refuse(na, Kind::Conflict, format!("verträgt sich nicht mit {nb} ({why}); beide gehören zu diesem Programm"));
             }
         }
         for (a, b) in replaced {
@@ -458,10 +580,10 @@ impl<'u, 'a> Run<'u, 'a> {
         for &e in &set {
             for d in &u.entries[e].depends {
                 let n = d.name.as_str();
-                let met = self.names.get(n).is_some_and(|s| inside.contains(s) && u.sat(*s, d)) || self.provs.get(n).is_some_and(|v| v.iter().any(|s| inside.contains(s) && u.prov(*s, d)));
+                let met = self.names.get(n).is_some_and(|s| inside.contains(s) && u.sat(*s, d)) || self.provs.get(n).is_some_and(|v| v.iter().any(|s| inside.contains(s) && u.prov(*s, d))) || self.left.iter().any(|(l, _)| u.sat(*l, d));
                 if !met {
                     let r = format!("nach einem Konflikt fehlt {} für {}", d.text(), u.name(e));
-                    self.refuse(&d.text(), r);
+                    self.refuse(&d.text(), Kind::Conflict, r);
                 }
             }
         }
@@ -502,12 +624,13 @@ impl<'u, 'a> Run<'u, 'a> {
             let p = u.entries[e].pkg;
             // A lying database may claim sizes near 2^64: the sum is refused, never wrapped or a panic.
             let (Some(down), Some(inst)) = (self.plan.download.checked_add(p.csize), self.plan.installed.checked_add(p.isize)) else {
-                self.refuse(&p.name, format!("unplausible Größenangabe in der Quelle {} (%CSIZE% {}, %ISIZE% {}): zusammen mehr als 2^64 Bytes", u.repo(e), p.csize, p.isize));
+                self.refuse(&p.name, Kind::Package, format!("unplausible Größenangabe in der Quelle {} (%CSIZE% {}, %ISIZE% {}): zusammen mehr als 2^64 Bytes", u.repo(e), p.csize, p.isize));
                 return self.finish_refused();
             };
             self.plan.download = down;
             self.plan.installed = inst;
-            self.plan.packages.push(Planned { repo: u.repo(e).to_string(), name: p.name.clone(), version: p.version.clone(), csize: p.csize, isize: p.isize, why: self.why.get(&e).cloned().unwrap_or_default(), rust: p.rust() });
+            let listed = u.entries[e].files != Listed::Unknown;
+            self.plan.packages.push(Planned { repo: u.repo(e).to_string(), name: p.name.clone(), version: p.version.clone(), csize: p.csize, isize: p.isize, why: self.why.get(&e).map(Why::to_string).unwrap_or_default(), rust: p.rust(), listed });
         }
         for d in &u.entries[top].optdepends {
             let present = self.have(d);

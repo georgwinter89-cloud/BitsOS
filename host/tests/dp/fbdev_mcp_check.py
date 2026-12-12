@@ -6,7 +6,7 @@ Usage: fbdev_mcp_check.py <mcp host port> <token> <qmp socket> <run dir>
 Starts `/bin/abi-fbdev draw 31 3 hold` through MCP `run` (killed by the kernel after kill_after_ms), reads its
 "drawn a= b= band=r+n" line, then compares the MCP `screen` PNG with the program's own pattern (computed here,
 independently of the kernel) and with QMP screendump. After the kill: MCP `screen` == screendump again (console),
-and no longer the pattern. Exit 0 = green."""
+and no longer the pattern. Exit 0 = green. Wave 65: MCP is bitsmcp over TLS (host/tests/lib/mcp_tls.py)."""
 import base64
 import http.client
 import json
@@ -17,6 +17,8 @@ import sys
 import time
 import zlib
 from itertools import accumulate
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, QMP, RUN = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 next_id = 0
@@ -44,7 +46,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "dp2-scenario", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:

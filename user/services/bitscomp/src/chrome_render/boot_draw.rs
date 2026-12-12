@@ -105,6 +105,22 @@ pub struct Art {
     ring: Ring,
 }
 
+/// A helper thread's result; None when it could not start or panicked (both said), so the caller does its work on
+/// its own thread, as before.
+fn joined<T>(h: std::io::Result<std::thread::ScopedJoinHandle<'_, T>>) -> Option<T> {
+    match h.map(|h| h.join()) {
+        Ok(Ok(v)) => Some(v),
+        Ok(Err(_)) => {
+            crate::report::error("boot.thread_panicked", "a drawing thread of the boot scene panicked");
+            None
+        }
+        Err(e) => {
+            crate::report::error("boot.thread_unstarted", e);
+            None
+        }
+    }
+}
+
 impl Art {
     /// The ring (the dearest piece, ~40 ms on the Gaming-PC) is made on a thread of its own beside the fonts.
     pub fn new() -> Art {
@@ -115,7 +131,7 @@ impl Art {
             let text = Face::new(Typeface::Figtree, Weight::Regular, 20.0);
             let title = Word::new(Typeface::Bricolage, Weight::SemiBold, 80.0, "BitsOS", -0.01);
             // No thread (or a failed one): made here instead.
-            let ring = ring.ok().and_then(|h| h.join().ok()).unwrap_or_else(Ring::new);
+            let ring = joined(ring).unwrap_or_else(Ring::new);
             Art { mono, label, text, title, ring }
         })
     }
@@ -261,8 +277,8 @@ impl Scene {
         let base = top + (px(84) - (art.title.ascent - art.title.descent)) / 2;
         art.title.draw(f, self.ox + RING_CENTRE.0 - tw / 2, self.oy + base, INK, all);
         self.dot(f, px(52), px(47), all);
-        self.label(f, art, px(68), px(40), "BITSOS V2 · START", MUTED, false, all);
-        self.label(f, art, px(1824), px(1020), HINT, LINE_STRONG, true, all);
+        self.label(f, art, Anchor::left(px(68), px(40)), "BITSOS V2 · START", MUTED, all);
+        self.label(f, art, Anchor::right(px(1824), px(1020)), HINT, LINE_STRONG, all);
         self.header(f, v, art, band);
         for (i, r) in v.rows.iter().enumerate().take(rows_shown()) {
             self.row(f, art, i, r, band);
@@ -273,7 +289,14 @@ impl Scene {
 
     /// The whole picture, drawn in bands on up to 8 threads (each band equals the whole picture there).
     pub fn picture(&self, v: &View, art: &Art) -> Vec<u32> {
-        let n = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8) as i32;
+        let n = match std::thread::available_parallelism() {
+            Ok(n) => n.get(),
+            Err(e) => {
+                crate::report::error("boot.cpus_unknown", e);
+                1
+            }
+        }
+        .clamp(1, 8) as i32;
         let step = (self.h + n - 1) / n;
         let bands: Vec<Rect> = (0..n).map(|i| Rect::new(0, i * step, self.w, step.min(self.h - i * step))).filter(|r| !r.is_empty()).collect();
         let draw = |r: Rect| {
@@ -288,7 +311,7 @@ impl Scene {
                 .collect();
             let mut parts = vec![draw(bands[0])];
             for (h, &r) in handles.into_iter().zip(&bands[1..]) {
-                parts.push(h.ok().and_then(|h| h.join().ok()).unwrap_or_else(|| draw(r)));
+                parts.push(joined(h).unwrap_or_else(|| draw(r)));
             }
             parts
         });
@@ -335,8 +358,8 @@ impl Scene {
         self.rect(px(1200), px(36), px(1872) - px(1200), px(22))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn label(&self, f: &mut Frame, art: &Art, x: i32, top: i32, s: &str, color: u32, right: bool, clip: Rect) {
+    fn label(&self, f: &mut Frame, art: &Art, at: Anchor, s: &str, color: u32, clip: Rect) {
+        let Anchor { x, top, right } = at;
         let x = if right { x - art.label.width(s, LABEL_SPACING) } else { x };
         let base = art.label.baseline(top, px(14));
         art.label.text(f, self.ox + x, self.oy + base, s, color, LABEL_SPACING, clip);
@@ -348,7 +371,7 @@ impl Scene {
             return;
         }
         self.fill_bg(f, r);
-        self.label(f, art, px(1872), px(40), &v.header, MUTED, true, r);
+        self.label(f, art, Anchor::right(px(1872), px(40)), &v.header, MUTED, r);
     }
 
     fn row(&self, f: &mut Frame, art: &Art, i: usize, row: &Row, band: Rect) {
@@ -403,31 +426,56 @@ impl Scene {
             return;
         }
         self.fill_bg(f, r);
-        self.label(f, art, PROGRESS_LEFT, top, "SCHRITTE", MUTED, false, r);
+        self.label(f, art, Anchor::left(PROGRESS_LEFT, top), "SCHRITTE", MUTED, r);
         let (done, all) = v.progress;
-        self.label(f, art, PROGRESS_RIGHT, top, &format!("{done} / {all}"), ACCENT, true, r);
+        self.label(f, art, Anchor::right(PROGRESS_RIGHT, top), &format!("{done} / {all}"), ACCENT, r);
         let w = PROGRESS_RIGHT - PROGRESS_LEFT;
         let (x, h) = (self.ox + PROGRESS_LEFT, px(6));
         let y = self.oy + bar_top;
-        rrect(f, x, y, w, h, RAISED, 255, r);
+        rrect(f, x, y, w, h, Paint { color: RAISED, alpha: 255, clip: r });
         let fill = if all == 0 { 0 } else { w * done.min(all) as i32 / all as i32 };
         if fill > 0 {
-            rrect(f, x - 3, y - 3, fill + 6, h + 6, ACCENT, 46, r);
-            rrect(f, x, y, fill, h, ACCENT, 255, r);
+            rrect(f, x - 3, y - 3, fill + 6, h + 6, Paint { color: ACCENT, alpha: 46, clip: r });
+            rrect(f, x, y, fill, h, Paint { color: ACCENT, alpha: 255, clip: r });
         }
     }
 
     /// The live dot of the header (static, as the kernel draws it) with its soft glow.
     fn dot(&self, f: &mut Frame, cx: i32, cy: i32, clip: Rect) {
         let (cx16, cy16) = ((self.ox + cx) * 16, (self.oy + cy) * 16);
-        disc(f, cx16, cy16, 12 * 16, 14 * 16, ACCENT, 60, clip);
-        disc(f, cx16, cy16, 85, 16, ACCENT, 255, clip);
+        disc(f, cx16, cy16, 12 * 16, 14 * 16, Paint { color: ACCENT, alpha: 60, clip });
+        disc(f, cx16, cy16, 85, 16, Paint { color: ACCENT, alpha: 255, clip });
     }
 }
 
-/// A disc of radius `r16` (1/16 pixels) with an edge `soft16` wide, `color` at up to `alpha`.
-#[allow(clippy::too_many_arguments)]
-fn disc(f: &mut Frame, cx16: i32, cy16: i32, r16: i32, soft16: i32, color: u32, alpha: u32, clip: Rect) {
+/// Where a label sits: its left edge (or, `right`, its right edge) at `x`, its top at `top`.
+#[derive(Clone, Copy)]
+struct Anchor {
+    x: i32,
+    top: i32,
+    right: bool,
+}
+
+impl Anchor {
+    fn left(x: i32, top: i32) -> Anchor {
+        Anchor { x, top, right: false }
+    }
+    fn right(x: i32, top: i32) -> Anchor {
+        Anchor { x, top, right: true }
+    }
+}
+
+/// What a shape is painted with: `color` at up to `alpha`, inside `clip`.
+#[derive(Clone, Copy)]
+struct Paint {
+    color: u32,
+    alpha: u32,
+    clip: Rect,
+}
+
+/// A disc of radius `r16` (1/16 pixels) with an edge `soft16` wide.
+fn disc(f: &mut Frame, cx16: i32, cy16: i32, r16: i32, soft16: i32, paint: Paint) {
+    let Paint { color, alpha, clip } = paint;
     let reach = (r16 + soft16) / 16 + 1;
     let (cx, cy) = (cx16 / 16, cy16 / 16);
     for y in cy - reach..=cy + reach {
@@ -440,9 +488,9 @@ fn disc(f: &mut Frame, cx16: i32, cy16: i32, r16: i32, soft16: i32, color: u32, 
     }
 }
 
-/// A rounded bar (radius h/2) at up to `alpha`.
-#[allow(clippy::too_many_arguments)]
-fn rrect(f: &mut Frame, x: i32, y: i32, w: i32, h: i32, color: u32, alpha: u32, clip: Rect) {
+/// A rounded bar (radius h/2).
+fn rrect(f: &mut Frame, x: i32, y: i32, w: i32, h: i32, paint: Paint) {
+    let Paint { color, alpha, clip } = paint;
     let r16 = h * 8;
     for yy in y..y + h {
         for xx in x..x + w {

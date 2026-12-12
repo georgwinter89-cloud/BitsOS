@@ -165,3 +165,11 @@ impl<M: Machine> Card<M> {
         }
     }
 }
+
+#[cfg(test)]
+impl<M: Machine> Card<M> {
+    /// (failed restarts in a row, next restart time).
+    pub(crate) fn retry_info(&self) -> (u32, u64) {
+        (self.retries.load(Ordering::Relaxed), self.next_restart.load(Ordering::Relaxed))
+    }
+}

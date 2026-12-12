@@ -29,6 +29,10 @@ const FL_SYNC: u32 = 0x8;
 const FL_NODUMP: u32 = 0x40;
 const FL_NOATIME: u32 = 0x80;
 const FL_DIRSYNC: u32 = 0x1_0000;
+/// The flags FS_IOC_GETFLAGS shows (`EXT4_FL_USER_VISIBLE`, ext4.h:535): `EXT4_FL_USER_MODIFIABLE` (0x624BC0FF, the
+/// former EOFBLOCKS bit among them) and DIRTY, COMPRBLK, NOCOMPR, ENCRYPT, INDEX, VERITY, INLINE_DATA. Not HUGE_FILE,
+/// EA_INODE or the reserved bit.
+pub const FL_USER_VISIBLE: u32 = 0x725B_DFFF;
 /// Flags a new inode takes from its directory (`EXT4_FL_INHERITED`, ext4.h:533), without those V2 does not
 /// implement the meaning of (compression, data journaling, casefold, DAX); masked per type as
 /// `ext4_mask_flags` does (ext4.h:555: directories all, files without DIRSYNC/PROJINHERIT, others two).

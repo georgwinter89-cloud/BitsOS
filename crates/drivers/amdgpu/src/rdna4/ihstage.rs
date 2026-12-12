@@ -24,7 +24,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use rdna4_core::ih7::{self, Ring, f};
 use rdna4_core::nbreg;
-use rdna4_core::regmap::Reg;
 
 /// The system memory the stage asks for in one piece: both rings and the write-back page.
 pub const HOST_BYTES: u64 = 2 * ih7::RING_BYTES as u64 + IhPlace::WB_BYTES;
@@ -53,11 +52,6 @@ fn toggle(io: &mut Io, ring: Ring, on: bool) -> Result<(), Stop> {
     Ok(())
 }
 
-fn modify(io: &mut Io, r: Reg, f: impl Fn(u32) -> u32) -> Result<(), Stop> {
-    let v = io.read(r)?;
-    io.write(r, f(v))
-}
-
 pub fn run(s: &mut State, io: &mut Io, out: &mut Vec<String>) -> Result<(), Stop> {
     order(s)?;
     let Some(gart) = s.gart.as_mut() else { return Err(stop("Reihenfolge stimmt nicht", "no GART")) };
@@ -79,7 +73,7 @@ pub fn run(s: &mut State, io: &mut Io, out: &mut Vec<String>) -> Result<(), Stop
     toggle(io, Ring::Ring0, false)?;
     toggle(io, Ring::Ring1, false)?;
     io.write(nbreg::INTERRUPT_CNTL2, (gart.dummy >> 8) as u32)?;
-    modify(io, nbreg::INTERRUPT_CNTL, ih7::interrupt_cntl)?;
+    io.modify(nbreg::INTERRUPT_CNTL, ih7::interrupt_cntl)?;
     // The rings and the write-back page into the GART in one bind, with Linux's flush after a bind.
     let f = io.flush()?;
     let mc = gart.map(io.card.hw(), &f, "IH rings", &pages_of(sys, bytes), out).map_err(|e| stop("der Speicher für die Meldungen lässt sich nicht einbinden", format!("{e:?}")))?;
@@ -88,7 +82,7 @@ pub fn run(s: &mut State, io: &mut Io, out: &mut Vec<String>) -> Result<(), Stop
     // ih_v7_0_enable_ring :237-280, ring 0 then ring 1.
     io.write(ih7::RB_BASE, (place.ring_mc[0] >> 8) as u32)?;
     io.write(ih7::RB_BASE_HI, (place.ring_mc[0] >> 40) as u32 & 0xFF)?;
-    modify(io, ih7::RB_CNTL, |v| ih7::rb_cntl(Ring::Ring0, v, true))?;
+    io.modify(ih7::RB_CNTL, |v| ih7::rb_cntl(Ring::Ring0, v, true))?;
     io.write(ih7::RB_WPTR_ADDR_LO, place.wptr_mc(Ring::Ring0) as u32)?;
     io.write(ih7::RB_WPTR_ADDR_HI, (place.wptr_mc(Ring::Ring0) >> 32) as u32 & 0xFFFF)?;
     io.write(ih7::RB_WPTR, 0)?;
@@ -96,18 +90,18 @@ pub fn run(s: &mut State, io: &mut Io, out: &mut Vec<String>) -> Result<(), Stop
     io.write(ih7::DOORBELL_RPTR, ih7::doorbell_rptr(ih7::DOORBELL_RING0))?;
     io.write(ih7::RB_BASE_RING1, (place.ring_mc[1] >> 8) as u32)?;
     io.write(ih7::RB_BASE_HI_RING1, (place.ring_mc[1] >> 40) as u32 & 0xFF)?;
-    modify(io, ih7::RB_CNTL_RING1, |v| ih7::rb_cntl(Ring::Ring1, v, true))?;
+    io.modify(ih7::RB_CNTL_RING1, |v| ih7::rb_cntl(Ring::Ring1, v, true))?;
     io.write(ih7::RB_WPTR_RING1, 0)?;
     io.write(ih7::RB_RPTR_RING1, 0)?;
     io.write(ih7::DOORBELL_RPTR_RING1, ih7::doorbell_rptr(ih7::DOORBELL_RING1))?;
     // "update doorbell range for ih ring 0", the storm client, the flood control, the MSI storm delay.
-    modify(io, nbreg::DOORBELL_ENTRY_1, ih7::doorbell_range)?;
-    modify(io, ih7::STORM_CLIENT_LIST_CNTL, |v| f::CLIENT18_IS_STORM_CLIENT.put(v, 1))?;
-    modify(io, ih7::INT_FLOOD_CNTL, |v| f::FLOOD_CNTL_ENABLE.put(v, 1))?;
-    modify(io, ih7::MSI_STORM_CTRL, |v| f::MSI_STORM_DELAY.put(v, 3))?;
+    io.modify(nbreg::DOORBELL_ENTRY_1, ih7::doorbell_range)?;
+    io.modify(ih7::STORM_CLIENT_LIST_CNTL, |v| f::CLIENT18_IS_STORM_CLIENT.put(v, 1))?;
+    io.modify(ih7::INT_FLOOD_CNTL, |v| f::FLOOD_CNTL_ENABLE.put(v, 1))?;
+    io.modify(ih7::MSI_STORM_CTRL, |v| f::MSI_STORM_DELAY.put(v, 3))?;
     // "Redirect the interrupts to IH RB1 for dGPU".
-    modify(io, ih7::RING1_CLIENT_CFG_INDEX, |v| f::CFG_INDEX.put(v, 0))?;
-    modify(io, ih7::RING1_CLIENT_CFG_DATA, ih7::ring1_client_cfg)?;
+    io.modify(ih7::RING1_CLIENT_CFG_INDEX, |v| f::CFG_INDEX.put(v, 0))?;
+    io.modify(ih7::RING1_CLIENT_CFG_DATA, ih7::ring1_client_cfg)?;
     // "enable interrupts", then force_update_wptr_for_self_int(adev, 0, 8, true) :92-125.
     toggle(io, Ring::Ring0, true)?;
     toggle(io, Ring::Ring1, true)?;

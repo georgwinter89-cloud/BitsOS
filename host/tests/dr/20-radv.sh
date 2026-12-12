@@ -10,9 +10,17 @@
 # Needs the musl sysroot for the image's /bin/sh, the shell v2_radv.py runs everything through: V2_SYSROOT=<dir> or
 # user/sysroot/out/sysroot, built here when it is missing. Anything missing: RED, naming it, before the image is built.
 # No xtask change: the tree and the probe go onto the stick image here, the FAT image is made again larger from
-# xtask's ESP tree.
+# xtask's ESP tree. On a host with the RX 9070 XT (the Gaming-PC) nothing runs (Georg 27.11.2026: the card stays
+# untouched from CachyOS, and the V2 half needs the host's transcript): a RED with that reason before anything is
+# built (plan/KNOWN-REDS.md, class environment).
+# proves: real libdrm and RADV meet the fake GPU's render node on V2: drmprobe agrees with the host's amdgpu and vulkaninfo ends with an exit code, past memory allocation
+# run: fullrun
+# vcpus: 4
+# mem: 4G
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 ROOT=$PWD
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/dr-20-radv}"
 mkdir -p "$RUN_DIR/host"
@@ -27,6 +35,9 @@ STAGE=${MESA_STAGE:-$ROOT/user/ports/mesa/out/mesa}
 if [ -z "${MESA_STAGE:-}" ] && [ ! -d "$STAGE" ]; then
     STAGE=$(awk '$1 == "tree" && $2 == "mesa" { sub(/^host:/, "", $3); print $3 }' user/packaging/manifest.txt)
 fi
+. host/tests/dr/lib-card.bash
+CARD=$(host_9070xt)
+[ -z "$CARD" ] || { red_9070xt "$CARD"; exit 1; }
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 export V2_SYSROOT=${V2_SYSROOT:-$ROOT/user/sysroot/out/sysroot}
 if [ ! -f "$V2_SYSROOT/usr/lib/libc.a" ] && [ -x user/sysroot/build.sh ]; then
@@ -47,7 +58,7 @@ cat "$RUN_DIR/host/drmprobe.txt"
 grep -q "^drm: an AMD PCI device with a render node: yes" "$RUN_DIR/host/drmprobe.txt" \
   || { echo "RED: this host has no amdgpu render node to compare with"; exit 1; }
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=warn,syscall=info,drm=debug;screen=1280x800;drm=fake"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=warn,syscall=info,drm=debug;screen=1280x800;drm=fake"
 ESP=$CARGO_TARGET_DIR/xtask/esp-$NAME
 IMG=$CARGO_TARGET_DIR/xtask/$NAME.img
 rm -rf "$ESP/BITSOS2/mesa" "$ESP/BITSOS2/drtest"

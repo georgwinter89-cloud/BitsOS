@@ -66,7 +66,8 @@ pub fn label<T: ReadWriteSeek>(fs: &FileSystem<T>) -> String {
 
 /// Path components compare case-insensitively on FAT; this finds an entry's stored name.
 pub fn find<'b, T: ReadWriteSeek>(dir: &Dir<'b, T>, name: &str) -> Option<fatfs::DirEntry<'b, T>> {
-    dir.iter().flatten().find(|e| e.file_name().eq_ignore_ascii_case(name))
+    // An entry that cannot be read ends the listing (fatfs stops there), as it always did; it is noted.
+    dir.iter().filter_map(|e| crate::ui::report(e, || format!("cannot list a stick folder for {name}"))).find(|e| e.file_name().eq_ignore_ascii_case(name))
 }
 
 pub fn exists<T: ReadWriteSeek>(root: &Dir<T>, path: &str) -> bool {
@@ -123,20 +124,19 @@ pub fn read_small<T: ReadWriteSeek>(root: &Dir<T>, path: &str, max: u64) -> io::
     let mut v = Vec::new();
     (&mut f).take(max + 1).read_to_end(&mut v)?;
     if v.len() as u64 > max {
-        return Err(io::Error::other(format!("{path} is larger than {max} bytes")));
+        // Its own kind: a PIN too large to name a generation is no pin, a CONFIG.TXT that large stops.
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, format!("{path} is larger than {max} bytes")));
     }
     Ok(v)
 }
 
 /// Removes `path` and everything below it (nothing when it does not exist).
 pub fn remove_tree<T: ReadWriteSeek>(root: &Dir<T>, path: &str) -> io::Result<()> {
-    let Ok(d) = root.open_dir(path) else {
-        return match root.remove(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            r => r,
-        };
-    };
-    let names: Vec<(String, bool)> = d.iter().flatten().filter(|e| e.file_name() != "." && e.file_name() != "..").map(|e| (e.file_name(), e.is_dir())).collect();
+    // Not a folder: removed as a file; any error but "not there" comes back from that.
+    let Ok(d) = root.open_dir(path) else { return crate::ui::absent(root.remove(path)).map(drop) };
+    // An entry that cannot be read ends the listing, as always: what was listed goes, and the folder's own remove
+    // then fails on what is left. The entry's error is noted, it says why.
+    let names: Vec<(String, bool)> = d.iter().filter_map(|e| crate::ui::report(e, || format!("cannot list {path}"))).filter(|e| e.file_name() != "." && e.file_name() != "..").map(|e| (e.file_name(), e.is_dir())).collect();
     for (n, dir) in names {
         let p = format!("{path}/{n}");
         if dir { remove_tree(root, &p)? } else { root.remove(&p)? }

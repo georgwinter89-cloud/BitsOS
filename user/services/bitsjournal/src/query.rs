@@ -6,7 +6,7 @@
 use crate::fields::FieldFilter;
 use crate::line::{self, Item};
 use crate::store::{self, BlockHead};
-use crate::{local_time, store::Segment};
+use crate::{local_time, log_warn, store::Segment};
 use mcpreg::Json;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -154,7 +154,13 @@ pub struct Scan {
 /// line)` until it returns false.
 pub fn scan(dir: &Path, pending: &[(u64, String)], since_ms: u64, until_ms: u64, mut f: impl FnMut(u64, &str) -> bool) -> Scan {
     let mut st = Scan::default();
-    let segs: Vec<Segment> = store::segments(dir).unwrap_or_default();
+    // What could not be read is said here, not in the answer, which stays as it was (decision for Georg,
+    // cleanup-survey.md: the answer could name the segments it could not read).
+    let segs: Vec<Segment> = store::segments(dir).unwrap_or_else(|e| {
+        log_warn(&format!("query.segments_unreadable: {}: {e}; answered without the stored lines", dir.display()));
+        Vec::new()
+    });
+    let (mut unreadable, mut stopped) = (Vec::new(), false);
     for (i, s) in segs.iter().enumerate() {
         let ends = segs.get(i + 1).map(|n| n.start_s);
         // A segment of a boot without a wall clock (named in seconds since boot) is always read: a boot query
@@ -165,7 +171,7 @@ pub fn scan(dir: &Path, pending: &[(u64, String)], since_ms: u64, until_ms: u64,
         }
         st.segments += 1;
         let mut go = true;
-        let _ = store::walk(&s.path, |h: &BlockHead, at, file| {
+        let walked = store::walk(&s.path, |h: &BlockHead, at, file| {
             if !h.overlaps(since_ms, until_ms) {
                 return Ok(true);
             }
@@ -183,9 +189,19 @@ pub fn scan(dir: &Path, pending: &[(u64, String)], since_ms: u64, until_ms: u64,
             }
             Ok(true)
         });
-        if !go {
-            return st;
+        if let Err(e) = walked {
+            unreadable.push(format!("{}: {e}", s.path.display()));
         }
+        if !go {
+            stopped = true;
+            break;
+        }
+    }
+    if !unreadable.is_empty() {
+        log_warn(&format!("query.segment_unreadable: {} segments read only up to an error: {}", unreadable.len(), unreadable.join("; ")));
+    }
+    if stopped {
+        return st;
     }
     for (b, l) in pending {
         if !f(*b, l) {

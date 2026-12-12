@@ -3,7 +3,8 @@
 //! (their pages themselves are the device's requests), compared byte by byte after a replay and after a remount.
 
 use super::disk::*;
-use super::flight::{bounded, pattern, read_all, step, MIB};
+use super::gate::{bounded, LIMIT};
+use super::flight::{pattern, read_all, step, MIB};
 use super::util::*;
 use super::write::file;
 use crate::errno::EIO;
@@ -228,7 +229,7 @@ fn a_freeze_and_an_unlink_with_the_data_at_the_disk() {
     let writer = std::thread::spawn(move || step(&w, gone, 0, &d, MIB as u64));
     ld.wait_inside(1);
     let w = v.clone();
-    assert_eq!(bounded("an unlink", move || w.remove(ROOT, b"gone", gone)), Ok(()));
+    assert_eq!(bounded("an unlink", LIMIT, move || w.remove(ROOT, b"gone", gone)).unwrap(), Ok(()));
     ld.shut.store(false, Ordering::Release);
     let _ = writer.join().unwrap();
     v.flush().unwrap();

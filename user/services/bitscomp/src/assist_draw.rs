@@ -7,6 +7,7 @@ use crate::assist_layout::{CardKind, LINE, Look, Part, SMALL, Style, button_font
 use crate::canvas::Canvas;
 use crate::chrome_draw::Px;
 use crate::deco::hud;
+use crate::install_draw::Press;
 use crate::layout::Rect;
 use crate::text::{Family, Weight};
 use crate::theme::{Style as Label, Theme, alpha};
@@ -22,6 +23,7 @@ fn mark_colour(s: ToolState, t: &Theme) -> crate::theme::Rgba {
 
 pub fn conversation(c: &mut Canvas, p: &Px, t: &Theme, l: &Look) {
     let (tf, sf, bf) = (text_font(t), small_font(t), button_font(t));
+    let pen = crate::page_draw::Pen { p, t, font: &bf };
     let top = |lh: i32, f: &crate::text::Font| (p.v(lh as f32) as i32 - f.height()) / 2;
     for b in &l.bubbles {
         c.rrect(p.b(*b), p.v(10.0), alpha(t.accent_soft, 0.75));
@@ -71,8 +73,8 @@ pub fn conversation(c: &mut Canvas, p: &Px, t: &Theme, l: &Look) {
         match &card.kind {
             CardKind::Question { yes, no, yes_picked, armed, note } => {
                 // Ja is pale until it counts (a second after the card came or moved).
-                crate::install_draw::button(c, p, t, *yes, "Ja", *yes_picked, *armed && l.hover == Some(Part::Yes), *armed);
-                crate::install_draw::button(c, p, t, *no, "Nein", !*yes_picked, l.hover == Some(Part::No), true);
+                crate::install_draw::button(c, p, t, *yes, "Ja", Press { focus: *yes_picked, hover: *armed && l.hover == Some(Part::Yes), live: *armed });
+                crate::install_draw::button(c, p, t, *no, "Nein", Press { focus: !*yes_picked, hover: l.hover == Some(Part::No), live: true });
                 let mut ny = y + 6;
                 for line in note {
                     let at = p.r(Rect { x, y: ny, w: 1, h: SMALL });
@@ -112,8 +114,8 @@ pub fn conversation(c: &mut Canvas, p: &Px, t: &Theme, l: &Look) {
         let ch = tf.height();
         c.fill(at.x + x, at.y + (at.h - ch) / 2, p.line().round() as i32 + 1, ch, t.accent);
     }
-    crate::page_draw::button(c, p, t, l.new, crate::assist_layout::NEW_TEXT, l.hover == Some(Part::New), true, &bf);
-    crate::page_draw::button(c, p, t, l.send, l.send_label, l.hover == Some(Part::Send), l.live, &bf);
+    crate::page_draw::button(c, &pen, l.new, crate::assist_layout::NEW_TEXT, l.hover == Some(Part::New), true);
+    crate::page_draw::button(c, &pen, l.send, l.send_label, l.hover == Some(Part::Send), l.live);
     side(c, p, t, l);
 }
 
@@ -121,6 +123,7 @@ pub fn conversation(c: &mut Canvas, p: &Px, t: &Theme, l: &Look) {
 /// trash's notice.
 fn side(c: &mut Canvas, p: &Px, t: &Theme, l: &Look) {
     let (tf, sf, bf) = (text_font(t), small_font(t), button_font(t));
+    let pen = crate::page_draw::Pen { p, t, font: &bf };
     if let Some(h) = l.chats_head {
         c.text_fit(&sf, p.r(h), "Chats", t.muted);
     }
@@ -146,7 +149,7 @@ fn side(c: &mut Canvas, p: &Px, t: &Theme, l: &Look) {
         c.text_fit(&sf, p.r(Rect { x: tx, y: s.switch.y + LINE, w, h: SMALL }), &format!("gerade: {}", s.now), t.muted);
     }
     if l.levels.is_empty() {
-        crate::page_draw::button(c, p, t, l.pill, &l.pill_text, l.hover == Some(Part::Level), true, &bf);
+        crate::page_draw::button(c, &pen, l.pill, &l.pill_text, l.hover == Some(Part::Level), true);
     }
     for (lv, r) in &l.levels {
         let on = l.pill_text.starts_with(lv.name());

@@ -64,8 +64,6 @@ pub const ECHO_ROOM: usize = crate::ldisc::BUF_SIZE;
 /// and never grow under their spin locks, where the heap can neither reclaim nor fall back to single frames
 /// (a large block there brought the kernel down on the Mini-PC, 11.11.2026; see net's `sock::unix::fill`).
 const TO_MASTER_CAP: usize = TO_MASTER_MAX + ECHO_ROOM + 4096;
-/// How long a blocked read or write sleeps before it asks whether its program is being ended (B4).
-pub(crate) const SLICE_NS: u64 = 50_000_000;
 /// Bytes handed to the line discipline per step (its lock is held for one step).
 const FEED_PIECE: usize = 512;
 pub(crate) const SIG_MAX: u64 = 64;
@@ -532,7 +530,7 @@ pub(crate) fn get_i32(mem: &dyn UserMem, arg: u64) -> Result<i32, Errno> {
     if mem.read(arg, &mut b) { Ok(i32::from_le_bytes(b)) } else { Err(EFAULT) }
 }
 
-/// A blocked pty read or write asks this between its slices.
+/// A blocked pty read or write looks at this with its condition (the signal's sender wakes it).
 pub(crate) fn ended() -> bool {
     vfs::dentry::interrupted() || crate::program_ended()
 }
@@ -621,9 +619,10 @@ pub(crate) fn hung_mask() -> u32 {
     Events::IN | Events::OUT | Events::ERR | Events::HUP | Events::RDNORM | Events::WRNORM
 }
 
-/// TIOCGPTPEER's path for the syscall layer (change request IN-7 CR2): the slave node's name if `f` is an open
-/// pty master (`ptm_open_peer` opens it with the caller's flags); None for any other file.
-pub fn peer_path(f: &dyn File) -> Option<String> {
+/// Host tests: the slave node's name if `f` is an open pty master (the node TIOCGPTPEER's `open_peer` opens);
+/// None for any other file.
+#[cfg(test)]
+pub(crate) fn peer_path(f: &dyn File) -> Option<String> {
     master_pair(f).map(|p| p.path())
 }
 

@@ -105,22 +105,34 @@ impl Default for Sys {
 /// The journal's series for the page's: (page series, journal series, how many to add up).
 const DAY: [(&str, &str); 4] = [("cpu", "cpu.all.busy"), ("temp.cpu", "temp.tctl"), ("net.rx", ".rx_bytes"), ("net.tx", ".tx_bytes")];
 
+/// A query of the journal that could not run or failed; asked every five minutes, so reported once per change.
+static JOURNAL: crate::report::Latch = crate::report::Latch::new();
+
 /// The last 24 h from `bitsjournal query` (288 points of 5 min); None when the journal is not readable.
 fn journal_day(wall: i64) -> Option<Vec<(String, Vec<Option<f64>>)>> {
     let exe = ["/bin/bitsjournal", "/boot/BITSOS2/bin/bitsjournal"].into_iter().find(|p| std::path::Path::new(p).is_file())?;
     let out = std::process::Command::new(exe)
         .args(["query", "kind=metrics", "name=cpu.all.busy,temp.tctl,rx_bytes,tx_bytes", &format!("since={}", wall - 86_400), &format!("until={wall}"), "max=288"])
         .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
+        .output();
+    let out = match out {
+        Ok(o) if o.status.success() => o,
+        Ok(o) => {
+            JOURNAL.fail(exe, "system.journal_failed", || format!("path={exe} status={}", svcevents::q(&o.status.to_string())));
+            return None;
+        }
+        Err(e) => {
+            JOURNAL.fail(exe, "system.journal_failed", || format!("path={exe} err={}", svcevents::q(&e.to_string())));
+            return None;
+        }
+    };
+    JOURNAL.works(exe);
     let text = String::from_utf8_lossy(&out.stdout);
     let mut sums: HashMap<&str, Vec<Option<f64>>> = HashMap::new();
     for l in text.lines().skip(2) {
         let mut w = l.split_whitespace();
         let (Some(name), Some(_unit)) = (w.next(), w.next()) else { continue };
+        // A point that is no number ("-") is a gap in the series.
         let pts: Vec<Option<f64>> = w.map(|v| v.parse().ok()).collect();
         for (page, j) in DAY {
             let hit = if j.starts_with('.') { name.ends_with(j) } else { name == j };
@@ -184,7 +196,7 @@ impl App {
                     }
                     continue;
                 }
-                let w = *want.lock().unwrap_or_else(|e| e.into_inner());
+                let w = *crate::report::lock(&want);
                 let now = crate::sys_sample::now_s();
                 let snap = s.sample(w, now, crate::status::epoch_secs());
                 if tx.send(Msg::Snap(Box::new(snap))).is_err() {
@@ -225,13 +237,14 @@ impl App {
         // Only a System window Georg can see is sampled: not a minimised one, nor one on another workspace.
         let open = !views.is_empty() && self.sys_visible();
         let was = self.sys.open.swap(open, Ordering::Relaxed);
-        let mut cur = self.sys.want.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = crate::report::lock(&self.sys.want);
         let changed = *cur != w;
         *cur = w;
         drop(cur);
         // A click that changes nothing the worker reads must not cost an extra walk over /proc.
         if (changed || (open && !was)) && let Some(t) = &self.sys.wake {
-            let _ = t.send(());
+            // The worker ends only when the desktop's receiver is gone.
+            crate::report::receiver_may_be_gone(t.send(()));
         }
     }
 
@@ -501,8 +514,8 @@ impl App {
 
     /// Brings a window to the front: its workspace, out of the minimised ones, focused.
     pub(crate) fn sys_show_window(&mut self, w: &crate::win::Window) {
-        if !self.ws.all_windows().any(|x| x == w)
-            && let Some(i) = self.desk.parked.iter().position(|ws| ws.all_windows().any(|x| x == w))
+        if let Some(i) = self.room_holding(w)
+            && i != self.desk.active
         {
             self.ws_switch(i);
         }

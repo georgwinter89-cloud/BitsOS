@@ -1,5 +1,6 @@
 //! The socket server: one thread per client (R1: as many clients as come), a ticker for the resync. Requests are
-//! read with a size bound so a client cannot make settingsd hold an endless line.
+//! read with a size bound so a client cannot make settingsd hold an endless line, and with deadlines (RV-11) so a
+//! connection that stays silent, stops in the middle of a line or stops reading its answers ends.
 
 use crate::events::{Level, q};
 use crate::json::Json;
@@ -16,6 +17,24 @@ use std::time::Duration;
 
 /// The longest request line read (a registration of many keys fits easily); longer lines are refused.
 pub const REQUEST_MAX: usize = 1 << 20;
+
+/// How long a connection may stay silent before its next request (or the rest of one), and how long one
+/// answer may wait for a client that does not read it (RV-11: deadlines, no count of connections and no share
+/// per user). The write deadline is the one root services share (`usys::paced::WRITE_WAIT`, also bitsaccess's
+/// and bitspkgd's), the idle one [`IDLE`].
+#[derive(Clone, Copy, Debug)]
+pub struct Deadlines {
+    pub idle: Duration,
+    pub write: Duration,
+}
+
+/// How long settingsd and bitspkgd keep a connection silent between requests: their clients (the settings pages, a
+/// watch, a package run) hold one open while the user works, and a closed one only costs a reconnect.
+pub const IDLE: Duration = Duration::from_secs(600);
+
+impl Deadlines {
+    pub const SERVICE: Deadlines = Deadlines { idle: IDLE, write: usys::paced::WRITE_WAIT };
+}
 
 pub enum Line {
     Text(String),
@@ -75,23 +94,25 @@ impl Shared {
         Shared { reg: Mutex::new(reg), view }
     }
     pub fn view(&self) -> Arc<Registry> {
-        self.view.read().unwrap_or_else(|p| p.into_inner()).clone()
+        crate::read(&self.view).clone()
     }
     pub fn lock(&self) -> MutexGuard<'_, Registry> {
-        self.reg.lock().unwrap_or_else(|p| p.into_inner())
+        crate::lock(&self.reg)
     }
     pub fn publish(&self, r: &Registry) {
-        *self.view.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(r.snapshot());
+        *crate::write(&self.view) = Arc::new(r.snapshot());
     }
 }
 
 pub fn serve(listener: UnixListener, reg: Arc<Shared>) {
-    serve_by(listener, reg, Seen::settle)
+    serve_by(listener, reg, Seen::settle, Deadlines::SERVICE)
 }
 
-/// [`serve`] with the second step of the peer lookup given (tests bring one that hangs).
-pub fn serve_by(listener: UnixListener, reg: Arc<Shared>, settle: fn(Seen) -> Peer) {
+/// [`serve`] with the second step of the peer lookup given (tests bring one that hangs) and the deadlines.
+pub fn serve_by(listener: UnixListener, reg: Arc<Shared>, settle: fn(Seen) -> Peer, deadlines: Deadlines) {
     let r = reg.clone();
+    // decision for Georg, cleanup-survey.md: without this thread no timeout of the registry fires (a stick
+    // that came back, an abandoned write) and nothing says so.
     let _ = std::thread::Builder::new().name("settings-tick".into()).spawn(move || {
         loop {
             std::thread::sleep(Duration::from_secs(1));
@@ -113,7 +134,7 @@ pub fn serve_by(listener: UnixListener, reg: Arc<Shared>, settle: fn(Seen) -> Pe
                 let seen = peer::seen(&s);
                 if let Err(e) = std::thread::Builder::new()
                     .name("settings-client".into())
-                    .spawn(move || client(s, &settle(seen), &reg))
+                    .spawn(move || client(s, &settle(seen), &reg, deadlines))
                 {
                     // Out of threads: this client is dropped, the next one may succeed.
                     eprintln!("settingsd client.spawn_failed error={}", q(&e.to_string()));
@@ -127,7 +148,11 @@ pub fn serve_by(listener: UnixListener, reg: Arc<Shared>, settle: fn(Seen) -> Pe
     }
 }
 
-fn client(s: UnixStream, who: &Peer, reg: &Arc<Shared>) {
+fn client(s: UnixStream, who: &Peer, reg: &Arc<Shared>, d: Deadlines) {
+    if let Err(e) = s.set_read_timeout(Some(d.idle)).and_then(|()| s.set_write_timeout(Some(d.write))) {
+        reg.view().ev.emit(Level::Warn, "client.deadline_failed", &format!("error={}; the connection is closed", q(&e.to_string())));
+        return;
+    }
     let Ok(rs) = s.try_clone() else { return };
     let mut rd = BufReader::new(rs);
     let mut w = s;
@@ -141,7 +166,15 @@ fn client(s: UnixStream, who: &Peer, reg: &Arc<Shared>) {
                 }
                 continue;
             }
-            Ok(Line::End) | Err(_) => return,
+            Ok(Line::End) => return,
+            // The connection ends either way; a client that went or stayed idle past the timeout is no news.
+            Err(e) => {
+                use std::io::ErrorKind::{BrokenPipe, ConnectionReset, TimedOut, WouldBlock};
+                if !matches!(e.kind(), BrokenPipe | ConnectionReset | TimedOut | WouldBlock) {
+                    reg.view().ev.emit(Level::Warn, "client.read_failed", &format!("error={}", q(&e.to_string())));
+                }
+                return;
+            }
         };
         if line.trim().is_empty() {
             continue;
@@ -158,16 +191,25 @@ fn client(s: UnixStream, who: &Peer, reg: &Arc<Shared>) {
 }
 
 /// Streams change events until the client closes. A helper thread reads the client's side only to see the
-/// end; the sender checks for it every second.
+/// end; the sender checks for it every second. A watcher is silent by its nature (the compositor keeps one for
+/// its whole session), so the idle deadline ends here; the write deadline stays and drops a watcher that stops
+/// reading.
 fn watch(mut rd: BufReader<UnixStream>, mut w: UnixStream, reg: &Arc<Shared>, prefix: &str) {
+    if let Err(e) = rd.get_ref().set_read_timeout(None) {
+        reg.view().ev.emit(Level::Warn, "watch.deadline_failed", &format!("error={}; the watch is not started", q(&e.to_string())));
+        return;
+    }
     let (rx, lagged) = reg.view().watch(prefix);
     let closed = Arc::new(AtomicBool::new(false));
     let c = closed.clone();
-    let _ = std::thread::Builder::new().name("settings-watch-eof".into()).spawn(move || {
+    let eof = std::thread::Builder::new().name("settings-watch-eof".into()).spawn(move || {
         let mut sink = [0u8; 512];
         while matches!(rd.read(&mut sink), Ok(n) if n > 0) {}
         c.store(true, Ordering::Release);
     });
+    if let Err(e) = eof {
+        reg.view().ev.emit(Level::Warn, "watch.thread_failed", &format!("error={}; the watch ends at the first write after the client left", q(&e.to_string())));
+    }
     let hello = Json::obj().with("ok", true).with("watching", prefix).to_text();
     if writeln!(w, "{hello}").is_err() {
         return;
@@ -188,6 +230,13 @@ fn watch(mut rd: BufReader<UnixStream>, mut w: UnixStream, reg: &Arc<Shared>, pr
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    // The helper still reads a watcher that stopped reading itself (its read has no deadline): the end of
+    // the connection ends it too.
+    if let Err(e) = w.shutdown(std::net::Shutdown::Both)
+        && e.kind() != std::io::ErrorKind::NotConnected
+    {
+        reg.view().ev.emit(Level::Warn, "watch.shutdown_failed", &format!("error={}", q(&e.to_string())));
+    }
 }
 
 /// Binds the socket; refuses when another settingsd answers on it, removes a stale one otherwise.
@@ -198,15 +247,22 @@ pub fn bind(path: &Path, reg: &Registry) -> Result<UnixListener, String> {
     if UnixStream::connect(path).is_ok() {
         return Err(format!("another settingsd answers on {}", path.display()));
     }
-    let _ = std::fs::remove_file(path);
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        reg.ev.emit(Level::Warn, "socket.stale_kept", &format!("path={} error={}", q(&path.to_string_lossy()), q(&e.to_string())));
+    }
     // Every local program may talk to settingsd (programs MCP starts run as uid 1000; connect needs write
     // permission on the socket, linux-7.3.1/net/unix/af_unix.c:1201 unix_find_bsd); who may change what is B3's
     // policy (PM-3), not a file mode. bind gives 0777 & ~umask and init runs services with umask 022, so the
     // umask is 0111 for the bind alone (0666). Only this thread runs now; the workers are idle after load.
+    // A umask that cannot be set shows as the wrong mode below, which is mended or said (`socket.mode`).
     let old = usys::umask(0o111).ok();
     let l = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()));
-    if let Some(o) = old {
-        let _ = usys::umask(o);
+    if let Some(o) = old
+        && let Err(e) = usys::umask(o)
+    {
+        reg.ev.emit(Level::Warn, "umask.restore_failed", &format!("umask={o:o} error={e}"));
     }
     let l = l?;
     let mode = std::fs::metadata(path).map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777);

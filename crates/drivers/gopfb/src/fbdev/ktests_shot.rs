@@ -82,7 +82,11 @@ fn shot(fb: &Fb, r: Rect) -> Result<Result<u32, PictureError>, String> {
     }
 }
 
+/// The bounds' upper ends are wall-clock times: under a hypervisor the host's stolen time is in them, so they are
+/// judged on real hardware only (the Mini-PC's run without the desktop; CONTRACTS section 4, Georg 27.11.2026). The
+/// lower ends (a copy or a BEGIN waited at least the bound) hold under any host and are judged everywhere.
 fn steps(fb: &'static Arc<Fb>, run: &Arc<Run>) -> TestResult {
+    let hw = !hal::cpu::detect().hypervisor;
     let e = &ENGINE;
     let g = fb.g();
     let (w, h) = (g.width, g.height);
@@ -107,11 +111,11 @@ fn steps(fb: &'static Arc<Fb>, run: &Arc<Run>) -> TestResult {
     kassert!(failed.is_none(), "the holder: {failed:?}");
     seen.dedup();
     klog::event!(Info, "dp", "ktest.shot", shots = 24, frames = frames, held_begins = held, different = seen.len(), max_begin_ms = max_begin / MS);
-    // The proof that the shots overlapped the drawing (a loaded host draws fewer frames, the holder waits anyway).
-    kassert!(frames >= 16, "the holder drew only {frames} frames during 24 shots: the test proves nothing");
+    // The proof that the shots overlapped the drawing: BEGINs that waited for a copy. Not a count of frames: a host
+    // that holds the vCPUs back draws fewer of them, and the holder waits for the copies all the same.
     kassert!(held >= 12, "only {held} BEGINs waited for a copy: the shots did not overlap the drawing");
     kassert!(seen.len() >= 8, "only {} different frames in 24 shots", seen.len());
-    kassert!(max_begin < HOLD_MAX_NS + 30 * MS, "a BEGIN waited {} ms", max_begin / MS);
+    kassert!(!hw || max_begin < HOLD_MAX_NS + 30 * MS, "a BEGIN waited {} ms", max_begin / MS);
 
     // The look's own bound: 30 ms a band, so the copy gives up after about 100 ms and gives the buffer back.
     e.delay_ns.store(30 * MS, Ordering::Release);
@@ -120,10 +124,10 @@ fn steps(fb: &'static Arc<Fb>, run: &Arc<Run>) -> TestResult {
     let r = shot(fb, Rect::new(0, 0, w, h))?;
     let took = time::now_ns() - t;
     kassert!(r == Err(PictureError::NotWhole), "a copy past the bound: {r:?} after {} ms", took / MS);
-    kassert!(took >= HOLD_MAX_NS && took < HOLD_MAX_NS + 80 * MS, "it took {} ms", took / MS);
+    kassert!(took >= HOLD_MAX_NS && (!hw || took < HOLD_MAX_NS + 80 * MS), "it took {} ms", took / MS);
     kassert!(fb.direct.hold.reading().is_none(), "the buffer is still held after the copy gave up");
     let max_begin = run.max_begin_ns.load(Ordering::Acquire);
-    kassert!(max_begin < HOLD_MAX_NS + 30 * MS, "a BEGIN waited {} ms", max_begin / MS);
+    kassert!(!hw || max_begin < HOLD_MAX_NS + 30 * MS, "a BEGIN waited {} ms", max_begin / MS);
     let f = run.frames.load(Ordering::Acquire);
     kassert!(wait_for(SEC, || run.frames.load(Ordering::Acquire) > f + 10), "the holder stopped drawing after the copy gave up");
 
@@ -133,7 +137,7 @@ fn steps(fb: &'static Arc<Fb>, run: &Arc<Run>) -> TestResult {
     let r = shot(fb, Rect::new(0, 0, w, 16.min(h)))?;
     kassert!(r == Err(PictureError::NotWhole), "a copy the holder stopped waiting for: {r:?}");
     let max_begin = run.max_begin_ns.load(Ordering::Acquire);
-    kassert!(max_begin >= HOLD_MAX_NS - 10 * MS && max_begin < HOLD_MAX_NS + 30 * MS, "the longest BEGIN waited {} ms", max_begin / MS);
+    kassert!(max_begin >= HOLD_MAX_NS - 10 * MS && (!hw || max_begin < HOLD_MAX_NS + 30 * MS), "the longest BEGIN waited {} ms", max_begin / MS);
     kassert!(fb.direct.hold.reading().is_none(), "the buffer is still held");
     e.delay_ns.store(0, Ordering::Release);
     kassert!(matches!(shot(fb, Rect::new(0, 0, w, h))?, Ok(_)), "a shot after the bounds");
@@ -194,6 +198,10 @@ fn taken_back_while_waiting(fb: &'static Arc<Fb>, p: &Arc<proc::Process>) -> Tes
     Ok(())
 }
 
+/// A shot while a holder draws straight into the scanout buffers is one whole frame, never rows of two, and holds the
+/// holder's buffer no longer than `HOLD_MAX_NS`.
+///
+/// Judges time: the upper ends of the copy's and the BEGIN's bounds, on real hardware only (`steps`).
 fn shots() -> TestResult {
     if display::device().is_none() {
         return ktest::fail("no display (headless)");

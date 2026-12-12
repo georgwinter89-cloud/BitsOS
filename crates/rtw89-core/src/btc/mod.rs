@@ -202,17 +202,6 @@ impl BtcState {
     pub fn events(&self) -> &[BtcEvent] {
         self.events.as_slice()
     }
-    pub fn events_dropped(&self) -> u64 {
-        self.events.dropped()
-    }
-    pub fn set_event_cap(&mut self, cap: usize) {
-        self.events.set_cap(cap);
-        self.bt_reports.set_cap(cap);
-    }
-    /// The BT side's C2Hs noted since the last call (scoreboard, BT info)
-    pub fn take_bt_reports(&mut self) -> Vec<BtReport> {
-        self.bt_reports.take()
-    }
     pub fn bt_reports(&self) -> &[BtReport] {
         self.bt_reports.as_slice()
     }

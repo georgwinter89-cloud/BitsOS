@@ -1,0 +1,409 @@
+# WN-0 Wine 11.22 Notepad on a private kwin_wayland (Wayland driver, QPainter, the GPU hidden)
+# made by host/tests/wn/tools/strace-summary.py from: notepad.txt
+
+## syscalls by count
+  71747  poll
+  70930  ppoll
+  61406  read
+  56708  rt_sigprocmask
+  56641  clock_nanosleep
+  32829  close
+  29045  openat
+  28015  write
+  25434  epoll_pwait2
+  21164  statx
+  18013  getpid
+  13648  writev
+  11264  fstatfs
+  10910  mprotect
+  10245  ioctl
+   9001  readlink
+   7431  fstat
+   7417  mmap
+   7372  newfstatat
+   3104  pread64
+   2934  lseek
+   2357  fcntl
+   1856  recvmsg
+   1596  access
+   1497  getdents64
+   1353  sendmsg
+   1336  getxattr
+   1228  munmap
+   1151  faccessat2
+   1144  readlinkat
+    825  futex
+    818  brk
+    433  dup
+    294  tgkill
+    246  rt_sigreturn
+    190  pipe2
+    178  rt_sigaction
+    170  set_robust_list
+    170  fchdir
+    163  epoll_ctl
+    147  rseq
+    141  prctl
+    134  clone3
+     91  prlimit64
+     87  arch_prctl
+     85  madvise
+     65  setpriority
+     63  gettid
+     62  sched_setaffinity
+     61  sigaltstack
+     51  getrandom
+     45  exit
+     41  getuid
+     40  setsockopt
+     37  unlink
+     32  fgetxattr
+     32  symlink
+     26  sysinfo
+     24  open
+     24  dup2
+     24  umask
+     23  clone
+     23  socket
+     23  exit_group
+     18  uname
+     16  execve
+     16  geteuid
+     14  set_tid_address
+     14  kill
+     14  getegid
+     14  getgid
+     12  userfaultfd
+     12  wait4
+     12  socketpair
+     11  setsid
+     11  sendto
+     10  memfd_create
+     10  ftruncate
+     10  getsockopt
+      8  connect
+      7  bind
+      7  getsockname
+      6  pwrite64
+      6  getrusage
+      6  recvfrom
+      4  chdir
+      4  fsetxattr
+      3  sched_getaffinity
+      3  sched_yield
+      3  statfs
+      3  rename
+      2  mkdir
+      2  pselect6
+      2  times
+      2  getresuid
+      2  getresgid
+      2  eventfd2
+      2  sched_setscheduler
+      1  shutdown
+      1  chmod
+      1  listen
+      1  epoll_create
+      1  accept
+      1  getcwd
+      1  timerfd_create
+
+## failed calls
+   8532  readlink EINVAL
+   1336  getxattr ENODATA
+    964  newfstatat ENOENT
+    513  ioctl EPERM
+    294  ioctl ENOTTY
+    250  openat ENOENT
+    240  recvmsg EAGAIN
+    204  mmap ENOMEM
+    165  faccessat2 ENOENT
+     92  access ENOENT
+     71  openat EACCES
+     68  readlinkat ENOENT
+     54  newfstatat EACCES
+     50  close EBADF
+     32  fgetxattr ENODATA
+     26  readlink ENOENT
+     20  futex EAGAIN
+     19  mmap EEXIST
+     14  pread64 EISDIR
+     12  kill ESRCH
+     11  fstat EBADF
+     10  pread64 EBADF
+      9  access EACCES
+      4  futex ETIMEDOUT
+      4  setsockopt EPERM
+      4  unlink ENOENT
+      3  recvfrom EAGAIN
+      3  tgkill ESRCH
+      2  execve ENOENT
+      2  ioctl EOPNOTSUPP
+      2  mkdir EEXIST
+      1  rt_sigreturn EPERM
+      1  setpriority EACCES
+
+## ioctls by count
+   3791  NTSYNC_IOC_EVENT_RESET
+   2288  NTSYNC_IOC_CREATE_EVENT
+   2284  NTSYNC_IOC_EVENT_SET
+    794  NTSYNC_IOC_WAIT_ANY
+    515  NTSYNC_IOC_MUTEX_KILL
+    271  VFAT_IOCTL_READDIR_BOTH
+    193  FS_IOC_GETFLAGS
+     35  NTSYNC_IOC_MUTEX_UNLOCK
+     23  TCGETS2
+     23  NTSYNC_IOC_CREATE_MUTEX
+     12  UFFDIO_API
+      3  SIOCGIFHWADDR
+      3  SIOCGIFFLAGS
+      3  SIOCGIFMTU
+      2  SIOCGIWNAME
+      2  UDMABUF_CREATE
+      2  DMA_BUF_IOCTL_EXPORT_SYNC_FILE
+      1  NTSYNC_IOC_CREATE_SEM
+
+## /proc, /sys, /dev, /etc and /run paths
+  /dev/BLOCK  EACCES:6 ok:15
+  /dev/bus/usb  ok:1
+  /dev/dri  ok:8
+  /dev/hidrawN  EACCES:9
+  /dev/input  ok:3
+  /dev/input/eventN  EACCES:47 ENOENT:10 ok:22
+  /dev/input/jsN  EACCES:1
+  /dev/lpN  ok:1
+  /dev/ntsync  ok:1
+  /dev/null  ok:11
+  /dev/ttyACMN  ok:1
+  /dev/ttySN  ok:33
+  /dev/ttyUSBN  ok:1
+  /dev/udmabuf  ok:2
+  /etc/drirc  ENOENT:1 ok:3
+  /etc/fonts/70-no-bitmaps-except-emoji.conf  ENOENT:5 ok:4
+  /etc/fonts/local.conf  ENOENT:5 ok:4
+  /etc/glvnd/egl_vendor.d  ENOENT:1 ok:1
+  /etc/host.conf  ok:2
+  /etc/ld.so.cache  ok:273
+  /etc/ld.so.preload  ENOENT:11 ok:3
+  /etc/localtime  ok:1297
+  /etc/nsswitch.conf  ok:28
+  /etc/passwd  ok:13
+  /etc/resolv.conf  ok:4
+  /etc/vulkan//loader_settings.d/vk_loader_settings.json  ENOENT:2 ok:4
+  /etc/vulkan/explicit_layer.d  ok:2
+  /etc/vulkan/implicit_layer.d  ok:10
+  /etc/xdg/vulkan//loader_settings.d/vk_loader_settings.json  ok:6
+  /etc/xdg/vulkan/explicit_layer.d  ENOENT:1 ok:1
+  /etc/xdg/vulkan/implicit_layer.d  ENOENT:4 ok:6
+  /etc/xkb  ENOENT:1 ok:2
+  /proc/N  EINVAL:11 ok:3
+  /proc/N/exe  ok:14
+  /proc/N/task/N/comm  ok:26
+  /proc/meminfo  ok:2
+  /proc/net/dev  ok:3
+  /proc/self  ok:14
+  /proc/self/exe  ok:22
+  /proc/self/fd/N  ok:1128
+  /proc/self/pagemap  ok:12
+  /run/host/container-manager  ok:1
+  /run/systemd/machines/cachyos-x8664  ENOENT:2
+  /run/udev/control  ok:4
+  /run/udev/data/ID  ok:128
+  /sys/bus  EINVAL:1 ok:6
+  /sys/bus/clocksource  EINVAL:1 ok:1
+  /sys/bus/clocksource/devices  EINVAL:1 ok:1
+  /sys/bus/clocksource/devices/clocksource0  ok:2
+  /sys/bus/clocksource/devices/clocksource0/current_clocksource  ok:2
+  /sys/bus/usb/devices/  ok:1
+  /sys/bus/usb/devices/DEV/bConfigurationValue  ok:30
+  /sys/bus/usb/devices/DEV/busnum  ok:15
+  /sys/bus/usb/devices/DEV/descriptors  ok:15
+  /sys/bus/usb/devices/DEV/devnum  ok:15
+  /sys/bus/usb/devices/DEV/speed  ok:15
+  /sys/class  ok:5
+  /sys/class/dmi/id/bios_date  ok:1
+  /sys/class/dmi/id/bios_vendor  ok:1
+  /sys/class/dmi/id/bios_version  ok:1
+  /sys/class/dmi/id/board_asset_tag  ok:1
+  /sys/class/dmi/id/board_name  ok:1
+  /sys/class/dmi/id/board_serial  EACCES:1
+  /sys/class/dmi/id/board_vendor  ok:1
+  /sys/class/dmi/id/board_version  ok:1
+  /sys/class/dmi/id/chassis_serial  EACCES:1
+  /sys/class/dmi/id/chassis_tag  ENOENT:1
+  /sys/class/dmi/id/chassis_type  ok:1
+  /sys/class/dmi/id/chassis_vendor  ok:1
+  /sys/class/dmi/id/chassis_version  ok:1
+  /sys/class/dmi/id/product_family  ok:1
+  /sys/class/dmi/id/product_name  ok:1
+  /sys/class/dmi/id/product_serial  EACCES:1
+  /sys/class/dmi/id/product_sku  ok:1
+  /sys/class/dmi/id/product_version  ok:1
+  /sys/class/dmi/id/sys_vendor  ok:1
+  /sys/class/hidraw/  ok:2
+  /sys/class/input/  ok:2
+  /sys/class/input/eventN/device  ok:318
+  /sys/class/net/enp131s0/carrier  ok:1
+  /sys/class/net/lo/carrier  ok:1
+  /sys/class/net/wlan0/carrier  ok:1
+  /sys/class/sound/  ok:2
+  /sys/dev/char/10:258/device/drm  ENOENT:1 ok:3
+  /sys/devices  EINVAL:1
+  /sys/devices/cpu_core/cpus  ok:3
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/sound/cardN/controlC1/subsystem  ok:4
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/sound/cardN/hwC1D0/subsystem  ok:4
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/sound/cardN/inputN/eventN/subsystem  ok:20
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/sound/cardN/inputN/subsystem  ok:36
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/sound/cardN/pcmC1D3p/subsystem  ok:4
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/sound/cardN/pcmC1D7p/subsystem  ok:4
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/sound/cardN/pcmC1D8p/subsystem  ok:4
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/sound/cardN/pcmC1D9p/subsystem  ok:4
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/sound/cardN/subsystem  ok:32
+  /sys/devices/pci0000:00/PCI/PCI/PCI/PCI/subsystem  ok:4
+  /sys/devices/pci0000:00/PCI/PCI/PCI/subsystem  ok:4
+  /sys/devices/pci0000:00/PCI/PCI/subsystem  ok:4
+  /sys/devices/pci0000:00/PCI/subsystem  ok:6
+  /sys/devices/pci0000:00/PCI/usbN/1-0:1.0/subsystem  ok:1
+  /sys/devices/pci0000:00/PCI/usbN/2-0:1.0/subsystem  ok:1
+  /sys/devices/pci0000:00/PCI/usbN/subsystem  ok:4
+  /sys/devices/pci0000:00/acpi.video_bus.0/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/pci0000:00/acpi.video_bus.0/input/inputN/subsystem  ok:6
+  /sys/devices/pci0000:00/acpi.video_bus.0/subsystem  ok:2
+  /sys/devices/pci0000:00/subsystem  ENOENT:7 ok:1
+  /sys/devices/pci0000:80/PCI/sound/cardN/controlC2/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/sound/cardN/hwC2D2/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/sound/cardN/inputN/eventN/subsystem  ok:20
+  /sys/devices/pci0000:80/PCI/sound/cardN/inputN/subsystem  ok:36
+  /sys/devices/pci0000:80/PCI/sound/cardN/pcmC2D3p/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/sound/cardN/pcmC2D7p/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/sound/cardN/pcmC2D8p/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/sound/cardN/pcmC2D9p/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/sound/cardN/subsystem  ok:26
+  /sys/devices/pci0000:80/PCI/subsystem  ok:50
+  /sys/devices/pci0000:80/PCI/usbN/3-0:1.0/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-10/3-10:1.0/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-10/subsystem  ok:2
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.0/sound/cardN/controlC0/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.0/sound/cardN/pcmC0D0c/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.0/sound/cardN/pcmC0D0p/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.0/sound/cardN/pcmC0D1c/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.0/sound/cardN/pcmC0D1p/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.0/sound/cardN/pcmC0D2p/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.0/sound/cardN/pcmC0D3p/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.0/sound/cardN/subsystem  ok:18
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.0/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.1/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.2/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.3/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.4/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.5/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.6/0003:26CE:0A09.0009/hidraw/hidrawN/device/report_descriptor  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.6/0003:26CE:0A09.0009/hidraw/hidrawN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.6/0003:26CE:0A09.0009/subsystem  ok:3
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/3-12.1:1.6/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12.1/subsystem  ok:9
+  /sys/devices/pci0000:80/PCI/usbN/3-12/3-12:1.0/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-12/subsystem  ok:9
+  /sys/devices/pci0000:80/PCI/usbN/3-13/3-13:1.0/0003:26CE:01A2.0008/hidraw/hidrawN/device/report_descriptor  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-13/3-13:1.0/0003:26CE:01A2.0008/hidraw/hidrawN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-13/3-13:1.0/0003:26CE:01A2.0008/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-13/3-13:1.0/0003:26CE:01A2.0008/input/inputN/jsN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-13/3-13:1.0/0003:26CE:01A2.0008/input/inputN/subsystem  ok:13
+  /sys/devices/pci0000:80/PCI/usbN/3-13/3-13:1.0/0003:26CE:01A2.0008/subsystem  ok:7
+  /sys/devices/pci0000:80/PCI/usbN/3-13/3-13:1.0/subsystem  ok:8
+  /sys/devices/pci0000:80/PCI/usbN/3-13/subsystem  ok:9
+  /sys/devices/pci0000:80/PCI/usbN/3-14/3-14:1.0/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-14/3-14:1.1/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-14/subsystem  ok:2
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.0/0003:10F5:501B.0001/hidraw/hidrawN/device/report_descriptor  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.0/0003:10F5:501B.0001/hidraw/hidrawN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.0/0003:10F5:501B.0001/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.0/0003:10F5:501B.0001/input/inputN/subsystem  ok:6
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.0/0003:10F5:501B.0001/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.0/subsystem  ok:6
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.1/0003:10F5:501B.0002/hidraw/hidrawN/device/report_descriptor  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.1/0003:10F5:501B.0002/hidraw/hidrawN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.1/0003:10F5:501B.0002/input/inputN/eventN/subsystem  ok:20
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.1/0003:10F5:501B.0002/input/inputN/mouse0/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.1/0003:10F5:501B.0002/input/inputN/subsystem  ok:29
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.1/0003:10F5:501B.0002/subsystem  ok:13
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.1/subsystem  ok:14
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.2/0003:10F5:501B.0003/hidraw/hidrawN/device/report_descriptor  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.2/0003:10F5:501B.0003/hidraw/hidrawN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.2/0003:10F5:501B.0003/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.2/0003:10F5:501B.0003/input/inputN/subsystem  ok:6
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.2/0003:10F5:501B.0003/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.2/subsystem  ok:6
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.3/0003:10F5:501B.0004/hidraw/hidrawN/device/report_descriptor  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.3/0003:10F5:501B.0004/hidraw/hidrawN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.3/0003:10F5:501B.0004/subsystem  ok:3
+  /sys/devices/pci0000:80/PCI/usbN/3-3/3-3:1.3/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-3/subsystem  ok:28
+  /sys/devices/pci0000:80/PCI/usbN/3-5/3-5:1.0/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-5/3-5:1.1/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-5/3-5:1.2/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-5/subsystem  ok:2
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.0/0003:046D:C08B.0005/hidraw/hidrawN/device/report_descriptor  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.0/0003:046D:C08B.0005/hidraw/hidrawN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.0/0003:046D:C08B.0005/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.0/0003:046D:C08B.0005/input/inputN/mouse1/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.0/0003:046D:C08B.0005/input/inputN/subsystem  ok:8
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.0/0003:046D:C08B.0005/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.0/subsystem  ok:6
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.1/0003:046D:C08B.0006/hidraw/hidrawN/device/report_descriptor  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.1/0003:046D:C08B.0006/hidraw/hidrawN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.1/0003:046D:C08B.0006/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.1/0003:046D:C08B.0006/input/inputN/subsystem  ok:6
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.1/0003:046D:C08B.0006/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/3-7/3-7:1.1/subsystem  ok:6
+  /sys/devices/pci0000:80/PCI/usbN/3-7/subsystem  ok:12
+  /sys/devices/pci0000:80/PCI/usbN/3-9/3-9:1.0/0003:26CE:01B2.0007/hidraw/hidrawN/device/report_descriptor  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/3-9/3-9:1.0/0003:26CE:01B2.0007/hidraw/hidrawN/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-9/3-9:1.0/0003:26CE:01B2.0007/subsystem  ok:3
+  /sys/devices/pci0000:80/PCI/usbN/3-9/3-9:1.0/subsystem  ok:4
+  /sys/devices/pci0000:80/PCI/usbN/3-9/subsystem  ok:5
+  /sys/devices/pci0000:80/PCI/usbN/4-0:1.0/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/4-8/4-8.3/4-8.3:1.0/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/4-8/4-8.3/subsystem  ok:2
+  /sys/devices/pci0000:80/PCI/usbN/4-8/4-8:1.0/subsystem  ok:1
+  /sys/devices/pci0000:80/PCI/usbN/4-8/subsystem  ok:3
+  /sys/devices/pci0000:80/PCI/usbN/subsystem  ok:57
+  /sys/devices/pci0000:80/subsystem  ENOENT:39 ok:11
+  /sys/devices/platform/LNXPWRBN:00/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/platform/LNXPWRBN:00/input/inputN/subsystem  ok:6
+  /sys/devices/platform/LNXPWRBN:00/subsystem  ok:2
+  /sys/devices/platform/PNP0C0C:00/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/platform/PNP0C0C:00/input/inputN/subsystem  ok:6
+  /sys/devices/platform/PNP0C0C:00/subsystem  ok:2
+  /sys/devices/platform/PNP0C0E:00/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/platform/PNP0C0E:00/input/inputN/subsystem  ok:6
+  /sys/devices/platform/PNP0C0E:00/subsystem  ok:2
+  /sys/devices/platform/pcspkr/input/inputN/eventN/subsystem  ok:5
+  /sys/devices/platform/pcspkr/input/inputN/subsystem  ok:9
+  /sys/devices/platform/pcspkr/subsystem  ok:4
+  /sys/devices/platform/subsystem  ENOENT:10
+  /sys/devices/system  EINVAL:1
+  /sys/devices/system/clocksource  EINVAL:1
+  /sys/devices/system/clocksource/clocksource0  EINVAL:1
+  /sys/devices/system/clocksource/clocksource0/current_clocksource  EINVAL:1
+  /sys/devices/system/cpu/cpuN/cache/indexN/coherency_line_size  ok:240
+  /sys/devices/system/cpu/cpuN/cache/indexN/level  ok:240
+  /sys/devices/system/cpu/cpuN/cache/indexN/shared_cpu_map  ok:240
+  /sys/devices/system/cpu/cpuN/cache/indexN/size  ok:240
+  /sys/devices/system/cpu/cpuN/cache/indexN/type  ok:240
+  /sys/devices/system/cpu/cpuN/cache/indexN/ways_of_associativity  ok:240
+  /sys/devices/system/cpu/cpuN/cpu_capacity  ok:40
+  /sys/devices/system/cpu/cpuN/cpufreq/base_frequency  ok:60
+  /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq  ok:20
+  /sys/devices/system/cpu/cpuN/cpufreq/scaling_max_freq  ok:20
+  /sys/devices/system/cpu/cpuN/topology/physical_package_id  ok:60
+  /sys/devices/system/cpu/cpuN/topology/thread_siblings  ok:60
+  /sys/devices/system/cpu/cpuN/topology/thread_siblings_list  ok:60
+  /sys/devices/system/cpu/online  ok:19
+  /sys/devices/system/cpu/possible  ok:2
+  /sys/devices/system/cpu/present  ok:3
+  /sys/devices/system/node/nodeN/cpumap  ok:3
+  /sys/devices/system/node/online  ok:3
+  /sys/devices/virtual/input/mice/subsystem  ok:4
+  /sys/devices/virtual/sound/seq/subsystem  ok:4
+  /sys/devices/virtual/sound/timer/subsystem  ok:4

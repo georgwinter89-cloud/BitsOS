@@ -8,6 +8,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use ksync::{OnceRef, SpinLock};
 
+mod inflight;
 mod overflow;
 
 pub(super) struct Deferred {
@@ -210,6 +211,8 @@ pub(super) fn push(d: Deferred, wait: bool) {
             Err(d) => d,
         }
     };
+    // Counted as held before it leaves `WAITING`: an `expedite` meanwhile waits for this drop too.
+    let _held = inflight::enter();
     count_out(&d);
     // No room in the queue. INT-W28 (PF-6 CR): a freer under a spin lock (rcu_index's writers under
     // vfs.fds.view or vfs.inode.index) never waits here; the item is leaked, counted, rather than freed early.
@@ -238,7 +241,8 @@ fn count_in(d: &Deferred) {
 fn count_out(d: &Deferred) {
     PENDING.fetch_sub(d.bytes, Relaxed);
     HELD.fetch_sub(d.held, Relaxed);
-    WAITING.fetch_sub(1, Relaxed);
+    // SeqCst: `expedite` reads `WAITING` and then the holders (`inflight`), which were raised before this.
+    WAITING.fetch_sub(1, SeqCst);
 }
 
 /// `d` into the queue, stamped under its lock; back to the caller when there is no room. `wait` false (reclaim):
@@ -412,7 +416,9 @@ fn flush_stashes(wait_lock: bool) {
 /// Stash `i` into the queue with its stamps, in one hold of `mm.grace` (a block the queue lacks is made with
 /// that lock released; without memory for one the items stay stashed).
 fn flush_stash(i: usize, wait_lock: bool) {
-    let Some(mut st) = STASH[i].try_lock() else { return };
+    // `expedite` waits for a stash another thread holds (a reclaimer putting one item, a drain moving it), so
+    // the items in it are not left behind its promise.
+    let Some(mut st) = (if wait_lock { Some(STASH[i].lock()) } else { STASH[i].try_lock() }) else { return };
     let mut fresh: Option<Box<Block>> = None;
     while st.n > 0 {
         let q = if wait_lock { Some(QUEUE.lock()) } else { QUEUE.try_lock() };
@@ -483,6 +489,9 @@ fn drain_with(wait_lock: bool) -> u64 {
         let mut got: [Option<Deferred>; DRAIN_BATCH] = [const { None }; DRAIN_BATCH];
         let mut empty: [Option<Box<Block>>; 2] = [None, None];
         let mut n = 0;
+        // The batch's holder is counted before anything is popped (`inflight`); a plain drain steps back while an
+        // expediter waits for the holders.
+        let Some(_held) = (if wait_lock { Some(inflight::enter()) } else { inflight::try_enter() }) else { break };
         {
             let q = if wait_lock { Some(QUEUE.lock()) } else { QUEUE.try_lock() };
             let Some(mut q) = q else { break };
@@ -527,29 +536,50 @@ pub struct WaitBudget {
     spent: bool,
 }
 
-/// The allocator's last step before out-of-memory, and the freer's back-pressure: waits (bounded) for the
-/// grace period of everything deferred so far, then drains. Returns the bytes freed.
+/// The allocator's last step before out-of-memory: waits (bounded) for the grace period of everything deferred
+/// so far, then drains. Returns the bytes freed. When it returns with its budget unspent and no spin lock held,
+/// everything deferred before the call is freed, also what another thread's drain had popped and was still
+/// dropping (W53 FS, `inflight`): callers such as `invalidate_range` and `drop_caches` rely on that.
 pub fn expedite() -> u64 {
     expedite_with(&mut WaitBudget::default())
 }
 
 /// `expedite` within `b`. It never waits inside a section on this CPU (that section would hold its own grace
 /// period: drain only) or in an interrupt handler (nothing); with a spin lock held (maybe the queue's own lock:
-/// the heap grows under it) the drain only tries the queue lock.
+/// the heap grows under it) the drain only tries the queue lock and other threads' drops are not waited for
+/// (they may need that lock).
 pub fn expedite_with(b: &mut WaitBudget) -> u64 {
-    if hal::percpu::in_hard_irq() || WAITING.load(Relaxed) == 0 {
+    expedite_inner(b, true)
+}
+
+/// `expedite_with`; `held_too`: also wait for the items other threads are dropping (not for the freer's
+/// back-pressure, which only bounds what waits, and may run inside such a drop itself).
+fn expedite_inner(b: &mut WaitBudget, held_too: bool) -> u64 {
+    // `WAITING` first, then the holders: an item leaves `WAITING` only after its holder was counted.
+    if hal::percpu::in_hard_irq() || (WAITING.load(SeqCst) == 0 && (!held_too || inflight::idle())) {
         return 0;
     }
     if b.spent || in_section() {
         return drain();
     }
+    let unlocked = ksync::preempt_count() == 0;
+    // From here plain drains step back (`inflight`): what is queued now is freed by this drain or held by a drain
+    // that started before, which `wait_idle` waits for.
+    let announced = (held_too && unlocked).then(inflight::announce);
     // Stashed items join the queue first: the grace period waited for below then covers them too.
-    flush_stashes(ksync::preempt_count() == 0);
+    flush_stashes(unlocked);
     EXPEDITES.fetch_add(1, Relaxed);
     if !synchronize() {
         b.spent = true;
     }
-    drain_with(ksync::preempt_count() == 0)
+    let freed = drain_with(unlocked);
+    if let Some(a) = announced {
+        if !b.spent && !a.wait_idle() {
+            TIMEOUTS.fetch_add(1, Relaxed);
+            b.spent = true;
+        }
+    }
+    freed
 }
 
 /// Back-pressure: above `bound_bytes` (pending frames plus the heap bytes the items keep) the freeing thread waits for its own grace period and drains; below it,
@@ -562,7 +592,7 @@ fn after_push(first: bool) {
     }
     if PENDING.load(Relaxed).saturating_add(HELD.load(Relaxed)) > bound_bytes() {
         THROTTLED.fetch_add(1, Relaxed);
-        expedite();
+        expedite_inner(&mut WaitBudget::default(), false);
     } else if first {
         kick();
     }
@@ -574,7 +604,7 @@ pub fn pending_bytes() -> u64 {
 }
 
 /// What may wait before the freer pays (Linux expedites above 4 MiB per CPU): 4 MiB per CPU, at least 16 MiB,
-/// at most 1/16 of memory (so R2's POOL_KEEP always covers it).
+/// at most 1/16 of memory.
 pub fn bound_bytes() -> u64 {
     let o = BOUND_OVERRIDE.load(Relaxed);
     if o != 0 {

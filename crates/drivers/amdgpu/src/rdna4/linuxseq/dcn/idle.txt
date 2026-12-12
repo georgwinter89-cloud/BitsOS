@@ -1,0 +1,36 @@
+# linuxseq dcn-idle: plan/hw/gaming-pc-gpu-2026-11-18/trace-load.txt.zst sha256 ec979d48edc952971e7d1598035e2e7999f4b02b9fd1cbb18bef1c2088150264, by host/gaming-pc/gx-trace-dcn.py; regenerate: python3 host/gaming-pc/gx-trace-dcn.py plan/hw/gaming-pc-gpu-2026-11-18/trace-load.txt.zst crates/drivers/amdgpu/src/rdna4/linuxseq
+# DC's idle optimisation on kwin's desktop: the MALL configuration, the stream masks, and the inbox1 command of each ISM transition into or out of OPTIMIZED_IDLE (amdgpu_dm_ism.c)
+# the commands' bytes are in memory: CAB_FOR_SS FIT_IN_CAB to allow, NO_IDLE_OPTIMIZATION to leave (dcn401_apply_idle_power_optimizations, dcn401_hwseq.c:1260); xN: the same read N times in a row
+# mall: the first commit with a plane in the MALL, task kwin_wayland (dcn32_update_mall_sel, dcn32_hwseq.c:675)
+load:26204 R HUBP0_DCHUBP_MALL_CONFIG 0x3ab7 0x00000000
+load:26205 W HUBP0_DCHUBP_MALL_CONFIG 0x3ab7 0x00000002
+load:26206 R HUBP0_DCHUBP_MALL_CONFIG 0x3ab7 0x00000002
+load:26207 W HUBP0_DCHUBP_MALL_CONFIG 0x3ab7 0x0000000a
+load:26208 R HUBP1_DCHUBP_MALL_CONFIG 0x3b93 0x00000000
+load:26209 W HUBP1_DCHUBP_MALL_CONFIG 0x3b93 0x00000002
+load:26210 R HUBP1_DCHUBP_MALL_CONFIG 0x3b93 0x00000002
+load:26211 W HUBP1_DCHUBP_MALL_CONFIG 0x3b93 0x0000000a
+# mask: the stream mask 0xf (dc_dmub_srv_notify_stream_mask, dc_dmub_srv.c:342), task kwin_wayland
+load:25247 W DMCUB_GPINT_DATAIN1 0x36b8 0x1008000f
+load:25248 R DMCUB_GPINT_DATAIN1 0x36b8 0x1008000f x11
+load:25250 R DMCUB_GPINT_DATAIN1 0x36b8 0x0008000f
+# mask: the stream mask 0x3 (dc_dmub_srv_notify_stream_mask, dc_dmub_srv.c:342), task kwin_wayland
+load:26218 W DMCUB_GPINT_DATAIN1 0x36b8 0x10080003
+load:26219 R DMCUB_GPINT_DATAIN1 0x36b8 0x10080003 x7
+load:26221 R DMCUB_GPINT_DATAIN1 0x36b8 0x00080003
+# cab load:28938 97.449347: [CRTC 0] HYSTERESIS_WAITING -> OPTIMIZED_IDLE on event TIMER_ELAPSED
+load:28940 W DMCUB_INBOX1_WPTR 0x3696 0x00001200
+load:28941 R DMCUB_INBOX1_RPTR 0x3697 0x000011c0 x37
+load:28943 R DMCUB_INBOX1_RPTR 0x3697 0x00001200
+# cab load:28989 97.454051: [CRTC 0] OPTIMIZED_IDLE -> FULL_POWER_RUNNING on event EXIT_IDLE_REQUESTED
+load:28999 W DMCUB_INBOX1_WPTR 0x3696 0x00001240
+load:29000 R DMCUB_INBOX1_RPTR 0x3697 0x00001200 x42
+load:29002 R DMCUB_INBOX1_RPTR 0x3697 0x00001240
+# cab load:29160 97.480606: [CRTC 0] HYSTERESIS_WAITING -> OPTIMIZED_IDLE on event TIMER_ELAPSED
+load:29162 W DMCUB_INBOX1_WPTR 0x3696 0x00001340
+load:29163 R DMCUB_INBOX1_RPTR 0x3697 0x00001300 x39
+load:29165 R DMCUB_INBOX1_RPTR 0x3697 0x00001340
+# cab load:29345 97.489874: [CRTC 0] OPTIMIZED_IDLE -> FULL_POWER_RUNNING on event EXIT_IDLE_REQUESTED
+load:29347 W DMCUB_INBOX1_WPTR 0x3696 0x00001380
+load:29348 R DMCUB_INBOX1_RPTR 0x3697 0x00001340 x295
+load:29355 R DMCUB_INBOX1_RPTR 0x3697 0x00001380

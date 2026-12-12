@@ -12,6 +12,8 @@ import { createServer, get } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createServer as createHttpsServer } from 'node:https';
+import { fakeTls } from '../lib/fake-mcp-tls.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const PUSH = join(ROOT, 'host', 'mcp', 'push.mjs');
@@ -91,7 +93,9 @@ async function tool(name, a) {
   }
 }
 
-const mcp = createServer((req, res) => {
+// Wave 65: the stand-in speaks TLS, as bitsmcp does (host/tests/lib/fake-mcp-tls.mjs).
+const FAKE = fakeTls(tmp);
+const mcp = createHttpsServer(FAKE.options, (req, res) => {
   const parts = [];
   req.on('data', (d) => parts.push(d));
   req.on('end', async () => {
@@ -113,7 +117,7 @@ const HOST = `127.0.0.1:${mcp.address().port}`;
 function run(extra = []) {
   return new Promise((done) => {
     const p = spawn(process.execPath, [PUSH, HOST, '--tree', tree, '--bind', '127.0.0.1', '--me', '127.0.0.1', '--root', '/tmp/pw', ...extra],
-      { env: { ...process.env, BITSOS_TOKEN: TOKEN, BITSOS_PUSH_PORTS: `${LO}-${HI}` } });
+      { env: { ...process.env, BITSOS_TOKEN: TOKEN, ...FAKE.env, BITSOS_PUSH_PORTS: `${LO}-${HI}` } });
     let out = '';
     p.stdout.on('data', (d) => { out += d; });
     p.stderr.on('data', (d) => { out += d; });

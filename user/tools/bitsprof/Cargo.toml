@@ -7,6 +7,7 @@ description = "SELFOPT-1: the sampling profiler (perf_event_open at ~1 kHz on ev
 [dependencies]
 # The perf ABI the kernel uses (record layouts, attribute bits), shared with it.
 perf-abi = { path = "../../../crates/perf-abi" }
+svcevents = { path = "../../lib/svcevents" }
 # perf_event_open, the ring mapping and the signalfd (the only unsafe code).
 usys = { path = "../usys" }
 

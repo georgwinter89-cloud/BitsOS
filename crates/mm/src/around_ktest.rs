@@ -3,7 +3,7 @@
 //! stacks, shared anonymous memory, MADV_RANDOM/NOHUGEPAGE and read faults stay page by page; a frame that
 //! cannot be had ends the round.
 
-use crate::linux::{madv, MAP_ANONYMOUS, MAP_FIXED, MAP_GROWSDOWN, MAP_PRIVATE, MAP_SHARED, MAP_STACK};
+use crate::linux::{madv, MAP_ANONYMOUS, MAP_FIXED, MAP_GROWSDOWN, MAP_PRIVATE, MAP_SHARED, MAP_NORESERVE, MAP_STACK};
 use crate::{share, AddressSpace, Fill, MemStats, Prot, VmaKind};
 use alloc::format;
 use alloc::string::String;
@@ -160,7 +160,7 @@ fn kinds() -> TestResult {
     // The heap.
     let heap = BASE + 8 * BLOCK;
     a.init_brk(heap);
-    kassert!(a.sys_brk(heap + 20 * P) == heap + 20 * P, "brk did not grow");
+    kassert!(a.brk(heap + 20 * P) == heap + 20 * P, "brk did not grow");
     write_fault(&a, heap + 3 * P)?;
     kassert!(filled(&a, heap, heap + 2 * BLOCK) == span(0, 16), "the heap: {:?}", filled(&a, heap, heap + 2 * BLOCK));
     // A writable ELF segment (data and bss).
@@ -169,6 +169,15 @@ fn kinds() -> TestResult {
     write_fault(&a, img + 7 * P)?;
     kassert!(filled(&a, img, img + BLOCK) == span(0, 16), "the ELF segment: {:?}", filled(&a, img, img + BLOCK));
     counted(&a, "heap and image")?;
+    // MAP_NORESERVE (VM_NORESERVE in mode 0, so not VM_ACCOUNT): still private writable anonymous memory, the
+    // block is filled (MM-12 keys on that, not on the charge).
+    let nr = BASE + 14 * BLOCK;
+    a.sys_mmap(nr, BLOCK, RW, AP | MAP_FIXED | MAP_NORESERVE, 0).map_err(e)?;
+    let v = a.vma_at(nr).ok_or("no VMA")?;
+    kassert!(v.flags.noreserve && !v.flags.account, "MAP_NORESERVE in mode 0: {:?}", v.flags);
+    write_fault(&a, nr + 2 * P)?;
+    kassert!(filled(&a, nr, nr + BLOCK) == span(0, 16), "MAP_NORESERVE: {:?}", filled(&a, nr, nr + BLOCK));
+    counted(&a, "MAP_NORESERVE")?;
     Ok(())
 }
 ktest!("mm.as.around_kinds", Safe, kinds);
@@ -234,7 +243,7 @@ fn fork() -> TestResult {
     // mremap shrinks a block-sized VMA in place to 3 pages; mprotect leaves a 3-page part between two others.
     let r = BASE + 4 * BLOCK;
     a.sys_mmap(r, BLOCK, RW, AP | MAP_FIXED, 0).map_err(e)?;
-    kassert!(a.sys_mremap(r, BLOCK, 3 * P, 0, 0).map_err(e)? == r, "the shrink moved");
+    kassert!(a.sys_mremap_by(&crate::limits::Caller::KERNEL, r, BLOCK, 3 * P, 0, 0).map_err(e)? == r, "the shrink moved");
     write_fault(&a, r + P)?;
     kassert!(filled(&a, r, r + BLOCK) == [1], "after mremap: {:?}", filled(&a, r, r + BLOCK));
     let q = BASE + 6 * BLOCK;

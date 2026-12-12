@@ -1,6 +1,6 @@
 //! Command line. `Ok(None)` means --help/--version was printed and fetch ends with 0.
 
-use rustls::pki_types::UnixTime;
+use httpc::tls::UnixTime;
 use std::time::Duration;
 
 pub const USAGE: &str = "\
@@ -133,6 +133,7 @@ mod tests {
         parse(a.iter().map(|s| s.to_string()))
     }
 
+    /// Every option lands in its field (short, long, `=` forms, `--` before a URL that starts with a dash).
     #[test]
     fn options() {
         let o = p(&["-q", "--ca=/c.pem", "https://h/x", "-o", "/tmp/y", "--timeout", "5", "--sha256", &"AB".repeat(32), "--verify-time", "1800000000", "--max-time", "60", "--max-size", "1000"])
@@ -149,6 +150,8 @@ mod tests {
         assert_eq!((o.accept.as_deref(), o.auth_stdin), (Some("application/octet-stream"), true));
     }
 
+    /// Missing or extra URLs, unknown options, missing or bad values and header-breaking Accept values are usage
+    /// errors, never a fetch with a guessed default.
     #[test]
     fn usage_errors() {
         for a in [

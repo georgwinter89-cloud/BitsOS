@@ -159,6 +159,21 @@ pub(crate) fn page_align(len: u64) -> Option<u64> {
     len.checked_add(PAGE - 1).map(|l| l & !(PAGE - 1))
 }
 
+/// The arguments of `mmap(addr, len, prot, flags, fd, off)` but the file.
+#[derive(Clone, Copy, Debug)]
+pub struct MmapArgs {
+    pub addr: u64,
+    pub len: u64,
+    pub prot: u64,
+    pub flags: u64,
+    pub off: u64,
+}
+
+/// Linux `accountable_mapping` (mm/vma.c): writable, neither VM_SHARED nor VM_NORESERVE.
+pub fn accountable(shared: bool, noreserve: bool, prot: Prot) -> bool {
+    !shared && !noreserve && prot.write
+}
+
 /// What `mmap` will do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MmapPlan {
@@ -171,9 +186,11 @@ pub struct MmapPlan {
     pub populate: bool,
     /// MAP_SHARED (anonymous: backed by a nameless tmpfs file, MM-5b).
     pub shared: bool,
-    /// Linux VM_ACCOUNT: a private writable mapping, charged to the commit (MAP_NORESERVE ignored, mode 2).
-    /// File mappings: decided after the file check (`MAP_SHARED_VALIDATE` is shared too).
+    /// Linux VM_ACCOUNT (`accountable_mapping`): a private writable mapping without VM_NORESERVE, charged to the
+    /// commit. File mappings: decided after the file check (`MAP_SHARED_VALIDATE` is shared too).
     pub account: bool,
+    /// Linux VM_NORESERVE: MAP_NORESERVE outside overcommit mode 2 (mm/mmap.c:563).
+    pub noreserve: bool,
     /// MAP_STACK: VM_NOHUGEPAGE (Linux since 6.7, CachyOS); MAP_GROWSDOWN: VM_GROWSDOWN. Both: no fault-around.
     pub nohugepage: bool,
     pub growsdown: bool,
@@ -290,7 +307,8 @@ impl Space {
         let populate = flags & (MAP_POPULATE | MAP_NONBLOCK) == MAP_POPULATE || (self.def_lock.0 && !self.def_lock.1);
         let prot = Prot::from_linux(prot);
         let (nohugepage, growsdown) = (flags & MAP_STACK != 0, flags & MAP_GROWSDOWN != 0);
-        Ok(MmapPlan { addr: start, len, prot, replaces: overlaps, populate, shared, account: !shared && prot.write, nohugepage, growsdown })
+        let noreserve = flags & MAP_NORESERVE != 0 && crate::overcommit::honours_noreserve(crate::overcommit::mode());
+        Ok(MmapPlan { addr: start, len, prot, replaces: overlaps, populate, shared, account: accountable(shared, noreserve, prot), noreserve, nohugepage, growsdown })
     }
 
     /// MM-13: `__thp_get_unmapped_area` (linux-7.3.1/mm/huge_memory.c:1279, used for anonymous memory since 6.7):
@@ -327,7 +345,8 @@ impl Space {
 
     /// Puts the planned mapping into the tree (after the caller removed what it replaces). Room for the
     /// entries is reserved before anything changes.
-    pub fn commit_mmap(&mut self, plan: &MmapPlan, kind: VmaKind) -> Result<(), Errno> {
+    #[cfg(test)]
+    pub(crate) fn commit_mmap(&mut self, plan: &MmapPlan, kind: VmaKind) -> Result<(), Errno> {
         self.commit_mmap_with(plan, kind, None)
     }
 
@@ -340,7 +359,7 @@ impl Space {
         }
         // Device mappings are VM_SPECIAL: `mmap_region` takes VM_LOCKED off them again.
         let (locked, lock_onfault) = if file.as_ref().is_some_and(|f| f.device.is_some()) { (false, false) } else { self.def_lock };
-        let flags = VmaFlags { account: plan.account, nohugepage: plan.nohugepage, growsdown: plan.growsdown, locked, lock_onfault, ..VmaFlags::default() };
+        let flags = VmaFlags { account: plan.account, noreserve: plan.noreserve, nohugepage: plan.nohugepage, growsdown: plan.growsdown, locked, lock_onfault, ..VmaFlags::default() };
         self.tree.insert(Vma { start: plan.addr, end, prot: plan.prot, kind, file, flags }).map_err(|_| Errno::NoMem)?;
         if plan.account {
             self.committed += plan.len / PAGE;
@@ -354,9 +373,9 @@ impl Space {
     }
 
     /// Whether `mprotect` to `prot` charges VMA `v` (linux-7.3.1/mm/mprotect.c:811: a private mapping that becomes
-    /// writable and was neither writable nor accounted before).
+    /// writable and was neither writable, accounted nor VM_NORESERVE before).
     pub fn protect_charges(v: &Vma, prot: Prot) -> bool {
-        prot.write && !v.prot.write && !v.flags.account && v.private()
+        prot.write && !v.prot.write && !v.flags.account && !v.flags.noreserve && v.private()
     }
 
     /// `munmap(start, len)`: the range to remove.
@@ -418,21 +437,31 @@ impl Space {
         Ok(Some(ProtectPlan { start, applied_end, prot: Prot::from_linux(prot), error }))
     }
 
-    /// Applies the plan; VMAs that `protect_charges` become VM_ACCOUNT (the caller charged them).
+    /// Applies the plan; VMAs that `protect_charges` become VM_ACCOUNT (the caller charged them), VMAs that
+    /// `protect_uncharges` lose it (the caller's `settle` gives the pages back to the system).
     pub fn commit_mprotect(&mut self, plan: &ProtectPlan) -> Result<(), Errno> {
         let prot = plan.prot;
-        let mut added = 0;
+        let (mut added, mut dropped) = (0, 0);
         self.tree
             .update(plan.start, plan.applied_end, &mut |v| {
                 if Self::protect_charges(v, prot) {
                     v.flags.account = true;
                     added += v.pages();
+                } else if Self::protect_uncharges(v, prot) {
+                    v.flags.account = false;
+                    dropped += v.pages();
                 }
                 v.prot = prot;
             })
             .map_err(|_| Errno::NoMem)?;
-        self.committed += added;
+        self.committed = self.committed + added - dropped;
         Ok(())
+    }
+
+    /// Whether `mprotect` to `prot` gives VMA `v`'s charge back (linux-7.3.1/mm/mprotect.c:819-822 and 844-846):
+    /// an accounted anonymous VMA that loses write before any private page came in (no `anon_vma`).
+    pub fn protect_uncharges(v: &Vma, prot: Prot) -> bool {
+        !prot.write && v.flags.account && v.file.is_none() && !v.flags.anon_vma
     }
 
     /// Sets where the heap starts (after the program image).

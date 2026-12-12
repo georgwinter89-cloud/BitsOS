@@ -23,6 +23,9 @@ export function nameProblem(name, { allowHome = false } = {}) {
   if (allowHome && isHome(name)) return null;
   if (isHome(name)) return `package name "${name}": \\BITSOS2\\home is the user's home, pushed only with --home (it adds and replaces files there, never removes any)`;
   if (RESERVED.includes(fold(name))) return `package name "${name}": \\BITSOS2\\${name} is not a package (SYS, CONFIG.TXT, STICK.ID, home and EFI are never pushed)`;
+  // Wave 65: bitsmcp's key folder (its key, the pairings Georg confirmed) is the machine's own; a pushed one, such as
+  // a QEMU test image's prepared pairing (cargo xtask image --test-pairing), would replace it.
+  if (fold(name) === 'mcp') return `package name "${name}": \\BITSOS2\\mcp holds the machine's MCP key and pairings, never pushed`;
   return null;
 }
 

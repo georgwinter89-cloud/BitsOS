@@ -7,14 +7,16 @@
 //!
 //! Waits: absolute CLOCK_MONOTONIC deadlines; timeout 0 or a past time is one cheap look (ETIME without any
 //! registration or event). A blocking wait sleeps on its own `Waiter`, woken by fence callbacks, by a syncobj
-//! getting a fence (WAIT_FOR_SUBMIT) and by the device's unplug (ENODEV); it looks at kill and signals every
-//! `SLICE_NS` (B4).
+//! getting a fence (WAIT_FOR_SUBMIT), by the device's unplug (ENODEV) and by a kill or signal (the sender kicks
+//! the sleeper, whose look includes them).
 
+use crate::device::UnplugHook;
 use crate::dispatch::Ctx;
 use crate::fence::{self, Fence, FenceCb, Registration, Waiter};
 use crate::file::DrmFile;
 use crate::sync_file::{self, SyncFile, SyncobjFile};
 use crate::uapi::*;
+use crate::user_alloc::{kmalloc_array, read_array, reserve};
 use crate::wire::Wire;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -24,12 +26,8 @@ use linux::errno::*;
 use vfs::Errno;
 use vfs::fd::FdTable;
 
-/// How often a blocking wait looks at kill, signals and the device without a wake (vfs `KILL_SLICE_NS`).
-const SLICE_NS: u64 = vfs::poll::KILL_SLICE_NS;
 /// `DRM_SYNCOBJ_WAIT_FOR_SUBMIT_TIMEOUT` of `drm_syncobj_find_fence` (relative).
 const FIND_SUBMIT_NS: u64 = 5_000_000_000;
-/// Handles or points read from the program per step (between two looks at kill and unplug).
-const CHUNK: usize = 256;
 
 klog::counter!(WAIT_TIMEOUTS, "drm.syncobj.wait_timeouts");
 klog::counter!(WAIT_BLOCKED, "drm.syncobj.waits_blocked");
@@ -285,40 +283,13 @@ fn stop(ctx: &Ctx) -> Option<Errno> {
     ctx.dev.unplugged().then_some(ENODEV)
 }
 
-/// Between two steps of reading a program's array: only a kill (EINTR) or unplug (ENODEV) ends it. A plain
-/// signal does not, as Linux's `copy_from_user`, which only a fatal signal cuts short.
-fn stop_copy(ctx: &Ctx) -> Option<Errno> {
-    if ctx.mem.interrupted() {
-        return Some(EINTR);
-    }
-    ctx.dev.unplugged().then_some(ENODEV)
-}
-
-/// The device's unplug wakes a waiter while it is registered.
-struct UnplugHook<'a> {
-    ctx: &'a Ctx<'a>,
-    id: u64,
-}
-
-impl<'a> UnplugHook<'a> {
-    fn new(ctx: &'a Ctx<'a>, w: &Arc<Waiter>) -> UnplugHook<'a> {
-        UnplugHook { ctx, id: ctx.dev.on_unplug(w.clone()) }
-    }
-}
-
-impl Drop for UnplugHook<'_> {
-    fn drop(&mut self) {
-        self.ctx.dev.off_unplug(self.id);
-    }
-}
-
-/// Sleeps until a wake, the deadline or the next slice. Err(ETIME) when the deadline has passed.
-fn sleep(w: &Waiter, end: Option<u64>) -> Result<(), Errno> {
+/// Sleeps until a wake, the deadline or `stop`. Err(ETIME) when the deadline has passed.
+fn sleep(w: &Waiter, end: Option<u64>, ctx: &Ctx) -> Result<(), Errno> {
     let (Some(end), Some(now)) = (end, fence::now()) else { return Err(ETIME) };
     if now >= end {
         return Err(ETIME);
     }
-    w.sleep((end - now).min(SLICE_NS));
+    w.sleep_or(Some(end - now), &|| stop(ctx).is_some());
     Ok(())
 }
 
@@ -334,7 +305,7 @@ pub fn find_fence(ctx: &Ctx, handle: u32, point: u64, flags: u32) -> Result<Arc<
     let waiter = Waiter::new();
     let sw = Arc::new(SubmitWait { point, fence: SpinLock::named("drm.syncobj.wait", None), waker: waiter.clone() });
     o.add_wait(&sw);
-    let _hook = UnplugHook::new(ctx, &waiter);
+    let _hook = UnplugHook::new(ctx.dev, waiter.clone());
     let end = fence::now().map(|n| n.saturating_add(FIND_SUBMIT_NS));
     let r = loop {
         if let Some(f) = sw.fence.lock().clone() {
@@ -343,7 +314,7 @@ pub fn find_fence(ctx: &Ctx, handle: u32, point: u64, flags: u32) -> Result<Arc<
         if let Some(e) = stop(ctx) {
             break Err(e);
         }
-        if let Err(e) = sleep(&waiter, end) {
+        if let Err(e) = sleep(&waiter, end, ctx) {
             klog::event!(Info, "drm", "syncobj.submit_timeout", handle = handle, point = point; "no fence within 5 s: ETIME");
             break Err(e);
         }
@@ -358,6 +329,10 @@ struct Entry {
     reg: Option<Registration>,
 }
 
+/// Linux's `struct syncobj_wait_entry` on x86-64 (drm_syncobj.c:215): node 16, task 8, fence 8, fence_cb 24,
+/// point 8 bytes. A wait over more than 64 Ki objects is ENOMEM there.
+const SYNCOBJ_WAIT_ENTRY: u64 = 64;
+
 /// `drm_syncobj_array_wait_timeout`: the index of the first signaled object (u32::MAX if none was signaled at
 /// the start of a WAIT_ALL), as Linux's `first_signaled`.
 fn array_wait(ctx: &Ctx, objs: &[Arc<Syncobj>], points: &[u64], flags: u32, timeout_nsec: i64) -> Result<u32, Errno> {
@@ -366,8 +341,10 @@ fn array_wait(ctx: &Ctx, objs: &[Arc<Syncobj>], points: &[u64], flags: u32, time
     let submit = flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) != 0;
     let n = objs.len();
     let mut first = u32::MAX;
+    // `kzalloc_objs` of Linux's `struct syncobj_wait_entry` (drm_syncobj.c:1067).
+    kmalloc_array(n as u64, SYNCOBJ_WAIT_ENTRY)?;
     let mut entries: Vec<Entry> = Vec::new();
-    entries.try_reserve_exact(n).map_err(|_| ENOMEM)?;
+    reserve(&mut entries, n)?;
     let mut signaled = 0usize;
     for (i, o) in objs.iter().enumerate() {
         let f = point_fence(o.fence(), points[i]);
@@ -412,7 +389,7 @@ fn array_wait(ctx: &Ctx, objs: &[Arc<Syncobj>], points: &[u64], flags: u32, time
             }
         }
     }
-    let hook = UnplugHook::new(ctx, &waiter);
+    let hook = UnplugHook::new(ctx.dev, waiter.clone());
     let r = 'wait: loop {
         let mut count = 0usize;
         for (i, e) in entries.iter_mut().enumerate() {
@@ -441,7 +418,7 @@ fn array_wait(ctx: &Ctx, objs: &[Arc<Syncobj>], points: &[u64], flags: u32, time
             klog::event!(Debug, "drm", "syncobj.wait_stopped", errno = e, minor = ctx.dev.render_minor());
             break Err(e);
         }
-        if let Err(e) = sleep(&waiter, end) {
+        if let Err(e) = sleep(&waiter, end, ctx) {
             WAIT_TIMEOUTS.inc();
             break Err(e);
         }
@@ -465,56 +442,34 @@ fn set<T: Wire>(data: &mut [u8], v: &T) -> Result<(), Errno> {
     v.encode(data).ok_or(EINVAL)
 }
 
-/// `drm_syncobj_array_find`: room for every handle first (ENOMEM before any user memory is touched, as
-/// Linux's `kmalloc_array`), then all handles read (EFAULT), then looked up (ENOENT). The read goes in steps
-/// that look at kill and unplug, so a huge array cannot hold the device guard.
+/// `drm_syncobj_array_find` (linux-7.3.1/drivers/gpu/drm/drm_syncobj.c:1265): room for every handle first
+/// (`kmalloc_array` of u32: ENOMEM before any user memory is touched), then all handles read (EFAULT), then room
+/// for the objects (`kmalloc_objs` of pointers, ENOMEM), then looked up (ENOENT). Both within kmalloc's 4 MiB.
+/// The read goes in steps that look at kill and unplug, so a huge array cannot hold the device guard.
 fn array_find(ctx: &Ctx, user: u64, count: u32) -> Result<Vec<Arc<Syncobj>>, Errno> {
+    kmalloc_array(count as u64, 4)?;
     let count = count as usize;
-    let mut handles: Vec<u32> = Vec::new();
-    handles.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+    let handles = read_array(ctx, user, count, 4, |c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))?;
+    kmalloc_array(count as u64, 8)?;
     let mut out: Vec<Arc<Syncobj>> = Vec::new();
-    out.try_reserve_exact(count).map_err(|_| ENOMEM)?;
-    let mut buf = [0u8; CHUNK * 4];
-    while handles.len() < count {
-        if let Some(e) = stop_copy(ctx) {
-            return Err(e);
-        }
-        let k = handles.len();
-        let n = (count - k).min(CHUNK);
-        let addr = user.checked_add((k * 4) as u64).ok_or(EFAULT)?;
-        if !ctx.mem.read(addr, &mut buf[..n * 4]) {
-            return Err(EFAULT);
-        }
-        handles.extend(buf[..n * 4].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
-    }
+    reserve(&mut out, count)?;
     for h in handles {
         out.push(ctx.file.syncobj(h).ok_or(ENOENT)?);
     }
     Ok(out)
 }
 
-/// A user array of `n` u64 points; a null pointer means all zero (as Linux). Read in steps like `array_find`.
+/// A user array of `n` u64 points (`kmalloc_array`, drm_syncobj.c:1054 and :1608); a null pointer means all zero
+/// (as Linux). Read in steps like `array_find`.
 fn points(ctx: &Ctx, user: u64, n: usize) -> Result<Vec<u64>, Errno> {
-    let mut v: Vec<u64> = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| ENOMEM)?;
+    kmalloc_array(n as u64, 8)?;
     if user == 0 {
+        let mut v: Vec<u64> = Vec::new();
+        reserve(&mut v, n)?;
         v.resize(n, 0);
         return Ok(v);
     }
-    let mut b = [0u8; CHUNK * 8];
-    while v.len() < n {
-        if let Some(e) = stop_copy(ctx) {
-            return Err(e);
-        }
-        let k = v.len();
-        let m = (n - k).min(CHUNK);
-        let addr = user.checked_add((k * 8) as u64).ok_or(EFAULT)?;
-        if !ctx.mem.read(addr, &mut b[..m * 8]) {
-            return Err(EFAULT);
-        }
-        v.extend(b[..m * 8].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8]))));
-    }
-    Ok(v)
+    read_array(ctx, user, n, 8, |c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
 }
 
 fn need(ctx: &Ctx, timeline: bool) -> Result<(), Errno> {

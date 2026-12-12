@@ -10,6 +10,10 @@
 # The boot stick (xtask image) is recognised as the stick and refuses writes (stick_write off).
 # Afterwards: scratch.img holds exactly the write test's bytes, every other image (and the boot image) is
 # byte for byte what it was.
+# proves: the block layer on usb-storage writes only the scratch disk, reports injected EIO, reads 4 KiB-block disks, refuses every write to a Windows disk and the stick, and changes no other byte
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/fs-20-block}"

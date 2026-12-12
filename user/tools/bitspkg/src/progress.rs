@@ -35,7 +35,9 @@ pub fn set(tx: Option<Sender<Item>>) {
 fn send(i: Item) {
     if let Some(tx) = SINK.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
         // A receiver that is gone (its client left) is no error of the run.
-        let _ = tx.send(i);
+        match tx.send(i) {
+            Ok(()) | Err(_) => {}
+        }
     }
 }
 

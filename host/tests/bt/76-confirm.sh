@@ -10,8 +10,14 @@
 # QEMU has no desktop (Georg 18.11.): the desktop's card and its rule (only Georg's own hand after the arming) are
 # bitscomp's host test confirm_note::only_georgs_own_hand_after_the_arming_answers; the report page's keys are the
 # ktest gp.report.ask_real_keys.
+# proves: the version question confirms or pins only on the real keyboard's answer, never on MCP's injected key, and bitsboot then starts the chosen version
+# run: fullrun
+# vcpus: 2
+# mem: 4G
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 export MTOOLS_SKIP_CHECK=1
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/bt-76-confirm}"
 mkdir -p "$RUN_DIR"
@@ -30,7 +36,7 @@ cleanup() { [ -n "$QPID" ] && stop_run "$QPID" "$NAME"; return 0; }
 trap cleanup EXIT
 
 BITSOS_VERSION=165 BITSOS_VERSION_DATE="$(date -u +%F)" V2_LEAN=1 \
-    cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=600;sys_keep=3;stick_write=off" | tail -1
+    mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=600;sys_keep=3;stick_write=off" | tail -1
 ESP="target/xtask/esp-$NAME"
 IMG="target/xtask/$NAME.img"
 SRC=$(ls -d "$ESP/BITSOS2/SYS/"*/ | head -1)

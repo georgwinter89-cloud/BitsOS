@@ -6,6 +6,10 @@
 # hostfwd 127.0.0.1:<free port> -> guest 24520. All nw.stack ktests must pass (none may skip), the downloads must
 # match the hash, and the host must get the guest's answer line. NW-7: nw.stack.fetch_parallel (64 downloads at once,
 # each checked against its SHA-256, while a fresh connection keeps being answered).
+# proves: the network stack downloads 16 MiB with the right hash length-delimited and chunked, answers a host client, and runs 64 downloads at once on virtio-net and igb
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nw-30-stack}"

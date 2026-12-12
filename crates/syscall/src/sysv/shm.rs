@@ -15,7 +15,7 @@ fn sys_shmget(c: &mut SysCtx<'_>) -> i64 {
 crate::syscall_nr!(NR_SHMGET, "shmget", sys_shmget);
 
 fn sys_shmat(c: &mut SysCtx<'_>) -> i64 {
-    answer(shm_map::shmat(&caller(c), &c.proc.mm, c.args[0] as i32, c.args[1], c.args[2] as i32).map(|a| a as i64))
+    answer(shm_map::shmat(&caller(c), &crate::memory::vm_caller(c), &c.proc.mm, c.args[0] as i32, c.args[1], c.args[2] as i32).map(|a| a as i64))
 }
 crate::syscall_nr!(NR_SHMAT, "shmat", sys_shmat);
 

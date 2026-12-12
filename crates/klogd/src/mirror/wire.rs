@@ -226,7 +226,7 @@ pub fn frame(out: &mut [u8], a: &FrameAddr, ip_id: u16, dgram_len: usize) -> Opt
 }
 
 /// Reads a frame `frame` built: addresses and the datagram, with both checksums verified (tests, fake cards).
-pub fn parse_frame(f: &[u8]) -> Option<(FrameAddr, &[u8])> {
+pub(crate) fn parse_frame(f: &[u8]) -> Option<(FrameAddr, &[u8])> {
     if f.len() < FRAME_HEAD || f[12..14] != [0x08, 0x00] || f[14] != 0x45 || f[23] != 17 {
         return None;
     }

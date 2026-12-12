@@ -1,4 +1,4 @@
-/* MM-tlb2: Cobalt's memory pattern during playback (YT-4a CR 7, the TLB shootdown IPI storm) through the real
+/* MM-tlb2: a video player's memory pattern during playback (YT-4a CR 7, the TLB shootdown IPI storm) through the real
  * syscall and page-fault path, checked for content: four decoder threads map a 2-8 MB buffer per frame at
  * 60 Hz for one second, fill every page, give the first half back with MADV_DONTNEED (it must read as zero,
  * the second half keeps its bytes) and unmap it; then copy-on-write reuse with threads that hold the old
@@ -6,7 +6,7 @@
  * shootdown; the other threads' stores still land, and a read() into the page from a thread that still holds
  * the read-only entry, a kernel copy through it, succeeds: no EFAULT, fixer of MM-tlb2). Prints counts of
  * wrong bytes and failed reads only (0 on both kernels).
- * The kernel side counts the rounds and IPIs (ktest mm.tlb.cobalt). Modes: none. */
+ * The kernel side counts the rounds and IPIs (ktest mm.tlb.playback). Modes: none. */
 #include "abi.h"
 #include <pthread.h>
 #include <sched.h>

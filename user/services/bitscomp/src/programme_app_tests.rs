@@ -103,3 +103,30 @@ fn a_removal_is_confirmed_only_by_georgs_own_click_or_key() {
     app.page_dialog_key(PID, Keysym::Return);
     assert!(!refused(&app) && app.prog.card.as_ref().is_some_and(|c| c.phase != Phase::Ready));
 }
+
+/// PK-F: a package file's plan runs as every plan only by Georg's own click; the file dialog's answer is the
+/// page's (its own id), a cancel plans nothing, a chosen file is planned.
+#[test]
+fn a_file_plan_runs_only_by_georgs_click_and_the_dialog_answer_plans_it() {
+    let (_d, mut app) = new_app();
+    for (press, release, moved) in MIXED {
+        ready(&mut app, Action::Install);
+        app.prog.card.as_mut().unwrap().file = Some(crate::programme::FileFacts { filename: "foot-1-1-x86_64.pkg.tar.zst".into(), ..Default::default() });
+        hand(&mut app, press, release, moved);
+        app.page_act(PID, Part::Prog(ProgPart::CardGo));
+        assert!(refused(&app) && app.prog.card.as_ref().map(|c| c.phase) == Some(Phase::Ready), "press={press:?} release={release:?} pointer={moved:?} installed the file");
+    }
+    let id = app.prog.new_file_dialog();
+    assert!(id >= crate::files_dialog_desk::OWN_IDS);
+    app.dialog_reply(id, crate::portal_ask::Answer::Cancelled);
+    assert_eq!(app.prog.file_dialog, None);
+    assert!(app.prog.card.as_ref().is_some_and(|c| c.name == "foot"), "a cancel plans nothing");
+    let id = app.prog.new_file_dialog();
+    let path = std::path::PathBuf::from("/data/home/1000/Downloads/pfdemo-1.0-1-x86_64.pkg.tar.zst");
+    app.dialog_reply(id, crate::portal_ask::Answer::Chosen { paths: vec![path], choices: Vec::new(), filter: None });
+    // The file's plan was asked (no service in this test: the card says it is not connected).
+    let c = app.prog.card.as_ref().unwrap();
+    assert_eq!((c.name.as_str(), c.phase), ("pfdemo-1.0-1-x86_64.pkg.tar.zst", Phase::Failed));
+    assert!(c.line.contains("nicht verbunden"), "{}", c.line);
+    assert!(c.file.as_ref().is_some_and(|f| f.path == "/data/home/1000/Downloads/pfdemo-1.0-1-x86_64.pkg.tar.zst"));
+}

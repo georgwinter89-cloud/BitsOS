@@ -35,34 +35,18 @@ impl Drop for Slots<'_> {
     }
 }
 
-/// A byte read straight into its caller's buffer (`Disk::read`): counted at the device until dropped.
-pub(super) struct Direct<'a> {
-    disk: &'a Disk,
-    id: u64,
-    slot: bool,
-}
-
-impl Drop for Direct<'_> {
-    fn drop(&mut self) {
-        {
-            let mut q = self.disk.q.lock();
-            q.direct = q.direct.saturating_sub(1);
-            if self.slot {
-                q.inflight.retain(|e| e.id != self.id);
-            }
-        }
-        if self.slot {
-            self.disk.progress.fetch_add(1, Ordering::SeqCst);
-            self.disk.active.fetch_sub(1, Ordering::SeqCst);
-            self.disk.hand_off();
-        }
-    }
-}
-
 /// A failed call over several requests: try each again on its own only for an error that belongs to the data
 /// (a bad block, a range the device refused); a timeout, a gone device or one that cannot do it fails them all.
 fn alone_again(e: BlockError) -> bool {
     !matches!(e, BlockError::Timeout | BlockError::Gone | BlockError::Unsupported)
+}
+
+/// How a read or write batch goes to the device: its direction, FUA and priority.
+#[derive(Clone, Copy)]
+struct Transfer {
+    write: bool,
+    fua: bool,
+    prio: IoPriority,
 }
 
 fn one<T>(x: T) -> Option<Vec<T>> {
@@ -73,7 +57,7 @@ fn one<T>(x: T) -> Option<Vec<T>> {
 }
 
 impl Disk {
-    fn take_slot(&self) -> bool {
+    pub(super) fn take_slot(&self) -> bool {
         let mut a = self.active.load(Ordering::SeqCst);
         loop {
             if a >= self.slots {
@@ -91,7 +75,7 @@ impl Disk {
     }
 
     /// Wakes one waiter whose request is queued and who sleeps (a slot came free, or the device answered).
-    fn hand_off(&self) {
+    pub(super) fn hand_off(&self) {
         let next = {
             let q = self.q.lock();
             if q.elev.is_empty() { None } else { q.reqs.iter().find(|r| r.queued.load(Ordering::SeqCst) && r.sleeping.load(Ordering::SeqCst)).cloned() }
@@ -99,27 +83,6 @@ impl Disk {
         if let Some(r) = next {
             r.kick.wake_one();
         }
-    }
-
-    /// A byte read the caller may run at once, straight into its buffer: on a stacked disk while it is open, at the
-    /// bottom only when nothing is queued, a slot is free and nothing the device has orders before it (so the
-    /// elevator's priorities and order are what they would be). None: through a request of its own.
-    pub(super) fn direct(&self, lba: u64, blocks: u64, prio: IoPriority) -> Option<Direct<'_>> {
-        let mut q = self.q.lock();
-        if q.stopped || q.closed {
-            return None;
-        }
-        if self.passthrough {
-            q.direct += 1;
-            return Some(Direct { disk: self, id: 0, slot: false });
-        }
-        let e = Entry { id: self.next_id.fetch_add(1, Ordering::Relaxed), kind: Kind::Read, lba, blocks, prio, at_ns: now() };
-        if !q.elev.is_empty() || crate::queue::held_by(&q.inflight, &e) || q.inflight.try_reserve(1).is_err() || !self.take_slot() {
-            return None;
-        }
-        q.inflight.push(e);
-        q.direct += 1;
-        Some(Direct { disk: self, id: e.id, slot: true })
     }
 
     /// The ticket's end: waits (dispatching), takes the request out of the queue on a timeout, gives the data back.
@@ -282,7 +245,14 @@ impl Disk {
         let lim = self.limits();
         let now = now();
         let mut failed: Vec<Arc<Req>> = Vec::new();
+        // The group's list is made with the lock dropped, for at most one batch per queued request and per free
+        // slot (EL, wave 69: a thousand batches beside each other, 90 KiB); it takes no more batches than that.
+        let queued = self.q.lock().elev.len();
+        let want = queued.min(self.slots.saturating_sub(self.active.load(Ordering::SeqCst)) as usize + 1);
         let mut group: Vec<(Batch, Vec<Arc<Req>>)> = Vec::new();
+        if group.try_reserve_exact(want.max(1)).is_err() {
+            klog::event!(Warn, "block", "group.nomem", disk = self.name.clone(), batches = want; "no memory for the batch list: one batch per call");
+        }
         let mut q = self.q.lock();
         if let Some(mine) = own.and_then(|id| q.elev.class_of(id, now, lim.age_ns)) {
             if q.elev.best_class(now, lim.age_ns, &q.inflight).is_none_or(|best| best > mine) {
@@ -291,7 +261,7 @@ impl Disk {
         }
         loop {
             let first = group.is_empty();
-            if !first && !self.take_slot() {
+            if !first && (group.len() == group.capacity() || !self.take_slot()) {
                 break;
             }
             let picked = {
@@ -303,7 +273,7 @@ impl Disk {
                 let frames = |e: &Entry| {
                     e.kind == Kind::Read
                         && class.is_some_and(|c| crate::queue::effective(e, now, lim.age_ns) == c)
-                        && reqs.iter().find(|r| r.id == e.id).is_some_and(|r| matches!(&*r.data.lock(), Data::Frames(_)))
+                        && reqs.get(e.id).is_some_and(|r| matches!(&*r.data.lock(), Data::Frames(_)))
                 };
                 if first { elev.pick_with(now, &lim, inflight, &|_| true) } else { elev.pick_with(now, &lim, inflight, &frames) }
             };
@@ -321,8 +291,7 @@ impl Disk {
                 }
                 Some(Err(e)) => {
                     // No memory for the elevator's working lists: the chosen request fails with ENOMEM.
-                    if let Some(i) = q.reqs.iter().position(|r| r.id == e.id) {
-                        let r = q.reqs.remove(i);
+                    if let Some(r) = q.reqs.remove(e.id) {
                         r.queued.store(false, Ordering::SeqCst);
                         let _ = failed.try_reserve(1).map(|()| failed.push(r));
                     }
@@ -338,12 +307,11 @@ impl Disk {
                 Some(Ok(b)) => b,
             };
             let mut reqs = Vec::new();
-            let room = reqs.try_reserve_exact(b.members.len()).is_ok() && q.inflight.try_reserve(b.members.len()).is_ok() && group.try_reserve(1).is_ok();
+            let room = reqs.try_reserve_exact(b.members.len()).is_ok() && q.inflight.try_reserve(b.members.len()) && group.try_reserve_exact(1).is_ok();
             if !room {
                 // No memory for a list of pointers: the members fail with ENOMEM (nothing allocates here).
                 for m in &b.members {
-                    if let Some(i) = q.reqs.iter().position(|r| r.id == m.id) {
-                        let r = q.reqs.remove(i);
+                    if let Some(r) = q.reqs.remove(m.id) {
                         r.queued.store(false, Ordering::SeqCst);
                         let _ = failed.try_reserve(1).map(|()| failed.push(r));
                     }
@@ -358,7 +326,7 @@ impl Disk {
                 break;
             }
             for m in &b.members {
-                if let Some(r) = q.reqs.iter().find(|r| r.id == m.id) {
+                if let Some(r) = q.reqs.get(m.id) {
                     r.queued.store(false, Ordering::SeqCst);
                     reqs.push(r.clone());
                 }
@@ -531,8 +499,8 @@ impl Disk {
         }
         {
             let mut q = self.q.lock();
-            q.reqs.retain(|x| x.id != req.id);
-            q.inflight.retain(|e| e.id != req.id);
+            q.reqs.remove(req.id);
+            q.inflight.remove(req.id);
         }
         self.progress.fetch_add(1, Ordering::SeqCst);
         self.finish(req, r);
@@ -551,7 +519,7 @@ impl Disk {
             let mut q = self.q.lock();
             let r = q.elev.remove(req.id).is_some();
             if r {
-                q.reqs.retain(|x| x.id != req.id);
+                q.reqs.remove(req.id);
             }
             let before = q.held.len();
             q.held.retain(|(e, _)| e.id != req.id);
@@ -604,7 +572,7 @@ impl Disk {
                 for r in reqs {
                     datas.push(core::mem::take(&mut *r.data.lock()));
                 }
-                let res = self.move_data(write, fua, lba, blocks, prio, reqs, &mut datas);
+                let res = self.move_data(Transfer { write, fua, prio }, lba, blocks, reqs, &mut datas);
                 for (r, d) in reqs.iter().zip(datas) {
                     *r.data.lock() = d;
                 }
@@ -615,8 +583,8 @@ impl Disk {
 
     /// Byte requests: one plain buffer straight through; a merged batch of byte buffers (or bytes beside frames)
     /// through a bounce buffer of at least `CHUNK_BYTES` (`block.copy_bytes.bounce`).
-    #[allow(clippy::too_many_arguments)]
-    fn move_data(&self, write: bool, fua: bool, lba: u64, blocks: u64, prio: IoPriority, reqs: &[Arc<Req>], datas: &mut [Data]) -> Result<(), BlockError> {
+    fn move_data(&self, how: Transfer, lba: u64, blocks: u64, reqs: &[Arc<Req>], datas: &mut [Data]) -> Result<(), BlockError> {
+        let Transfer { write, fua, prio } = how;
         let bs = self.block_size as u64;
         if let [Data::Bytes(b)] = datas {
             let r = if write { self.dev.write_blocks(lba, b, fua, prio) } else { self.dev.read_blocks(lba, b, prio) };
@@ -692,13 +660,11 @@ impl Disk {
     fn fail_queued(&self) -> usize {
         let failed: Vec<Arc<Req>> = {
             let mut q = self.q.lock();
-            let ids: Vec<u64> = q.elev.entries().iter().map(|e| e.id).collect();
+            let ids: Vec<u64> = q.elev.entries().map(|e| e.id).collect();
             let mut out = Vec::new();
             for id in ids {
                 q.elev.remove(id);
-                if let Some(i) = q.reqs.iter().position(|r| r.id == id) {
-                    out.push(q.reqs.remove(i));
-                }
+                out.extend(q.reqs.remove(id));
             }
             out
         };
@@ -728,7 +694,7 @@ impl Disk {
     pub fn close(&self) -> (usize, usize) {
         let mut q = self.q.lock();
         q.closed = true;
-        let queued = q.elev.entries().len();
+        let queued = q.elev.len();
         (queued, q.reqs.len().saturating_sub(queued) + q.direct)
     }
 
@@ -743,7 +709,7 @@ impl Disk {
             let held = core::mem::take(&mut q.held);
             let _ = back.try_reserve_exact(held.len());
             for (e, r) in held {
-                if q.reqs.try_reserve(1).is_err() || q.elev.push(e).is_err() {
+                if !q.reqs.try_reserve(1) || q.elev.push(e).is_err() {
                     let _ = lost.try_reserve(1).map(|()| lost.push(r));
                     continue;
                 }
@@ -769,7 +735,7 @@ impl Disk {
     /// (queued, at the device): requests not answered yet (without the ones held back by `close`).
     pub fn pending(&self) -> (usize, usize) {
         let q = self.q.lock();
-        let queued = q.elev.entries().len();
+        let queued = q.elev.len();
         (queued, q.reqs.len().saturating_sub(queued) + q.direct)
     }
 

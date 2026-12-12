@@ -14,6 +14,8 @@ import { createServer as tcpServer, connect as tcpConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createServer as createHttpsServer } from 'node:https';
+import { fakeTls } from '../lib/fake-mcp-tls.mjs';
 import { fnv1a64 } from '../../mcp/mcp-call.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -117,7 +119,9 @@ async function tool(name, args) {
     default: return { rpc: { code: -32602, message: `Unknown tool: ${name}` } };
   }
 }
-const mcp = createServer((req, res) => {
+// Wave 65: the stand-in speaks TLS, as bitsmcp does (host/tests/lib/fake-mcp-tls.mjs).
+const FAKE = fakeTls(tmp);
+const mcp = createHttpsServer(FAKE.options, (req, res) => {
   const parts = [];
   req.on('data', (d) => parts.push(d));
   req.on('end', async () => {
@@ -149,7 +153,7 @@ function reset(mode = 'ok') {
 }
 function run(args, env = {}) {
   return new Promise((done) => {
-    const p = spawn(process.execPath, [INSTALL, ...args], { env: { ...process.env, BITSOS_TOKEN: TOKEN, BITSOS_INSTALL_PORTS: `${LO}-${HI}`, ...env } });
+    const p = spawn(process.execPath, [INSTALL, ...args], { env: { ...process.env, BITSOS_TOKEN: TOKEN, ...FAKE.env, BITSOS_INSTALL_PORTS: `${LO}-${HI}`, ...env } });
     let out = '';
     p.stdout.on('data', (d) => { out += d; });
     p.stderr.on('data', (d) => { out += d; });

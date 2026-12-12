@@ -15,6 +15,8 @@ import re
 import sys
 import threading
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, LOG, HTTP, TAR, OUT = int(sys.argv[1]), sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6]
 SUITES = sys.argv[7:] or ["test-run", "test-specifying-pidns", "test-specifying-userns", "test-utils"]
@@ -48,7 +50,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=1200)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=1200)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "sx3b-bwrap", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:

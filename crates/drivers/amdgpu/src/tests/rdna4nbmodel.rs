@@ -67,7 +67,8 @@ fn an_invalidation_needs_the_semaphore_and_a_running_context() {
     refused(&mut m, req, hub41::invalidate_req(0), "without the engine's semaphore");
     assert_eq!(m.reg_read(ack), Some(0), "the first flush's acknowledge went with its semaphore");
     assert_eq!(m.reg_read(sem), Some(1));
-    refused(&mut m, req, 0x00F8_0002, "Linux flushes VMID 0");
+    // A client VMID's request is Linux's for one VMID whose context is on (wave 45, `fakevm12`); two at once never.
+    refused(&mut m, req, 0x00F8_0006, "not Linux's request for one client VMID");
     assert_eq!(m.reg_read(ack), Some(0), "a refused request is not acknowledged");
     assert!(m.reg_write(req, hub41::invalidate_req(0)));
     assert_eq!(m.reg_read(ack), Some(0x0001_0001));
@@ -208,7 +209,7 @@ fn a_no_from_the_machines_side_stops_a_stage_before_any_register_write() {
     let (d, m) = rig.run(&mut s, Stage::Ih, m, &mut Stick::full());
     assert!(!d.pass && d.line.contains("lässt sich nicht einbinden"), "{}", d.line);
     assert!(d.lines.last().unwrap().contains("PastCeiling"), "{:?}", d.lines.last());
-    assert!(m.refused.is_empty() && m.nb.ih_on == [false, false] && s.nb.gart.as_ref().unwrap().bound.is_empty());
+    assert!(m.refused.is_empty() && m.nb.ih_on == [false, false] && s.nb.gart.as_ref().unwrap().bound.iter().all(|b| b.0 == crate::rdna4::gart12::WORK_AREA));
     let n = n(&rig);
     assert!(!m.writes.iter().any(|(b, _)| *b == n.byte(ih7::RB_BASE).unwrap()));
 }

@@ -90,7 +90,7 @@ fn quiesce_mid_stream_falls_back_to_null_and_recovers() {
     x.start();
     r.ms(200);
     assert_eq!(r.sh.status().endpoint.as_deref(), Some(HP));
-    assert!(r.sh.real_output());
+    assert!(r.sh.status().endpoint.is_some());
     let sink = r.f.sd(OUT0).sink;
     assert!(sink.chunks(4).any(|b| b != [0; 4]), "nothing reached the fake controller");
     // Quiesce (as before a Reload): start/write/set_period_callback answer NotUp -> OutError::Gone.
@@ -98,7 +98,7 @@ fn quiesce_mid_stream_falls_back_to_null_and_recovers() {
     r.ms(300);
     let st = r.sh.status();
     assert_eq!(st.endpoint, None, "still on the quiesced controller");
-    assert!(!r.sh.real_output());
+    assert!(!r.sh.status().endpoint.is_some());
     assert_eq!(x.state(), State::Running);
     let p = x.position();
     r.ms(200);
@@ -107,7 +107,7 @@ fn quiesce_mid_stream_falls_back_to_null_and_recovers() {
     r.c.bring_up().unwrap();
     r.ms(1500);
     assert_eq!(r.sh.status().endpoint.as_deref(), Some(HP));
-    assert!(r.sh.real_output());
+    assert!(r.sh.status().endpoint.is_some());
     assert!(r.sh.status().opens >= 2);
     drop(x);
     r.ms(2500);
@@ -348,6 +348,6 @@ fn switch_to_hdmi_and_back() {
     changed.store(true, Ordering::Release);
     ms(&mut core, 1500);
     assert_eq!(sh.status().endpoint.as_deref(), Some(HP));
-    assert!(sh.real_output());
+    assert!(sh.status().endpoint.is_some());
     assert_eq!(x.state(), State::Running);
 }

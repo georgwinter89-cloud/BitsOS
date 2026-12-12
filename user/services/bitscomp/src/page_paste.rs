@@ -70,7 +70,9 @@ impl App {
         }
         self.pages.paste.next += 1;
         let n = self.pages.paste.next;
-        match self.clip_source() {
+        // The page's window has the keyboard (its field takes the key), so its room is the receiving one.
+        let room = self.focus_room();
+        match self.clip_source(room) {
             Source::None => self.page_say(pid, EMPTY, true),
             Source::Own(text) => {
                 self.pages.paste.open = Some((n, pid, part));
@@ -81,7 +83,7 @@ impl App {
                 let Some(tx) = self.pages.paste.tx.clone() else { return self.page_say(pid, FAILED, true) };
                 self.pages.paste.open = Some((n, pid, part));
                 let spawned = std::thread::Builder::new().name("bitscomp-paste".into()).spawn(move || {
-                    let text = cr::read(r, Limits::LINE);
+                    let text = r.read(Limits::LINE);
                     if let Err(e) = tx.send(Pasted { n, text }) {
                         // The loop is gone: the text goes unseen.
                         if let Ok(t) = e.0.text {

@@ -4,14 +4,20 @@
 flight; each new kernel mounts /data again, without a journal replay since the stop pass left it clean), then
 the writer is started once more and the script returns so 50-data.sh can cut the power (QEMU kill).
 
-Arguments: <mcp port> <token> <serial log> <http port> <data-linux.txt>"""
+Wave 65 (W65-3): bitsmcp over TLS with the key store paired and granted at the keyboard after the first boot
+(this boot makes data.img itself, so nothing is prepared); pairing and grant outlive the Reloads (stick, /data).
+
+Arguments: <mcp port> <token> <serial log> <http port> <data-linux.txt> <key store>"""
 import http.client
 import json
+import os
 import re
 import sys
 import time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
-PORT, TOKEN, LOG, HTTP, LINUX = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+PORT, TOKEN, LOG, HTTP, LINUX, STORE = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 RELOADS = 3
 next_id = 0
 
@@ -43,7 +49,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=90)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=90, store=STORE)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "fs8c-data", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:

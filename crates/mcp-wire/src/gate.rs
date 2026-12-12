@@ -5,7 +5,7 @@
 //!
 //! | command | answer |
 //! |---|---|
-//! | `hello` | `{"mode":"both","port":8766,"conns":8,"version":"0.1.0"}`: where the service listens (`mcp=both`: `mcp_port`+1, `mcp=service`: `mcp_port`) |
+//! | `hello` | `{"mode":"service","port":8765,"conns":8,"version":"0.1.0"}`: where the service listens (`mcp_port`) and how many connections it serves |
 //! | `list [<client>]` | `{"tools":[{"name","description","schema"(text),"owner","safety","verified","pid","offer"}]}`: the tools the gate offers (`offer` below; to a client with a live full-access grant every kernel tool, `offer_for`, MC-10) |
 //! | `auth <peer> <token>` | `ok`, or EACCES (the kernel keeps the token; the service never reads it) |
 //! | `call {"tool","arguments","timeout_ms","peer","client"}` | the tool's result (`encode_result`); waits until the result or the call's deadline (+0.25 s, then "Still running") |
@@ -30,58 +30,43 @@ use alloc::vec::Vec;
 pub const NODE: &str = "/dev/bitsos/mcp";
 /// misc major 10; a minor no Linux driver uses (10:239 is /dev/bitssnap, 10:240 /dev/bitsos/events).
 pub const DEV: (u32, u32) = (10, 238);
+/// A failed `auth` holds its gate session this long in the kernel, so a service cannot try tokens fast; bitsmcp
+/// keeps a peer's next plain pairing back as long after a failed one (`bitsmcp::serve::seats`).
+pub const AUTH_FAIL_NS: u64 = 100_000_000;
 /// Longest command (a call's arguments come from one request body, at most `http::BODY_MAX`).
 pub const LINE_MAX: usize = crate::http::BODY_MAX + 4096;
-/// How `bitsmcp` and init learn the mode without the node: `/proc/bitsos/mcp` (0444), `mode=<m> port=<p>`.
+/// How `bitsmcp`, init and bitsinstall learn without the node whether the gate is armed: `/proc/bitsos/mcp`
+/// (0444), `mode=service port=<p> confirmer=<who>` under CONFIG.TXT `mcp=service` (W65-8: the one way to switch
+/// remote access on; bitsmcp then serves TLS only, every pairing asked at the real keyboard, the narrow set until
+/// Georg grants full access there), `mode=off port=0` without it.
 pub const PROC_FILE: &str = "/proc/bitsos/mcp";
-
-/// CONFIG.TXT `mcp=`: who serves MCP (MC-8a transition; default `kernel`, today's behaviour).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
-    /// The kernel's server on `mcp_port`; no gate.
-    Kernel,
-    /// The kernel's server on `mcp_port` and the service on `mcp_port`+1.
-    Both,
-    /// Only the service, on `mcp_port`. MC-10: this is the developer setup the Mini-PC runs (Georg 27.10.):
-    /// TLS only (no plain-HTTP fallback: a leaked token alone opens nothing), every pairing asked at the real
-    /// keyboard, the narrow set until Georg grants full access at the keyboard. `kernel` stays the rescue
-    /// setting he can write on the stick; `both` the transition.
-    Service,
+/// The service's executable as init starts it: the gate grants the class Interactive to this very file of the
+/// boot (W67-1, measured when the gate is armed).
+pub const SERVICE_EXE: &str = "/bin/bitsmcp";
+// The one spelling of the armed mode, for both constants below.
+macro_rules! armed_mode {
+    () => {
+        "service"
+    };
 }
+/// The mode the gate names once armed (`gate.armed` event, `PROC_FILE`).
+pub const ARMED_MODE: &str = armed_mode!();
+/// The word in `PROC_FILE` that says the gate is armed.
+pub const ARMED_WORD: &str = concat!("mode=", armed_mode!());
 
-impl Mode {
-    pub fn parse(s: &str) -> Option<Mode> {
-        match s.trim() {
-            "kernel" => Some(Mode::Kernel),
-            "both" => Some(Mode::Both),
-            "service" => Some(Mode::Service),
-            _ => None,
-        }
-    }
-    pub fn name(self) -> &'static str {
-        match self {
-            Mode::Kernel => "kernel",
-            Mode::Both => "both",
-            Mode::Service => "service",
-        }
-    }
-    /// The kernel's own server runs.
-    pub fn kernel_serves(self) -> bool {
-        self != Mode::Service
-    }
-    /// The gate is open and init starts the service.
-    pub fn service_serves(self) -> bool {
-        self != Mode::Kernel
-    }
-    /// The service's port for `mcp_port` (None: `both` on port 65535).
-    pub fn service_port(self, mcp_port: u16) -> Option<u16> {
-        match self {
-            Mode::Kernel => None,
-            Mode::Both => mcp_port.checked_add(1),
-            Mode::Service => Some(mcp_port),
-        }
-    }
-}
+/// What `initialize` tells a client of the user-space service bitsmcp (and the kernel's in-process test client,
+/// which takes bitsmcp's way).
+pub const INSTRUCTIONS: &str = "BitsOS V2 is Georg's own operating system: a Rust kernel that runs Linux x86-64 programs. \
+This MCP server is the user-space service bitsmcp: it reaches the kernel only through a narrow interface (hardware \
+facts, metrics, events and the journal, Safe-class ktests); tools that act (install, Reload, pin, reboot) go to the \
+installer, which asks a person first. A paired client (mutual TLS) can ask Georg for full access with request_access: \
+he chooses the time at the Mini-PC's real keyboard, and until then every kernel tool (run, files, screen, send_keys, \
+installs, reboot, every ktest class) is offered to that client; access_status tells the time left. tools/list names \
+each tool with its owner (the lane that built it) and safety class (read, change, delete_overwrite) in its \
+annotations. Calls take an optional timeout_ms (1 to 86400000, default 10000); a call still running then answers \
+'Still running ... (call n)', and output shows its progress and, once it ends, its result; stop asks it to end. \
+reboot answers before it restarts. There is no poweroff tool. Tools whose owner is a lower-case service name come from BitsOS's user-space services (annotation service_pid): \
+they appear and vanish with their service.";
 
 /// What the service does with a kernel tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,14 +101,14 @@ const WHY_CONSOLE: &str = "reaches the console's frame and input queue directly;
 const WHY_DEVICES: &str = "changes device or kernel state outside the installer's list";
 const WHY_OTHER: &str = "kernel internals beyond the gate's narrow set (metrics, hw_info, events, the journal, Safe-class ktests); it may come back as a narrow call when a desk round needs it";
 
-/// The service's table for every kernel tool (unknown ones: dropped, fail closed). Under `mcp=both` the kernel's
-/// own server on `mcp_port` keeps offering all of them.
+/// The service's table for every kernel tool (unknown ones: dropped, fail closed). A client with full access gets
+/// all of them (`offer_for`).
 pub fn offer(tool: &str) -> Offer {
     named(tool).unwrap_or(Offer::Dropped(WHY_OTHER))
 }
 
-/// MC-10: the table for a client; with a live full-access grant every kernel tool is a call through the gate (as
-/// on the kernel's own server: the grant was Georg's yes for all of them, installs included).
+/// MC-10: the table for a client; with a live full-access grant every kernel tool is a call through the gate (the
+/// grant was Georg's yes for all of them, installs included).
 pub fn offer_for(tool: &str, granted: bool) -> Offer {
     if granted { Offer::Gate } else { offer(tool) }
 }
@@ -187,13 +172,13 @@ pub fn service_offer(safety: Safety, verified: bool) -> Option<Offer> {
 
 /// The answer for a tool the service does not offer.
 pub fn dropped_text(tool: &str, why: &str) -> String {
-    format!("{tool} is not offered by the user-space MCP service (bitsmcp): {why}. The kernel's own MCP server has it (CONFIG.TXT mcp=kernel or mcp=both)")
+    format!("{tool} is not offered by the user-space MCP service (bitsmcp): {why}. A client with full access has it (request_access, Georg's yes at the machine)")
 }
 
 /// The answer for an installer request the kernel refused before anyone was asked.
 pub fn installer_text(tool: &str, errno: i32) -> String {
     let what = if errno == 1 { String::from("EPERM") } else { format!("errno {errno}") };
-    format!("{tool} goes to the installer bitsinstall, which asks a person at the machine first (MC-9); no installer is running, the kernel answered {what}. The kernel's own MCP server has it (CONFIG.TXT mcp=kernel or mcp=both)")
+    format!("{tool} goes to the installer bitsinstall, which asks a person at the machine first (MC-9); no installer is running, the kernel answered {what}. A client with full access has it (request_access, Georg's yes at the machine)")
 }
 
 /// `stop`/`output` through the gate reach only the gate's own calls, never a program by pid or pgid.
@@ -351,14 +336,15 @@ fn client_word(rest: &[u8]) -> Option<String> {
 /// `hello`'s answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
-    pub mode: Mode,
     pub port: u16,
     pub conns: usize,
     pub version: String,
 }
 
 pub fn encode_hello_answer(h: &Hello) -> String {
-    let mut s = format!("{{\"mode\":\"{}\",\"port\":{},\"conns\":{},\"version\":", h.mode.name(), h.port, h.conns);
+    // `"mode":"service"` stays in the answer: a bitsmcp older than wave 65 (a system older than its kernel) ends
+    // without it and serves TLS only with it.
+    let mut s = format!("{{\"mode\":\"service\",\"port\":{},\"conns\":{},\"version\":", h.port, h.conns);
     json::escape_into(&h.version, &mut s);
     s.push('}');
     s
@@ -366,11 +352,10 @@ pub fn encode_hello_answer(h: &Hello) -> String {
 
 pub fn decode_hello_answer(text: &str) -> Option<Hello> {
     let j = Json::parse(text).ok()?;
-    let mode = Mode::parse(j.get("mode")?.as_str()?)?;
     let port = u16::try_from(j.get("port")?.as_u64()?).ok().filter(|&p| p != 0)?;
     let conns = usize::try_from(j.get("conns")?.as_u64()?).ok()?;
     let version = String::from(j.get("version").and_then(Json::as_str).unwrap_or(""));
-    Some(Hello { mode, port, conns, version })
+    Some(Hello { port, conns, version })
 }
 
 /// One tool of `list`.

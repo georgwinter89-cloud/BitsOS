@@ -2,8 +2,14 @@
 # MC-3: a normal boot (not ktest) with MCP reached from the host; `screen` compared pixel for pixel with QEMU's own
 # picture (QMP screendump of the VGA display: full frame, a region, a region scaled by 2), the console as text,
 # size and time of a full 2560x1440 shot printed, send_keys/send_mouse answered as injected input.
+# proves: MCP `screen` equals QEMU's screendump pixel for pixel for the frame, a region and a scaled region, reads the console as text, and answers send_keys and send_mouse as injected
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-20-screen}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -16,13 +22,8 @@ TOKEN="mc3-scenario-token-4c1e"
 LOG="$RUN_DIR/serial.log"
 QMP="$RUN_DIR/qmp.sock"
 
-if ! grep -q "net::init" kernel/src/main.rs; then
-    echo "SKIP: kernel/src/main.rs lacks net::init; MCP is not reachable from the host"
-    exit 0
-fi
-
 # loglevel=warn: the request lines (Info) stay off the screen, so the picture holds still between two dumps.
-cargo xtask image --name mc-screen --config-extra "token=$TOKEN;mcp_port=8765;loglevel=warn"
+mcp_image --name mc-screen --config-extra "token=$TOKEN;mcp_port=8765;loglevel=warn"
 # A QEMU left over from an earlier run of this script (killed wrapper) still holds the port and the socket.
 stop_qemu mc-screen
 rm -f "$LOG" "$QMP"

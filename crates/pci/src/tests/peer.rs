@@ -23,7 +23,7 @@ fn plan(c: &dyn ConfigAccess, roots: &[Root], gaming_pc: bool) -> (Vec<Root>, Ve
     peer::plan_all(c, roots.to_vec(), gaming_pc, &mut |r| enumerate::walk(c, r).nodes)
 }
 
-/// The untouched rule as `registry::untouched_key` applies it under the profile with `gp_net=on`.
+/// The untouched rule as `registry::untouched_key_at` applies it under the profile with `gp_net=on`.
 fn gp_keys(n: &Node) -> Option<&'static str> {
     gp::never_touch_key(true, n.vendor, n.device, n.class).or_else(|| gp::network_key(true, true, n.class))
 }

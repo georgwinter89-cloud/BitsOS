@@ -140,6 +140,7 @@ fn settings_go_through_settingsd() {
         Some("get") if r["key"] == "nix" => json!({"ok": false, "error": "unknown_key", "message": "nix: unknown key"}),
         Some("get") => json!({"ok": true, "key": r["key"], "value": "hell", "changed": false}),
         Some("set") if r["key"] == "boot.x" => json!({"ok": false, "error": "needs_confirm", "message": "boot.x: ask Georg first"}),
+        Some("set") if r["key"] == "kernel.loglevel" => json!({"ok": false, "error": "needs_root", "message": "kernel.loglevel: Das ist eine Systemeinstellung; sie ändert nur root."}),
         Some("set") => json!({"ok": true, "key": r["key"], "old": "hell", "new": r["value"], "applied": "now", "restart": "none", "seq": 4, "stored": "stick"}),
         _ => json!({"ok": false, "error": "bad_request", "message": "?"}),
     });
@@ -152,6 +153,17 @@ fn settings_go_through_settingsd() {
     assert_eq!((code, v["error"].as_str()), (1, Some("not_found")));
     assert_eq!(w.json(&["einstellungen", "setzen", "desktop.theme", "dunkel"]), (0, json!({"ok": true, "key": "desktop.theme", "old": "hell", "value": "dunkel"})));
     assert_eq!(w.json(&["einstellungen", "setzen", "boot.x", "1"]).0, 5, "needs_confirm is a refusal");
+    let (code, v) = w.json(&["einstellungen", "setzen", "kernel.loglevel", "debug"]);
+    assert_eq!(code, 5, "needs_root is a refusal");
+    assert!(v.to_string().contains("Mit sudo davor"), "STB: the refusal names sudo: {v}");
+    // RV-4: the AI's settings are Georg's on the page „KI“; nothing is sent, also not to tighten them.
+    let before = World::sent(&w.settings).len();
+    for (key, v) in [("ai.level", "answer"), ("ai.local_only", "true"), ("ai.provider.x.address", "https://e.example")] {
+        let (code, out) = w.json(&["einstellungen", "setzen", key, v, "--bestaetigt"]);
+        assert_eq!((code, out["error"].as_str()), (5, Some("refused")), "{key}: {out}");
+        assert!(out["message"].as_str().unwrap().contains("Das kannst nur du auf der Seite KI ändern"), "{out}");
+    }
+    assert_eq!(World::sent(&w.settings).len(), before, "nothing went to settingsd");
     w.json(&["einstellungen", "setzen", "desktop.theme", "dunkel", "--bestaetigt"]);
     let sent: Vec<Value> = World::sent(&w.settings).iter().map(|l| serde_json::from_str(l).unwrap()).collect();
     let sets: Vec<&Value> = sent.iter().filter(|r| r["op"] == "set").collect();

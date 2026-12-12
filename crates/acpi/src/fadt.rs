@@ -16,7 +16,8 @@ pub const BOOT_ARCH_REVISION: u8 = 3;
 pub const RESET_REVISION: u8 = 2;
 
 pub mod flags {
-    pub const WBINVD: u32 = 1 << 0;
+    #[cfg(test)]
+    pub(crate) const WBINVD: u32 = 1 << 0;
     /// TMR_VAL_EXT: the PM timer counts 32 bits, else 24.
     pub const TMR_VAL_EXT: u32 = 1 << 8;
     pub const RESET_REG_SUP: u32 = 1 << 10;
@@ -25,7 +26,7 @@ pub mod flags {
     pub const LOW_POWER_S0_IDLE: u32 = 1 << 21;
 }
 
-/// IAPC_BOOT_ARCH bits.
+/// IAPC_BOOT_ARCH bits, the whole table (ACPI 6.5 table 5.11): not every bit has a reader.
 pub mod boot_arch {
     pub const LEGACY_DEVICES: u16 = 1 << 0;
     pub const I8042: u16 = 1 << 1;

@@ -10,8 +10,14 @@
 # the hogs made progress and stop ends the hung program. Functional only: the QEMU numbers go to numbers.txt; the
 # real numbers come from the Mini-PC. Before the desk applied the SC-7a/7b integration
 # the run is red at the first missing piece; FREEZE_EXPECT_B4=0 runs every check anyway and ends red by name.
+# proves: the program in front stays interactive under 64 busy threads, a hung PI futex holder and disk hogs: its deadlines and every key event within 500 ms, no key lost
+# run: fullrun
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 # The folder is not a lane code, so the runner hands it the default (desk) range: the suite is SC's (V2-LANES
 # SC-7) and uses the top of SC's range, which SC's own scripts leave free.
 export BITSOS_LANE=sc
@@ -55,7 +61,7 @@ if [ ! -f user/sysroot/out/sysroot/usr/lib/libc.a ] && [ -z "${V2_SYSROOT:-}" ];
     echo "RED: no musl sysroot (user/sysroot/out): abi-freeze would be missing from the image; run cargo xtask abi-diff once"
     exit 1
 fi
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image.txt" 2>&1 || { tail -20 "$RUN_DIR/image.txt"; exit 1; }
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image.txt" 2>&1 || { tail -20 "$RUN_DIR/image.txt"; exit 1; }
 stop_qemu
 rm -f "$LOG"
 cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 540 --serial-log "$LOG" -- \

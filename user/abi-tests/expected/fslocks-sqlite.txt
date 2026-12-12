@@ -1,0 +1,26 @@
+reader1: SHARED: F_RDLCK PENDING = 0
+reader1: SHARED: F_RDLCK shared range = 0
+reader1: SHARED: F_UNLCK PENDING = 0
+writer: SHARED: F_RDLCK PENDING = 0
+writer: SHARED: F_RDLCK shared range = 0
+writer: SHARED: F_UNLCK PENDING = 0
+writer: RESERVED: F_WRLCK RESERVED = 0
+writer2: RESERVED (busy) = -EAGAIN
+writer2: F_GETLK F_WRLCK RESERVED = 0: type 1 start 1073741825 len 1 pid parent
+writer: PENDING: F_WRLCK PENDING = 0
+reader2: SHARED: F_RDLCK PENDING (refused: a writer is pending) = -EAGAIN
+reader2: F_GETLK F_RDLCK PENDING = 0: type 1 start 1073741824 len 2 pid parent
+writer: EXCLUSIVE: F_WRLCK shared range (reader1 holds SHARED) = -EAGAIN
+writer: F_GETLK F_WRLCK shared range = 0: type 0 start 1073741826 len 510 pid child1
+reader1: unlock: F_UNLCK shared range = 0
+writer: EXCLUSIVE after reader1 let go = 0
+reader2: F_GETLK F_RDLCK shared range = 0: type 1 start 1073741824 len 512 pid parent
+writer: downgrade: F_RDLCK shared range = 0
+writer: downgrade: F_UNLCK PENDING..RESERVED = 0
+writer2: RESERVED with F_SETLKW (waited) = 0
+reader2: SHARED: F_RDLCK PENDING = 0
+reader2: SHARED: F_RDLCK shared range = 0
+reader2: SHARED: F_UNLCK PENDING = 0
+reader2: F_GETLK F_WRLCK shared range = 0: type 0 start 1073741826 len 510 pid parent
+reader2: F_GETLK F_WRLCK RESERVED (writer2 holds it now) = 0: type 1 start 1073741825 len 1 pid child2
+fslocks sqlite: done

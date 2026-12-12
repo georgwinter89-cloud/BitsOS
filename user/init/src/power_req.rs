@@ -116,7 +116,8 @@ pub fn answer(json: bool, a: &Answer) -> String {
     }
 }
 
-/// A JSON string literal of `s`.
+/// A JSON string literal of `s`. The same escaper as xtask's `abi_diff::jstr`: PID 1 links usys alone, and no
+/// crate is shared by it and the host tool. mcp-wire's `json::escape_into` is no third copy: it also escapes DEL.
 pub fn quote(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');

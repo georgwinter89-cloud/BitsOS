@@ -19,7 +19,7 @@ fn wanted(key: &str) -> usize {
         // A desktop key no rule names stays on Schreibtisch (its namespace is known), under "Weitere".
         _ if under("theme.layout") || under("desktop") || under("sofa") => 1,
         _ if under("theme") => 0,
-        _ if under("net") => 3,
+        _ if under("net") || under("fritz") => 3,
         _ if under("ai") || under("context.claude") || under("assistant") || under("durchblick") => 4,
         _ if under("access") || under("gewohnheiten") || under("context") || under("gelernt") => 5,
         _ if under("pkg") => 6,
@@ -43,6 +43,8 @@ fn every_key_of_generation_151_has_exactly_its_tab() {
         "pkg.hinzufuegen",
         "gelernt.alles",
         "access.ansehen",
+        "fritz.user",
+        "fritz.sperre",
     ]) {
         assert_eq!(tab_of(k), wanted(k), "{k}");
         let p = place(k);

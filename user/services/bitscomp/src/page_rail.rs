@@ -188,7 +188,7 @@ pub fn draw(c: &mut Canvas, p: &Px, t: &Theme, r: &Rail, hover: Option<Part>, fi
         let on = |x: bool| x == r.changed_only;
         for (part, rect, text) in [(Part::Filter(false), a, "Alle".to_string()), (Part::Filter(true), b, format!("Nur geänderte · {}", r.changed))] {
             let ison = on(matches!(part, Part::Filter(true)));
-            crate::page_draw::pill(c, p, t, rect, &text, ison, hover == Some(part), live, &ctl);
+            crate::page_draw::pill(c, &crate::page_draw::Pen { p, t, font: &ctl }, rect, &text, ison, hover == Some(part), live);
         }
     }
 }

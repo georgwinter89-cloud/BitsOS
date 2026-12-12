@@ -203,8 +203,8 @@ fn push_list(head: &AtomicPtr<StackInner>, node: Box<StackInner>) {
     }
 }
 
-/// Takes a whole list (in LIFO order) back as boxes (they go back onto a list as they are, so boxed).
-#[allow(clippy::vec_box)]
+/// Takes a whole list (in LIFO order) back as boxes.
+#[allow(clippy::vec_box, reason = "each node goes back onto a list as the same allocation (`push_list` takes a Box)")]
 fn take_list(head: &AtomicPtr<StackInner>) -> alloc::vec::Vec<Box<StackInner>> {
     let mut p = head.swap(core::ptr::null_mut(), Ordering::AcqRel);
     let mut v = alloc::vec::Vec::new();
@@ -876,6 +876,7 @@ pub fn switch_count_of(cpu: usize) -> u64 {
 }
 
 /// Switches done on all CPUs together.
+/// Ktest seam: used by sched's ktests.
 pub fn total_switches() -> u64 {
     (0..crate::percpu::cpu_count()).map(switch_count_of).sum()
 }
@@ -933,6 +934,7 @@ pub fn guard_probe_site() -> (u64, u64) {
 /// recognises `guard_probe_site().0` resumes at `.1` with its own value in rax, which is returned. `None` if
 /// this thread has no hal stack or the guard is mapped (then nothing is read). Without such a hook the
 /// kernel panics on the #PF.
+/// Ktest seam: used by sched's ktests.
 pub fn probe_current_guard() -> Option<u64> {
     let b = current_stack();
     if b.guard == 0 || paging::translate(stack_root(), b.guard).is_some() {

@@ -28,7 +28,13 @@ fn call(fd: i32, op: u32, pid: u32) -> std::io::Result<()> {
 impl Grant {
     /// Asks for the compositor grant on the framebuffer `path`; `None` (and a line) when it is not offered.
     pub fn request(path: &str) -> Option<Grant> {
-        let fb = std::fs::OpenOptions::new().read(true).write(true).open(path).ok()?;
+        let fb = match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                crate::report::failed("grant.open_failed", path, &e);
+                return None;
+            }
+        };
         match call(fb.as_raw_fd(), OP_GRANT, std::process::id()) {
             Ok(()) => {
                 eprintln!("bitscomp: scheduling class Interactive (compositor grant on {path})");

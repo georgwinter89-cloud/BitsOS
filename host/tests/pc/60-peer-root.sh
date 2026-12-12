@@ -9,6 +9,10 @@
 #          and the PCI core's profile rules (never-touch list, network rule) in one boot on a real PCI tree: the same
 #          cut, the same xHCI and keyboard, none of QEMU's functions on the never-touch list, and buses 00-7f listed
 #          the same as in boot 1.
+# proves: a second PCI root bus with no bridge to it is found, its xHCI and keyboard bound, also under profile=gaming-pc with nothing on the never-touch list
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

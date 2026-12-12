@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""PK-0 on V2 through MCP (QEMU hostfwd) and the root console shell (QMP keys): /apps on /data survives a reboot.
+"""PK-0 on V2 through MCP (QEMU hostfwd) and the root console shell (MCP's keys): /apps on /data survives a reboot.
 
-Usage: pk_apps_check.py <phase> <host port> <token> <qmp socket> <serial log> <tar with pkg/>
+Usage: pk_apps_check.py <phase> <host port> <token> <serial log> <tar with pkg/>
 Phases (one boot each; QEMU ends with the MCP reboot of phases 1, -no-reboot):
   data-1   /run/bitsos/apps-state says `data: stick data.img 64 MB`, /apps is a mount; the fixture package installs as
            root (typed into the console shell: MCP's run is uid 1000 and /data/apps is root's), its settings key is
@@ -16,12 +16,18 @@ Exit status 0 = green."""
 import base64
 import http.client
 import json
+import os
 import re
-import socket
 import sys
 import time
 
-PHASE, PORT, TOKEN, QMP_PATH, LOG, TAR = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cp"))
+from qmp_events import CEILING_S, QUIET_S, Waiting  # noqa: E402
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
+
+PHASE, PORT, TOKEN, LOG, TAR = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 BP = "/bin/bitspkg"
 W = "/tmp/pk0"
 NAME = "appsdemo"
@@ -54,7 +60,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "pk0", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -107,53 +113,39 @@ def serial():
         return f.read().decode("utf-8", "replace")
 
 
-def wait_serial(pattern, what, timeout=60):
-    end = time.time() + timeout
+# The lines the script's own `bitspkg list` over MCP leaves in the serial log: no progress of the guest's work.
+PROBE = re.compile(r"ppid=0 path=/bin/bitspkg |proc run\.start |program=bitspkg code=|preload\.session exe=/bin/bitspkg ")
+
+
+def guest_lines():
+    """The serial log's lines but the script's own probes."""
+    return [l for l in serial().splitlines() if not PROBE.search(l)]
+
+
+class GuestWaiting(Waiting):
+    """qmp_events.py's wait with only the guest's own lines as progress (W63 KR: the probes' lines kept a wait alive
+    whose install never came)."""
+
+    QUIET = "no new serial output but the probes'"
+
+    def __init__(self):
+        super().__init__(CEILING_S, QUIET_S, LOG)
+
+    def measure(self):
+        return len(guest_lines())
+
+
+def wait_serial(pattern, what):
+    # The waits on the guest end on progress (W63 KR: `as_root` waited 90 s of wall clock and was red under the
+    # gate's load): red once the serial log has not grown for QUIET_S, qmp_events.py's bounds.
+    w = Waiting(CEILING_S, QUIET_S, LOG)
     rx = re.compile(pattern, re.M)
-    while time.time() < end:
+    while w:
         m = rx.search(serial())
         if m:
             return m
         time.sleep(0.5)
-    raise SystemExit(f"RED: {what}: no /{pattern}/ in the serial log\n" + "\n".join(serial().splitlines()[-30:]))
-
-
-# QEMU qcodes on V2's German console layout ('-' where the US slash is, '/' = shift+7); no y/z (swapped).
-KEYS = {c: [c] for c in "abcdefghijklmnopqrstuvwx0123456789"}
-KEYS.update({" ": ["spc"], "-": ["slash"], "\n": ["ret"], "/": ["shift", "7"]})
-
-
-class Qmp:
-    def __init__(self, path):
-        end = time.time() + 60
-        while True:
-            try:
-                self.s = socket.socket(socket.AF_UNIX)
-                self.s.settimeout(30)
-                self.s.connect(path)
-                break
-            except OSError:
-                if time.time() > end:
-                    raise SystemExit("RED: no QMP socket")
-                time.sleep(0.5)
-        self.f = self.s.makefile("rw")
-        self.f.readline()
-        self.cmd("qmp_capabilities")
-
-    def cmd(self, name, args=None):
-        self.f.write(json.dumps({"execute": name, "arguments": args or {}}) + "\n")
-        self.f.flush()
-        while True:
-            r = json.loads(self.f.readline())
-            if "return" in r:
-                return r["return"]
-            if "error" in r:
-                raise SystemExit(f"RED: qmp {name}: {r['error']}")
-
-    def type(self, text):
-        for ch in text:
-            self.cmd("send-key", {"keys": [{"type": "qcode", "data": n} for n in KEYS[ch]], "hold-time": 40})
-            time.sleep(0.08)
+    raise SystemExit(f"RED: {what}: no /{pattern}/ in the serial log before {w.why}\n" + "\n".join(serial().splitlines()[-30:]))
 
 
 def apps_state(c, want, wait_s=180):
@@ -184,21 +176,33 @@ def key_known(c):
     return ok(st) and KEY in out, f"{st}\n{out}{err}"
 
 
-QMP = None
+ROOT_SHELL = False
 
 
 def as_root(c, line, done, what):
     """Types `line` into the root console shell, then waits until `done(bitspkg list)` holds."""
-    global QMP
-    if QMP is None:
-        wait_serial(r"init: started the console shell", "the console shell", 120)
-        QMP = Qmp(QMP_PATH)
-        QMP.type("\n")
-    QMP.type(line + "\n")
-    end = time.time() + 90
-    while time.time() < end and not done(listed(c)):
+    global ROOT_SHELL
+    if not ROOT_SHELL:
+        wait_serial(r"init: (started the console shell|first start: asking)", "the console shell")
+        if PHASE.startswith("tmpfs"):
+            # The full access was given at the keyboard in this boot: bitsinstall's dialog cleared the console and
+            # leaves "Erlaubt.", and the question or prompt waiting under it is no longer on the screen. Enter brings
+            # it back as it would for a person (an empty password is asked for again, the shell prints its prompt).
+            err, t = call(c, "send_keys", {"text": "\n"})
+            need(not err, "Enter after the dialog at the keyboard", t)
+        # STB: the first start's answer, then root's console shell through Alt+Up and sudo (as before wave 64).
+        sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[1])
+        ROOT_SHELL = True
+    # MCP's keys, paced by the kernel as the password before them. QEMU's keys (a 40 ms hold each) came twice under
+    # the host's load (W69 AP: "bitsppkg install  /tmp/pk0/pkg", the console's repeat while the guest stood still).
+    err, t = call(c, "send_keys", {"text": line + "\n"})
+    need(not err, f"the line {line!r} typed into root's console shell", t)
+    w = GuestWaiting()
+    while w and not done(listed(c)):
         time.sleep(2)
-    need(done(listed(c)), what, listed(c))
+    t = listed(c)
+    tail = "\n".join(guest_lines()[-30:])
+    need(done(t), what, f"{t}(the wait ended: {w.why})\n--- serial tail ---\n{tail}" if w.why else t)
 
 
 def install_as_root(c, pkg="pkg", version="1", previous="-"):
@@ -211,7 +215,7 @@ def install_as_root(c, pkg="pkg", version="1", previous="-"):
     as_root(c, f"bitspkg install {W}/{pkg}", lambda t: bool(want.search(t)), f"the fixture package {version} installed as root")
     # `list` shows the package once its version is linked; the hooks (settingsd's register) run after that, and
     # install prints its line when they are through (INT-W38: describe ran 7 ms before the register, red once).
-    wait_serial(rf"installed: {NAME} {version} \(", f"bitspkg install {version} finished", 90)
+    wait_serial(rf"installed: {NAME} {version} \(", f"bitspkg install {version} finished")
 
 
 def register_at_boot():
@@ -251,7 +255,7 @@ def main():
         verify_clean(c, 1, 2)
         st, out, err = run(c, [BP, "space"])
         need(ok(st) and "\nvolume data: stick data.img 64 MB\n" in out, "bitspkg space names the volume", f"{st}\n{out}{err}")
-        wait_serial(r"init: /bin/bitspkg register \(pid \d+\) done", "init ran bitspkg register after settingsd came up", 120)
+        wait_serial(r"init: /bin/bitspkg register \(pid \d+\) done", "init ran bitspkg register after settingsd came up")
         register_at_boot()
         known, why = key_known(c)
         need(known, f"settingsd knows {KEY} again after the boot", why)
@@ -259,7 +263,7 @@ def main():
         need(t == "kept on /data v2\n", "the package's files read through /apps", repr(t))
         as_root(c, f"bitspkg remove {NAME}", lambda t: t == "", "the package removed as root")
         # list is empty as soon as the package is in the trash; the shell prints remove's line when it is through.
-        wait_serial(rf"removed {NAME} \(", "bitspkg remove finished", 90)
+        wait_serial(rf"removed {NAME} \(", "bitspkg remove finished")
         st, out, err = run(c, ["/bin/busybox", "find", "/apps", "-mindepth", "1", "-not", "-name", ".lock", "-not", "-name", ".next-id"])
         need(ok(st) and set(out.split()) == {"/apps/.store", "/apps/.trash", "/apps/.pkgs"},
              "after remove /apps holds only the empty .store, .trash and .pkgs (PK-6d)", f"{st}\n{out}{err}")

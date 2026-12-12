@@ -137,7 +137,23 @@ pub fn scan(roots: &[PathBuf], ev: &Events) -> Library {
         w.dir(r, 0);
         root_of.push((r.clone(), from));
     }
-    for (i, p) in w.audio.iter().enumerate() {
+    lib.tracks = read_tracks(&w.audio, &root_of, ev);
+    lib.albums = albums(&lib.tracks);
+    let by_key: HashMap<String, usize> = lib
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (m3u::key(&t.path), i))
+        .collect();
+    lib.lists = read_lists(&w.lists, &by_key, ev);
+    lib
+}
+
+/// The tags of every audio file into tracks; `root_of` says where each root's files begin in `audio`. A file that
+/// cannot be read is said and left out.
+fn read_tracks(audio: &[PathBuf], root_of: &[(PathBuf, usize)], ev: &Events) -> Vec<Track> {
+    let mut tracks = Vec::new();
+    for (i, p) in audio.iter().enumerate() {
         let t = match head(p, tags::HEAD_BYTES) {
             Ok(h) => tags::read(&h),
             Err(e) => {
@@ -167,7 +183,7 @@ pub fn scan(roots: &[PathBuf], ev: &Events) -> Library {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        lib.tracks.push(Track {
+        tracks.push(Track {
             path: p.clone(),
             title: t.title.unwrap_or(stem),
             artist: t.artist.unwrap_or_default(),
@@ -178,14 +194,14 @@ pub fn scan(roots: &[PathBuf], ev: &Events) -> Library {
             number: t.track,
         });
     }
-    lib.albums = albums(&lib.tracks);
-    let by_key: HashMap<String, usize> = lib
-        .tracks
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (m3u::key(&t.path), i))
-        .collect();
-    for l in &w.lists {
+    tracks
+}
+
+/// The playlists of `paths`, their entries found by `by_key`; a name that is taken gets a number. A list that
+/// cannot be read is said and left out.
+fn read_lists(paths: &[PathBuf], by_key: &HashMap<String, usize>, ev: &Events) -> Vec<Group> {
+    let mut lists: Vec<Group> = Vec::new();
+    for l in paths {
         let text = match head(l, m3u::LIST_BYTES) {
             Ok(b) => {
                 if b.len() == m3u::LIST_BYTES {
@@ -232,7 +248,7 @@ pub fn scan(roots: &[PathBuf], ev: &Events) -> Library {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let mut n = 2;
-        while lib.lists.iter().any(|g| g.name.eq_ignore_ascii_case(&name)) {
+        while lists.iter().any(|g| g.name.eq_ignore_ascii_case(&name)) {
             name = format!(
                 "{} {n}",
                 l.file_stem()
@@ -241,13 +257,13 @@ pub fn scan(roots: &[PathBuf], ev: &Events) -> Library {
             );
             n += 1;
         }
-        lib.lists.push(Group {
+        lists.push(Group {
             name,
             artist: String::new(),
             tracks,
         });
     }
-    lib
+    lists
 }
 
 /// Albums by name (case ignored), tracks by number then path; the artist when all tracks agree.

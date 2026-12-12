@@ -143,7 +143,7 @@ fn a_page_is_mapped_and_unmapped_with_linuxs_flush() {
     let pages: Vec<u64> = (0..3).map(|i| SYS_BASE + i * 4096).collect();
     let mut out = Vec::new();
     let mc = gart.map(&mut hw, &f, "three pages", &pages, &mut out).unwrap();
-    assert_eq!(mc, 0x1000, "the lowest free place; page 0 stays unbound");
+    assert_eq!(mc, 0x2000, "the lowest free place; page 0 stays unbound, page 1 is the gfx queue's work area");
     assert_eq!((gart.system_of(mc + 0x2004), gart.system_of(0), gart.system_of(mc + 0x3000)), (Some(SYS_BASE + 0x2004), None, None));
     // The flush after the bind is Linux's nine lines, held line by line against the trace's first one.
     let trail: Vec<Access> = hw.trail().unwrap().recent().copied().collect();
@@ -157,20 +157,20 @@ fn a_page_is_mapped_and_unmapped_with_linuxs_flush() {
     assert!(matches!(unit[0].what, What::Hdp { flush: 0x1fc00, .. }));
     // A second buffer goes behind the first; unmapping the first frees its place for the next.
     let two = gart.map(&mut hw, &f, "two pages", &[SYS_BASE + (1 << 20), SYS_BASE + (2 << 20)], &mut out).unwrap();
-    assert_eq!(two, 0x4000);
+    assert_eq!(two, 0x5000);
     gart.unmap(&mut hw, &f, mc, &mut out).unwrap();
     assert_eq!(gart.system_of(mc), None);
     assert_eq!(gart.unmap(&mut hw, &f, mc, &mut out), Err(GartStop::NotBound { mc }));
-    assert_eq!(gart.map(&mut hw, &f, "again", &pages[..2], &mut out).unwrap(), 0x1000);
+    assert_eq!(gart.map(&mut hw, &f, "again", &pages[..2], &mut out).unwrap(), 0x2000);
     assert!(out.is_empty(), "no wait ran out: {out:?}");
     let table = gart.table.start;
     let dummy = gart.dummy;
     let m = hw.into_hw().hw;
     assert!(m.refused.is_empty(), "{:?}", m.refused);
     assert_eq!(m.nb.tlb_flushes, 1 + 4, "gmc's, then one per map and unmap");
-    // The table: bound entries are GFX 12's, the unmapped one is the dummy page with no flag.
+    // The table from page 2 (behind the work area): bound entries are GFX 12's, the unmapped one is the dummy page with no flag.
     let mut e = [0u8; 8 * 5];
-    m.vram_peek(table + 8, &mut e);
+    m.vram_peek(table + 16, &mut e);
     let entry = |i: usize| u64::from_le_bytes(e[i * 8..i * 8 + 8].try_into().unwrap());
     assert_eq!([entry(0), entry(1), entry(2), entry(3)], [pte12::bound(pages[0]).unwrap(), pte12::bound(pages[1]).unwrap(), pte12::unbound(dummy), pte12::bound(SYS_BASE + (1 << 20)).unwrap()]);
 }
@@ -186,7 +186,7 @@ fn a_page_above_44_bits_is_never_mapped() {
     assert_eq!(gart.map(&mut hw, &f, "none", &[], &mut out), Err(GartStop::Full { pages: 0 }));
     let too_many: Vec<u64> = (0..gart.pages()).map(|i| SYS_BASE + i * 4096).collect();
     assert_eq!(gart.map(&mut hw, &f, "all", &too_many, &mut out), Err(GartStop::Full { pages: too_many.len() }));
-    assert!(gart.bound.is_empty());
+    assert!(gart.bound.iter().all(|b| b.0 == crate::rdna4::gart12::WORK_AREA));
     // Nothing reached the card: no entry, no flush.
     assert_eq!(hw.trail().unwrap().recent().count(), 0);
     assert_eq!(hw.log().totals().writes, 0);

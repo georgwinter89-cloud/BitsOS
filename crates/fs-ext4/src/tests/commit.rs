@@ -11,7 +11,8 @@
 //! megabyte sits in the disk's cache and the second program's own commit has to write it out).
 
 use super::disk::*;
-use super::flight::{bounded, pattern, read_all, step, MIB};
+use super::gate::{bounded, LIMIT};
+use super::flight::{pattern, read_all, step, MIB};
 use super::util::*;
 use super::write::file;
 use crate::dev::{is_mark, CachedDiskDev, Dev, FLUSHED};
@@ -41,7 +42,7 @@ fn another_programs_fsync_returns_while_the_first_writers_data_is_at_a_slow_devi
     let flushes = ld.flushes.load(Ordering::Relaxed);
     // The second program writes three pages and fsyncs: its own data, its commit, nobody else's megabyte.
     let (w, d) = (v.clone(), small.clone());
-    let second = bounded("the second program's fsync", move || step(&w, b, 0, &d, d.len() as u64).and_then(|()| w.flush()));
+    let second = bounded("the second program's fsync", LIMIT, move || step(&w, b, 0, &d, d.len() as u64).and_then(|()| w.flush())).unwrap();
     assert_eq!(second, Ok(()));
     assert_eq!(ld.inside.load(Ordering::Acquire), 1, "the first writer's data is not at the device any more: the test shows nothing");
     assert!(!first.is_finished());

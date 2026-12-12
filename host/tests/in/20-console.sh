@@ -6,9 +6,18 @@
 #     the shell; QEMU's screendump must equal the Rust model's picture pixel for pixel; MCP send_keys (injected)
 #     cannot power off (UL-7, R8f); a mouse move draws the pointer. IN-quiet: the console's default level keeps MCP's Info request
 #     lines off the screen; console_log info (/sys/bitsos) shows them and a command typed halfway stays whole below.
-#  2. monitor (test key ktest_init=off): `log level off` and clear at `bits>`; an injected reboot is refused (R8c).
+#  2. monitor (test key ktest_init=off): `log level off` and clear at `bits>` (screendump = model). Wave 65: this boot
+#     has no user space, so no MCP (bitsmcp is a user program): it reads the serial line and the screendump; the
+#     injected reboot refused at the monitor (R8c) is the ktest in.console.injected_reboot_refused. The shell boot
+#     reaches bitsmcp over TLS with the test image's key (host/tests/lib/mcp.bash).
+# proves: umlauts and AltGr typed on a USB keyboard draw exactly the Rust model's console picture, MCP's injected keys cannot power off, and the monitor takes log level off and clear from the keyboard
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/in-20-console}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -47,10 +56,16 @@ trap cleanup EXIT
 boot() {
     local mode="$1" extra="$2"
     LOG="$RUN_DIR/serial-$mode.log"
-    cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info$extra"
+    local net=()
+    if [ "$mode" = shell ]; then
+        mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info$extra"
+        net=(--net virtio --hostfwd "$FWD:8765")
+    else
+        cargo xtask image --name "$NAME" --config-extra "loglevel=info$extra"
+    fi
     stop_qemu
     rm -f "$LOG" "$QMP"
-    cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 400 --serial-log "$LOG" -- \
+    cargo xtask qemu --name "$NAME" "${net[@]}" --timeout 400 --serial-log "$LOG" -- \
         -machine i8042=off -device qemu-xhci,id=xb \
         -device usb-kbd,bus=xb.0,port=1,id=kbd1 -device usb-mouse,bus=xb.0,port=2,id=mouse1 \
         -qmp "unix:$QMP,server=on,wait=off" > "$RUN_DIR/qemu-$mode.out" 2>&1 &
@@ -71,6 +86,5 @@ if grep -aq "power reboot.requested\|mcp reboot.requested" "$RUN_DIR/serial-shel
 NAME=in-console-mon
 boot monitor ";ktest_init=off"
 grep -aq "ul init.off" "$RUN_DIR/serial-monitor.log" || { echo "RED: no ul init.off event (test key ktest_init=off)"; exit 1; }
-grep -aq "console monitor.refused .*reboot" "$RUN_DIR/serial-monitor.log" || { echo "RED: no monitor.refused event for the injected reboot"; exit 1; }
 grep -aq 'console log.level level=off was=warn source=monitor' "$RUN_DIR/serial-monitor.log" || { echo "RED: no log.level event for 'log level off' (default warn)"; exit 1; }
-echo "in console: green (shell: quiet by default, umlauts and AltGr typed, screendump = model, injected poweroff refused, pointer, typed line whole under log lines; monitor with ktest_init=off: quiet, clear, injected reboot refused)"
+echo "in console: green (shell: quiet by default, umlauts and AltGr typed, screendump = model, injected poweroff refused, pointer, typed line whole under log lines; monitor with ktest_init=off: log level off, clear = model)"

@@ -18,6 +18,7 @@ pub const REG_ID: u32 = 0x00;
 pub const REG_VERSION: u32 = 0x01;
 pub const REG_REDTBL: u32 = 0x10;
 
+/// A redirection entry's bits, the whole layout (82093AA datasheet 3.2.4): not every field has a reader.
 pub const MASKED: u32 = 1 << 16;
 pub const LEVEL: u32 = 1 << 15;
 pub const REMOTE_IRR: u32 = 1 << 14;
@@ -72,7 +73,8 @@ impl Entry {
     pub fn dest(&self) -> u8 {
         (self.high >> 24) as u8
     }
-    pub fn delivery_name(&self) -> &'static str {
+    #[cfg(test)]
+    pub(crate) fn delivery_name(&self) -> &'static str {
         match self.delivery() {
             DM_FIXED => "fixed",
             0x100 => "lowest",

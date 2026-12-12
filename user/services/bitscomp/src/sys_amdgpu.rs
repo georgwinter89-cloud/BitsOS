@@ -30,8 +30,9 @@ struct Info {
 pub struct Node(OwnedFd);
 
 impl Node {
+    /// None without a render node (a machine without the driver); another failure is reported once.
     pub fn open() -> Option<Node> {
-        let f = std::fs::OpenOptions::new().read(true).write(true).open(NODE).ok()?;
+        let f = crate::report::text::found(std::path::Path::new(NODE), std::fs::OpenOptions::new().read(true).write(true).open(NODE))?;
         Some(Node(OwnedFd::from(f)))
     }
 
@@ -52,7 +53,8 @@ impl Node {
         let mut m = [0u8; 96];
         // drm_amdgpu_memory_info: vram, cpu_accessible_vram, gtt, each {total, usable, usage, max_allocation}.
         let mem = self.query(INFO_MEMORY, 0, &mut m).then(|| {
-            let q = |i: usize| u64::from_ne_bytes(m[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+            let (words, _) = m.as_chunks::<8>();
+            let q = |i: usize| u64::from_ne_bytes(words[i]);
             ((q(2), q(1)), (q(10), q(9)))
         });
         Gpu {

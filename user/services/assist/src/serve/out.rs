@@ -34,6 +34,7 @@ impl Out {
             return true;
         }
         self.dead.store(true, Ordering::SeqCst);
+        // The write failed already: this only ends what is left of the connection.
         let _ = w.shutdown(Shutdown::Both);
         false
     }

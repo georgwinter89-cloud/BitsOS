@@ -81,35 +81,8 @@ klog::counter!(pub QUIESCE_QUEUE_TIMEOUTS, "net.igc.quiesce_queue_timeouts");
 klog::counter!(pub QUIESCE_GIO_TIMEOUTS, "net.igc.quiesce_gio_timeouts");
 klog::counter!(pub QUIESCE_AUTO_READ_TIMEOUTS, "net.igc.quiesce_auto_read_timeouts");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum State {
-    Down = 0,
-    Running = 1,
-    /// Stopped by `Quiesce` (Reload, reboot, panic): stays stopped until `restart` is called explicitly.
-    Quiesced = 2,
-    /// Bring-up failed or a restart rule fired and the restart failed: the poller retries with back-off.
-    Failed = 3,
-}
-
-impl State {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            State::Down => "down",
-            State::Running => "running",
-            State::Quiesced => "quiesced",
-            State::Failed => "failed",
-        }
-    }
-    fn from(v: u8) -> State {
-        match v {
-            1 => State::Running,
-            2 => State::Quiesced,
-            3 => State::Failed,
-            _ => State::Down,
-        }
-    }
-}
+/// `Failed`: bring-up failed, or a restart rule fired and the restart failed; the poller retries with back-off.
+pub use devmodel::RunState as State;
 
 /// Why a bring-up failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,7 +243,7 @@ impl<H: Hw> Card<H> {
         &self.hw
     }
     pub fn state(&self) -> State {
-        State::from(self.state.load(Ordering::Acquire))
+        State::from_u8(self.state.load(Ordering::Acquire))
     }
     pub fn mac_bytes(&self) -> [u8; 6] {
         let m = self.mac.load(Ordering::Relaxed);
@@ -289,14 +262,10 @@ impl<H: Hw> Card<H> {
         let tx = self.tx.lock();
         (rx, tx.count(), tx.in_flight(), tx.capacity())
     }
-    /// (failed restarts in a row, next restart time).
-    pub fn retry_info(&self) -> (u32, u64) {
-        (self.retries.load(Ordering::Relaxed), self.next_restart.load(Ordering::Relaxed))
-    }
     pub fn tx_late(&self) -> u32 {
         self.tx_late.load(Ordering::Relaxed)
     }
-    pub fn hw_stats(&self) -> HwStats {
+    pub(crate) fn hw_stats(&self) -> HwStats {
         HwStats {
             missed: self.stats.hw_missed.load(Ordering::Relaxed),
             no_buffer: self.stats.hw_no_buffer.load(Ordering::Relaxed),
@@ -433,7 +402,7 @@ impl<H: Hw> Card<H> {
         self.arm_irqs(hw, setup);
         // A Quiesce that ran meanwhile wins: the card stays stopped (the caller's error path stops it again).
         if let Err(s) = self.state.compare_exchange(State::Down as u8, State::Running as u8, Ordering::AcqRel, Ordering::Acquire) {
-            return Err(BringUpError::Stopped(State::from(s)));
+            return Err(BringUpError::Stopped(State::from_u8(s)));
         }
         let now = hw.now_ns();
         self.next_link_look.store(now, Ordering::Relaxed);
@@ -557,7 +526,7 @@ impl<H: Hw> Card<H> {
     }
 
     /// The last quiesce's note without taking it (tests).
-    pub fn quiesce_report(&self) -> Option<(State, QuiesceReport)> {
+    pub(crate) fn quiesce_report(&self) -> Option<(State, QuiesceReport)> {
         QuiesceReport::unpack(self.quiesce_note.load(Ordering::Acquire))
     }
 
@@ -968,7 +937,7 @@ impl<H: Hw> Card<H> {
     /// `quiesce` with the GIO bound given (tests; `quiesce` picks it by the shutdown step).
     pub fn quiesce_bounded(&self, gio_us: u64) {
         // Carrier off first (Linux netif_carrier_off): transmit and poll_tx refuse from here on.
-        let was = State::from(self.state.swap(State::Quiesced as u8, Ordering::AcqRel));
+        let was = State::from_u8(self.state.swap(State::Quiesced as u8, Ordering::AcqRel));
         let link = self.link_up.swap(false, Ordering::AcqRel);
         let q = self.stop_hw(was == State::Running && link, gio_us);
         self.quiesce_note.store(q.pack(was), Ordering::Release);
@@ -1026,6 +995,14 @@ pub struct QuiesceReport {
     pub auto_read_timeout: bool,
 }
 
+#[cfg(test)]
+impl<H: Hw> Card<H> {
+    /// (failed restarts in a row, next restart time).
+    pub(crate) fn retry_info(&self) -> (u32, u64) {
+        (self.retries.load(Ordering::Relaxed), self.next_restart.load(Ordering::Relaxed))
+    }
+}
+
 impl QuiesceReport {
     pub fn any_timeout(&self) -> bool {
         self.drain_timeout || self.queue_timeout || self.gio_timeout
@@ -1040,7 +1017,7 @@ impl QuiesceReport {
             return None;
         }
         let f = |i: u32| v >> (8 + i) & 1 == 1;
-        Some((State::from((v & 0x3f) as u8), QuiesceReport { drain_timeout: f(0), queue_timeout: f(1), gio_timeout: f(2), auto_read_timeout: f(3) }))
+        Some((State::from_u8((v & 0x3f) as u8), QuiesceReport { drain_timeout: f(0), queue_timeout: f(1), gio_timeout: f(2), auto_read_timeout: f(3) }))
     }
 }
 

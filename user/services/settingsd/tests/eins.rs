@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use settingsd::change::Who;
 use settingsd::json::Json;
+use settingsd::peer::Peer;
 
 /// Georg's own values on the Mini-PC (plan/spec/system-einstellungen/settings-list-gen151.txt, the lines EINS
 /// touches): the Automodus on for two programs, every helper kind but reading on ask, the explain and jobs roles.
@@ -75,14 +76,24 @@ fn a_level_already_set_stays() {
 fn only_georg_loosens_the_level() {
     let env = Env::new("eins_leash", true);
     let (mut r, _) = env.open();
-    let anyone = Who { source: "test", confirmed: false, asker: Some(&prog("assist")) };
-    r.set("ai.level", &s("answer"), &anyone).unwrap();
+    // RV-4: no program changes the level, not even to a stricter one; only the page „KI“ of the desktop does.
+    for p in [prog("assist"), prog("settings"), Peer::program(0, "/bitsos/bin/settings")] {
+        let anyone = Who { source: "test", confirmed: true, asker: Some(&p) };
+        for level in ["answer", "ask"] {
+            assert_eq!(r.set("ai.level", &s(level), &anyone).unwrap_err().code, "not_desktop", "{p:?} {level}");
+        }
+    }
+    assert_eq!(value(&r, "ai.level"), s("auto"));
+    let page = prog("bitscomp");
+    let desk = Who { source: "test", confirmed: false, asker: Some(&page) };
+    r.set("ai.level", &s("answer"), &desk).unwrap();
+    // Loosening it again is Georg's own yes on the page as before.
     for looser in ["ask", "auto"] {
-        let e = r.set("ai.level", &s(looser), &anyone).unwrap_err();
-        assert!(matches!(e.code, "needs_confirm" | "not_confirmer"), "{looser}: {}", e.code);
+        assert_eq!(r.set("ai.level", &s(looser), &desk).unwrap_err().code, "needs_confirm", "{looser}");
     }
     assert_eq!(value(&r, "ai.level"), s("answer"));
-    assert_eq!(r.set("ai.level", &s("immer"), &anyone).unwrap_err().code, "bad_value");
+    r.set("ai.level", &s("ask"), &Who { confirmed: true, ..desk }).unwrap();
+    assert_eq!(r.set("ai.level", &s("immer"), &desk).unwrap_err().code, "bad_value");
     let d = r.describe("ai.level").unwrap();
     let schema = d.get("key").and_then(|k| k.get("schema")).cloned().unwrap();
     assert_eq!(schema.get("choices").map(Json::to_text).as_deref(), Some(r#"["answer","ask","auto"]"#));

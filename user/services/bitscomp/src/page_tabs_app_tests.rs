@@ -16,7 +16,7 @@ use crate::settings_write::{Writer, answer};
 
 const PID: u32 = 7;
 
-type Queue = Receiver<(u32, Req, Instant)>;
+type Queue = Receiver<(u32, Req, Instant, bool)>;
 
 fn new_app(specs: Vec<Spec>, values: &[(&str, &str)], address: &str) -> (Display<App>, App, Queue) {
     let d = Display::<App>::new().expect("display");
@@ -45,7 +45,7 @@ fn click(app: &mut App, part: Part, origin: Origin) {
 }
 
 fn sent(rx: &Queue) -> Vec<Req> {
-    rx.try_iter().map(|(_, r, _)| r).collect()
+    rx.try_iter().map(|(_, r, _, _)| r).collect()
 }
 
 fn msg(app: &App) -> Option<(String, bool)> {

@@ -3,8 +3,12 @@
 # fs.pf5.pressure takes the frames until 8 MiB stay free, then writes a 16 MiB tmpfs file and punches it 40
 # times while lockless readers keep sections open: every round's pages come from the frames the last punch left
 # waiting (or from reclaim). No write fails, no allocation fails after reclaim, no bounded wait runs out, nothing
-# leaks. The other fs.pf5.* ktests run in the same boot. 512M as in mm/60-reclaim.sh; when OVMF stalls there,
-# once more with 1G (said on the last line and in $RUN_DIR/mem); BITSOS_RECLAIM_STRICT=1 forbids the fallback.
+# leaks. The other fs.pf5.* ktests run in the same boot. 1G as mm/60-reclaim.sh, the only size (DO1-19,
+# Georg 01.12.): a boot that does not end its ktests there is red (no fallback).
+# proves: with a small RAM memory waiting for a grace period never becomes a false out-of-memory: no write or allocation fails, no bounded wait runs out, nothing leaks
+# run: fullrun
+# vcpus: 4
+# mem: 1G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/fs-54-grace-pressure}"
@@ -23,15 +27,9 @@ run() { # $1 = memory
     grep -aq "KTEST done" "$log"
 }
 
-MEM=512M
-if ! run "$MEM"; then
-    [ "${BITSOS_RECLAIM_STRICT:-0}" = 1 ] && fail "no KTEST done line with 512M (BITSOS_RECLAIM_STRICT=1: no fallback)"
-    echo "note: no KTEST done line with 512M (OVMF stall?): once more with 1G"
-    MEM=1G
-    run "$MEM" || fail "no KTEST done line with 1G either"
-fi
+MEM=1G
+run "$MEM" || fail "no KTEST done line with $MEM"
 LOG="$RUN_DIR/serial-$MEM.log"
-echo "$MEM" > "$RUN_DIR/mem"
 echo "fs grace pressure: ran with -m $MEM"
 grep -a "KTEST\|fs.pf5.pressure\|grace\.\|reclaim.direct_failed" "$LOG" || true
 grep -aq "KTEST done passed=[0-9]* failed=0" "$LOG" || fail "fs.pf5 ktests not green ($MEM)"
@@ -39,4 +37,4 @@ if grep -aq "KTEST FAIL\|KTEST PANIC" "$LOG"; then fail "fs.pf5 ($MEM)"; fi
 grep -aq "KTEST ok fs.pf5.pressure" "$LOG" || fail "the pressure test did not run with $MEM"
 grep -aq "reclaim.direct_failed" "$LOG" && fail "an allocation failed after reclaim ($MEM)"
 grep -aq "grace.wait_timeout\|grace.stalled" "$LOG" && fail "a grace period was held too long ($MEM)"
-if [ "$MEM" = 512M ]; then echo "fs grace pressure (512M): green"; else echo "fs grace pressure: green with the 1G fallback (512M did not boot)"; fi
+echo "fs grace pressure (1G): green"

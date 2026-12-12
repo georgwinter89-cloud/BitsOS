@@ -244,3 +244,20 @@ fn huge_block_splits_into_frames_and_merges_back() {
     assert_eq!(before.free_blocks, b.zone_info(0).free_blocks, "the pieces merged back in the buddy lists");
     assert_eq!(b.stats().leaked_bytes, 0);
 }
+
+#[test]
+fn a_frame_inside_any_allocated_block_is_found_with_its_kind() {
+    // Wave 46 (GD): the RX 9070 XT's client VM asks whether a page lies in an allocated block of a kind.
+    let b = staged(&[free(2 * MIB, 8 * MIB)]);
+    let p = b.alloc(9, Zone::Dma32, Kind::Dma).unwrap();
+    assert!((0..512).all(|i| b.frame_allocated(p + i * PAGE, Kind::Dma)), "every frame of an order-9 block");
+    assert!(!b.frame_allocated(p + 5 * PAGE, Kind::User), "another kind");
+    assert!(!b.frame_allocated(p + 5, Kind::Dma), "not a frame's start");
+    let r = b.alloc_exact(5, 1, Zone::Dma32, Kind::User).unwrap();
+    assert!((0..5).all(|i| b.frame_allocated(r + i * PAGE, Kind::User)), "every piece of an exact run");
+    assert!(!b.frame_allocated(r + 5 * PAGE, Kind::User), "past the run");
+    b.free(p, 9, Kind::Dma);
+    assert!(!b.frame_allocated(p, Kind::Dma), "a freed block");
+    assert!(!b.frame_allocated(64 * MIB, Kind::Dma), "outside every region");
+    b.check().unwrap();
+}

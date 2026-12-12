@@ -168,6 +168,8 @@ pub fn parse_manifest(text: &[u8], file_id: u32, library: &Path) -> Result<Game,
     let pairs = kv::parse(text).map_err(|e| e.to_string())?;
     let st = kv::get(&pairs, "AppState").and_then(kv::Value::as_block).ok_or("no AppState block")?;
     let str_of = |k: &str| kv::get(st, k).and_then(kv::Value::as_str).map(str::trim);
+    // A key the manifest lacks is 0. Decision for Georg, cleanup-survey.md: a value that is no number is 0 as
+    // well (here and StateFlags below); refusing the manifest, as a bad appid is, would be right.
     let num = |k: &str| str_of(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     let appid = match str_of("appid") {
         Some(v) => v.parse::<u32>().map_err(|_| format!("appid is no number: {v}"))?,

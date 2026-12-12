@@ -17,7 +17,7 @@ use std::time::Duration;
 const USAGE: &str = "usage: bitsmusik serve [--dir DIR]... [--socket PATH] [--sink alsa|null] [--last PATH] [--stale-secs N]\n       bitsmusik ctl [--socket PATH] REQUEST";
 
 fn uid() -> u32 {
-    usys::getuid().map(|u| u as u32).unwrap_or(1000)
+    usys::getuid().map(|u| u as u32).expect("getuid cannot fail")
 }
 
 fn main() -> ExitCode {
@@ -41,6 +41,7 @@ fn main() -> ExitCode {
     while let Some(a) = it.next() {
         match (a.as_str(), cmd) {
             ("--dir", "serve") => dirs.extend(it.next().map(PathBuf::from)),
+            // No value is the empty sink, which `serve` refuses with the usage.
             ("--sink", "serve") => sink = it.next().cloned().unwrap_or_default(),
             ("--socket", _) => socket = it.next().map(PathBuf::from),
             ("--last", "serve") => opts.last = it.next().map(PathBuf::from),
@@ -70,7 +71,7 @@ fn main() -> ExitCode {
 }
 
 fn serve(dirs: Vec<PathBuf>, socket: &std::path::Path, sink: &str, opts: server::Opts) -> ExitCode {
-    let ev = Events::system();
+    let ev = Events::system("bitsmusik");
     let roots = if dirs.is_empty() {
         server::default_roots(uid())
     } else {
@@ -102,8 +103,9 @@ fn ctl(socket: &std::path::Path, line: &str) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
+    // Linux refuses these only for a zero or malformed value or a closed descriptor.
+    c.set_read_timeout(Some(Duration::from_secs(5))).expect("5 s on an open socket");
+    c.set_write_timeout(Some(Duration::from_secs(5))).expect("5 s on an open socket");
     let mut w = match c.try_clone() {
         Ok(w) => w,
         Err(e) => {

@@ -153,31 +153,41 @@ fn commit_accounting_follows_the_tree() {
     map(&mut s, 0, 4 * P, 0, AP | MAP_NORESERVE).unwrap();
     assert_eq!(s.committed, 8, "read-only and PROT_NONE are free");
     let nr = map(&mut s, 0, 2 * P, RW, AP | MAP_NORESERVE).unwrap();
-    assert_eq!(s.committed, 10, "MAP_NORESERVE is ignored (mode 2)");
+    assert_eq!(s.committed, 8, "MAP_NORESERVE is VM_NORESERVE in mode 0, the default");
+    let v = s.tree.find(nr).unwrap().clone();
+    assert!(v.flags.noreserve && !v.flags.account && !Space::protect_charges(&Vma { prot: Prot::NONE, ..v }, Prot::rw()), "never charged, not by mprotect either");
     // MAP_FIXED over half of the first mapping: the replaced part goes, the new part is charged.
     let p = s.plan_mmap(a + 2 * P, 4 * P, PROT_READ, AP | MAP_FIXED, 0).unwrap();
     assert!(p.replaces && !p.account);
     s.commit_mmap(&p, VmaKind::Anonymous).unwrap();
-    assert_eq!(s.committed, 6);
-    // mprotect: a read-only VMA becoming writable is charged once; back to read-only keeps it.
+    assert_eq!(s.committed, 4);
+    // mprotect: a read-only VMA becoming writable is charged once; back to read-only gives the charge back while
+    // no private page came in (mm/mprotect.c:819, no anon_vma), and keeps it once one did.
     let ro = map(&mut s, 0, 3 * P, PROT_READ, AP).unwrap();
-    let pp = s.plan_mprotect(ro, 3 * P, RW).unwrap().unwrap();
+    let protect = |s: &mut Space, prot| {
+        let pp = s.plan_mprotect(ro, 3 * P, prot).unwrap().unwrap();
+        s.commit_mprotect(&pp).unwrap();
+    };
     let v = s.tree.find(ro).unwrap().clone();
     assert!(Space::protect_charges(&v, Prot::rw()));
-    s.commit_mprotect(&pp).unwrap();
-    assert_eq!(s.committed, 9);
-    let pp = s.plan_mprotect(ro, 3 * P, PROT_READ).unwrap().unwrap();
-    s.commit_mprotect(&pp).unwrap();
-    assert_eq!(s.committed, 9, "kept after RW -> R");
-    let pp = s.plan_mprotect(ro, 3 * P, RW).unwrap().unwrap();
-    s.commit_mprotect(&pp).unwrap();
-    assert_eq!(s.committed, 9, "an accounted VMA is not charged again");
+    protect(&mut s, RW);
+    assert_eq!(s.committed, 7);
+    protect(&mut s, PROT_READ);
+    assert_eq!(s.committed, 4, "given back after RW -> R: no private page came in");
+    protect(&mut s, RW);
+    assert_eq!(s.committed, 7, "charged again");
+    protect(&mut s, RW);
+    assert_eq!(s.committed, 7, "an accounted VMA is not charged again");
+    s.tree.mark_anon(ro + P);
+    protect(&mut s, PROT_READ);
+    assert_eq!(s.committed, 7, "kept after RW -> R once a private page came in");
+    assert!(s.tree.find(ro).unwrap().flags.anon_vma, "the mark covers the whole VMA");
     // A split munmap gives back exactly its part.
     let (st, en) = s.plan_munmap(ro + P, P).unwrap();
     s.commit_munmap(st, en).unwrap();
-    assert_eq!(s.committed, 8);
-    s.commit_munmap(nr, nr + 2 * P).unwrap();
     assert_eq!(s.committed, 6);
+    s.commit_munmap(nr, nr + 2 * P).unwrap();
+    assert_eq!(s.committed, 6, "the VM_NORESERVE mapping gave back nothing");
     // brk: growth charged, shrink given back.
     s.init_brk(0x5555_0000_0000);
     let b = s.plan_brk(0x5555_0000_0000 + 5 * P);

@@ -5,42 +5,8 @@ use common::*;
 use settingsd::json::{Json, parse};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::process::{Child, Command};
+use std::process::Command;
 use std::time::{Duration, Instant};
-
-struct Daemon {
-    child: Child,
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn start(env: &Env) -> Daemon {
-    let p = &env.paths;
-    let child = Command::new(env!("CARGO_BIN_EXE_settingsd"))
-        .args(["serve", "--deadline-ms", "1000"])
-        .arg("--stick")
-        .arg(&p.stick)
-        .arg("--fallback")
-        .arg(&p.fallback)
-        .arg("--sys")
-        .arg(&p.sys)
-        .arg("--socket")
-        .arg(&p.socket)
-        .stderr(std::fs::File::create(env.root.join("daemon.err")).unwrap())
-        .spawn()
-        .unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
-    while UnixStream::connect(&p.socket).is_err() {
-        assert!(Instant::now() < end, "settingsd did not listen");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Daemon { child }
-}
 
 struct Conn {
     w: UnixStream,
@@ -85,7 +51,7 @@ fn cli(env: &Env, args: &[&str]) -> (i32, String, String) {
 #[test]
 fn socket_api_and_cli() {
     let env = Env::new("socket", true);
-    let d = start(&env);
+    let d = start(&env, &["--deadline-ms", "1000"]);
     let mut c = Conn::new(&env);
     let mut w = Conn::new(&env);
     assert_eq!(w.req(r#"{"op":"watch","prefix":"theme."}"#).str("watching"), Some("theme."));
@@ -132,7 +98,7 @@ fn socket_api_and_cli() {
 
     // kill -9 and a new start: everything is still there.
     drop(d);
-    let _d = start(&env);
+    let _d = start(&env, &["--deadline-ms", "1000"]);
     let mut c = Conn::new(&env);
     assert_eq!(c.req(r#"{"op":"get","key":"theme.accent"}"#).str("value"), Some("#ff0000"));
     let h = c.req(r#"{"op":"history","n":10}"#);
@@ -142,7 +108,7 @@ fn socket_api_and_cli() {
 #[test]
 fn hostile_input_is_answered_not_fatal() {
     let env = Env::new("hostile", true);
-    let _d = start(&env);
+    let _d = start(&env, &["--deadline-ms", "1000"]);
     let mut c = Conn::new(&env);
     for bad in [
         &b"garbage"[..],
@@ -177,7 +143,7 @@ fn socket_is_open_to_every_uid() {
     // init runs services with umask 022; connect(2) needs write permission on the socket.
     let _ = usys::umask(0o022);
     let env = Env::new("sockmode", true);
-    let _d = start(&env);
+    let _d = start(&env, &["--deadline-ms", "1000"]);
     let m = std::fs::metadata(&env.paths.socket).unwrap();
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777, 0o666);
 }
@@ -185,7 +151,7 @@ fn socket_is_open_to_every_uid() {
 #[test]
 fn reads_do_not_wait_for_a_hung_stick() {
     let env = Env::new("hungread_sock", true);
-    let _d = start(&env);
+    let _d = start(&env, &["--deadline-ms", "1000"]);
     std::fs::create_dir_all(env.paths.stick.join("settings")).unwrap();
     let fifo = env.paths.stick.join("settings/theme.toml.new");
     mkfifo(&fifo);
@@ -211,7 +177,7 @@ fn reads_do_not_wait_for_a_hung_stick() {
 #[test]
 fn idle_and_stalled_clients_do_not_stop_the_daemon() {
     let env = Env::new("flood", true);
-    let _d = start(&env);
+    let _d = start(&env, &["--deadline-ms", "1000"]);
     let idle: Vec<UnixStream> = (0..300).map(|_| UnixStream::connect(&env.paths.socket).unwrap()).collect();
     let mut half = UnixStream::connect(&env.paths.socket).unwrap();
     half.write_all(br#"{"op":"set","key":"theme.rad"#).unwrap();

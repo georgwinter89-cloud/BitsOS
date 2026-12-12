@@ -23,8 +23,6 @@ use crate::page_kind::PageKind;
 use crate::settings_write::{DONE_RESET, Done, Hidden, Req, wipe};
 use crate::state::App;
 
-pub use crate::ki_ask::REAL_INPUT;
-
 /// An add whose answer is this late is given up (the writer answers each request within 5 s): the form is free
 /// again.
 const ADD_STALE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -201,23 +199,14 @@ impl App {
         }
     }
 
-    /// The field being edited on `pid` is a key's.
-    pub(crate) fn ki_secret_edit(&self, pid: u32) -> bool {
-        let Some((Part::Field(r), _)) = self.pages.by_pid.get(&pid).and_then(|s| s.edit.as_ref()) else { return false };
-        matches!(self.ki.built.model.rows.get(*r).map(|r| &r.kind), Some(Kind::Secret { .. }))
-    }
-
     /// A key for the page's field: true when it must not reach a key's field (injected input types no key);
-    /// the edit ends.
+    /// the edit ends and the key's typing with it.
     pub(crate) fn ki_key_guard(&mut self, pid: u32) -> bool {
-        if self.pages.real || !self.ki_secret_edit(pid) {
-            return false;
+        let refused = self.page_secret_guard(pid, "ki");
+        if refused {
+            self.ki.typing = None;
         }
-        self.ki.typing = None;
-        eprintln!("bitscomp: ki: an injected key reached a key's field: edit ended, nothing stored");
-        self.page_edit_end();
-        self.page_say(pid, REAL_INPUT, true);
-        true
+        refused
     }
 
     /// A field's text changed: the form's own fields keep what is typed (a click on "Hinzufügen" ends the edit).
@@ -266,7 +255,7 @@ impl App {
         if value.is_empty() {
             return self.page_say(pid, format!("Nichts eingetippt: am Schlüssel von „{id}“ wurde nichts geändert."), false);
         }
-        if !self.ki_real(pid, "storing a key") {
+        if !self.page_real(pid, "ki", "storing a key") {
             return;
         }
         eprintln!("bitscomp: ki: a key for provider {id} goes to settingsd (confirmed, bound to address, kind and place)");

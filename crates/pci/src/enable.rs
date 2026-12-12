@@ -386,7 +386,7 @@ pub(crate) fn pcie_cap(n: &Node) -> u8 {
 /// Enables `nodes[idx]` (see the module text). `may_storage`: the caller is the NVMe driver (R8a).
 /// `clear_msi`: the first enable since boot or since `disable` (stale enables are cleared only then).
 /// `phys_limit`: for sizing a function the scan left unsized. Untouched functions get no access at all.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "the graphics driver's host test rdna4host.rs calls this signature; the request struct waits for that crate's cleanup wave")]
 pub fn enable(
     c: &dyn ConfigAccess,
     nodes: &[Node],

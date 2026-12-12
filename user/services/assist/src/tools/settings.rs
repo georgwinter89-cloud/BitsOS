@@ -24,7 +24,8 @@ impl ToolSource for SettingsTools<'_> {
                     mcpreg::Safety::Change => Class::Change,
                     mcpreg::Safety::DeleteOverwrite => Class::Other,
                 };
-                let schema = json::parse(&t.input_schema.to_string()).ok()?;
+                // The same JSON through text from one JSON type into the other: it parses.
+                let schema = json::parse(&t.input_schema.to_string()).expect("JSON text from JSON");
                 Some(ToolSpec { name: t.name, description: t.description, schema, class })
             })
             .collect()

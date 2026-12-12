@@ -3,8 +3,9 @@
 //! closed by Esc, Win again, a click outside it or a start. Typing filters at once, the arrows move the focus, Tab
 //! moves between the rows, Enter or a click starts. A start follows desktop.md's launcher rule: the program's newest
 //! minimised window on the shown workspace comes back, else it starts (launch.rs's mark until its window maps). A
-//! right click opens the circle menu (pin to the start page, a new tile, and for a package its programme page). What it shows and the
-//! focus moves are pure (`library_view`); its look is `library_draw`.
+//! right click, the Menu key or Shift+F10 opens the circle menu (pin to the start page and the favourites bar, a new
+//! tile, and for a package its programme page); a tile dragged onto the favourites bar is pinned there
+//! (`library_drag`). What it shows and the focus moves are pure (`library_view`); its look is `library_draw`.
 
 use smithay::input::keyboard::{Keysym, ModifiersState};
 
@@ -38,7 +39,13 @@ pub struct Overlay {
     /// Programs the library (and the sofa) started, by the name their notice uses (PE-1, `prog_ended`).
     pub starts: Vec<(u32, String)>,
     pub images: crate::library_draw::Images,
+    /// A left press on a tile until its release: a click or a drag onto the favourites bar (`library_drag`).
+    pub drag: Option<crate::library_drag::Drag>,
 }
+
+/// The foot's note after a pin or a loosening, after the program's name: both places read `desktop.favourites`.
+pub const PINNED: &str = "ist an der Startseite und in der Favoritenleiste angeheftet.";
+pub const UNPINNED: &str = "ist von der Startseite und aus der Favoritenleiste gelöst.";
 
 /// One drawn tile: row, index in it, entry id, its place on the screen (logical px).
 pub struct Placed {
@@ -57,26 +64,28 @@ struct RowsKey {
     query: String,
 }
 
+/// The Alt keys (Shift turns Alt_L into Meta_L in many layouts).
+pub(crate) fn is_alt(sym: Keysym) -> bool {
+    matches!(sym, Keysym::Alt_L | Keysym::Alt_R | Keysym::Meta_L | Keysym::Meta_R)
+}
+
 pub(crate) fn is_modifier(sym: Keysym) -> bool {
-    matches!(
-        sym,
-        Keysym::Shift_L
-            | Keysym::Shift_R
-            | Keysym::Control_L
-            | Keysym::Control_R
-            | Keysym::Alt_L
-            | Keysym::Alt_R
-            | Keysym::Super_L
-            | Keysym::Super_R
-            | Keysym::Meta_L
-            | Keysym::Meta_R
-            | Keysym::Hyper_L
-            | Keysym::Hyper_R
-            | Keysym::ISO_Level3_Shift
-            | Keysym::ISO_Level5_Shift
-            | Keysym::Caps_Lock
-            | Keysym::Num_Lock
-    )
+    is_alt(sym)
+        || matches!(
+            sym,
+            Keysym::Shift_L
+                | Keysym::Shift_R
+                | Keysym::Control_L
+                | Keysym::Control_R
+                | Keysym::Super_L
+                | Keysym::Super_R
+                | Keysym::Hyper_L
+                | Keysym::Hyper_R
+                | Keysym::ISO_Level3_Shift
+                | Keysym::ISO_Level5_Shift
+                | Keysym::Caps_Lock
+                | Keysym::Num_Lock
+        )
 }
 
 impl App {
@@ -171,6 +180,7 @@ impl App {
         }
         self.lib.open = false;
         self.lib.search_focus = false;
+        self.library_drag_cancel("closed");
         (self.lib.button, self.lib.hover_button) = (None, None);
         self.lib.query.clear();
         self.lib.note = None;
@@ -188,8 +198,17 @@ impl App {
         if is_modifier(sym) {
             return false;
         }
+        // The tile's circle menu, opened by the keyboard (or the mouse or pad), takes the keys while it is open.
+        if self.menu.is_some() {
+            self.menu_key(sym);
+            return true;
+        }
         match sym {
+            Keysym::Escape if self.lib.drag.is_some() => self.library_drag_cancel("Esc"),
             Keysym::Escape => self.library_close("Esc"),
+            // The circle menu of the focused tile, by the PC's own keys for a context menu (Menu, Shift+F10).
+            Keysym::Menu => self.library_menu_on_focus("Menu key"),
+            Keysym::F10 if mods.shift => self.library_menu_on_focus("Shift+F10"),
             Keysym::Return | Keysym::KP_Enter => self.library_start_focused(),
             Keysym::Left | Keysym::KP_Left => self.library_move(Move::Left),
             Keysym::Right | Keysym::KP_Right => self.library_move(Move::Right),
@@ -335,7 +354,8 @@ impl App {
         let Some((row, id)) = self.library_tile_at(x, y) else { return };
         self.lib.focus = Some((row, id.clone()));
         match code {
-            BTN_LEFT => self.library_start(&id, Where::Tab),
+            // Started on the release, unless it became a drag (`library_drop`).
+            BTN_LEFT => self.library_drag_press(id),
             BTN_RIGHT => self.library_menu(id),
             _ => {}
         }
@@ -349,9 +369,9 @@ impl App {
         self.open_menu_with(None, crate::menu::library_items(pinned, package), Some(id));
     }
 
-    /// PK-L1c: the pad's X: the circle menu centred on the focused tile (the pointer stays where it is; the pad
-    /// picks an item by direction, `pad_app`).
-    pub fn library_menu_on_focus(&mut self) {
+    /// PK-L1c: the pad's X (and the keyboard's Menu key or Shift+F10): the circle menu centred on the focused tile
+    /// (the pointer stays where it is; the pad and the arrows pick an item by direction, `pad_app`, `menu_key`).
+    pub fn library_menu_on_focus(&mut self, by: &str) {
         let (rows, _, tiles) = self.library_tiles();
         let Some((r, i)) = self.library_at(&rows) else { return };
         let id = rows[r].ids[i].clone();
@@ -359,7 +379,7 @@ impl App {
         let rect = tiles.iter().find(|p| p.row == r && p.id == id).map_or(g.panel, |p| p.rect);
         let at = (rect.x as f64 + rect.w as f64 / 2.0, rect.y as f64 + rect.h as f64 / 2.0);
         let pinned = view::pinned(&self.library, &self.desk.favourites, &id);
-        eprintln!("bitscomp: library: circle menu of {id} (pad X)");
+        eprintln!("bitscomp: library: circle menu of {id} ({by})");
         let package = self.library_is_package(&id);
         self.open_menu_at(None, crate::menu::library_items(pinned, package), Some(id), at, false);
     }
@@ -370,6 +390,7 @@ impl App {
     }
 
     pub fn library_motion(&mut self) {
+        self.library_drag_motion();
         let hover = self.library_tile_at(self.pointer.x, self.pointer.y);
         let button = self.library_button_at(self.pointer.x, self.pointer.y);
         if hover != self.lib.hover || button != self.lib.hover_button {
@@ -389,13 +410,21 @@ impl App {
         }
     }
 
-    /// "An Startseite anheften" / "Lösen" of the menu's tile: `desktop.favourites` (the start page and the
-    /// favourites bar read it) set at once and kept in settingsd, whose history undoes it as every change.
+    /// "Anheften" / "Lösen" of the menu's tile: pinned at the end of the favourites, or taken from them.
     pub fn library_pin(&mut self) {
         let Some(id) = self.lib.menu_for.take() else { return };
-        let Some(name) = self.library.entries.iter().find(|e| e.id == id).map(|e| e.name.clone()) else { return };
         let was = view::pinned(&self.library, &self.desk.favourites, &id);
         let list = if was { view::unpin(&self.library, &self.desk.favourites, &id) } else { view::pin(&self.library, &self.desk.favourites, &id) };
+        self.library_set_favourites(&id, was, list);
+    }
+
+    /// `desktop.favourites` (the start page and the favourites bar read it) set to `list` at once and kept in
+    /// settingsd, whose history undoes it as every change; `was`: `id` was pinned and is taken off.
+    pub(crate) fn library_set_favourites(&mut self, id: &str, was: bool, list: Vec<String>) {
+        let Some(name) = self.library.entries.iter().find(|e| e.id == id).map(|e| crate::library::name_in(e, self.room())) else {
+            eprintln!("bitscomp: library: {id} is no program any more: the favourites stay as they are");
+            return;
+        };
         let value = list.join(", ");
         let key = crate::page::FAVOURITES;
         self.settings.set(key, &value);
@@ -404,10 +433,10 @@ impl App {
         let sent = self.settings_live && self.settings_writer.as_ref().is_some_and(|w| w.send(crate::desk::DESK_PID, req));
         eprintln!(
             "bitscomp: library: {id} {} the favourites ({}): {value}",
-            if was { "taken from" } else { "added to" },
+            if was { "taken from" } else { "put into" },
             if sent { "kept in settingsd" } else { "local only: settingsd not there" }
         );
-        let done = if was { format!("„{name}“ ist von der Startseite gelöst.") } else { format!("„{name}“ ist an der Startseite angeheftet.") };
+        let done = if was { format!("„{name}“ {UNPINNED}") } else { format!("„{name}“ {PINNED}") };
         self.lib.note = Some(if sent { done } else { format!("{done} Nur bis zum Neustart: der Einstellungsdienst antwortet nicht.") });
         self.chrome_dirty();
         self.needs_frame = true;
@@ -427,13 +456,14 @@ impl App {
         let (rows, _, tiles) = self.library_tiles();
         let focus = self.library_at(&rows).map_or("-".to_string(), |(r, i)| rows[r].ids[i].clone());
         let mut out = format!(
-            "library open={} query={:?} focus={focus} search_focus={} scroll={} cols={} note={:?} button={}\nfavourites={}\n",
+            "library open={} query={:?} focus={focus} search_focus={} scroll={} cols={} note={:?} drag={} button={}\nfavourites={}\n",
             self.lib.open,
             self.lib.query,
             self.lib.search_focus,
             self.lib.scroll,
             self.library_geo().cols,
             self.lib.note.as_deref().unwrap_or(""),
+            self.lib.drag.as_ref().filter(|d| d.moving).map_or("-", |d| d.id.as_str()),
             self.lib.button.map_or("-", Button::name),
             self.desk.favourites.join(",")
         );

@@ -229,14 +229,24 @@ fn the_kernel_queues_reach_the_command_processors_model_with_linuxs_mqds() {
         let mut b = std::vec![0u8; mqd12::MQD_BYTES as usize];
         assert!(m.sys_read(k.mqd_sys, &mut b));
         let mqd: Vec<u32> = b.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        let want = if k.kq.gfx { mqd12::gfx(&k.prop(&up.place, i)) } else { mqd12::compute(&k.prop(&up.place, i)) };
+        let want = if k.kq.gfx {
+            // Round 7: the gfx MQD's address fields Linux leaves at 0 point at the GART's last, unbound pages.
+            let mut w = mqd12::gfx(&k.prop(up, i));
+            crate::rdna4::probe7::patch(&mut w, &up.probes);
+            assert_eq!(up.probes, (0..5u64).map(|n| (512 << 20) - (5 - n) * 4096).collect::<Vec<u64>>());
+            w
+        } else {
+            mqd12::compute(&k.prop(up, i))
+        };
         assert_eq!(mqd, want, "queue {i}");
     }
     // The first compute queue is the high-priority one; the gfx queue's ring is 8 KiB.
     let mut b = [0u8; 4];
     let k0 = crate::rdna4::meskq::KernelQueue::of(up, 0).unwrap();
     assert!(m.sys_read(k0.mqd_sys + 4 * mqd12::c::HQD_PIPE_PRIORITY as u64, &mut b) && u32::from_le_bytes(b) == 2);
-    assert_eq!(mesq.lines.iter().filter(|l| l.starts_with("mesq: ")).count(), 5);
+    // Five queues and, since round 5, the gfx queue's own shadow, work area and fence.
+    assert_eq!(mesq.lines.iter().filter(|l| l.starts_with("mesq: ")).count(), 6);
+    assert!(mesq.lines.iter().any(|l| l.starts_with("mesq: the gfx queue's shadow at mc ")), "{:?}", mesq.lines);
     assert!(mesq.lines.iter().any(|l| l.starts_with("mesq: gfx queue me 0 pipe 0 queue 0") && l.contains("doorbell dword 0x116")), "{:?}", mesq.lines);
 }
 
@@ -279,7 +289,8 @@ fn the_stages_refuse_before_any_access_what_is_theirs_to_refuse() {
         }
         let (d, m) = rig.run(&mut s, Stage::Mes, m, &mut Stick::full());
         untouched(&d, &m, "case");
-        assert!(!s.mes.tried && s.mes.piece.is_none() && s.nb.gart.as_ref().is_none_or(|g| g.bound.len() == 1), "case {case}");
+        // The IH's bind and the work area.
+        assert!(!s.mes.tried && s.mes.piece.is_none() && s.nb.gart.as_ref().is_none_or(|g| g.bound.len() == 2), "case {case}");
         let want = ["zuerst den Speicher der Karte einrichten", "zuerst die Energieverwaltung der Karte starten", "zuerst den Speicher des Grafikteils einrichten", "lässt die Karte nicht an den Arbeitsspeicher", "kein Arbeitsspeicher für die Karte frei"][case];
         assert!(d.line.contains(want), "case {case}: {}", d.line);
     }

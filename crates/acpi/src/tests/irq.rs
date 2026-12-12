@@ -1,8 +1,7 @@
 //! CP-3 host tests: the routing plan (Mini-PC and q35-like worlds, one broken thing at a time, hostile MADTs),
 //! the NMI pin choice, I/O APIC entry encodings and the storm guard's counting.
 
-#[allow(unused_imports)]
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use crate::fadt::boot_arch;
 use crate::ioapic::{self, pins_from_version, Entry};
 use crate::irq_plan::{isa_line, nmi_pin, plan, storm_clock, Line, PlanNote, Purpose, StormGuard};

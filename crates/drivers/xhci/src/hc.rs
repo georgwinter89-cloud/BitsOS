@@ -82,35 +82,8 @@ pub trait Env: Send + Sync + 'static {
     fn bus_master(&self, on: bool) -> Result<(), String>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum State {
-    Down = 0,
-    Running = 1,
-    /// Stopped by `Quiesce`; stays stopped until `restart`.
-    Quiesced = 2,
-    /// Parked after an error (reason in `reason()`).
-    Failed = 3,
-}
-
-impl State {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            State::Down => "down",
-            State::Running => "running",
-            State::Quiesced => "quiesced",
-            State::Failed => "failed",
-        }
-    }
-    fn from(v: u8) -> State {
-        match v {
-            1 => State::Running,
-            2 => State::Quiesced,
-            3 => State::Failed,
-            _ => State::Down,
-        }
-    }
-}
+/// `Failed`: parked after an error (reason in `reason()`).
+pub use devmodel::RunState as State;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CmdCompletion {
@@ -372,7 +345,7 @@ impl<E: Env> Controller<E> {
         &self.ext
     }
     pub fn state(&self) -> State {
-        State::from(self.state.load(Ordering::Acquire))
+        State::from_u8(self.state.load(Ordering::Acquire))
     }
     pub fn reason(&self) -> String {
         self.reason.lock().clone()
@@ -860,7 +833,7 @@ impl<E: Env> Controller<E> {
     pub fn log_quiesce_note(&self) {
         let n = self.quiesce_note.swap(0, Ordering::AcqRel);
         if n & 0x80 != 0 {
-            klog::event!(Info, "usb", "xhci.quiesce", ctrl = self.name.as_str(), was = State::from(n & 0x3F).as_str(),
+            klog::event!(Info, "usb", "xhci.quiesce", ctrl = self.name.as_str(), was = State::from_u8(n & 0x3F).as_str(),
                 halted = n & 0x40 != 0);
         }
     }

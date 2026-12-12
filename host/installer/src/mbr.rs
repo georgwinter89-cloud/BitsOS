@@ -55,9 +55,9 @@ pub fn find_fat(s0: &[u8], disk_sectors: u64) -> Option<Part> {
         return None;
     }
     (0..4).find_map(|i| {
-        let e = &s0[446 + 16 * i..462 + 16 * i];
-        let start = u32::from_le_bytes(e[8..12].try_into().ok()?) as u64;
-        let sectors = u32::from_le_bytes(e[12..16].try_into().ok()?) as u64;
+        let e: &[u8; 16] = s0[446 + 16 * i..462 + 16 * i].try_into().expect("a partition entry is 16 bytes");
+        let le32 = |at: usize| u32::from_le_bytes([e[at], e[at + 1], e[at + 2], e[at + 3]]) as u64;
+        let (start, sectors) = (le32(8), le32(12));
         (matches!(e[4], 0x0B | 0x0C) && (e[0] == 0 || e[0] == 0x80) && start > 0 && start + sectors <= disk_sectors).then_some(Part { start, sectors, kind: e[4] })
     })
 }

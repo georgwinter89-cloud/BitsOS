@@ -10,14 +10,22 @@
 //! later than that (polled every [`ADDR_POLL_S`] seconds for at most [`ADDR_WAIT_S`] seconds).
 //! VB-1 adds a fourth: the question "Version N läuft. Bestätigen?" at the foot of every page (`ask`), redrawn when
 //! its state changes (asked, answered, confirmed by a proof first, the restart for "Zurück").
+//! W65-4: a question on the console hides the page and gives it back when it is over; the thread stays while the
+//! page is hidden, and after each return follows the pairing's row until it says nothing new (`back`).
+//! Wave 47: the card comes up at boot and its desktop starts; the page waits for the card's start and the boot
+//! screen and takes the screen only where no desktop comes (`console::report_page::turn_for`, row
+//! `boot-gaming-screen`); its file and MCP's text are written either way.
 //! On every other machine `start` returns at its first line and nothing here runs.
 
 mod ask;
+mod back;
 mod collect;
+mod pairing;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use gp_report::pairing::FollowStep;
 use gp_report::rows::{FileState, McpDown};
 use ksync::{Once, SpinLock};
 
@@ -53,8 +61,8 @@ static FILE_BUSY: AtomicBool = AtomicBool::new(false);
 static FILE_DONE: SpinLock<Option<FileState>> = SpinLock::named("gp.report.file_done", None);
 /// The report thread ends: the file thread ends too once its slot is empty.
 static FILE_CLOSED: AtomicBool = AtomicBool::new(false);
-/// The report's text lines for MCP (None until the first page).
-static TEXT: SpinLock<Option<Vec<String>>> = SpinLock::named("gp.report.text", None);
+/// The report MCP answers with (None until the first page); its pairing row is renewed at each read.
+static REPORT: SpinLock<Option<gp_report::Report>> = SpinLock::named("gp.report.report", None);
 
 /// Whether this boot runs the Gaming-PC's profile (the loader's or the kernel's own decision; under QEMU the
 /// board's DMI names give it too, which is the round's rehearsal `host/tests/pc/80-gp-round.sh`).
@@ -62,18 +70,31 @@ pub fn on() -> bool {
     gp_platform::tiers::is_gaming_pc(crate::config::get("profile").as_deref())
 }
 
-/// `main` notes MCP's start before calling `start`.
+/// `main` notes MCP's start before calling `start`: Ok is bitsmcp's port (the gate armed under `mcp=service`).
 pub fn note_mcp(r: Result<u16, McpDown>) {
     MCP.get_or_init(|| r);
 }
 
-/// MCP's start error in the page's terms.
+/// The gate for the MCP service is armed this boot (`mcp=service`): bitsmcp serves, a desk can be paired.
+pub(super) fn mcp_started() -> bool {
+    matches!(MCP.get(), Some(Ok(_)))
+}
+
+/// The page carries the pairing's row: bitsmcp serves and the network tier is on, so a desk could reach it. The
+/// reader starts and the row is pushed only then: without a network nothing on the stick is read for a row the
+/// page, the file and MCP's text never show.
+pub(super) fn pairing_shown() -> bool {
+    mcp_started() && collect::net_on()
+}
+
+/// Why remote access is off, in the page's terms.
 pub fn mcp_down(e: mcp::StartError) -> McpDown {
     match e {
+        mcp::StartError::NoServiceLine => McpDown::NoServiceLine,
+        mcp::StartError::OtherValue => McpDown::OtherValue,
         mcp::StartError::NoToken => McpDown::NoToken,
         mcp::StartError::BadToken => McpDown::BadToken,
         mcp::StartError::BadPort => McpDown::BadPort,
-        mcp::StartError::NoStack | mcp::StartError::Listen(_) | mcp::StartError::Spawn => McpDown::NetworkNotReady,
     }
 }
 
@@ -83,6 +104,7 @@ pub fn start(facts: Facts) {
         return;
     }
     FACTS.get_or_init(|| facts);
+    pairing::start();
     mcp::set_report_source(text);
     if let Err(e) = sched::spawn("gp.report", sched::Class::Normal, run) {
         klog::event!(Error, "kernel", "gp.report_not_started", error = alloc::format!("{e:?}"); "no report page this boot");
@@ -112,8 +134,11 @@ pub fn reason_de(r: u32) -> &'static str {
     }
 }
 
+/// MCP's report: the last collection, its pairing row as the boot volume said it last (and read anew).
 fn text() -> Option<Vec<String>> {
-    TEXT.lock().clone()
+    let mut r = REPORT.lock().clone()?;
+    pairing::renew(&mut r);
+    Some(r.lines())
 }
 
 fn now_s() -> u64 {
@@ -141,8 +166,8 @@ fn run() {
     let mut file = collect::file_first();
     let mut cur = collect::report(facts, &mcp, file.clone(), true);
     ask_turn(&mut cur);
-    *TEXT.lock() = Some(cur.lines());
-    let shown = show(&cur);
+    *REPORT.lock() = Some(cur.clone());
+    let shown = page_turn() && show(&cur);
     klog::event!(Info, "kernel", "gp.report", rows = cur.rows.len(), waited_s = now_s().saturating_sub(t0), net_timed_out = waited_for_net,
         file = gp_report::rows::file(&file).as_str());
     if file == FileState::Waiting {
@@ -160,8 +185,11 @@ fn run() {
     let mut redrawn = false;
     let mut addr_wait = waits_for_address(&cur);
     let mut addr_polled = t_page;
-    let mut was_up = shown;
-    // Turns the pages until Georg's key ends the page; the three later events; then the thread ends.
+    let mut was_live = shown;
+    let mut backs = console::report_page::backs();
+    let mut follow: Option<back::Back> = None;
+    // Turns the pages until Georg's key ends the page (a question only hides it); the three later events and the
+    // follow-up after each return from a question; then the thread ends.
     loop {
         let busy = FILE_BUSY.load(Ordering::Acquire);
         let done = FILE_DONE.lock().take();
@@ -191,10 +219,26 @@ fn run() {
             publish(&cur);
         }
         let up = shown && console::report_page::active();
-        if was_up && !up && !cur.ask.is_empty() {
+        // A question only hides the page: it comes back, and the question's notice is not for then.
+        let live = shown && console::report_page::kept();
+        if shown && console::report_page::backs() != backs {
+            backs = console::report_page::backs();
+            follow = back::Back::start(&cur);
+        }
+        if let Some(f) = follow.as_mut() {
+            match f.look(&mut cur, live) {
+                FollowStep::Again => {}
+                FollowStep::Show => {
+                    publish(&cur);
+                    post_again(&file, &cur);
+                }
+                FollowStep::Done => follow = None,
+            }
+        }
+        if was_live && !live && !cur.ask.is_empty() {
             ask::after_page();
         }
-        was_up = up;
+        was_live = live;
         if up && now_s().saturating_sub(turned) >= gp_report::page::TURN_S {
             turned = now_s();
             if let Some((i, n)) = console::report_page::turn()
@@ -203,12 +247,27 @@ fn run() {
                 klog::event!(Debug, "console", "report.page", page = i, pages = n, by = "timer");
             }
         }
-        if !up && redrawn && !addr_wait && !busy {
+        if !live && redrawn && !addr_wait && !busy && follow.is_none() {
             break;
         }
         sched::sleep_ms(250);
     }
     FILE_CLOSED.store(true, Ordering::Release);
+}
+
+/// Whether the page takes the screen: after the card's start and the boot screen, and only where no desktop comes.
+fn page_turn() -> bool {
+    use console::report_page::Turn;
+    loop {
+        match console::report_page::turn_for(console::bootscreen::desktop_gpu(), console::bootscreen::active(), time::now_ns()) {
+            Turn::Wait => sched::sleep_ms(250),
+            Turn::Show => return true,
+            Turn::Desktop => {
+                klog::event!(Info, "kernel", "gp.report.desktop"; "the card is up: the desktop has the screen; the page keeps its file and MCP's text");
+                return false;
+            }
+        }
+    }
 }
 
 /// VB-1: the question's rows as the kernel's confirmation stands now; true when they changed (the console gets
@@ -241,15 +300,21 @@ fn refresh(facts: &Facts, mcp: &Result<u16, McpDown>, file: &FileState, cur: &mu
     *cur = again;
     let up = publish(cur);
     klog::event!(Info, "kernel", "gp.report.redrawn", rows = cur.rows.len(), on_screen = up, why = why);
+    post_again(file, cur);
+}
+
+/// A renewed report goes to the file only when the file was written or is being written (a failed stick is not
+/// tried again, a boot without a file gets none).
+fn post_again(file: &FileState, r: &gp_report::Report) {
     if matches!(file, FileState::Written(_) | FileState::Waiting) {
-        post_file(cur);
+        post_file(r);
     }
 }
 
-/// MCP's text and, while the page is up, the page itself.
+/// MCP's text and, while the page is up or a question hides it, the page itself.
 fn publish(r: &gp_report::Report) -> bool {
-    *TEXT.lock() = Some(r.lines());
-    console::report_page::active() && show(r)
+    *REPORT.lock() = Some(r.clone());
+    console::report_page::kept() && show(r)
 }
 
 fn post_file(r: &gp_report::Report) {
@@ -291,7 +356,8 @@ fn file_thread() {
     }
 }
 
-/// Shows `r` on the console's grid; false without a display or after Georg ended the page.
+/// Shows `r` on the console's grid (kept for the page's return while a question hides it); false without a
+/// display or after Georg ended the page.
 fn show(r: &gp_report::Report) -> bool {
     let (cols, rows) = console::vt::size();
     if cols == 0 || rows == 0 {
@@ -301,7 +367,7 @@ fn show(r: &gp_report::Report) -> bool {
     let n = pages.len();
     let up = console::report_page::show(pages);
     if up {
-        klog::event!(Info, "console", "report.shown", pages = n, cols = cols, rows = rows);
+        klog::event!(Info, "console", "report.shown", pages = n, cols = cols, rows = rows, hidden = console::report_page::hidden());
     }
     up
 }

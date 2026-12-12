@@ -9,9 +9,15 @@
 # every 200 ms; every MCP call must be answered (timing is judged on the Mini-PC only). NW-7, same boot on igb:
 # MCP's `ktest` runs nw.stack.fetch_parallel (64 downloads at once against stack_server.py, every SHA-256 checked)
 # while MCP is asked every 200 ms.
+# proves: program sockets agree with Linux's transcripts, fetch and echo big data right, survive V1's hostile fakes, and MCP answers every call while 3 x 64 MiB stream
+# run: gate
+# vcpus: 16
+# mem: 2G
 set -eu
 export BITSOS_KTEST_RUN=nw/60-sockets,nw/30-stack # its MCP step runs nw.stack.fetch_parallel too
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nw-60-sockets}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -110,7 +116,7 @@ ktest_boot igb no
 echo "== k3b: 3 x 64 MiB through the echo while MCP is asked every 200 ms"
 NAME="nw-sock-k3b"
 LOG="$RUN_DIR/k3b.log"
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 for attempt in 1 2; do
     rm -f "$LOG"
     cargo xtask qemu --name "$NAME" --net virtio --smp 4 --hostfwd "$FWD:8765" --timeout 600 --serial-log "$LOG" > "$RUN_DIR/$NAME.qemu.out" 2>&1 &
@@ -126,7 +132,7 @@ stop_qemu
 echo "== NW-7: 64 parallel downloads (igb, 16 CPUs) while MCP is asked every 200 ms"
 NAME="nw-sock-par64"
 LOG="$RUN_DIR/par64.log"
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;net_test_url=http://10.0.2.2:$HTTP_PORT"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;net_test_url=http://10.0.2.2:$HTTP_PORT"
 for attempt in 1 2; do
     rm -f "$LOG"
     cargo xtask qemu --name "$NAME" --net igb --smp 16 --hostfwd "$FWD:8765" --timeout 600 --serial-log "$LOG" > "$RUN_DIR/$NAME.qemu.out" 2>&1 &

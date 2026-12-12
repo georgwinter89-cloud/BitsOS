@@ -66,8 +66,9 @@ pub mod interactive;
 pub mod ioac;
 mod interactive_ktests;
 mod ktests;
-mod lock_ktests;
-mod lock_stats_ktests;
+mod lock_wait;
+#[cfg(feature = "lockstat")] mod lock_ktests; // RV-15: reads the lock statistics (test kernel only)
+#[cfg(feature = "lockstat")] mod lock_stats_ktests; // RV-15: reads the lock statistics (test kernel only)
 pub mod pi;
 mod pi_ktests;
 pub mod place;
@@ -83,12 +84,13 @@ mod state_ktests;
 pub mod stack;
 mod stop;
 mod table;
+mod thread_stat;
 pub mod timers;
 mod timer_ktests;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -101,6 +103,7 @@ pub use cputime::CpuTimes;
 pub use idle::duty_cpu;
 pub use reap::reap;
 pub use stop::{ExclusiveError, run_exclusive};
+pub use thread_stat::{ThreadStat, thread_stat, thread_stats};
 pub use timers::{IdleEntry, heartbeat, last_idle_entry, probe_cpu, tick_armed};
 
 /// Scheduling class (B4). KernelRt always runs before the others (strict priority); Interactive, Normal and
@@ -265,6 +268,11 @@ pub struct Thread {
     /// SELFOPT-1: rip, rbp and rsp of its program when it last came back from user mode, for the program's part of
     /// a sample taken while it runs kernel code (Linux `task_pt_regs`).
     user_regs: [AtomicU64; 3],
+    /// The program thread it runs (proc's `Thread`, type-erased: sched sits below proc; weak: that thread holds this
+    /// one). Linux reaches `current` from the CPU; proc reaches its thread from here instead of a global table
+    /// (`proc::current_thread`). Set once; `user_left` when that thread left proc's table.
+    user_thread: ksync::Once<Weak<dyn Any + Send + Sync>>,
+    user_left: AtomicBool,
     /// SYS-K: its I/O accounting (`/proc/<pid>/io`).
     io: ioac::IoAcct,
 }
@@ -320,6 +328,8 @@ impl Thread {
             futex: futex::ThreadState::new(),
             user_ids: AtomicU64::new(0),
             user_regs: [const { AtomicU64::new(0) }; 3],
+            user_thread: ksync::Once::new(),
+            user_left: AtomicBool::new(false),
             io: ioac::IoAcct::new(),
         }
     }
@@ -366,6 +376,21 @@ impl Thread {
         self.user_regs[0].store(rip, Ordering::Relaxed);
         self.user_regs[1].store(rbp, Ordering::Relaxed);
         self.user_regs[2].store(rsp, Ordering::Relaxed);
+    }
+    /// Names the program thread this kernel thread runs (once, by that thread itself; lock-free).
+    pub fn set_user_thread(&self, t: Weak<dyn Any + Send + Sync>) {
+        self.user_thread.get_or_init(|| t);
+    }
+    /// The program thread has left (proc's table): `user_thread` answers None from now on.
+    pub fn user_thread_left(&self) {
+        self.user_left.store(true, Ordering::Release);
+    }
+    /// The program thread `set_user_thread` named, until it left. Lock-free.
+    pub fn user_thread(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        if self.user_left.load(Ordering::Acquire) {
+            return None;
+        }
+        self.user_thread.get()?.upgrade()
     }
     /// SELFOPT-1: (rip, rbp, rsp) noted by `note_user_regs`.
     pub fn user_regs(&self) -> (u64, u64, u64) {
@@ -1164,10 +1189,13 @@ impl SchedHooks for Hooks {
         pi::mutex_released(lock)
     }
     fn spin_on_owner(&self, owner: &AtomicU64, deadline_ns: u64, take: &dyn Fn() -> bool) -> bool {
-        spin_on_owner(owner, deadline_ns, take)
+        lock_wait::spin_on_owner(owner, deadline_ns, take)
     }
     fn holds_waited(&self) -> bool {
         pi::holds_waited()
+    }
+    fn holder_state(&self, id: u64) -> ksync::HolderState {
+        lock_wait::holder_state(id)
     }
     fn rank(&self, r: ThreadRef) -> u8 {
         // Asked by the sleeper itself before it queues: its own thread, no table lookup.
@@ -1175,43 +1203,6 @@ impl SchedHooks for Hooks {
             Some(t) if t.id == r.0 => t.class() as u8,
             _ => table::get(r.0).map_or(u8::MAX, |t| t.class() as u8),
         }
-    }
-}
-
-/// `SchedHooks::spin_on_owner` (INT-W7): Linux's `mutex_spin_on_owner` with a deadline. The owner's thread is
-/// looked up only when the owner word changes (`u64::MAX`: taken but not yet named, or free: keep trying);
-/// its `on_cpu` flag is then one atomic load per round. Never spins for the idle thread, before the scheduler
-/// runs, or on a lock this thread itself holds.
-fn spin_on_owner(owner: &AtomicU64, deadline_ns: u64, take: &dyn Fn() -> bool) -> bool {
-    let me = match current_thread() {
-        Some(t) if !t.is_idle() && STARTED.load(Ordering::Acquire) => t.id,
-        _ => return false,
-    };
-    let (mut seen, mut th): (u64, Option<Arc<Thread>>) = (u64::MAX, None);
-    let mut round = 0u32;
-    loop {
-        if take() {
-            return true;
-        }
-        let o = owner.load(Ordering::Acquire);
-        if o == me {
-            return false;
-        }
-        if o != seen {
-            seen = o;
-            th = if o == u64::MAX { None } else { table::get(o) };
-            if o != u64::MAX && th.is_none() {
-                return false;
-            }
-        }
-        if th.as_ref().is_some_and(|t| !t.ctx.is_on_cpu()) {
-            return false;
-        }
-        round = round.wrapping_add(1);
-        if round % 16 == 0 && (need_resched() || time::now_ns() >= deadline_ns) {
-            return false;
-        }
-        core::hint::spin_loop();
     }
 }
 
@@ -1289,82 +1280,6 @@ pub fn cpu_stats() -> Vec<CpuStat> {
         .collect()
 }
 
-/// One thread for listings.
-#[derive(Clone, Debug)]
-pub struct ThreadStat {
-    pub id: u64,
-    pub name: String,
-    pub class: Class,
-    /// SC-7a: thread group (tgid; 0 = kernel thread).
-    pub group: u64,
-    pub state: &'static str,
-    pub cpu: usize,
-    pub pinned: Option<usize>,
-    pub rt_prio: u8,
-    /// CPU time, the running slice included (= user_ns + system_ns).
-    pub runtime_ns: u64,
-    pub migrations: u64,
-    pub wakeups: u64,
-    /// SC-6: user/system split, voluntary/involuntary switches, nice, policy, affinity narrowed or not.
-    pub user_ns: u64,
-    pub system_ns: u64,
-    pub nvcsw: u64,
-    pub nivcsw: u64,
-    pub nice: i32,
-    pub policy: Policy,
-    pub affinity_all: bool,
-    /// SC-7a: longest wake-to-run wait while Interactive (ns).
-    pub wait_max_ns: u64,
-}
-
-/// Every thread's numbers; empty when the heap cannot hold the list (a few hundred threads make it a block above
-/// 32 KiB, and the callers can be in contexts where only a contiguous run serves it).
-pub fn thread_stats() -> Vec<ThreadStat> {
-    let all = table::snapshot();
-    let mut v = Vec::new();
-    if v.try_reserve_exact(all.len()).is_err() {
-        return v;
-    }
-    v.extend(all.iter().map(|t| stat_of(t)));
-    v
-}
-
-/// One thread's numbers. /proc/<pid>/stat reads one: a list of every thread per read cost O(threads) memory each
-/// time, and under `top` it was the panic of 6.11.2026 (85880 bytes not available).
-pub fn thread_stat(id: u64) -> Option<ThreadStat> {
-    table::get(id).map(|t| stat_of(&t))
-}
-
-fn stat_of(t: &Thread) -> ThreadStat {
-    let ct = t.cpu_times();
-    ThreadStat {
-        id: t.id,
-        name: t.name.clone(),
-        class: t.class(),
-        group: t.group(),
-        state: match t.state() {
-            State::Runnable => "runnable",
-            State::Running | State::Blocking => "running",
-            State::Blocked => "sleeping",
-            State::Dead => "dead",
-        },
-        cpu: t.last_cpu(),
-        pinned: t.pinned(),
-        rt_prio: if t.policy().is_rt() { t.user_rt.load(Ordering::Relaxed) } else { t.rt_prio() },
-        runtime_ns: ct.total_ns(),
-        migrations: t.migrations(),
-        wakeups: t.wakeups.load(Ordering::Relaxed),
-        user_ns: ct.user_ns,
-        system_ns: ct.system_ns,
-        nvcsw: ct.nvcsw,
-        nivcsw: ct.nivcsw,
-        nice: t.nice(),
-        policy: t.policy(),
-        affinity_all: t.affine_all.load(Ordering::Acquire),
-        wait_max_ns: t.interactive_wait_max(),
-    }
-}
-
 /// The scheduler's counters (`sched.*`: sleep timer, ticks, fallbacks, halts, ...), sorted by name.
 pub fn counters() -> Vec<(&'static str, u64)> {
     let mut c: Vec<(&'static str, u64)> = klog::metrics::snapshot().filter(|(n, _)| n.starts_with("sched.")).collect();
@@ -1373,7 +1288,7 @@ pub fn counters() -> Vec<(&'static str, u64)> {
 }
 
 /// Kernel stacks mapped now, slots waiting for reuse, chunks of address space (hw_info, tests).
-pub fn stack_stats() -> stack::StackStats {
+pub(crate) fn stack_stats() -> stack::StackStats {
     stack::stats()
 }
 

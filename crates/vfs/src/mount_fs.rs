@@ -182,10 +182,11 @@ fn mpol_ok(v: &[u8]) -> Result<(), Errno> {
     if ok && flags_ok { Ok(()) } else { Err(EINVAL) }
 }
 
-/// `shmem_show_options` for `t` (size and inodes only when given, mode unless 1777, owner unless root).
+/// `shmem_show_options` for `t` (size only when other than the default, inodes when given, mode unless 1777,
+/// owner unless root).
 pub fn tmpfs_show(t: &Tmpfs) -> String {
     let mut s = String::new();
-    if let Some(p) = t.size_pages {
+    if let Some(p) = t.size_pages.filter(|&p| crate::tmpfs::shows_size(p)) {
         // K(): the page count shifted to KiB in an unsigned long, which wraps as in Linux instead of panicking.
         let _ = write!(s, ",size={}k", p.wrapping_mul(4));
     }
@@ -208,10 +209,12 @@ pub fn tmpfs_show(t: &Tmpfs) -> String {
     s
 }
 
-/// A new tmpfs instance for mount(2).
+/// A new tmpfs instance for mount(2): its size and inodes as asked, else half of RAM and RAM pages / 2
+/// (`tmpfs::default_size`, `default_inodes`).
 pub fn tmpfs(t: &Tmpfs) -> (Arc<SuperBlock>, Arc<Dentry>) {
     let sb = SuperBlock::new("tmpfs");
-    sb.pool.set_size(t.size_pages);
+    sb.pool.set_size(t.size_pages.or_else(crate::tmpfs::default_size));
+    sb.pool.set_max_inodes(t.nr_inodes.or_else(crate::tmpfs::default_inodes));
     sb.set_options(&tmpfs_show(t));
     let root = Inode::new(sb.next_ino(), uapi::S_IFDIR | t.mode, Cred { uid: t.uid, gid: t.gid }, Data::Dir);
     (sb.clone(), Dentry::new_root(sb, root))
@@ -310,14 +313,32 @@ pub fn devpts_ptmx_path(at: &crate::Path) -> Result<crate::Path, Errno> {
     Ok(pts)
 }
 
-/// A new mqueue instance (`mqueue_fill_super`): an empty 1777 directory owned by the mounter; no options.
-pub fn mqueue(o: &Opts, who: &Mounter<'_>) -> Result<(Arc<SuperBlock>, Arc<Dentry>), Errno> {
-    if !o.rest.is_empty() {
-        return Err(EINVAL);
-    }
+/// `DFLT_QUEUESMAX` (linux-7.3.1/include/linux/ipc_namespace.h): the queues of an IPC namespace by default
+/// (`mq_queues_max`).
+pub const MQ_QUEUES_MAX: u64 = 256;
+
+/// A new mqueue instance (`mqueue_fill_super`): an empty 1777 directory owned by the mounter. mount(2) checks that
+/// no option is given and makes it at the IPC namespace's first mount only.
+pub fn mqueue(who: &Mounter<'_>) -> (Arc<SuperBlock>, Arc<Dentry>) {
     let sb = SuperBlock::new("mqueue");
     let root = Inode::new(sb.next_ino(), uapi::S_IFDIR | 0o1777, Cred { uid: who.fsuid, gid: who.fsgid }, Data::Dir);
-    Ok((sb.clone(), Dentry::new_root(sb, root)))
+    (sb.clone(), Dentry::new_root(sb, root))
+}
+
+/// What may be made in an mqueue directory (`mqueue_dir_inode_operations`, ipc/mqueue.c:1587: lookup, create and
+/// unlink only): a queue (`S_IFREG`, `mqueue_create`); a folder, a symlink or a node of another type is EPERM,
+/// as is a hard link (`Dentry::link_child`). A queue past `mq_queues_max` of its IPC namespace (one instance per
+/// namespace, so the instance's files are its queues) is ENOSPC unless the creator may exceed it
+/// (`capable(CAP_SYS_RESOURCE)`, ipc/mqueue.c:581; V2's vfs takes root as capable). V2 has no message queues of
+/// its own (no mq_open): a queue is an empty plain file.
+pub(crate) fn mqueue_may_create(sb: &SuperBlock, mode: u32, cred: Cred) -> Result<(), Errno> {
+    if mode & uapi::S_IFMT != uapi::S_IFREG {
+        return Err(EPERM);
+    }
+    if sb.pool.inodes() >= MQ_QUEUES_MAX && cred.uid != 0 {
+        return Err(ENOSPC);
+    }
+    Ok(())
 }
 
 /// `proc_parse_param`: gid=, hidepid=, subset=pid, checked as Linux (EINVAL for other values) and not applied:

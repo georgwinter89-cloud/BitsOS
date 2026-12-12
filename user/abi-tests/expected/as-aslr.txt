@@ -1,0 +1,31 @@
+randomize_va_space 2
+randomize_va_space open for writing as a user = EACCES
+mmap_rnd_bits open as a user = EACCES
+personality(read) = 0
+default: stack all different: yes
+default: mmap all different: yes
+default: program all different: yes
+default: break all different: yes
+default: vdso all different: yes
+default: AT_RANDOM all different: yes
+default: vdso below the stack, the break below the program: yes
+ranges: every stack within 16 GiB + 64 KiB below the top: yes
+ranges: the stacks spread over more than 8 GiB: yes
+ranges: rsp 16-aligned at every entry: yes
+ranges: the stack's place in its page not always the same: yes
+ranges: the mmaps spread over at most 1 TiB + 1 GiB: yes
+ranges: the mmaps spread over more than 512 GiB: yes
+ranges: every mmap at least 16 GiB below the top, below every stack: yes
+ranges: every break within 1 GiB + 1 MiB above 0x555555555000: yes
+ranges: the breaks spread over more than 512 MiB: yes
+ADDR_NO_RANDOMIZE: stack the same: yes
+ADDR_NO_RANDOMIZE: mmap the same: yes
+ADDR_NO_RANDOMIZE: program the same: yes
+ADDR_NO_RANDOMIZE: break the same: yes
+ADDR_NO_RANDOMIZE: vdso the same: yes
+ADDR_NO_RANDOMIZE: AT_RANDOM all different: yes
+ADDR_NO_RANDOMIZE: vdso below the stack, the break below the program: yes
+ADDR_NO_RANDOMIZE: stack in the top 8 MiB, mmap below 0x7ffff7fff000: yes
+ADDR_NO_RANDOMIZE: the break of a static-PIE in the first MiB from 0x555555555000: yes
+the caller's own personality unchanged: yes
+abi aslr: done

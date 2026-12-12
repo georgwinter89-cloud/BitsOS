@@ -5,7 +5,7 @@
 mod common;
 use common::*;
 use ctxd::config::{Config, RootCfg};
-use ctxd::engine::{Engine, EngineOpts};
+use ctxd::engine::{Engine, EngineOpts, Worker};
 use ctxd::eval;
 
 fn run(kind: &str) -> serde_json::Value {
@@ -13,7 +13,7 @@ fn run(kind: &str) -> serde_json::Value {
     let mut cfg = Config::default();
     cfg.context.roots = vec![RootCfg { path: eval_docs(), private: false }];
     cfg.context.embedder.kind = kind.into();
-    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker_exe: Some(bin()) }).unwrap();
+    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker: Worker::Exe(bin()) }).unwrap();
     let o = e.index_now().unwrap();
     assert_eq!(o.docs, 151);
     assert_eq!(o.failed, 0, "every test document extracts");

@@ -10,6 +10,10 @@ publish = false
 [dependencies]
 bitspkg = { path = "../bitspkg" }
 usys = { path = "../usys" }
+# The .exe/.msi check, shared with the file view (std only).
+laufwerke = { path = "../../lib/laufwerke" }
+# The view's root links and shown folders, shared with the program library's link walk (std only).
+desktopentry = { path = "../../lib/desktopentry" }
 
 [lib]
 path = "src/lib.rs"
@@ -17,3 +21,8 @@ path = "src/lib.rs"
 [[bin]]
 name = "bitsrun"
 path = "src/main.rs"
+
+# PK-F's test builds a package file (bitspkg's test helper, included by path): sha256 and zstd as bitspkg has them.
+[dev-dependencies]
+sha2 = { version = "=0.10.9", default-features = false }
+ruzstd = { version = "=0.8.1", default-features = false, features = ["std"] }

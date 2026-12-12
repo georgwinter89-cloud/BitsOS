@@ -63,11 +63,22 @@ impl Model {
 
     /// The programs running now, from `/proc/<pid>/comm` and `maps` (what perf calls synthesizing).
     pub fn scan_proc(&mut self) {
-        let Ok(rd) = std::fs::read_dir("/proc") else { return };
-        for e in rd.flatten() {
+        let rd = match std::fs::read_dir("/proc") {
+            Ok(rd) => rd,
+            Err(e) => return crate::warn_once("proc.failed", &format!("err={}", svcevents::q(&e.to_string()))),
+        };
+        for e in rd {
+            let e = match e {
+                Ok(e) => e,
+                Err(e) => {
+                    crate::warn_once("proc.entry_failed", &format!("err={}", svcevents::q(&e.to_string())));
+                    continue;
+                }
+            };
             let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else { continue };
-            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim_end().to_string();
-            let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+            // A process that ended since the listing has no files any more: it gets no name and no code.
+            let comm = crate::read_text(&format!("/proc/{pid}/comm"), "proc.comm_failed").unwrap_or_default().trim_end().to_string();
+            let maps = crate::read_text(&format!("/proc/{pid}/maps"), "proc.maps_failed").unwrap_or_default();
             let p = self.procs.entry(pid).or_default();
             p.comm = comm;
             for l in maps.lines() {

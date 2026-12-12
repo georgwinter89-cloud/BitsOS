@@ -6,9 +6,12 @@
 //! Lanes call the hook at their entry points (FS-1, NW-5, IN-4, SN-4, DP-2, AB, MC-7); the checkers check it.
 //!
 //! PM-1: rule sets per program (`rules`), decisions allow/ask/deny, a fast path without a lock while no
-//! rule can refuse (`table`), `ask` parks the caller with a deadline (`ask`). Defaults (B3: Georg decides, no
-//! prompts by default): BitsOS itself and every program without rules are allowed, their connections
-//! recorded. An engine installed with `set_engine` (tests) replaces the rule table entirely.
+//! rule can refuse (`table`), `ask` parks the caller with a deadline (`ask`). BitsOS's own programs (ids below
+//! `ProgramId::FIRST_PACKAGE`) without rules of their own are allowed everything; foreign programs without
+//! rules of their own follow the default set, which permd installs (PM-3, Georg 01.12.: ask for the
+//! microphone, the camera and screen capture, allow the rest); until it does they are allowed too. Rules are
+//! text in `text` (permd's settings keys). An engine installed with `set_engine` (tests) replaces the rule
+//! table entirely.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -26,6 +29,9 @@ mod ktests;
 mod ktests_view;
 pub mod rules;
 mod table;
+pub mod text;
+#[cfg(test)]
+mod text_tests;
 pub mod tree;
 #[cfg(test)]
 mod tests;
@@ -34,7 +40,7 @@ mod tests_view;
 mod udp;
 mod view;
 
-pub use ask::{answer, ask_timeout_ns, pending_asks, set_ask_listener, set_ask_timeout_ns, AskInfo, AskListener};
+pub use ask::{answer, ask_timeout_ns, pending_asks, set_ask_listener, set_ask_timeout_ns, set_interrupt_check, AskInfo, AskListener};
 pub use conn::{conn_keep, record_conn, recent_connections, set_conn_keep, ConnKind, ConnRecord};
 pub use dns::{dns_keep, dns_names, note_dns_answer, parse_answer};
 pub use udp::{udp_peer_keep, UdpPeers};
@@ -43,7 +49,7 @@ pub use view::{
     ConnCounters, ConnFilter, ConnHandle, ConnInfo, Owners,
 };
 pub use rules::{Decision, DeviceRule, NameRule, NetRule, PathRule, RuleSet, SignalRule};
-pub use table::{generation, generation_tag, learned_rules, rules_of, set_default_rules, set_rules, Cache};
+pub use table::{default_rules, ruled_programs, generation, generation_tag, rules_of, set_default_rules, set_rules, Cache};
 
 /// Which program a process belongs to (B2: set from the package manifest at execve; 0 = BitsOS itself).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -51,6 +57,14 @@ pub struct ProgramId(pub u32);
 
 impl ProgramId {
     pub const SYSTEM: ProgramId = ProgramId(0);
+    /// The first id a package gets (bitspkg hands them out from here, PACKAGES.md section 1); every id below is
+    /// BitsOS's own (0 the system, 1 started by Claude or the kernel, 2 the console).
+    pub const FIRST_PACKAGE: u32 = 100;
+
+    /// One of BitsOS's own programs: allowed everything unless it has rules of its own (Georg 01.12.).
+    pub fn is_own(self) -> bool {
+        self.0 < Self::FIRST_PACKAGE
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +156,16 @@ impl Access<'_> {
 pub struct Denied {
     /// Shown to Georg and in the log, e.g. "Brave darf nicht auf das Mikrofon zugreifen (Regel: nie)".
     pub reason: String,
+    /// The caller's wait for Georg's answer ended on a signal: nothing was decided, the call is restarted or the
+    /// program ends (Linux's waits in open, `snd_pcm_open`'s -ERESTARTSYS).
+    pub interrupted: bool,
+}
+
+impl Denied {
+    /// The errno of the refusal: the caller's `refused` (EACCES, EPERM), ERESTARTSYS for an interrupted ask.
+    pub fn errno(&self, refused: i64) -> i64 {
+        if self.interrupted { uapi::ab::siginfo::ERESTARTSYS } else { refused }
+    }
 }
 
 /// An engine that replaces the rule table (host tests and ktests install their own). `check` may block.
@@ -202,7 +226,11 @@ pub fn check_cached(cache: &Cache, subject: &Subject, access: &Access<'_>) -> Re
 
 fn finish(subject: &Subject, access: &Access<'_>, v: table::Verdict) -> Result<(), Denied> {
     let (d, timed_out) = match v.decision {
-        Decision::Ask => ask::ask(subject, access, v.on_timeout, v.timeout_ns.unwrap_or_else(ask_timeout_ns)),
+        Decision::Ask => match ask::ask(subject, access, v.on_timeout, v.timeout_ns.unwrap_or_else(ask_timeout_ns)) {
+            ask::End::Answered(d) => (d, false),
+            ask::End::Deadline(d) => (d, true),
+            ask::End::Interrupted => return Err(Denied { reason: ask::interrupted(subject, access), interrupted: true }),
+        },
         d => (d, false),
     };
     match d {
@@ -210,7 +238,7 @@ fn finish(subject: &Subject, access: &Access<'_>, v: table::Verdict) -> Result<(
         _ => {
             DENIED[access.class() as usize].fetch_add(1, Ordering::Relaxed);
             DENIALS.inc();
-            Err(Denied { reason: ask::reason(subject, access, timed_out) })
+            Err(Denied { reason: ask::reason(subject, access, timed_out), interrupted: false })
         }
     }
 }

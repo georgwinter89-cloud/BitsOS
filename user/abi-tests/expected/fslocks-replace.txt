@@ -1,0 +1,33 @@
+F_SETLK F_WRLCK 0..9 = 0
+F_SETLK F_WRLCK 20..29 = 0
+F_SETLK F_RDLCK 40..49 = 0
+three locks, set one after another:
+  POSIX  ADVISORY  READ parent F 40 49
+  POSIX  ADVISORY  WRITE parent F 20 29
+  POSIX  ADVISORY  WRITE parent F 0 9
+F_SETLK F_RDLCK 0..9 (replaces the first in place) = 0
+after the replace:
+  POSIX  ADVISORY  READ parent F 0 9
+  POSIX  ADVISORY  READ parent F 40 49
+  POSIX  ADVISORY  WRITE parent F 20 29
+F_SETLK F_RDLCK 20..29 (replaces the second) = 0
+F_SETLK F_RDLCK 10..19 (merges the two) = 0
+after the merge:
+  POSIX  ADVISORY  READ parent F 0 29
+  POSIX  ADVISORY  READ parent F 40 49
+F_SETLK F_WRLCK 5..5 (cuts it in two) = 0
+after the cut:
+  POSIX  ADVISORY  READ parent F 0 4
+  POSIX  ADVISORY  WRITE parent F 5 5
+  POSIX  ADVISORY  READ parent F 6 29
+  POSIX  ADVISORY  READ parent F 40 49
+F_SETLK F_UNLCK 25..44 (trims one, cuts another) = 0
+after the unlock:
+  POSIX  ADVISORY  READ parent F 0 4
+  POSIX  ADVISORY  WRITE parent F 5 5
+  POSIX  ADVISORY  READ parent F 6 24
+  POSIX  ADVISORY  READ parent F 45 49
+F_SETLK F_WRLCK 0..49 (replaces and deletes all) = 0
+after one lock over all:
+  POSIX  ADVISORY  WRITE parent F 0 49
+fslocks replace: done

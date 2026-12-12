@@ -26,7 +26,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use amdgpu_fmt::recover::{IpVersion, Policy, ResetDomain};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use drm::fence::{self, FenceCb, Registration, Waiter};
+use drm::fence::{self, FenceCb, Waiter};
 use drm::job::{SchedPriority, Submission};
 use drm::uapi::AMDGPU_IB_FLAGS_SECURE;
 use ksync::{Mutex, Spare, SpinLock};
@@ -108,13 +108,7 @@ impl Default for JobCfg {
     }
 }
 
-pub(super) struct Pend {
-    pub sub: Submission,
-    pub prio: SchedPriority,
-    pub regs: Vec<Registration>,
-    /// No room or no VMID in this round's pump.
-    pub later: bool,
-}
+pub(super) type Pend = super::queue::Pend;
 
 /// What every thread may read or change.
 pub struct Shared {
@@ -388,7 +382,7 @@ impl Jobs {
             }
         }
         let prio = sub.jobs.iter().map(|j| j.entity.priority).max().unwrap_or(SchedPriority::Normal);
-        s.queue(Pend { sub, prio, regs, later: false }, unlocked)
+        s.queue(Pend { sub, prio, regs, later: false, rings: () }, unlocked)
     }
 
     /// The trait's `kick`: the CS dropped its locks.

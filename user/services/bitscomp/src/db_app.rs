@@ -214,6 +214,7 @@ impl Db {
 /// A journal line in one write: stderr is unbuffered, and `eprintln!` writes each piece of its format alone, so
 /// the kernel log could get another line in the middle of it (seen in cl/41).
 pub fn journal(line: &str) {
+    // stderr is where errors are said: one it refuses has no further place to go.
     let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{line}\n").as_bytes());
 }
 

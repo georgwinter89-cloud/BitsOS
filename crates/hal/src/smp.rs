@@ -445,6 +445,7 @@ pub fn boot_stack(cpu: usize) -> Option<(u64, u64, u64)> {
 }
 
 /// `call_on` deliveries and wake-ups `cpu` took (tests: every IPI arrived).
+/// Ktest seam: used by platform's ktests.
 pub fn ipi_counts(cpu: usize) -> Option<(u64, u64)> {
     slot(cpu).map(|s| (s.calls.load(Ordering::Relaxed), s.wakes.load(Ordering::Relaxed)))
 }
@@ -569,7 +570,7 @@ pub fn handed_over() -> bool {
 }
 
 /// An AP's life after its start: interrupts on and halted, until `hand_over_aps` gives it a scheduler.
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[cfg(target_os = "none")]
 fn idle_loop(cpu: usize) -> ! {
     loop {
         cpu::disable_interrupts();
@@ -622,6 +623,7 @@ pub struct Prepared {
     pub bsp_tsc_adjust: Option<u64>,
 }
 
+#[cfg_attr(not(target_os = "none"), allow(dead_code, reason = "xsave, xsave_size and cr4 are read by the AP side, which runs only on bare metal (hal_ap_main)"))]
 struct Shared {
     page: u64,
     low_pml4: u64,
@@ -820,7 +822,7 @@ pub enum MtrrOutcome {
 }
 
 /// The block one AP starts with; leaked (an AP that misses its deadline may still read it until INIT lands).
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code, reason = "the AP side reads it, and that runs only on bare metal (hal_ap_main)"))]
 struct ApBoot {
     cpu: u32,
     node: u32,
@@ -1084,6 +1086,7 @@ pub fn start_ap(req: &ApRequest, env: &mut Env<'_>) -> Result<Result<ApStarted, 
 /// Compares this CPU's MTRRs (and AMD SYSCFG memory-type bits) with the BSP's snapshot and copies the BSP's
 /// when they differ, as at start-up; allocation-free, so `call_on` can run it on an AP. `None` before `prepare`
 /// or without MTRRs, `Some(Err(why))` when the CPU cannot take the BSP's (MTRRcap/TOM differ).
+/// Ktest seam: used by platform's ktests.
 pub fn resync_mtrr() -> Option<Result<bool, &'static str>> {
     let bsp = shared()?.mtrr.as_ref()?;
     Some(match cpu::mtrr_action_live(bsp) {
@@ -1097,6 +1100,7 @@ pub fn resync_mtrr() -> Option<Result<bool, &'static str>> {
 }
 
 /// The BSP's MTRR snapshot every AP is compared with (`None` before `prepare` or without MTRRs).
+/// Ktest seam: used by platform's ktests.
 pub fn bsp_mtrr() -> Option<&'static MtrrState> {
     shared()?.mtrr.as_ref()
 }
@@ -1122,7 +1126,7 @@ fn tsc_rounds(b: &ApBoot, clock: fn() -> u64) -> Vec<(u64, u64, u64)> {
 // ---------------------------------------------------------------------------------------------------------
 // The AP side
 
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[cfg(target_os = "none")]
 fn refuse(b: &ApBoot, why: &'static str) -> ! {
     // Step 7 = `idt::ap_setup_end` ran; before it the parking AP still holds the lower-half GS check off.
     if b.step.load(Ordering::Acquire) < 7 {
@@ -1139,7 +1143,7 @@ fn refuse(b: &ApBoot, why: &'static str) -> ! {
 
 /// The AP's side of the TSC handshake: answers each round with its own stamp until the BSP says done (or stays
 /// quiet for `quiet_ns`).
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[cfg(target_os = "none")]
 fn tsc_answer(b: &ApBoot) {
     let deadline = (b.clock)().saturating_add(b.quiet_ns);
     let mut spins = 0u32;
@@ -1179,7 +1183,7 @@ extern "C" fn hal_ap_main(boot: *const ApBoot) -> ! {
     ap_setup(b)
 }
 
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+#[cfg(target_os = "none")]
 fn ap_setup(b: &'static ApBoot) -> ! {
     let sh = b.shared;
     b.step.store(2, Ordering::Release);
@@ -1280,6 +1284,7 @@ fn ap_setup(b: &'static ApBoot) -> ! {
     idle_loop(b.cpu as usize)
 }
 
+#[cfg(any(target_os = "none", test))]
 fn required_reason(name: &str) -> &'static str {
     match name {
         "nx" => "lacks NX, which the BSP uses",

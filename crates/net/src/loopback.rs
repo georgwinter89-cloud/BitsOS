@@ -6,6 +6,7 @@
 //! `shutdown` resets both directions and wakes a reader blocked on either side (V1 `srv_kill`).
 
 use crate::accept::AcceptQueue;
+use crate::sockq::SockQueue;
 use crate::ring::ByteRing;
 use crate::*;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -27,6 +28,10 @@ struct Pipe {
     /// Reset: both ends fail at once, queued data is dropped.
     reset: AtomicBool,
     wq: WaitQueue,
+    /// The program sockets of its two ends (`Conn::set_wait_queue`): data wakes the reader's, room the
+    /// writer's, a flag both (Linux `sk_data_ready`, `sk_write_space`, `sk_state_change`).
+    reader_q: SockQueue,
+    writer_q: SockQueue,
 }
 
 impl Pipe {
@@ -37,12 +42,29 @@ impl Pipe {
             reader_gone: AtomicBool::new(false),
             reset: AtomicBool::new(false),
             wq: WaitQueue::new(),
+            reader_q: SockQueue::new(),
+            writer_q: SockQueue::new(),
         })
     }
     fn set(&self, flag: &AtomicBool) {
         flag.store(true, Ordering::Release);
         self.wq.wake_all();
-        crate::sock::inet::notify();
+        self.reader_q.wake(0);
+        self.writer_q.wake(0);
+    }
+    /// Bytes came in: the reader's socket.
+    fn data_in(&self) {
+        self.wq.wake_all();
+        self.reader_q.wake(crate::sockq::READ);
+    }
+    /// The reader took bytes from a full pipe: room for the writer (its kernel waiters share `wq`).
+    fn room_out(&self, was_full: bool) {
+        if was_full {
+            if self.wq.waiter_count() > 0 {
+                self.wq.wake_all();
+            }
+            self.writer_q.wake(crate::sockq::WRITE);
+        }
     }
     fn is(&self, flag: &AtomicBool) -> bool {
         let _ = self;
@@ -109,10 +131,7 @@ impl TcpStream for Stream {
         let n = d.pop(buf);
         drop(d);
         // Room again: a writer may wait on the same queue.
-        if was_full && rx.wq.waiter_count() > 0 {
-            rx.wq.wake_all();
-        }
-        crate::sock::inet::notify();
+        rx.room_out(was_full);
         Ok(n)
     }
     /// Queues up to `PIPE_LIMIT` bytes and waits for the reader beyond that; `TimedOut` when no room came
@@ -131,8 +150,7 @@ impl TcpStream for Stream {
             let n = tx.put(&buf[off..]);
             off += n;
             if n > 0 {
-                tx.wq.wake_all();
-                crate::sock::inet::notify();
+                tx.data_in();
             }
             if off == buf.len() {
                 return Ok(());
@@ -188,10 +206,7 @@ impl crate::conn::Conn for Stream {
         let was_full = d.len() >= PIPE_LIMIT;
         let n = d.pop(buf);
         drop(d);
-        if was_full && rx.wq.waiter_count() > 0 {
-            rx.wq.wake_all();
-        }
-        crate::sock::inet::notify();
+        rx.room_out(was_full);
         Ok(Some(n))
     }
     fn discard(&self, n: usize) -> Result<usize, NetError> {
@@ -203,10 +218,7 @@ impl crate::conn::Conn for Stream {
         let was_full = d.len() >= PIPE_LIMIT;
         let k = d.skip(n);
         drop(d);
-        if was_full && rx.wq.waiter_count() > 0 {
-            rx.wq.wake_all();
-        }
-        crate::sock::inet::notify();
+        rx.room_out(was_full);
         Ok(k)
     }
     fn try_send(&self, buf: &[u8]) -> Result<usize, NetError> {
@@ -219,8 +231,7 @@ impl crate::conn::Conn for Stream {
         }
         let n = tx.put(buf);
         if n > 0 {
-            tx.wq.wake_all();
-            crate::sock::inet::notify();
+            tx.data_in();
         }
         Ok(n)
     }
@@ -248,6 +259,10 @@ impl crate::conn::Conn for Stream {
     fn send_queue(&self) -> usize {
         self.tx.data.lock().len()
     }
+    fn set_wait_queue(&self, q: Arc<vfs::poll::PollQueue>) {
+        self.rx.reader_q.attach(q.clone());
+        self.tx.writer_q.attach(q);
+    }
 }
 
 impl Drop for Stream {
@@ -268,7 +283,7 @@ impl Drop for Stream {
 
 struct Listener {
     queue: Arc<AcceptQueue>,
-    port: u16,
+    at: SockAddr,
 }
 
 impl TcpListener for Listener {
@@ -276,7 +291,7 @@ impl TcpListener for Listener {
         self.queue.accept(timeout_ns)
     }
     fn local(&self) -> SockAddr {
-        SockAddr { ip: Ipv4::LOCALHOST, port: self.port }
+        self.at
     }
 }
 
@@ -309,11 +324,15 @@ impl Side {
     }
 }
 
-/// The 127.0.0.1 port table, one slot per port and side (an IPv6-only listener and an AF_INET one share a port,
-/// as on Linux). Entries point at the listener's accept queue; a closed or dropped queue is a free port, so a
-/// listener needs no way back into the table to give its port back.
+/// The loopback's port table, one slot per port, side and address (an IPv6-only listener and an AF_INET one
+/// share a port, as on Linux). As Linux shares a port between addresses (`inet_csk_bind_conflict`,
+/// net/ipv4/inet_connection_sock.c:75-90 `ipv4_rcv_saddr_equal`): listeners on 127.0.0.1:p and 127.0.0.2:p both
+/// hold p, a 0.0.0.0:p one conflicts with every address on p; a connection goes to the listener on its exact
+/// address first, then to the 0.0.0.0 one (`__inet_lookup_listener`, net/ipv4/inet_hashtables.c:465-507).
+/// Entries point at the listener's accept queue; a closed or dropped queue is a free port, so a listener needs
+/// no way back into the table to give its port back.
 pub struct Loopback {
-    listeners: SpinLock<BTreeMap<(u16, bool), Weak<AcceptQueue>>>,
+    listeners: SpinLock<BTreeMap<(u16, bool, Ipv4), Weak<AcceptQueue>>>,
     next_port: SpinLock<u16>,
 }
 
@@ -328,28 +347,29 @@ impl Loopback {
         Loopback { listeners: SpinLock::named("loopback.listeners", BTreeMap::new()), next_port: SpinLock::new(EPHEMERAL_FIRST) }
     }
 
-    /// Puts `queue` on IPv4 `port` (the smoltcp stack's `0.0.0.0` listeners share their queue with the loopback).
-    /// The port is free again once the queue is closed or dropped.
-    pub fn register(&self, port: u16, queue: &Arc<AcceptQueue>) -> Result<(), NetError> {
-        self.register_side(port, Side::V4, queue)
-    }
-
-    /// `register` on the slots of `side`: all of them or none.
-    pub fn register_side(&self, port: u16, side: Side, queue: &Arc<AcceptQueue>) -> Result<(), NetError> {
+    /// Puts `queue` on `at` in the slots of `side`, all of them or none (the smoltcp stack's `0.0.0.0` listeners
+    /// share their queue with the loopback). The port is free again once the queue is closed or dropped.
+    pub fn register_side(&self, at: SockAddr, side: Side, queue: &Arc<AcceptQueue>) -> Result<(), NetError> {
         let mut l = self.listeners.lock();
-        if side.slots().iter().any(|v6| l.get(&(port, *v6)).and_then(live).is_some()) {
+        if side.slots().iter().any(|v6| Self::held(&l, at.port, *v6, at.ip)) {
             return Err(NetError::AddrInUse);
         }
         l.retain(|_, w| live(w).is_some());
         for v6 in side.slots() {
-            l.insert((port, *v6), Arc::downgrade(queue));
+            l.insert((at.port, *v6, at.ip), Arc::downgrade(queue));
         }
         Ok(())
     }
 
-    /// Whether a listener holds IPv4 `port` here.
-    pub fn is_listening(&self, port: u16) -> bool {
-        self.listeners.lock().get(&(port, false)).and_then(live).is_some()
+    /// A live listener on `port` in slot `v6` whose address meets `ip` (equal, or either of them 0.0.0.0).
+    fn held(l: &BTreeMap<(u16, bool, Ipv4), Weak<AcceptQueue>>, port: u16, v6: bool, ip: Ipv4) -> bool {
+        l.range((port, v6, Ipv4::ANY)..=(port, v6, Ipv4([255; 4])))
+            .any(|((_, _, a), w)| (*a == ip || a.is_unspecified() || ip.is_unspecified()) && live(w).is_some())
+    }
+
+    /// Whether a listener holds IPv4 `port` on `ip` here (0.0.0.0: on any address).
+    pub fn is_listening(&self, ip: Ipv4, port: u16) -> bool {
+        Self::held(&self.listeners.lock(), port, false, ip)
     }
 
     /// Connects to a listener on 127.0.0.0/8.
@@ -374,7 +394,11 @@ impl Loopback {
     /// NW-12: `connect_side` without the 127/8 check, for a namespace's own loopback, which also carries the
     /// other addresses a program gave its lo.
     pub fn connect_from(&self, to: SockAddr, me: Ipv4, v6: bool) -> Result<Box<dyn crate::conn::Conn>, NetError> {
-        let queue = self.listeners.lock().get(&(to.port, v6)).and_then(live).ok_or(NetError::ConnectionRefused)?;
+        let queue = {
+            let l = self.listeners.lock();
+            l.get(&(to.port, v6, to.ip)).and_then(live).or_else(|| l.get(&(to.port, v6, Ipv4::ANY)).and_then(live))
+        }
+        .ok_or(NetError::ConnectionRefused)?;
         let port = {
             let mut p = self.next_port.lock();
             *p = p.wrapping_add(1).max(EPHEMERAL_FIRST);
@@ -386,11 +410,11 @@ impl Loopback {
         Ok(Box::new(Stream { rx: b, tx: a, local: me, peer: to }))
     }
 
-    /// A listener on the loopback only.
-    pub fn listen(&self, port: u16) -> Result<Box<dyn TcpListener>, NetError> {
+    /// A listener on the loopback only, at `at` (127/8 or 0.0.0.0).
+    pub fn listen(&self, at: SockAddr) -> Result<Box<dyn TcpListener>, NetError> {
         let queue = Arc::new(AcceptQueue::new());
-        self.register(port, &queue)?;
-        Ok(Box::new(Listener { queue, port }))
+        self.register_side(at, Side::V4, &queue)?;
+        Ok(Box::new(Listener { queue, at }))
     }
 }
 
@@ -403,7 +427,7 @@ impl Default for Loopback {
 /// G0's whole stack (and `net::init`'s fallback when the smoltcp stack cannot start).
 impl KSocket for Loopback {
     fn tcp_listen(&self, addr: SockAddr, _backlog: usize) -> Result<Box<dyn TcpListener>, NetError> {
-        self.listen(addr.port)
+        self.listen(addr)
     }
     fn tcp_connect(&self, to: SockAddr, _timeout_ns: Option<u64>) -> Result<Box<dyn TcpStream>, NetError> {
         self.connect(to)
@@ -452,19 +476,6 @@ mod tests {
         for ip in [[172, 15, 0, 1], [172, 32, 0, 1], [192, 169, 0, 1], [11, 0, 0, 1], [8, 8, 8, 8]] {
             assert!(!Ipv4(ip).is_rfc1918() && !Ipv4(ip).is_private(), "{ip:?}");
         }
-    }
-
-    /// The contract's default: `tcp_listen_private` of a KSocket without its own is `tcp_listen` (the port is
-    /// then taken for a plain listen too).
-    #[test]
-    fn listen_private_defaults_to_listen() {
-        let lo = lo();
-        let ks: &dyn KSocket = lo;
-        let l = ks.tcp_listen_private(SockAddr { ip: Ipv4::ANY, port: 8770 }, 1).unwrap();
-        assert_eq!(ks.tcp_listen(SockAddr { ip: Ipv4::ANY, port: 8770 }, 1).err(), Some(NetError::AddrInUse));
-        let c = ks.tcp_connect(SockAddr { ip: Ipv4::LOCALHOST, port: 8770 }, T).unwrap();
-        assert!(l.accept(T).is_ok());
-        drop(c);
     }
 
     #[test]
@@ -563,6 +574,41 @@ mod tests {
         let lo = lo();
         assert_eq!(lo.tcp_connect(SockAddr { ip: Ipv4([10, 0, 2, 2]), port: 80 }, None).err(), Some(NetError::Unreachable));
         assert!(lo.udp_bind(SockAddr { ip: Ipv4::ANY, port: 0 }).is_err());
+    }
+
+    /// The port table as Linux shares it: listeners on different 127.x addresses share a port, a 0.0.0.0 one
+    /// conflicts with each (both orders), a connection reaches the listener on its own address, a 0.0.0.0
+    /// listener only when no exact one exists, and a closed listener frees only its own entry.
+    #[test]
+    fn the_port_table_knows_the_address() {
+        let at = |a: [u8; 4], port: u16| SockAddr { ip: Ipv4(a), port };
+        let lo = lo();
+        let one = lo.listen(at([127, 0, 0, 1], 9100)).unwrap();
+        let two = lo.listen(at([127, 0, 0, 2], 9100)).unwrap();
+        assert_eq!(two.local(), at([127, 0, 0, 2], 9100));
+        assert!(matches!(lo.listen(at([127, 0, 0, 2], 9100)), Err(NetError::AddrInUse)), "the same address twice");
+        assert!(matches!(lo.listen(at([0, 0, 0, 0], 9100)), Err(NetError::AddrInUse)), "0.0.0.0 over specific ones");
+        let _c = lo.connect_side(at([127, 0, 0, 2], 9100), Ipv4::LOCALHOST, false).unwrap();
+        assert!(two.accept(T).is_ok() && one.accept(Some(0)).is_err(), "only the .2 listener hears .2");
+        assert!(matches!(lo.connect(at([127, 0, 0, 3], 9100)), Err(NetError::ConnectionRefused)), "nobody on .3");
+        assert!(lo.is_listening(Ipv4([127, 0, 0, 1]), 9100) && !lo.is_listening(Ipv4([127, 0, 0, 3]), 9100));
+        assert!(lo.is_listening(Ipv4::ANY, 9100));
+        drop(two);
+        assert!(lo.listen(at([127, 0, 0, 2], 9100)).is_ok(), "the closed listener freed its entry");
+        assert!(lo.is_listening(Ipv4([127, 0, 0, 1]), 9100), "and only its own");
+
+        let any = lo.listen(at([0, 0, 0, 0], 9101)).unwrap();
+        assert!(matches!(lo.listen(at([127, 0, 0, 1], 9101)), Err(NetError::AddrInUse)), "a specific one under 0.0.0.0");
+        lo.connect(at([127, 0, 0, 9], 9101)).unwrap();
+        assert!(any.accept(T).is_ok(), "0.0.0.0 hears every address");
+        drop(any);
+        let exact = lo.listen(at([127, 0, 0, 9], 9101)).unwrap();
+        let wide = lo.listen(at([0, 0, 0, 0], 9102)).unwrap();
+        lo.connect(at([127, 0, 0, 9], 9101)).unwrap();
+        assert!(exact.accept(T).is_ok() && wide.accept(Some(0)).is_err());
+        // The IPv6 side keeps its own slots: an AF_INET6 listener on the same port and address is no conflict.
+        let q = Arc::new(AcceptQueue::new());
+        assert!(lo.register_side(at([127, 0, 0, 9], 9101), Side::V6, &q).is_ok());
     }
 }
 

@@ -8,6 +8,10 @@
 # mounts the stick read-only, keeps the firmware's picture, and its CONFIG lines win over the stick's own.
 # GP-GUARD: on the board itself nothing on the stick ends safe mode (CONFIG profile=normal is refused and said so);
 # profile=gaming-pc turns it on anywhere. The tiers and the disks are 65-gp-tiers.sh's.
+# proves: with the Gaming-PC's DMI names bitsboot's safe mode writes nothing to the stick, starts the newest confirmed generation, withholds STICK.ID and refuses profile=normal
+# run: fullrun
+# vcpus: 20
+# mem: 2G
 . "$(dirname "$0")/lib.bash"
 
 INTEL=(-cpu SierraForest -smp 20,sockets=1,dies=1,modules=5,cores=4,threads=1)

@@ -111,9 +111,11 @@ pub const ACCENT: &str = DARK.accent;
 
 /// The 4 px grid (space-1..8), board px at `theme.spacing` 8.
 pub const SPACE: [i32; 8] = [4, 8, 12, 16, 24, 32, 48, 64];
-/// radius-a (cards), board px at `theme.radius` 8. radius-a-sm (14) and radius-voll (half the height) come with
-/// their first drawn part (C1: nothing drew them yet; tokens.json in plan/spec/desktop-v2 keeps the values).
+/// radius-a (cards), board px at `theme.radius` 8. radius-voll (half the height) comes with its first drawn part
+/// (C1: nothing drew it yet; tokens.json in plan/spec/desktop-v2 keeps the value).
 pub const RADIUS_CARD: i32 = 28;
+/// radius-a-sm: buttons, fields and small parts (FP-1's program windows draw them first).
+pub const RADIUS_SMALL: i32 = 14;
 
 /// One layer of a CSS box shadow, board px; the colour premultiplied. A ring is `blur` 0 with `spread` its width.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -156,14 +158,21 @@ pub fn shadows(dark: bool, line: Rgba, ink: Rgba, lifted_ring: Rgba) -> (Shadow,
 }
 
 /// The design's type styles that something draws (tokens "3 · Absicht", plus the uppercase mono labels of the
-/// boards). a-titel, a-zahl, a-text and a-klein (and the line heights) come with their first drawn part (C1: DS-2..5
-/// drew none of them; tokens.json in plan/spec/desktop-v2 keeps the values).
+/// boards). a-titel, a-zahl, a-text and a-klein came with their first drawn part, FP-1's program windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     /// The workspace's headline on the stage.
     Absicht,
     /// Uppercase mono labels (`.lbl`): show them through `Theme::label`.
     Label,
+    /// a-titel: a block's title.
+    Titel,
+    /// a-zahl: one big number in a block.
+    Zahl,
+    /// a-text: running text and controls.
+    Text,
+    /// a-klein: side text, progress, addresses.
+    Klein,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,5 +191,22 @@ pub fn spec(s: Style) -> StyleSpec {
     match s {
         Style::Absicht => st(Family::Display, 44.0, Weight::SemiBold, -0.02),
         Style::Label => StyleSpec { upper: true, ..st(Family::Mono, 11.0, Weight::Medium, 0.08) },
+        Style::Titel => st(Family::Display, 24.0, Weight::SemiBold, -0.01),
+        Style::Zahl => st(Family::Display, 40.0, Weight::Medium, -0.02),
+        Style::Text => st(Family::Ui, 16.0, Weight::Regular, 0.0),
+        Style::Klein => st(Family::Ui, 13.0, Weight::Medium, 0.0),
+    }
+}
+
+/// A style's line height in board px (tokens.json's lineHeight; the label and Absicht have none drawn yet: their
+/// size plus a quarter).
+pub fn line_height(s: Style) -> f32 {
+    match s {
+        Style::Titel => 28.0,
+        Style::Zahl => 44.0,
+        Style::Text => 24.0,
+        Style::Klein => 18.0,
+        Style::Absicht => 48.0,
+        Style::Label => 14.0,
     }
 }

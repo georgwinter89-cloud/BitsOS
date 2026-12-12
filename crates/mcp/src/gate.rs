@@ -1,14 +1,16 @@
 //! MC-8a: the gate `/dev/bitsos/mcp`, the kernel's narrow interface for the user-space MCP service `bitsmcp`
 //! (commands, answers and the offer table: `mcp_wire::gate`). Armed by `start_kernel` when CONFIG.TXT says
-//! `mcp=both` or `mcp=service`; otherwise opening the node is ENXIO. Root only (0600, uid 0 at open: the
+//! `mcp=service`; otherwise opening the node is ENXIO and nothing remote listens. Root only (0600, uid 0 at open: the
 //! service opens its descriptors before it gives root up). Each open is a session: one command per write(2),
 //! taken whole (`write_iter`), its answer read back from the start; a second write while one runs is EBUSY.
 //!
-//! A call runs through the server's own machinery (`conn::run_tool` on a listener-less `Shared`): workers of
-//! class Normal, the call's deadline (+0.25 s, then "Still running (call n)"), `output`/`stop` over the gate's
-//! own calls. The writer waits in bounded slices and gives up when it is killed (the call goes on and can be
+//! A call runs through the kernel's call machinery (`worker::run_tool` on the gate's `Shared`): workers of
+//! class Normal (`reboot` on an Interactive thread of its own, `shared::Urgency`), the call's deadline (+0.25 s, then "Still running (call n)"), `output`/`stop` over the gate's
+//! own calls. W67-1: bitsmcp's `hello` gives its process the class Interactive (`Gate::grant_service`). The writer
+//! waits in bounded slices and gives up when it is killed (the call goes on and can be
 //! read with `output`). Every call and installer request is an event (`mcp svc.call`, `svc.install_refused`).
-//! `/proc/bitsos/mcp` (0444) says `mode=<m> port=<p>` for init (starts the service) and the service itself.
+//! `/proc/bitsos/mcp` (0444) says `mode=service port=<p> confirmer=<who>` once armed (init starts the service
+//! from it), `mode=off port=0` otherwise.
 //!
 //! MC-9a: `install` goes to the installer (`installer`, `identity`; protocol `mcp_wire::installer`): one session
 //! that passed `claim` (the boot's `/bin/bitsinstall`, root) takes the requests and decides them; the tool runs
@@ -16,19 +18,19 @@
 //! own thread once the answer had time to travel back through bitsmcp.
 //!
 //! MC-10: a client (its TLS key, `Request::client`) with a live full-access grant (`access`, the installer's
-//! table) gets every kernel tool as a call: the kernel server's whole set, `run`, files, `screen`, `send_keys`,
+//! table) gets every kernel tool as a call: the whole registered set, `run`, files, `screen`, `send_keys`,
 //! installs and reboot without another question (the grant was Georg's yes), every ktest class, `stop`/`output`
 //! by pid. `request_access` and `pair_client` are questions for the installer that run no tool.
 
 use crate::catalog::{Catalog, Tool};
-use crate::server::{Env, ServerConfig, Shared};
+use crate::shared::{Config, Env, Shared};
 use crate::{Json, Safety, ToolContext, ToolEntry, ToolError, ToolResult, rpc};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use mcp_wire::gate::{self as wire, Command, Hello, Listed, Mode, Offer, Request};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use mcp_wire::gate::{self as wire, Command, Hello, Listed, Offer, Request};
 use mcp_wire::installer as inst;
 use uapi::errno::*;
 use vfs::{Errno, File};
@@ -44,21 +46,22 @@ static KTEST_SAFE: ToolEntry = ToolEntry {
     handler: crate::tools::run_ktests::ktest_safe_tool,
 };
 
-/// A failed `auth` waits this long, so a service cannot try tokens fast.
-const AUTH_FAIL_NS: u64 = 100_000_000;
 /// An encoded result above this is answered as too big (text is at most 6 bytes per character once escaped).
 const RESULT_MAX: usize = 6 * rpc::ANSWER_MAX + 65_536;
-/// An action after an installer answer waits this much longer than on the kernel server (the answer goes
-/// kernel -> bitsmcp -> TLS -> the client).
-const GATE_AFTER_EXTRA_NS: u64 = 500_000_000;
+
+// Requests that passed the token and whose answer went out (RB-6 CR1, bitsmcp's `answered`): the boot
+// confirmation proves "MCP has answered" with this one, so a peer without the token cannot confirm a new
+// generation (`kexec::install::confirm`).
+klog::counter!(pub(crate) ANSWERED, "mcp.answered");
 
 pub struct Gate {
     sh: Arc<Shared>,
-    mode: Mode,
     port: u16,
     inst: installer::Broker,
     /// `/bin/bitsinstall` as this boot brought it (measured when the kernel arms the gate).
     measured: Option<identity::Measured>,
+    /// `/bin/bitsmcp` as this boot brought it (W67-1: its hello gets the class Interactive).
+    measured_svc: Option<identity::Measured>,
     /// Tests: who the caller is, instead of the process layer and `measured`.
     check: Option<fn() -> Result<u32, String>>,
     /// The pid that claimed the installer's role (0: nobody), named in `/proc/bitsos/installer`.
@@ -74,15 +77,15 @@ fn real_wall() -> Option<i64> {
 }
 
 impl Gate {
-    /// A gate over `tools` (and the services' registry) for the service on `cfg.addr.port`.
-    pub(crate) fn new(cfg: ServerConfig, env: Arc<dyn Env>, tools: &'static [ToolEntry], services: Option<Arc<crate::svc::Registry>>, mode: Mode) -> Gate {
-        let port = cfg.addr.port;
+    /// A gate over `tools` (and the services' registry) for the service on `cfg.port`.
+    pub(crate) fn new(cfg: Config, env: Arc<dyn Env>, tools: &'static [ToolEntry], services: Option<Arc<crate::svc::Registry>>) -> Gate {
+        let port = cfg.port;
         Gate {
-            sh: Shared::headless(cfg, env, tools, services),
-            mode,
+            sh: Shared::new(cfg, env, tools, services),
             port,
             inst: installer::Broker::new(),
             measured: None,
+            measured_svc: None,
             check: None,
             holder_pid: AtomicU32::new(0),
             access: access::Table::new(),
@@ -90,24 +93,43 @@ impl Gate {
         }
     }
 
-    /// The installer's executable measured now (the kernel arms the gate before any program runs).
-    pub(crate) fn measure_installer(mut self) -> Gate {
+    /// The installer's and the service's executables measured now (the kernel arms the gate before any program
+    /// runs).
+    pub(crate) fn measure_boot_programs(mut self) -> Gate {
         self.measured = identity::Measured::of(inst::EXE);
         if self.measured.is_none() {
             klog::event!(Warn, "mcp", "installer.not_measured", path = inst::EXE; "no installer in this boot: every install request is EPERM");
         }
+        self.measured_svc = identity::Measured::of(wire::SERVICE_EXE);
+        if self.measured_svc.is_none() {
+            klog::event!(Warn, "mcp", "svc.not_measured", path = wire::SERVICE_EXE; "no bitsmcp in this boot: no caller gets the class Interactive at hello");
+        }
         self
     }
 
+    /// W67-1: bitsmcp runs in the class Interactive, so stop and reboot get through under a game or a full desktop.
+    /// Its hello (the first command of every start, while it is still root) gives its process the `Remote` grant
+    /// when the caller runs the boot's own /bin/bitsmcp, unchanged, as root (judged as the installer's claim is).
+    /// The grant is the scheduler's policy, never the program's own wish, and it ends with the process's last
+    /// thread. Any other caller gets its answer without it; the event says why.
+    fn grant_service(&self) {
+        match identity::judge_exe(self.measured_svc.as_ref(), identity::current(), wire::SERVICE_EXE) {
+            Ok(pid) => match sched::interactive::set_grant(u64::from(pid), sched::interactive::Grant::Remote, true) {
+                Ok(n) => klog::event!(Info, "mcp", "svc.class", pid = pid, class = "interactive", threads = n),
+                Err(e) => klog::event!(Warn, "mcp", "svc.class_refused", pid = pid, reason = format!("{e:?}").as_str()),
+            },
+            Err(why) => klog::event!(Info, "mcp", "svc.class_refused", reason = why.as_str()),
+        }
+    }
+
     /// Tests: `f` is the wall clock.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn with_wall(mut self, f: fn() -> Option<i64>) -> Gate {
         self.wall = f;
         self
     }
 
     /// Tests: the NVMe tick goes to `sink` instead of the block layer.
-    #[allow(dead_code)]
     pub(crate) fn with_nvme_sink(mut self, sink: access::NvmeSink) -> Gate {
         self.access = access::Table::with_sink(sink);
         self
@@ -119,7 +141,6 @@ impl Gate {
     }
 
     /// Tests: `f` says who calls.
-    #[allow(dead_code)]
     pub(crate) fn with_check(mut self, f: fn() -> Result<u32, String>) -> Gate {
         self.check = Some(f);
         self
@@ -140,15 +161,16 @@ impl Gate {
         }
     }
 
-    pub(crate) fn shared(&self) -> Arc<Shared> {
-        self.sh.clone()
+    /// The gate's call machinery: the ktests' seam (`testclient` watches and stops a gate of its own; nothing
+    /// else does, the armed gate never stops).
+    pub(crate) fn machinery(&self) -> &Shared {
+        &self.sh
     }
 
     /// Ends a gate that is not armed (tests): calls are asked to stop, idle workers end; waits up to `timeout_ns`.
     pub(crate) fn shutdown(&self, timeout_ns: u64) -> bool {
-        let h = crate::server::ServerHandle::of(self.sh.clone());
-        h.stop();
-        h.wait_stopped(timeout_ns)
+        self.sh.stop();
+        self.sh.wait_stopped(timeout_ns)
     }
 
     fn catalog(&self) -> Catalog<'_> {
@@ -210,7 +232,10 @@ impl Gate {
         // MC-10: what the clock rule ended goes first, whatever the command.
         self.access.sweep((self.wall)(), self.sh.now());
         match cmd {
-            Command::Hello => Ok(wire::encode_hello_answer(&Hello { mode: self.mode, port: self.port, conns: self.sh.cfg.conns, version: String::from(env!("CARGO_PKG_VERSION")) })),
+            Command::Hello => {
+                self.grant_service();
+                Ok(wire::encode_hello_answer(&Hello { port: self.port, conns: self.sh.cfg.conns, version: String::from(env!("CARGO_PKG_VERSION")) }))
+            }
             Command::List { client } => Ok(self.list(self.granted(&client))),
             Command::Access { client } => {
                 if !authed.load(Ordering::Acquire) {
@@ -236,14 +261,14 @@ impl Gate {
                 }
                 authed.store(false, Ordering::Release);
                 klog::event!(Info, "mcp", "svc.auth_failed", peer = peer.as_str());
-                self.sh.env.sleep_ns(AUTH_FAIL_NS);
+                self.sh.env.sleep_ns(wire::AUTH_FAIL_NS);
                 Err(EACCES)
             }
             Command::Answered => {
                 if !authed.swap(false, Ordering::AcqRel) {
                     return Err(EPERM);
                 }
-                crate::conn::ANSWERED.inc();
+                ANSWERED.inc();
                 Ok(String::from("ok\n"))
             }
             Command::Install(r) => {
@@ -404,7 +429,7 @@ impl Gate {
     }
 
     /// Runs an offered tool (`installer`: confirmed, may act after its answer; `full`: a client with full
-    /// access, as on the kernel's own server: programs by pid, every ktest class).
+    /// access: programs by pid, every ktest class).
     fn run(&self, tool: Tool, r: Request, installer: bool, full: bool) -> Result<String, Errno> {
         let t0 = self.sh.now();
         let target = if full { None } else { wire::process_target(tool.name(), &r.args) };
@@ -416,9 +441,9 @@ impl Gate {
             let run = tool_for_run(&tool, full);
             let ctx = ToolContext { caller: policy::Subject::KERNEL, deadline_ns: t0.saturating_add(r.timeout_ms.saturating_mul(1_000_000)) };
             let sh = self.sh.clone();
-            let (res, after) = crate::conn::run_tool(&self.sh, &run, ctx, &r.args, &r.peer, None, &|| sh.stop.load(Ordering::Acquire) || vfs::dentry::killed());
+            let (res, after) = crate::worker::run_tool(&self.sh, &run, ctx, &r.args, &r.peer, &|| sh.stop.load(Ordering::Acquire) || vfs::dentry::killed());
             match after {
-                Some(f) if installer => self.after(f, tool.name(), &r.peer),
+                Some(f) if installer => self.sh.after(f, tool.name(), &r.peer),
                 // A plain call never acts after its answer (reboot and reload go to the installer).
                 Some(_) => klog::event!(Warn, "mcp", "svc.after_dropped", tool = tool.name()),
                 None => {}
@@ -441,76 +466,41 @@ impl Gate {
         }
         Ok(text)
     }
-
-    /// A confirmed tool's action after its answer (reload, reboot): in its own thread once the answer had time
-    /// to reach the client, as the kernel server does (`conn::Conn::run_after`).
-    fn after(&self, f: crate::AfterAnswer, tool: &str, peer: &str) {
-        let grace = self.sh.cfg.after_grace_ns.saturating_add(GATE_AFTER_EXTRA_NS);
-        klog::event!(Info, "mcp", "svc.after_answer", tool = tool, peer = peer, grace_ms = grace / 1_000_000);
-        let env = self.sh.env.clone();
-        let slot = Arc::new(ksync::SpinLock::named("mcp.gate.after", Some(f)));
-        let theirs = slot.clone();
-        let run = alloc::boxed::Box::new(move || {
-            env.sleep_ns(grace);
-            let f = theirs.lock().take();
-            if let Some(f) = f {
-                f();
-            }
-        });
-        if self.sh.env.spawn("mcp-gate-after", crate::server::ThreadKind::Worker, run).is_err() {
-            // No thread: the answer is lost rather than the action taken without it ever being sent.
-            klog::event!(Warn, "mcp", "svc.after_no_thread", tool = tool; "no thread for the action after the answer; not done");
-            drop(slot.lock().take());
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // The armed gate, the node and /proc/bitsos/mcp.
 
 static GATE: ksync::Once<Gate> = ksync::Once::new();
-static MODE: AtomicU8 = AtomicU8::new(0);
+/// bitsmcp's port once the gate is armed (0: not armed).
 static PORT: AtomicU16 = AtomicU16::new(0);
 static TEST_CONFIRMER: AtomicBool = AtomicBool::new(false);
-
-/// Sets what `/proc/bitsos/mcp` names (`kernel`, port 0, while no gate is armed).
-pub(crate) fn set_mode(m: Mode, port: u16) {
-    let code = match m {
-        Mode::Kernel => 0,
-        Mode::Both => 1,
-        Mode::Service => 2,
-    };
-    MODE.store(code, Ordering::Release);
-    PORT.store(port, Ordering::Release);
-}
 
 /// Opens the gate (once per boot; a second call keeps the first gate). `test_confirmer`: CONFIG.TXT
 /// `mcp_confirmer=test`, named in `/proc/bitsos/mcp` for bitsinstall.
 pub(crate) fn arm(g: Gate, test_confirmer: bool) {
-    let (m, p) = (g.mode, g.port);
+    let p = g.port;
     if GATE.is_completed() {
         klog::event!(Warn, "mcp", "gate.armed_twice"; "the first gate stays");
         return;
     }
     GATE.get_or_init(|| g);
     TEST_CONFIRMER.store(test_confirmer, Ordering::Release);
-    set_mode(m, p);
-    klog::event!(Info, "mcp", "gate.armed", mode = m.name(), port = p);
+    PORT.store(p, Ordering::Release);
+    // The word `mode=service` stays: the boot screen, the scenarios and the desk's notes read this event.
+    klog::event!(Info, "mcp", "gate.armed", mode = wire::ARMED_MODE, port = p);
 }
 
+/// `mode=service port=<p> confirmer=<who>` once armed: init (`mcp_services.rs`), bitsinstall and the Gaming-PC's
+/// pairing reader read the word `mode=service`; `mode=off port=0` while nothing remote listens.
 fn proc_render() -> String {
-    let m = match MODE.load(Ordering::Acquire) {
-        1 => Mode::Both,
-        2 => Mode::Service,
-        _ => Mode::Kernel,
-    };
     let port = PORT.load(Ordering::Acquire);
-    if m == Mode::Kernel {
-        return format!("mode=kernel port={port}\n");
+    if port == 0 {
+        return String::from("mode=off port=0\n");
     }
     // MC-9a: who answers the installer's dialogs (bitsinstall reads it).
     let who = if TEST_CONFIRMER.load(Ordering::Acquire) { "test" } else { "bitscomp" };
-    format!("mode={} port={port} confirmer={who}\n", m.name())
+    format!("{} port={port} confirmer={who}\n", wire::ARMED_WORD)
 }
 vfs::procfile!("/proc/bitsos/mcp", proc_render);
 
@@ -635,7 +625,7 @@ impl File for Node {
             return Some(Err(EACCES));
         }
         let Some(gate) = GATE.get() else {
-            // mcp=kernel (or no token): no service is wanted, as a device without its driver.
+            // No mcp=service (or a bad token or port): no service is wanted, as a device without its driver.
             return Some(Err(ENXIO));
         };
         Some(Ok(open_session(gate)))
@@ -657,6 +647,7 @@ pub(crate) fn armed() -> Option<&'static Gate> {
 }
 
 mod access;
+pub(crate) use access::NvmeSink;
 pub mod identity;
 mod installer;
 /// The tool as one call runs it: a narrow client's ktest is the safe one; for a client with full access a

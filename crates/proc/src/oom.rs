@@ -53,6 +53,7 @@ static DUE: AtomicBool = AtomicBool::new(false);
 klog::counter!(REAPED_PAGES, "mm.oom.reaped_pages");
 klog::counter!(REAP_GAVE_UP, "mm.oom.reap_gave_up");
 klog::counter!(SELF_VICTIM, "mm.oom.self_victim");
+klog::counter!(FAULT_RETRIES, "mm.oom.fault_retries");
 
 struct Killer;
 
@@ -157,6 +158,20 @@ fn select(skipped: Option<*const Process>) -> Option<(Weak<Process>, i64)> {
         }
     }
     best.map(|(p, points)| (Arc::downgrade(p), points))
+}
+
+/// Linux `pagefault_out_of_memory` (mm/oom_kill.c:1180, arch/x86/mm/fault.c:1433) for a user page fault that
+/// found no frame: true when the thread just goes back to user mode, where its pending SIGKILL ends it (its
+/// program is being ended) or the instruction faults again once the victim the killer chose freed its memory.
+/// The never-failing allocation already asked the killer; it is asked once more here, as Linux did before 5.x,
+/// so a fault never loops without progress: false (no victim at all) leaves the fault to end the program
+/// (Linux panics there: "System is deadlocked on memory").
+pub(crate) fn pagefault_out_of_memory(t: &crate::Thread) -> bool {
+    let retry = t.should_stop() || mm_core::oom::out_of_memory(0) != Verdict::NoVictim;
+    if retry {
+        FAULT_RETRIES.inc();
+    }
+    retry
 }
 
 /// Installs the killer and starts its thread (`proc::init`).

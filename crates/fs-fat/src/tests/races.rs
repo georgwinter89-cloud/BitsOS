@@ -50,7 +50,7 @@ fn a_read_never_sees_bytes_of_another_file() {
     let b = vol.create(crate::vol::ROOT, b"b", false).unwrap().ino;
     let len = 64 * 1024;
     let (fill_a, fill_b) = (vec![0xAAu8; len], vec![0xBBu8; len]);
-    vol.write_data(a, 0, &fill_a, len as u64).unwrap();
+    assert!(vol.write_data(a, 0, &fill_a, len as u64, false).unwrap());
     vol.commit(a).unwrap();
     dev.slow_reads(30);
     let stop = Arc::new(AtomicBool::new(false));
@@ -59,10 +59,10 @@ fn a_read_never_sees_bytes_of_another_file() {
     let w = std::thread::spawn(move || {
         while !s2.load(Ordering::Relaxed) {
             v2.set_size(a, 0).unwrap();
-            v2.write_data(b, 0, &fill_b, len as u64).unwrap();
+            assert!(v2.write_data(b, 0, &fill_b, len as u64, false).unwrap());
             v2.commit(b).unwrap();
             v2.set_size(b, 0).unwrap();
-            v2.write_data(a, 0, &fill_a, len as u64).unwrap();
+            assert!(v2.write_data(a, 0, &fill_a, len as u64, false).unwrap());
             v2.commit(a).unwrap();
         }
     });

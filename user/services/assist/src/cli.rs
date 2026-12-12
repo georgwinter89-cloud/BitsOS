@@ -1,14 +1,14 @@
-//! The command line: the chat, `--once`, `serve` (the service of both views), the three small commands that set a
-//! provider up at the console, and `--test`, which the settings page "KI" (CL-5) runs too.
+//! The command line: the chat, `--once`, `serve` (the service of both views), `--providers`, and `--test`, which
+//! the settings page "KI" (CL-5) runs too. Providers are set up on that page alone (RV-4).
 
-use crate::config::{self, parse_ids, valid_id};
+use crate::config;
 use crate::json::Json;
 use crate::settings::{self, Settings, Socket};
 use crate::term::sys;
 use crate::tools::ToolSource;
 use crate::tools::both::Tools;
 use crate::tools::local::{self, Place};
-use crate::tools::settings::{SOURCE, SettingsTools};
+use crate::tools::settings::SettingsTools;
 use crate::mcp::{self, End, Named, Opts, gate::Gate};
 use crate::term::wrap;
 use crate::{chat, de, limits, once, probe, serve};
@@ -26,7 +26,9 @@ fn providers(s: &dyn Settings) -> i32 {
     for id in &cfg.ids {
         let e = cfg.entries.get(id).cloned().unwrap_or_default();
         // Only whether a key is set; its value is not even fetched here.
-        let has_key = s.request(&Json::obj().with("op", "get").with("key", format!("ai.provider.{id}.key"))).ok().and_then(|a| a.get("changed").and_then(Json::as_bool)) == Some(true);
+        // settingsd not answering shows as no key, said on stderr (this list's own way).
+        let asked = s.request(&Json::obj().with("op", "get").with("key", format!("ai.provider.{id}.key")));
+        let has_key = asked.map_err(|e| eprintln!("assist: ai.provider.{id}.key: {e}")).ok().and_then(|a| a.get("changed").and_then(Json::as_bool)) == Some(true);
         let place = match e.place.as_str() {
             "cloud" => "Cloud",
             "local" => "lokal",
@@ -52,105 +54,6 @@ fn providers(s: &dyn Settings) -> i32 {
 fn unreachable(e: &settings::Refused) -> i32 {
     eprintln!("assist: Die Einstellungen sind nicht erreichbar ({e}). Läuft settingsd?");
     1
-}
-
-fn add(s: &dyn Settings, id: &str) -> i32 {
-    if !valid_id(id) {
-        eprintln!("assist: Der Name „{id}“ geht nicht: nur Kleinbuchstaben, Ziffern, - und _ (zum Beispiel claude oder strata).");
-        return 2;
-    }
-    let listed = match settings::get(s, "ai.providers") {
-        Ok(v) => v.as_str().unwrap_or("").to_string(),
-        Err(e) => return unreachable(&e),
-    };
-    let mut ids = parse_ids(&listed);
-    if !ids.iter().any(|i| i == id) {
-        ids.push(id.to_string());
-    }
-    // settingsd makes the provider's five keys when its name joins the list (CL-5s).
-    if let Err(e) = settings::set(s, "ai.providers", ids.join(", "), SOURCE) {
-        eprintln!("assist: Der Anbieter „{id}“ ließ sich nicht anlegen ({e}).");
-        return 1;
-    }
-    println!(
-        "Der Anbieter „{id}“ ist angelegt. Jetzt fehlen noch:\n\
-  settings set ai.provider.{id}.kind ART          anthropic | openai | gemini | openai_compatible | program\n\
-  settings set ai.provider.{id}.address ADRESSE\n\
-  settings set ai.provider.{id}.model MODELL\n\
-  settings set ai.provider.{id}.place ORT         cloud | local\n\
-  assist --key {id}                               (nur wenn der Anbieter einen Schlüssel verlangt)\n\
-  settings set ai.role.chat {id}                  damit er im Gespräch antwortet"
-    );
-    0
-}
-
-fn key(s: &dyn Settings, id: &str) -> i32 {
-    let cfg = match config::load(s) {
-        Ok(c) => c,
-        Err(e) => return unreachable(&e),
-    };
-    if !cfg.ids.iter().any(|i| i == id) {
-        eprintln!("assist: Der Anbieter „{id}“ ist nicht eingerichtet. Anlegen: assist --add {id}");
-        return 2;
-    }
-    // The key is entered for the provider as it is now: settingsd lets nobody change where a stored key goes
-    // (its redirect rule), so Georg reads here where it will go, and the key is stored only if that is
-    // still so when he has typed it.
-    let seen: std::collections::BTreeMap<String, Json> = match settings::list(s, &format!("ai.provider.{id}")) {
-        Ok(all) => ["address", "kind", "place"].iter().filter_map(|f| all.get_key_value(&format!("ai.provider.{id}.{f}")).map(|(k, v)| (k.clone(), v.clone()))).collect(),
-        Err(e) => return unreachable(&e),
-    };
-    let now = |f: &str| seen.get(&format!("ai.provider.{id}.{f}")).and_then(Json::as_str).unwrap_or("").trim().to_string();
-    if now("kind") == "program" {
-        eprintln!("assist: „{id}“ ist ein Hilfsprogramm (Art program). Dafür gibt es keinen Schlüssel; BitsOS würde ihn dem Programm nicht geben.");
-        return 2;
-    }
-    let missing: Vec<&str> = [("Art (kind)", "kind"), ("Adresse (address)", "address"), ("Ort (place)", "place")].iter().filter(|(_, f)| matches!(now(f).as_str(), "" | "unset")).map(|(de, _)| *de).collect();
-    if !missing.is_empty() {
-        eprintln!(
-            "assist: Beim Anbieter „{id}“ fehlt noch: {}. Trag das zuerst ein (settings set ai.provider.{id}.…), danach den Schlüssel: er gilt nur für genau diese Angaben.",
-            missing.join(", ")
-        );
-        return 2;
-    }
-    eprintln!(
-        "Der Schlüssel für „{id}“ wird nur hierhin geschickt: {} (Art {}, Ort {}).\nSpäter lassen sich Adresse, Art und Ort nur ändern, wenn der Schlüssel vorher gelöscht und danach neu eingetragen wird.",
-        now("address"),
-        now("kind"),
-        now("place")
-    );
-    let mut line = String::new();
-    {
-        let _hidden = sys::is_tty(0).then(|| {
-            eprint!("Schlüssel für „{id}“ (wird nicht angezeigt, Eingabe beendet): ");
-            sys::no_echo()
-        });
-        if std::io::stdin().read_line(&mut line).is_err() {
-            line.clear();
-        }
-    }
-    if sys::is_tty(0) {
-        eprintln!();
-    }
-    let value = line.trim();
-    if value.is_empty() {
-        eprintln!("assist: Nichts eingegeben, der Schlüssel bleibt wie er war.");
-        return 1;
-    }
-    match settings::set_while(s, &format!("ai.provider.{id}.key"), value, SOURCE, &seen) {
-        Ok(_) => {
-            println!("Der Schlüssel für „{id}“ ist gespeichert.");
-            0
-        }
-        Err(e) if e.code == "changed_meanwhile" => {
-            eprintln!("assist: Adresse, Art oder Ort von „{id}“ wurden während der Eingabe geändert. Der Schlüssel ist nicht gespeichert. Sieh nach (assist --providers) und trag ihn dann neu ein.");
-            1
-        }
-        Err(e) => {
-            eprintln!("assist: Der Schlüssel ließ sich nicht speichern ({}).", e.code);
-            1
-        }
-    }
 }
 
 /// `assist --mcp`: stdout carries the protocol and nothing else; what a person should know goes to stderr,
@@ -212,7 +115,7 @@ pub fn main(args: &[String]) -> i32 {
             };
             chat::run(&sock, &with_machine(&sock).with_native("console"), budget, log)
         }
-        ["--once", text] => once::run(&sock, &with_machine(&sock).with_native("console"), budget, text),
+        ["--once", more @ ..] => once::run(&sock, &with_machine(&sock).with_native("console"), budget, more),
         ["--test", id] => {
             // The settings come out of the test's one wait as well.
             let until = std::time::Instant::now() + probe::PATIENCE;
@@ -223,15 +126,18 @@ pub fn main(args: &[String]) -> i32 {
             let named = Named(&sock);
             serve_mcp(&named, &with_machine(&named), !more.is_empty(), bell)
         }
-        ["--ask"] if bell.is_some() => mcp::bell::relay(bell.unwrap_or_default()),
+        ["--ask"] if bell.is_some() => mcp::bell::relay(bell.expect("the arm's guard")),
         ["--call", "--tool-socket", path] => mcp::bell::call_relay(path),
         ["serve", more @ ..] if matches!(more, [] | ["--listen", _]) => {
             let place = local::place(socket.is_some() || env("SETTINGS_SOCKET").is_some(), env("SSL_CERT_FILE").is_some(), env("TOOLS_SOCKET").map(Into::into));
             serve::main(std::sync::Arc::new(Socket::new(socket, budget)), place, more.get(1).copied())
         }
         ["--providers"] => providers(&sock),
-        ["--add", id] => add(&sock, id),
-        ["--key", id] => key(&sock, id),
+        // RV-4: the AI's settings are Georg's on the page „KI“ alone; settingsd refuses this program.
+        ["--add" | "--key", _] => {
+            eprintln!("assist: Anbieter und Schlüssel richtest du in den Einstellungen auf der Seite „KI“ ein. {}", settingsd::rules::ONLY_YOU);
+            2
+        }
         ["--help" | "-h"] => {
             print!("{}", de::USAGE);
             0

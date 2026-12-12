@@ -4,7 +4,7 @@
 //! - `procs [-p PID]...`: one line per process: PID PPID UID S THR RSS VSZ TIME CMD.
 //! - `procs --top [-n N] [-d SECS]`: N frames (default 3), each after SECS (default 1): uptime, load, memory,
 //!   then the processes sorted by CPU use over the frame.
-//! - `procs --probe`: the /proc and /sys files libcobalt reads (Y-NUMBERS 1.4), each `ok` or its errno.
+//! - `procs --probe`: the /proc and /sys files YouTube's TV client read (Y-NUMBERS 1.4), each `ok` or its errno.
 //! - `procs --selftest`: checks /proc against what this process knows (pid, ppid, uid, argv) and a child it
 //!   starts and kills; prints the same lines on Linux and V2 (`ok ...`, the summary), exit 0 when all pass.
 //!
@@ -33,7 +33,7 @@ fn help() -> ! {
         "{USAGE}\n  (no option)  one line per process: PID PPID UID S THR RSS(KiB) VSZ(KiB) TIME CMD\n\
          \x20 -p PID       only these processes\n\
          \x20 --top        N frames (-n, default 3) every SECS (-d, default 1), sorted by CPU use\n\
-         \x20 --probe      the /proc and /sys files libcobalt reads: ok or errno\n\
+         \x20 --probe      the /proc and /sys files a media client reads: ok or errno\n\
          \x20 --selftest   check /proc against this process and a child; exit 0 when all pass\n\
          Missing /proc files print '-'. exit codes: 0 ok, 1 failed check or no /proc, 2 usage\n"
     );
@@ -109,14 +109,26 @@ fn listing(only: &[u32]) -> i32 {
     if !only.is_empty() && procs.is_empty() { 1 } else { 0 }
 }
 
+/// A /proc file of the system (uptime, loadavg); an unreadable one is reported, and the caller takes sysinfo's.
+fn system_file(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).map_err(|e| proc::warn_once("system_file.failed", &format!("path={path} err={}", svcevents::q(&e.to_string())))).ok()
+}
+
 fn first_field(path: &str) -> Option<f64> {
-    std::fs::read_to_string(path).ok()?.split_whitespace().next()?.parse().ok()
+    system_file(path)?.split_whitespace().next()?.parse().ok()
 }
 
 fn top(frames: u32, delay: std::time::Duration) {
     let hz = 100.0;
     // Lines cut at the terminal width, 120 columns without a terminal (a short frame reads better in MCP's answer).
-    let width = usys::ioctl_winsize(1).map(|w| w[1] as usize).ok().filter(|w| *w > 0).unwrap_or(120);
+    let width = match usys::ioctl_winsize(1) {
+        Ok(w) if w[1] > 0 => w[1] as usize,
+        Ok(_) | Err(usys::Errno(25)) => 120, // ENOTTY: stdout is no terminal
+        Err(e) => {
+            proc::warn_once("winsize.failed", &format!("err={}", e.name()));
+            120
+        }
+    };
     let mut before: Vec<Proc> = snapshot(&[]);
     let mut t0 = usys::mono_ns();
     for f in 0..frames {
@@ -124,12 +136,11 @@ fn top(frames: u32, delay: std::time::Duration) {
         let now = snapshot(&[]);
         let t1 = usys::mono_ns();
         let dt = (t1.saturating_sub(t0)) as f64 / 1e9;
-        let si = usys::sysinfo().ok();
-        let up = first_field("/proc/uptime").or(si.as_ref().map(|s| s.uptime as f64));
-        let load = std::fs::read_to_string("/proc/loadavg")
-            .ok()
+        let si = usys::sysinfo().expect("sysinfo into our own buffer cannot fail");
+        let up = first_field("/proc/uptime").or(Some(si.uptime as f64));
+        let load = system_file("/proc/loadavg")
             .map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
-            .or(si.as_ref().map(|s| s.loads.iter().map(|l| format!("{:.2}", *l as f64 / 65536.0)).collect::<Vec<_>>().join(" ")));
+            .or_else(|| Some(si.loads.iter().map(|l| format!("{:.2}", *l as f64 / 65536.0)).collect::<Vec<_>>().join(" ")));
         let mem = proc::meminfo();
         let mib = |k: &str| mem.get(k).map(|v| format!("{} MiB", v / 1024)).unwrap_or_else(|| "-".into());
         if f > 0 {
@@ -160,7 +171,7 @@ fn top(frames: u32, delay: std::time::Duration) {
     }
 }
 
-/// libcobalt's reads (Y-NUMBERS 1.4): each file ok or the errno; 2147483647 is its "no such pid" probe.
+/// YouTube's TV client's reads (Y-NUMBERS 1.4): each file ok or the errno; 2147483647 is its "no such pid" probe.
 fn probe() {
     let me = std::process::id();
     let files = [
@@ -192,7 +203,7 @@ fn probe() {
 
 fn main() {
     // Like ps: a closed pipe (`procs | head`) ends the program quietly (Rust's runtime ignores SIGPIPE).
-    let _ = usys::rt_sigaction_simple(13, false);
+    usys::rt_sigaction_simple(13, false).expect("SIGPIPE's action can always be set");
     let mut it = std::env::args().skip(1);
     let mut only = Vec::new();
     let (mut top_mode, mut frames, mut delay) = (false, 3u32, std::time::Duration::from_secs(1));

@@ -149,7 +149,7 @@ fn one_pass(log: &Log, pass: Pass, r: &mut Replayed, revoked: &mut Vec<(u64, u32
                     let at = pos;
                     pos = log.next(pos, 1);
                     walked += 1;
-                    replay_one(log, r, revoked, fs_blocks, seq, at, t, put)?;
+                    replay_one(log, r, revoked, fs_blocks, Logged { seq, at, tag: t }, put)?;
                 }
             }
             jbd2::COMMIT => {
@@ -200,8 +200,15 @@ fn one_pass(log: &Log, pass: Pass, r: &mut Replayed, revoked: &mut Vec<(u64, u32
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn replay_one(log: &Log, r: &mut Replayed, revoked: &[(u64, u32)], fs_blocks: u64, seq: u32, at: u32, t: Tag, put: &mut dyn FnMut(u64, Vec<u8>) -> Result<(), i64>) -> Result<(), i64> {
+/// One logged block: the transaction it belongs to, its place in the log and its descriptor tag.
+struct Logged {
+    seq: u32,
+    at: u32,
+    tag: Tag,
+}
+
+fn replay_one(log: &Log, r: &mut Replayed, revoked: &[(u64, u32)], fs_blocks: u64, b: Logged, put: &mut dyn FnMut(u64, Vec<u8>) -> Result<(), i64>) -> Result<(), i64> {
+    let Logged { seq, at, tag: t } = b;
     if let Ok(i) = revoked.binary_search_by(|e| e.0.cmp(&t.blk))
         && !jbd2::tid_gt(seq, revoked[i].1)
     {

@@ -4,7 +4,7 @@
 //! Waits poll in short slices on the server's clock (`Env`): a human decision takes seconds, so 25 ms of extra
 //! latency is nothing, and every wait has its bound (B4).
 
-use crate::server::Env;
+use crate::shared::Env;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;

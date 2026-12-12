@@ -6,6 +6,7 @@ use smithay::input::keyboard::{Keysym, ModifiersState};
 use super::tests::{PID, SECRET, enter, msg, new_app, open_key, sent, with_lokal1};
 use super::*;
 use crate::input::Origin;
+use crate::ki_ask::REAL_INPUT;
 use crate::settings_write::request_line;
 
 fn ctrl_v(app: &mut App, origin: Origin) {
@@ -26,7 +27,7 @@ fn a_key_pasted_by_georg_is_stored_an_injected_paste_ends_the_edit() {
     // Georg's own: the field holds the key, nothing outside shows it.
     open_key(&mut app);
     ctrl_v(&mut app, Origin::Physical);
-    assert!(app.ki_secret_edit(PID));
+    assert!(app.page_secret_edit(PID));
     let rep = app.page_report();
     assert!(rep.contains("edit=field=ai.provider.lokal1.key:hidden") && !rep.contains("geheim"), "{rep}");
     enter(&mut app, Origin::Physical);

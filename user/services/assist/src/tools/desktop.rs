@@ -36,7 +36,15 @@ pub fn socket_in(run: &Path, display: Option<&str>) -> Option<PathBuf> {
         let p = run.join(format!("{d}.ctl"));
         return is_socket(&p).then_some(p);
     }
-    let mut found = std::fs::read_dir(run).ok()?.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ctl") && is_socket(p));
+    let rd = match std::fs::read_dir(run) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            crate::report::failed("tools.runtime_dir_unreadable", &run.display().to_string(), e);
+            return None;
+        }
+    };
+    let mut found = rd.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ctl") && is_socket(p));
     let one = found.next()?;
     found.next().is_none().then_some(one)
 }
@@ -44,7 +52,7 @@ pub fn socket_in(run: &Path, display: Option<&str>) -> Option<PathBuf> {
 impl Desktop {
     /// The session's desktop, when one runs for this user.
     pub fn find() -> Option<Desktop> {
-        let uid = usys::geteuid().ok()?;
+        let uid = usys::geteuid().expect("geteuid cannot fail");
         let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map_or_else(|| PathBuf::from(format!("/run/user/{uid}")), PathBuf::from);
         let display = std::env::var("WAYLAND_DISPLAY").ok();
         socket_in(&run, display.as_deref()).map(Desktop::at)
@@ -90,7 +98,7 @@ impl Desktop {
         }
         let not_there = |e: std::io::Error| format!("the desktop does not answer ({e}); is a desktop session running?");
         let mut s = UnixStream::connect(&self.path).map_err(not_there)?;
-        let uid = usys::geteuid().ok().and_then(|u| u32::try_from(u).ok());
+        let uid = Some(usys::geteuid().expect("geteuid cannot fail") as u32);
         let peer = settingsd::peer::of(&s);
         if peer.uid.is_none() || peer.uid != uid {
             return Err(format!("{} is not this user's desktop (pid {} listens)", self.path.display(), peer.pid));

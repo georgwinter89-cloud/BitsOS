@@ -1,6 +1,7 @@
 //! The clock rule with a fake clock, the table both ways and its hostile forms, names out of certificates.
 use super::*;
 use alloc::vec;
+use crate::der::element;
 
 const T: i64 = 1_800_000_000;
 const C: &str = "ab12cd34ef567890ab12cd34ef567890ab12cd34ef567890ab12cd34ef567890";
@@ -84,28 +85,16 @@ fn status_and_local_time() {
     assert_eq!(local_text(951_782_400, 0), "2000-02-29 00:00");
 }
 
-fn tlv_of(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
-    let body: Vec<u8> = parts.concat();
-    let mut v = vec![tag];
-    if body.len() < 0x80 {
-        v.push(body.len() as u8);
-    } else {
-        v.extend_from_slice(&[0x82, (body.len() >> 8) as u8, body.len() as u8]);
-    }
-    v.extend_from_slice(&body);
-    v
-}
-
 fn cert_with(cn: &[u8], version: bool) -> Vec<u8> {
-    let oid = tlv_of(0x06, &[&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]]);
-    let alg = tlv_of(0x30, &[&oid]);
-    let cn_oid = tlv_of(0x06, &[&[0x55, 0x04, 0x03]]);
-    let ou = tlv_of(0x31, &[&tlv_of(0x30, &[&tlv_of(0x06, &[&[0x55, 0x04, 0x0b]]), &tlv_of(0x0c, &[b"desk"])])]);
-    let name = tlv_of(0x30, &[&ou, &tlv_of(0x31, &[&tlv_of(0x30, &[&cn_oid, &tlv_of(0x0c, &[cn])])])]);
-    let validity = tlv_of(0x30, &[&tlv_of(0x17, &[b"000101000000Z"])]);
-    let ver = if version { tlv_of(0xa0, &[&tlv_of(0x02, &[&[2]])]) } else { Vec::new() };
-    let tbs = tlv_of(0x30, &[&ver, &tlv_of(0x02, &[&[7; 16]]), &alg, &name, &validity, &name, &tlv_of(0x30, &[&[0u8; 200]])]);
-    tlv_of(0x30, &[&tbs, &alg, &tlv_of(0x03, &[&[0, 1, 2]])])
+    let oid = element(0x06, &[&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]]);
+    let alg = element(0x30, &[&oid]);
+    let cn_oid = element(0x06, &[&[0x55, 0x04, 0x03]]);
+    let ou = element(0x31, &[&element(0x30, &[&element(0x06, &[&[0x55, 0x04, 0x0b]]), &element(0x0c, &[b"desk"])])]);
+    let name = element(0x30, &[&ou, &element(0x31, &[&element(0x30, &[&cn_oid, &element(0x0c, &[cn])])])]);
+    let validity = element(0x30, &[&element(0x17, &[b"000101000000Z"])]);
+    let ver = if version { element(0xa0, &[&element(0x02, &[&[2]])]) } else { Vec::new() };
+    let tbs = element(0x30, &[&ver, &element(0x02, &[&[7; 16]]), &alg, &name, &validity, &name, &element(0x30, &[&[0u8; 200]])]);
+    element(0x30, &[&tbs, &alg, &element(0x03, &[&[0, 1, 2]])])
 }
 
 #[test]
@@ -120,4 +109,21 @@ fn names_out_of_certificates() {
     assert_eq!(common_name(&[]), None);
     assert_eq!(common_name(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]), None);
     assert_eq!(common_name(&[0x30, 0x85, 1, 1, 1, 1, 1]), None);
+}
+
+/// The grants file's form, as bitsinstall keeps it and xtask writes it into QEMU test images: the high-water line
+/// first, one line per grant, read back exactly; what breaks the rules (too long, ended before set, a client twice,
+/// no key) is skipped and counted.
+#[test]
+fn the_grants_file_form_reads_back_what_was_written() {
+    let a = Grant { client: C.into(), until: T + MAX_S, set_at: T, nvme: false };
+    let text = to_text_hw(core::slice::from_ref(&a), T + 5);
+    assert_eq!(text, format!("hw {}\n{C} {} {T} 0\n", T + 5, T + MAX_S));
+    assert_eq!(high_water(&text), Some(T + 5));
+    assert_eq!(from_text(&text), (vec![a.clone()], 0));
+    assert_eq!(high_water(&to_text(core::slice::from_ref(&a))), None);
+    let bad = format!("{C} {} {T} 0\n{C} {} {T} 1\nnokey {} {T} 0\n{C} {T} {T} 0\n", T + MAX_S + 1, T + 60, T + 60);
+    let (v, n) = from_text(&bad);
+    assert_eq!((v.len(), n), (1, 3), "the second line of {C} is the one taken: the first is too long");
+    assert!(v[0].nvme);
 }

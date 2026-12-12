@@ -6,10 +6,6 @@ use crate::tables::regs::*;
 
 use super::TxInfo;
 
-/// 8852B txwd_body_size = sizeof(struct rtw89_txwd_body)
-pub const WD_BODY_SIZE: usize = 24;
-/// 8852B txwd_info_size = sizeof(struct rtw89_txwd_info)
-pub const WD_INFO_SIZE: usize = 24;
 /// sizeof(struct rtw89_rxdesc_short)
 pub const RXD_SHORT: usize = 16;
 /// sizeof(struct rtw89_rxdesc_long)

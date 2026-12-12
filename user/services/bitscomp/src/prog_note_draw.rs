@@ -62,7 +62,6 @@ pub fn boxes(full: Rect, top: i32, reasons: usize, n: usize) -> Boxes {
     Boxes { card, close, lines }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn draw(title: &str, reason: &[String], lines: &[String], b: &Boxes, more: Option<&str>, hover: bool, t: &Theme) -> Canvas {
     let f = b.card;
     let p = Px::new(f, t.scale);
@@ -93,7 +92,7 @@ pub fn draw(title: &str, reason: &[String], lines: &[String], b: &Boxes, more: O
         let row = Rect { x: f.x + PAD, y: b.close.y, w: b.close.x - f.x - 2 * PAD, h: b.close.h };
         c.text_fit(&rf, p.r(row), m, t.muted);
     }
-    crate::install_draw::button(&mut c, &p, t, b.close, CLOSE, false, hover, true);
+    crate::install_draw::button(&mut c, &p, t, b.close, CLOSE, crate::install_draw::Press { focus: false, hover, live: true });
     c
 }
 

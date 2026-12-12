@@ -42,7 +42,7 @@ fn started() -> Result<crate::rdna4::fakemodel::Model, &'static str> {
 }
 
 /// From a cold card to loaded firmware, in Linux's order: the three blocks before the secure processor, then it.
-const CHAIN: [Stage; 19] = Stage::CHAIN;
+const CHAIN: [Stage; 20] = Stage::CHAIN;
 /// What Linux starts before the secure processor.
 const BEFORE_PSP: [Stage; 3] = [Stage::Nbif, Stage::Gmc, Stage::Ih];
 

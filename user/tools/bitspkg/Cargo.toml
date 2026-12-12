@@ -18,6 +18,8 @@ settingsd = { path = "../../services/settingsd" }
 # cached): a frame's xxhash is not checked, the database's signature and sha256 are.
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 ruzstd = { version = "=0.8.1", default-features = false, features = ["std"] }
+# PK-F: a package file's .desktop entries (name, Exec, X-BitsOS-Window/-Serve) as the library reads them.
+desktopentry = { path = "../../lib/desktopentry" }
 
 [lib]
 path = "src/lib.rs"

@@ -347,6 +347,21 @@ static void devtty(void) {
     close(m);
 }
 
+/* `/dev/tty` without a controlling terminal is ENXIO (tty_open_current_tty), also for a new session's leader. */
+static void notty(void) {
+    fflush(stdout);
+    pid_t c = fork();
+    if (c == 0) {
+        setsid();
+        int t = open("/dev/tty", O_RDWR);
+        printf("notty: open %s\n", t >= 0 ? "ok" : ename(errno));
+        fflush(stdout);
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+}
+
 #ifndef TIOCGPTPEER
 #define TIOCGPTPEER _IO('T', 0x41)
 #endif
@@ -398,7 +413,9 @@ int main(int argc, char **argv) {
         devtty();
     else if (!strcmp(what, "peer"))
         peer();
+    else if (!strcmp(what, "notty"))
+        notty();
     else
-        printf("usage: abi-pty basics|jobs|hangup|devtty|peer\n");
+        printf("usage: abi-pty basics|jobs|hangup|devtty|peer|notty\n");
     return 0;
 }

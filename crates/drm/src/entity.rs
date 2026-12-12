@@ -8,6 +8,7 @@
 //! Linux reports them, and older entries for as long as their job has not finished, so a wait on an old number
 //! still sees the truth. What a program can query is the same: numbers older than the window are done.
 
+use crate::device::{Device, UnplugHook};
 use crate::fence::{self, Fence, Waiter};
 use crate::job::{Entity, ResetSnaps, SchedPriority};
 use crate::uapi::*;
@@ -24,8 +25,6 @@ pub const WINDOW: u64 = 32;
 pub const NUM_ENTITIES: [u32; AMDGPU_HW_IP_NUM as usize] = [1, 4, 2, 1, 1, 1, 1, 1, 1, 1];
 /// `MAX_WAIT_SCHED_ENTITY_Q_EMPTY` (gpu_scheduler.h:33): how long the end of a context waits for its jobs.
 pub const END_WAIT_NS: u64 = 1_000_000_000;
-/// How often a blocking wait looks at kill, signals and the device without a wake (B4).
-const SLICE_NS: u64 = vfs::poll::KILL_SLICE_NS;
 
 /// The scheduler's ring names (`drm_sched_fence_get_timeline_name` gives the ring's name).
 const TIMELINES: [&str; AMDGPU_HW_IP_NUM as usize] =
@@ -153,14 +152,15 @@ pub fn check(ip_type: u32, instance: u32, ring: u32) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Waits for `f` until the deadline `end` (None: no deadline, in slices; Some(past): one look). Ok(true):
-/// signaled; Ok(false): the deadline came first; Err from `stop` (kill, signal, unplug).
-pub fn wait(f: &Arc<Fence>, end: Option<u64>, stop: &dyn Fn() -> Option<Errno>) -> Result<bool, Errno> {
-    wait_any(core::slice::from_ref(f), end, stop).map(|i| i.is_some())
+/// Waits for `f` until the deadline `end` (None: no deadline; Some(past): one look). Ok(true):
+/// signaled; Ok(false): the deadline came first; Err from `stop` (kill, signal, unplug). The unplug of `dev`
+/// (a program's wait) wakes the waiter (`UnplugHook`), as a kill or signal does through the sender's kick.
+pub fn wait(f: &Arc<Fence>, end: Option<u64>, dev: Option<&Device>, stop: &dyn Fn() -> Option<Errno>) -> Result<bool, Errno> {
+    wait_any(core::slice::from_ref(f), end, dev, stop).map(|i| i.is_some())
 }
 
 /// Waits for the first of `fs` to signal: its index, None at the deadline.
-pub fn wait_any(fs: &[Arc<Fence>], end: Option<u64>, stop: &dyn Fn() -> Option<Errno>) -> Result<Option<usize>, Errno> {
+pub fn wait_any(fs: &[Arc<Fence>], end: Option<u64>, dev: Option<&Device>, stop: &dyn Fn() -> Option<Errno>) -> Result<Option<usize>, Errno> {
     if fs.is_empty() {
         return Err(EINVAL);
     }
@@ -173,6 +173,7 @@ pub fn wait_any(fs: &[Arc<Fence>], end: Option<u64>, stop: &dyn Fn() -> Option<E
     for f in fs {
         regs.push(fence::add_callback(f, w.clone()));
     }
+    let _hook = dev.map(|d| UnplugHook::new(d, w.clone()));
     loop {
         if let Some(i) = fs.iter().position(fence::is_signaled) {
             return Ok(Some(i));
@@ -181,15 +182,17 @@ pub fn wait_any(fs: &[Arc<Fence>], end: Option<u64>, stop: &dyn Fn() -> Option<E
             return Err(e);
         }
         let nap = match end {
-            None => SLICE_NS,
+            None => None,
             Some(e) => match fence::now() {
-                Some(now) if now < e => (e - now).min(SLICE_NS),
+                Some(now) if now < e => Some(e - now),
                 _ => return Ok(None),
             },
         };
-        w.sleep(nap);
+        w.sleep_or(nap, &|| stop().is_some());
     }
 }
+
+klog::counter!(DRAIN_WAIT_FAILED, "drm.cs.drain_wait_failed");
 
 /// The end of a context (`drm_sched_entity_flush` + `_fini`, and for the last close `amdgpu_vm_wait_idle`):
 /// waits until `end` (one deadline for every entity, and for the last close for every context of the file)
@@ -200,12 +203,19 @@ pub fn wait_any(fs: &[Arc<Fence>], end: Option<u64>, stop: &dyn Fn() -> Option<E
 /// Returns the jobs not started at `end`.
 pub fn drain(es: &[Arc<CtxEntity>], end: u64, finish: bool) -> usize {
     let none = || None;
+    // Ok(false) at the deadline is read below from the fence; only a failed wait (no memory) is news.
+    let look = |f: &Arc<Fence>| {
+        if let Err(e) = wait(f, Some(end), None, &none) {
+            DRAIN_WAIT_FAILED.inc();
+            klog::event!(Warn, "drm", "cs.drain_wait_failed", errno = e; "the end of a context could not wait for its job: the job ends unrun now");
+        }
+    };
     let mut left = 0;
     for e in es {
         if let Some(s) = e.last() {
-            let _ = wait(&s.scheduled, Some(end), &none);
+            look(&s.scheduled);
             if finish {
-                let _ = wait(&s.finished, Some(end), &none);
+                look(&s.finished);
             }
             if !fence::is_signaled(&s.scheduled) {
                 left += 1;

@@ -1,5 +1,6 @@
 //! The chain as a whole: Linux's order from a cold card to loaded firmware (wave 42) and on into the graphics
-//! block (wave 43: `gcboot`, `gchub`; wave 44: `gccp`, `mes`, `mesq`, `gcring`), `Stage::CHAIN`, held against the register
+//! block (wave 43: `gcboot`, `gchub`; wave 44: `gccp`, `mes`, `mesq`, `gcring`; wave 46: `dmub` before them),
+//! `Stage::CHAIN`, held against the register
 //! trace of Linux's own start in one go, every section the chain covers (`linuxseq`): which stages make up which
 //! section, each section's declared differences, and the comparison over all of them. The host test and the ktest
 //! of the whole chain use this one declaration, and so does every stage call itself (`verdict`, asked by
@@ -25,13 +26,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The trace's sections in Linux's order, each with the stages whose accesses make it up, in order.
-pub const COVER: [(&str, &[Stage]); 12] = [
+pub const COVER: [(&str, &[Stage]); 13] = [
     ("nbif", &[Stage::Nbif]),
     ("mmhub", &[Stage::Gmc]),
     ("ih", &[Stage::Ih]),
     ("psp-boot", &[Stage::Sos]),
     ("psp-ring", &[Stage::Ring, Stage::Toc, Stage::Tmr, Stage::Fw, Stage::Autoload, Stage::FwRest, Stage::Ta]),
     ("smu", &[Stage::Pmfw]),
+    ("dmub", &[Stage::Dmub]),
     ("gc-boot", &[Stage::GcBoot]),
     ("gc-hub", &[Stage::GcHub]),
     ("gc-cp", &[Stage::GcCp]),
@@ -58,6 +60,8 @@ pub struct Chosen<'a> {
     pub mes: Option<super::messeq::Kiq>,
     /// Where the stage `sdma` bound the engines' rings and slots (`sdmastage::State::bound`).
     pub sdma: Option<super::sdmaseq::Bound>,
+    /// Wave 50: the card's doorbell BAR (address, bytes), which the late stage names in the self-ring aperture.
+    pub doorbells: Option<(u64, u64)>,
 }
 
 /// The declared differences of a section: addresses BitsOS chooses itself, the bind before the IH rings and the
@@ -73,6 +77,7 @@ pub fn rules(name: &str, vram_bytes: u64, c: Chosen) -> Result<Vec<Rule>, &'stat
             let placed = c.taken.and_then(|b| pmfw::placed(l, b)).ok_or("the VRAM manager's record does not hold what the section names, so the section's addresses have no rule")?;
             Ok(stage_pmfw::linux_rules(l, placed).to_vec())
         }
+        "dmub" => super::dmubstage::linux_rules(window?, c.taken.ok_or("no VRAM manager is on record, so the section's addresses have no rule")?),
         "gc-boot" | "gc-hub" => gcstage::linux_rules(name, c.told).ok_or("no GART is on record, so what GFXHUB must be told is not known"),
         "gc-cp" => {
             let l = window?;
@@ -82,6 +87,7 @@ pub fn rules(name: &str, vram_bytes: u64, c: Chosen) -> Result<Vec<Rule>, &'stat
         // No address BitsOS chooses reaches a register of the section (`ringseq`).
         "gc-ring" => Ok(Vec::new()),
         "sdma" => Ok(super::sdmaseq::rules(c.sdma)),
+        "late" => super::lateseq::rules(c.doorbells),
         _ => Ok(COVER.iter().find(|(n, _)| *n == name).map(|(_, stages)| nbseq::rules(stages[0], vram_bytes)).unwrap_or_default()),
     }
 }
@@ -107,7 +113,7 @@ pub fn equal(done: &[Done], regs: &Regs14, l: &Layout, taken: Option<&Bump>, mes
     let mut told = None;
     for (name, stages) in COVER {
         let sec = section(name)?;
-        let chosen = Chosen { l: Some(l), taken, told: told.as_ref(), irq: &[], mes, sdma };
+        let chosen = Chosen { l: Some(l), taken, told: told.as_ref(), irq: &[], mes, sdma, doorbells: None };
         let rules = self::rules(name, l.vram_bytes, chosen).map_err(|e| format!("{name}: {e}"))?;
         let mut c = Compare::new(&sec, &rules).map_err(|e| format!("{name}: {e}"))?;
         let mut accesses = 0;
@@ -214,6 +220,9 @@ pub fn judge(seen: &mut Seen, stage: Stage, pass: bool, trail: &[Access], lost: 
     }
     if stage == Stage::RingTest {
         return super::ringseq::rungs_judge(pass, trail, lost, regs, chosen.irq);
+    }
+    if stage == Stage::Late {
+        return super::lateseq::judge(pass, trail, lost, regs, chosen);
     }
     let (name, stages) = COVER.into_iter().find(|(_, st)| st.contains(&stage))?;
     if !pass && trail.is_empty() && lost == 0 {

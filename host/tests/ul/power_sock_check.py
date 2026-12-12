@@ -21,6 +21,8 @@ def main():
     c = pc.connect(240)
     q = pc.Qmp(pc.QMP_PATH)
     pc.time.sleep(2)
+    # STB: root's console shell: the first start's answer, then Alt+Up and sudo.
+    pc.sudo_console.to_root_mcp(lambda n, a: pc.tool(c, n, a)[0])
     pc.wait_screen(c, pc.PROMPT.rstrip(), "the console shell's prompt", timeout=90)
     t, _ = pc.tool(c, "run", {"path": "/bin/init", "args": ["--power", "poweroff"], "timeout_ms": 10000})
     pc.need("refused user 1000 asks only through /boot/BITSOS2/bin/bitscomp" in t, "user 1000 outside bitscomp is refused", t)

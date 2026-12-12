@@ -42,7 +42,8 @@ fn sys_ptrace(c: &mut SysCtx<'_>) -> i64 {
 crate::syscall_nr!(101, "ptrace", sys_ptrace);
 
 /// `personality(2)` (linux-7.3.1/kernel/exec_domain.c:38): the old value, 0xffffffff only reads. V2 stores it and shows
-/// it in /proc; only PER_CLEAR_ON_SETID's clearing acts on it so far (ADDR_NO_RANDOMIZE does not change exec's layout).
+/// it in /proc; fork keeps it, exec reads ADDR_NO_RANDOMIZE (a fixed layout, proc's `aslr`) and a set-id exec clears
+/// PER_CLEAR_ON_SETID. The other bits have no effect (ADDR_COMPAT_LAYOUT's bottom-up layout is not built).
 fn sys_personality(c: &mut SysCtx<'_>) -> i64 {
     let (new, pr) = (c.args[0] as u32, c.thread.prctl());
     let old = pr.personality();

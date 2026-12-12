@@ -20,13 +20,43 @@ static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 pub static CONSOLE: AtomicBool = AtomicBool::new(false);
 const ROTATE: u64 = 4 << 20;
 
+/// The log file could not be written at the last try. This is the report path itself, so the only place left to
+/// say it is stderr: once, until a write works again.
+static SINK_FAILING: AtomicBool = AtomicBool::new(false);
+
+fn sink_said(r: std::io::Result<()>, what: &str) -> bool {
+    match r {
+        Ok(()) => {
+            if SINK_FAILING.load(Ordering::Relaxed) {
+                SINK_FAILING.store(false, Ordering::Relaxed);
+            }
+            true
+        }
+        Err(e) => {
+            if !SINK_FAILING.swap(true, Ordering::Relaxed) {
+                eprintln!("ctxd log.unwritable what={what} error={e}");
+            }
+            false
+        }
+    }
+}
+
 pub fn open_sink(data: &Path) {
     let dir = data.join("log");
+    // The open below fails then too and says it.
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("events.jsonl");
-    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path)
-        && let Ok(mut s) = SINK.lock()
-    {
+    let opened = OpenOptions::new().create(true).append(true).open(&path);
+    let file = match opened {
+        Ok(f) => f,
+        Err(e) => {
+            sink_said(Err(e), "open");
+            return;
+        }
+    };
+    // Poisoned only by a panic, which its message reported.
+    if let Ok(mut s) = SINK.lock() {
+        // A size that cannot be read starts at 0: the file then grows one ROTATE past its bound once.
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         *s = Some(Sink { file, path, size });
     }
@@ -36,13 +66,14 @@ fn write_sink(line: &str) {
     let Ok(mut s) = SINK.lock() else { return };
     let Some(k) = s.as_mut() else { return };
     if k.size + line.len() as u64 > ROTATE {
-        let _ = std::fs::rename(&k.path, k.path.with_file_name("events.1.jsonl"));
-        if let Ok(f) = OpenOptions::new().create(true).append(true).open(&k.path) {
+        // Not moved: the file is opened again and goes on growing.
+        sink_said(std::fs::rename(&k.path, k.path.with_file_name("events.1.jsonl")), "rotate");
+        if let Ok(f) = OpenOptions::new().create(true).append(true).open(&k.path).map_err(|e| sink_said(Err(e), "reopen")) {
             k.file = f;
             k.size = 0;
         }
     }
-    if k.file.write_all(line.as_bytes()).is_ok() {
+    if sink_said(k.file.write_all(line.as_bytes()), "write") {
         k.size += line.len() as u64;
     }
 }

@@ -285,13 +285,18 @@ fn mount_pool(pool: Pool, ns: &MountNs, at: &str, opts: Options, pool_name: &str
     }
 }
 
-/// `/data/appdata`, `/data/home/1000` and `/data/leistung` (SELFOPT-1: the nightly benchmark's measurements,
-/// written by bitsbench as the desktop user) for the user (uid 1000), made when missing. An existing one is kept,
+/// `/data/appdata`, `/data/home/1000` with the person's six folders the file view pins (Georg 27.11.: Desktop,
+/// Downloads, Dokumente, Bilder, Musik and Videos in the home, as Windows keeps them in the profile; 0755 as
+/// `mkdir -p` makes Brave's Downloads), `/data/leistung` (SELFOPT-1: the nightly benchmark's measurements, written
+/// by bitsbench as the desktop user) and `/data/windows` (Wine's prefix, C:, which the `wine` launcher started by
+/// the user cannot make in root's /data) for the user (uid 1000), made when missing. An existing one is kept,
 /// except one still empty and owned by root where the user's is wanted: a cut between the mkdir and the chown
 /// left it so, and nothing else makes it.
 pub fn user_dirs(ns: &MountNs, at: &str) -> Result<(), i64> {
     let c = Ctx::kernel(ns);
-    for (rel, mode, owner) in [("appdata", 0o755, UID), ("home", 0o755, 0), ("home/1000", 0o700, UID), ("leistung", 0o755, UID)] {
+    let home = HOME_DIRS.iter().map(|d| (*d, 0o755, UID));
+    let dirs = [("appdata", 0o755, UID), ("home", 0o755, 0), ("home/1000", 0o700, UID)].into_iter().chain(home).chain([("leistung", 0o755, UID), ("windows", 0o700, UID)]);
+    for (rel, mode, owner) in dirs {
         let p = alloc::format!("{at}/{rel}");
         match c.mkdir(None, p.as_bytes(), mode) {
             Ok(path) => {
@@ -307,6 +312,9 @@ pub fn user_dirs(ns: &MountNs, at: &str) -> Result<(), i64> {
     }
     Ok(())
 }
+
+/// The person's folders in the home, in the order the file view pins them (plan/spec/dateiansicht's draft).
+pub const HOME_DIRS: [&str; 6] = ["home/1000/Desktop", "home/1000/Downloads", "home/1000/Dokumente", "home/1000/Bilder", "home/1000/Musik", "home/1000/Videos"];
 
 fn fix_owner(ns: &MountNs, p: &str, mode: u32, owner: u32) -> Result<(), i64> {
     let c = Ctx::kernel(ns);

@@ -38,14 +38,14 @@ fn text_of(r: &Result<ToolResult, String>) -> String {
 /// hello, list, auth, calls of the real `version`, `hw_info` and `ktest` (Safe only), installer EPERM,
 /// answered counting into `mcp.answered`.
 fn session() -> TestResult {
-    let mut cfg = ServerConfig::new(TOKEN);
-    cfg.addr.port = 8766;
-    let g = Gate::new(cfg, Arc::new(KernelEnv), TOOLS.entries(), None, Mode::Both);
+    let mut cfg = Config::new(TOKEN);
+    cfg.port = 8766;
+    let g = Gate::new(cfg, Arc::new(KernelEnv), TOOLS.entries(), None);
     let r = (|| -> TestResult {
         let a = AtomicBool::new(false);
         let errno = |e: Errno| format!("errno {e}");
         let h = wire::decode_hello_answer(&g.command(&a, b"hello").map_err(errno)?).ok_or("hello answer")?;
-        kassert!(h.mode == Mode::Both && h.port == 8766, "hello {h:?}");
+        kassert!(h.port == 8766, "hello {h:?}");
         let l = wire::decode_list_answer(&g.command(&a, b"list").map_err(errno)?).ok_or("list answer")?;
         let has = |n: &str| l.iter().find(|t| t.name == n);
         kassert!(has("hw_info").is_some_and(|t| !t.installer) && has("reload").is_some_and(|t| t.installer), "list lacks hw_info or reload");
@@ -72,9 +72,9 @@ fn session() -> TestResult {
         let t = text_of(&k);
         kassert!(t.contains("ok kreg.mcp_tools_unique"), "the Safe test did not run: {t}");
         kassert!(t.contains("skip mcp.class_probe.display") && t.contains(crate::tools::run_ktests::NOT_SAFE), "a QemuOnly test ran through the gate: {t}");
-        let before = crate::conn::ANSWERED.get();
+        let before = super::ANSWERED.get();
         g.command(&a, b"answered").map_err(errno)?;
-        kassert!(crate::conn::ANSWERED.get() > before && g.command(&a, b"answered") == Err(EPERM), "answered");
+        kassert!(super::ANSWERED.get() > before && g.command(&a, b"answered") == Err(EPERM), "answered");
         Ok(())
     })();
     g.shutdown(2 * SEC);
@@ -82,7 +82,7 @@ fn session() -> TestResult {
 }
 ktest!("mcp.gate.session", Safe, session);
 
-/// The node: root only, ENXIO while no gate is armed (mcp=kernel); /proc/bitsos/mcp names the mode.
+/// The node: root only, ENXIO while no gate is armed (no mcp=service); /proc/bitsos/mcp says whether it is.
 fn node() -> TestResult {
     use vfs::abi::{O_RDONLY, O_RDWR};
     use vfs::inode::Cred;
@@ -98,16 +98,16 @@ fn node() -> TestResult {
     let text = String::from_utf8_lossy(&buf[..n]).into_owned();
     match armed() {
         None => {
-            kassert!(text == "mode=kernel port=0\n", "{} says {text:?}", wire::PROC_FILE);
-            kassert!(root.open(None, wire::NODE.as_bytes(), O_RDWR, 0).err() == Some(ENXIO), "the gate opened under mcp=kernel");
+            kassert!(text == "mode=off port=0\n", "{} says {text:?}", wire::PROC_FILE);
+            kassert!(root.open(None, wire::NODE.as_bytes(), O_RDWR, 0).err() == Some(ENXIO), "the gate opened without mcp=service");
         }
         Some(g) => {
-            kassert!(text.starts_with(&format!("mode={} port={} confirmer=", g.mode.name(), g.port)), "{} says {text:?}", wire::PROC_FILE);
+            kassert!(text.starts_with(&format!("mode=service port={} confirmer=", g.port)), "{} says {text:?}", wire::PROC_FILE);
             let f = root.open(None, wire::NODE.as_bytes(), O_RDWR, 0).map_err(|e| format!("open the gate: {e}"))?;
             kassert!(f.write(b"hello") == Ok(5), "hello");
             let n = f.read(&mut buf).map_err(|e| format!("read: {e}"))?;
             let h = core::str::from_utf8(&buf[..n]).ok().and_then(wire::decode_hello_answer).ok_or("hello answer")?;
-            kassert!(h.mode == g.mode && h.port == g.port, "hello {h:?}");
+            kassert!(h.port == g.port, "hello {h:?}");
             kassert!(f.write(b"bogus") == Err(EINVAL) && f.write(b"answered") == Err(EPERM), "errnos");
         }
     }
@@ -133,9 +133,9 @@ fn grant() -> TestResult {
     let Some(wall) = time::wall::realtime_ns().map(|ns| (ns / 1_000_000_000) as i64) else {
         return ktest::fail("no wall clock (RTC) in this boot: no grant is taken without one");
     };
-    let mut cfg = ServerConfig::new(TOKEN);
-    cfg.addr.port = 8767;
-    let g = Gate::new(cfg, Arc::new(KernelEnv), TOOLS.entries(), None, Mode::Service)
+    let mut cfg = Config::new(TOKEN);
+    cfg.port = 8767;
+    let g = Gate::new(cfg, Arc::new(KernelEnv), TOOLS.entries(), None)
         .with_check(grant_caller)
         .with_nvme_sink(access::NvmeSink { open: grant_open, close: grant_close });
     let r = (|| -> TestResult {
@@ -185,3 +185,21 @@ fn grant_block() -> TestResult {
     Ok(())
 }
 ktest!("mcp.gate.grant_block", QemuOnly, grant_block);
+
+/// W67-1 on the scheduler: the machinery's urgent thread (`reboot` and its action after the answer) runs in the
+/// class Interactive and its workers in Normal (`KernelEnv::spawn`); without the mapping both would be Normal.
+fn urgent_class() -> TestResult {
+    use crate::shared::{Env, Urgency};
+    use core::sync::atomic::AtomicU8;
+    for (u, want) in [(Urgency::Urgent, sched::Class::Interactive), (Urgency::Normal, sched::Class::Normal)] {
+        let seen = Arc::new(AtomicU8::new(u8::MAX));
+        let s = seen.clone();
+        KernelEnv
+            .spawn("ktest-urgency", u, alloc::boxed::Box::new(move || s.store(sched::current_thread().map_or(u8::MAX - 1, |t| t.class() as u8), Ordering::Release)))
+            .map_err(|_| "no thread")?;
+        crate::svc::ktests::until("the spawned thread's class", 5, || seen.load(Ordering::Acquire) != u8::MAX)?;
+        kassert!(seen.load(Ordering::Acquire) == want as u8, "{u:?}: class {} (want {want:?})", seen.load(Ordering::Acquire));
+    }
+    Ok(())
+}
+ktest!("mcp.gate.urgent_class", Safe, urgent_class);

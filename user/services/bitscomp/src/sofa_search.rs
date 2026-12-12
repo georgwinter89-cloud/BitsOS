@@ -15,7 +15,7 @@ use crate::sofa_model::Hit;
 pub const REPEAT_FIRST: Duration = Duration::from_millis(500);
 pub const REPEAT_EVERY: Duration = Duration::from_millis(33);
 /// Brave's search address; the text follows URL-encoded (§3.2).
-pub const BRAVE_SEARCH: &str = "https://search.brave.com/search?q=";
+const BRAVE_SEARCH: &str = "https://search.brave.com/search?q=";
 
 /// One line of text and its cursor (in characters), at most `TYPED_MAX` characters (one field's input, R1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -1,19 +1,20 @@
-//! MC-2's tool framework over real sockets: deadlines and "Still running (call n)", `output` and `stop`
-//! answered by the server itself (also while every worker is busy), results picked up after the deadline,
-//! worker reuse, and the answer-first-then-restart rule (`chk-restart.mjs`). Ports from the OS (`serve`).
+//! MC-2's tool framework through the kernel's call machinery (as a gate call runs a tool): deadlines and "Still
+//! running (call n)", `output` and `stop` answered by the machinery itself (also while every worker is busy),
+//! results picked up after the deadline, worker reuse, and the answer-first-then-restart rule
+//! (`chk-restart.mjs`).
 mod common;
 use common::*;
 use std::time::{Duration, Instant};
 
-fn send(c: &mut Client, id: u64, name: &str, args: &str) -> Answer {
+fn send(c: &mut Caller, id: u64, name: &str, args: &str) -> Answer {
     c.write(tool_call(id, name, args));
     c.answer(30_000).expect("an answer")
 }
 
 #[test]
 fn still_running_then_output_then_stop() {
-    let (p, srv) = serve(|_| {});
-    let mut c = Client::new(p);
+    let srv = serve(|_| {});
+    let mut c = Caller::new(&srv);
     let t0 = Instant::now();
     let a = send(&mut c, 1, "t_spin", r#"{"timeout_ms":300}"#);
     let ms = t0.elapsed().as_millis();
@@ -38,14 +39,13 @@ fn still_running_then_output_then_stop() {
     let gone = send(&mut c, 5, "output", &format!(r#"{{"call":{n}}}"#));
     assert!(is_error(&gone) && texts(&gone).contains(&format!("no call {n}")), "{}", gone.body);
     assert!(events("call.stop").iter().any(|e| e.contains(&format!("call={n}"))));
-    c.close();
     stop(srv);
 }
 
 #[test]
 fn a_late_result_waits_for_output() {
-    let (p, srv) = serve(|_| {});
-    let mut c = Client::new(p);
+    let srv = serve(|_| {});
+    let mut c = Caller::new(&srv);
     let a = send(&mut c, 1, "t_sleep", r#"{"ms":700,"timeout_ms":100}"#);
     let n = call_number(&a);
     assert!(until(3000, || srv.tools_running() == 0));
@@ -62,14 +62,13 @@ fn a_late_result_waits_for_output() {
     // A bad call number is a bad argument (the schema says integer).
     let bad = send(&mut c, 5, "output", r#"{"call":"seven"}"#);
     assert_eq!(bad.json().get("error").and_then(|e| e.get("code")).and_then(mcp::Json::as_i64), Some(-32602), "{}", bad.body);
-    c.close();
     stop(srv);
 }
 
 #[test]
 fn stop_of_a_tool_that_does_not_look() {
-    let (p, srv) = serve(|_| {});
-    let mut c = Client::new(p);
+    let srv = serve(|_| {});
+    let mut c = Caller::new(&srv);
     let n = call_number(&send(&mut c, 1, "t_spin", r#"{"ignore_stop":true,"ms":3500,"timeout_ms":100}"#));
     let t0 = Instant::now();
     let s = send(&mut c, 2, "stop", &format!(r#"{{"call":{n}}}"#));
@@ -80,91 +79,80 @@ fn stop_of_a_tool_that_does_not_look() {
     assert!(until(5000, || srv.tools_running() == 0));
     let o = send(&mut c, 3, "output", &format!(r#"{{"call":{n}}}"#));
     assert!(texts(&o).contains("finished") && texts(&o).contains("spun") && texts(&o).contains("done"), "{}", texts(&o));
-    c.close();
     stop(srv);
 }
 
 #[test]
 fn output_and_stop_answer_while_every_worker_is_busy() {
-    let (p, srv) = serve(|_| {});
+    let srv = serve(|_| {});
     let mut busy = Vec::new();
     for i in 0..3 {
-        let mut c = Client::new(p);
+        let mut c = Caller::new(&srv);
         // Abandoned (Still running) so `output {}` may pick them; the workers stay stuck.
         c.write(tool_call(i, "t_spin", r#"{"ignore_stop":true,"ms":4000,"timeout_ms":100}"#));
         busy.push(c);
     }
     assert!(until(3000, || srv.tools_running() == 3));
-    for c in &busy {
+    for c in &mut busy {
         assert!(texts(&c.answer(3000).expect("Still running")).starts_with("Still running"));
     }
-    let mut c = Client::new(p);
+    let mut c = Caller::new(&srv);
     let t0 = Instant::now();
     let o = send(&mut c, 9, "output", "{}");
     assert!(texts(&o).contains("running") && t0.elapsed() < Duration::from_millis(500), "{:?} {}", t0.elapsed(), texts(&o));
-    assert_eq!(srv.workers(), 3, "output ran in the connection, not in a fourth worker");
-    // The server stopping asks the running calls to stop; waiting callers answer Still running.
-    for c in busy {
-        c.close();
-    }
-    c.close();
+    assert_eq!(srv.workers(), 3, "output ran in the caller's thread, not in a fourth worker");
     stop(srv);
 }
 
 #[test]
 fn stopping_the_server_stops_tools_that_look() {
-    let (p, srv) = serve(|_| {});
-    let mut c = Client::new(p);
+    let srv = serve(|_| {});
+    let mut c = Caller::new(&srv);
     c.write(tool_call(1, "t_spin", r#"{"ms":20000,"timeout_ms":60000}"#));
     assert!(until(3000, || srv.tools_running() == 1));
     srv.stop();
-    // Either the tool saw its flag first (its own answer) or the connection gave up first (Still running).
+    // Either the tool saw its flag first (its own answer) or the caller gave up first (Still running).
     let a = c.answer(3000).expect("an answer at once");
     let t = texts(&a);
     assert!(t == "spun 1, stopped" || t.starts_with("spun") || (t.starts_with("Still running") && t.contains("the server stops")), "{t}");
     assert!(until(2000, || srv.tools_running() == 0), "the spinning tool saw its stop flag");
     assert!(srv.wait_stopped(3_000_000_000));
-    c.close();
 }
 
 #[test]
 fn workers_are_reused() {
-    let (p, srv) = serve(|_| {});
-    let mut c = Client::new(p);
+    let srv = serve(|_| {});
+    let mut c = Caller::new(&srv);
     for i in 0..20 {
         assert_eq!(texts(&send(&mut c, i, "t_echo", r#"{"text":"x"}"#)), "x");
     }
     assert_eq!(srv.workers(), 1, "one worker serves calls one after the other");
     assert_eq!(srv.calls(), 0);
-    c.close();
     stop(srv);
 }
 
 #[test]
 fn answer_first_then_the_action() {
-    let (p, srv) = serve(|cfg| cfg.after_grace_ns = 300_000_000);
-    let mut c = Client::new(p);
+    let srv = serve(|cfg| cfg.after_grace_ns = 300_000_000);
+    let mut c = Caller::new(&srv);
     let a = send(&mut c, 1, "t_after", r#"{"tag":"first"}"#);
     let got = Instant::now();
     assert_eq!(texts(&a), "after first registered=true");
-    assert!(a.closes(), "the connection ends with an answer that restarts something: {}", a.head);
+    assert!(a.after, "the answer says an action follows it");
     assert!(after_ran("first").is_none(), "the action waits for the answer");
-    assert!(c.wait_ended(3000), "closed after the answer");
     assert!(until(3000, || after_ran("first").is_some()));
     let ran = after_ran("first").unwrap();
     assert!(ran > got && ran.duration_since(got) >= Duration::from_millis(150), "answer at {got:?}, action at {ran:?}");
-    assert!(events("tool.after_answer").iter().any(|e| e.contains("tool=t_after") && e.contains("answer_sent=true")));
-    c.close();
+    assert!(events("svc.after_answer").iter().any(|e| e.contains("tool=t_after") && e.contains("grace_ms=300")));
     // Registered, but the tool returned after its caller got Still running: the action is dropped, nothing
     // restarts behind the caller's back.
-    let mut c = Client::new(p);
+    let mut c = Caller::new(&srv);
     let a = send(&mut c, 2, "t_after", r#"{"tag":"late","ms":700,"timeout_ms":100}"#);
     assert!(texts(&a).starts_with("Still running"));
     assert!(until(3000, || srv.tools_running() == 0));
     sleep(500);
     assert!(after_ran("late").is_none(), "no action after a Still running answer");
     assert!(events("call.after_dropped").iter().any(|e| e.contains("tool=t_after")));
-    c.close();
     stop(srv);
 }
 
@@ -176,19 +164,19 @@ fn a_detached_context_has_no_call() {
     assert!(!ctx.stop_requested() && !ctx.expired() && ctx.call_id().is_none());
     assert!(!ctx.after_answer(Box::new(|| panic!("must never run"))), "no answer to wait for: the tool must not restart");
     let out = (mcp::find("output").unwrap().handler)(&ctx, &mcp::Json::Null);
-    assert!(matches!(out, Err(mcp::ToolError::Failed(ref m)) if m.contains("server itself")), "{out:?}");
+    assert!(matches!(out, Err(mcp::ToolError::Failed(ref m)) if m.contains("call machinery itself")), "{out:?}");
 }
 
-/// `output`/`stop` from another connection never take the result of a call whose caller still waits: without
+/// `output`/`stop` from another caller never take the result of a call whose caller still waits: without
 /// a number they do not even see it; with its number they show it and may ask it to stop, and the result still
 /// goes to the caller that started it.
 #[test]
 fn a_waited_call_stays_with_its_caller() {
-    let (p, srv) = serve(|_| {});
-    let mut a = Client::new(p);
+    let srv = serve(|_| {});
+    let mut a = Caller::new(&srv);
     a.write(tool_call(1, "t_spin", r#"{"ms":20000,"timeout_ms":60000}"#));
     assert!(until(3000, || srv.tools_running() == 1));
-    let mut b = Client::new(p);
+    let mut b = Caller::new(&srv);
     assert_eq!(texts(&send(&mut b, 1, "output", "{}")), "no tool call is running or waiting to be read");
     assert_eq!(texts(&send(&mut b, 2, "stop", "{}")), "no tool call is running");
     sleep(120);
@@ -211,8 +199,6 @@ fn a_waited_call_stays_with_its_caller() {
         }
     }
     assert!(texts(&a.answer(3000).expect("answer")).starts_with("slept 300 ms"));
-    a.close();
-    b.close();
     stop(srv);
 }
 
@@ -221,14 +207,14 @@ fn a_waited_call_stays_with_its_caller() {
 /// the spin froze the CPU).
 #[test]
 fn a_queued_job_does_not_block_the_queue() {
-    let (p, srv) = serve(|_| {});
-    let mut a = Client::new(p);
+    let srv = serve(|_| {});
+    let mut a = Caller::new(&srv);
     assert_eq!(texts(&send(&mut a, 1, "t_echo", r#"{"text":"warm"}"#)), "warm");
     assert!(until(2000, || srv.workers() == 1 && srv.tools_running() == 0));
     // Goes to the waiting worker through the queue and keeps it busy.
     a.write(tool_call(2, "t_sleep", r#"{"ms":2500,"timeout_ms":60000}"#));
     assert!(until(2000, || srv.tools_running() == 1));
-    let mut b = Client::new(p);
+    let mut b = Caller::new(&srv);
     assert_eq!(texts(&send(&mut b, 1, "t_echo", r#"{"text":"second worker"}"#)), "second worker");
     assert!(until(2000, || srv.tools_running() == 1 && srv.workers() == 2));
     // The second worker waits idle on the queue now; this call reaches it through the queue.
@@ -236,8 +222,6 @@ fn a_queued_job_does_not_block_the_queue() {
     assert_eq!(texts(&send(&mut b, 2, "t_echo", r#"{"text":"queued"}"#)), "queued");
     assert!(t0.elapsed() < Duration::from_millis(800), "the queue was held by the busy worker: {:?}", t0.elapsed());
     assert!(texts(&a.answer(5000).expect("the sleeper's answer")).starts_with("slept 2500 ms"));
-    a.close();
-    b.close();
     stop(srv);
 }
 
@@ -246,8 +230,8 @@ fn a_queued_job_does_not_block_the_queue() {
 /// exclude each other.
 #[test]
 fn output_and_stop_by_pid() {
-    let (p, srv) = serve(|_| {});
-    let mut c = Client::new(p);
+    let srv = serve(|_| {});
+    let mut c = Caller::new(&srv);
     let a = send(&mut c, 1, "t_spin", r#"{"pid":4242,"timeout_ms":200}"#);
     let n = call_number(&a);
     let o = texts(&send(&mut c, 2, "output", r#"{"pid":4242}"#));
@@ -268,6 +252,5 @@ fn output_and_stop_by_pid() {
     let n3 = call_number(&send(&mut c, 9, "t_spin", r#"{"pid":4245,"timeout_ms":100}"#));
     let s = texts(&send(&mut c, 10, "stop", &format!(r#"{{"call":{n3}}}"#)));
     assert!(s.contains("grace 0 ms"), "{s}");
-    c.close();
     stop(srv);
 }

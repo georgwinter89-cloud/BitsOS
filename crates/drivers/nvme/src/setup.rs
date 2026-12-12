@@ -13,7 +13,7 @@
 //! One window at a time: a boot that has armed one (/data lies on it) refuses every other partition (`window_busy`),
 //! a controller and a disk have room for one range only, and CONFIG.TXT for one key.
 //!
-//! Who can reach this: root, never a process MCP's `run` started (`proc::MCP_PROGRAM`, inherited over fork and exec);
+//! Who can reach this: root, never a process MCP's `run` started (`Process::mcp`, kept over fork and exec);
 //! the file tools do not write below /dev. And whoever reaches it still needs a person at the machine: nothing a
 //! program sends counts as typed, what MCP or a program types is marked injected and refuses the confirmation.
 //! `nvme_write=on` is not touched here: it stays Georg's own edit, and without it `prepare` says so.
@@ -337,11 +337,6 @@ pub fn command(line: &str) -> String {
     }
 }
 
-/// A process MCP's `run` started, or any of its descendants.
-fn from_mcp() -> bool {
-    proc::current().is_some_and(|p| p.program == proc::MCP_PROGRAM)
-}
-
 struct Session {
     answer: ksync::Mutex<(Vec<u8>, usize)>,
 }
@@ -355,7 +350,7 @@ impl File for Session {
         Ok(n)
     }
     fn write_at(&self, _pos: u64, buf: &[u8]) -> Result<usize, Errno> {
-        if from_mcp() {
+        if proc::from_mcp() {
             return Err(EPERM);
         }
         if buf.len() > LINE_MAX {
@@ -393,9 +388,9 @@ impl File for Node {
         vfs::abi::encode_dev(DEV.0, DEV.1)
     }
     fn open_node(&self, _flags: u64, who: vfs::Cred) -> Option<Result<Arc<dyn File>, Errno>> {
-        if who.uid != 0 || from_mcp() {
+        if who.uid != 0 || proc::from_mcp() {
             OPEN_REFUSED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            klog::event!(Warn, "nvme", "setup.open_refused", uid = who.uid, mcp = from_mcp(); "bitsdisk's path is for root at the machine, never over MCP");
+            klog::event!(Warn, "nvme", "setup.open_refused", uid = who.uid, mcp = proc::from_mcp(); "bitsdisk's path is for root at the machine, never over MCP");
             return Some(Err(EPERM));
         }
         Some(Ok(Arc::new(Session { answer: ksync::Mutex::named("nvme.setup.answer", (Vec::new(), 0)) })))

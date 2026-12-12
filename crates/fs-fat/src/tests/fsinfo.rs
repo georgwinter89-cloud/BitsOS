@@ -1,7 +1,8 @@
 //! FSInfo's free count after a completed sync (nv/43-boot-nvme saw fsck.fat's "Free cluster summary
 //! uninitialized"): a file grown by appends with an fsync and a volume sync after each, as the measurement run
 //! writes its protocol, leaves the count right at every step; a removed file still held open keeps it "unknown"
-//! until the last holder lets go (its clusters are still in use), and the first sync after that writes the count.
+//! until the last holder lets go (its clusters are still in use), and the first sync after that writes the count;
+//! the background write-back's next pass is such a sync, with no other change of the volume needed.
 
 use super::util::*;
 use std::format;
@@ -82,4 +83,41 @@ fn a_file_renewed_by_create_leaves_the_count_right_after_the_next_sync() {
         vol.sync(true).unwrap();
         assert_clean(&dir, &dev.image());
     }
+}
+
+/// nv/43-boot-nvme (W62 KR): the write-back flushed the volume while a removed file was still held, then its last
+/// holder let go and nothing else changed. The next pass of the write-back frees its clusters and writes FSInfo's
+/// count; before, they waited for the volume's next change and a power-off left them for fsck to reclaim.
+#[test]
+fn the_write_back_frees_a_removed_file_after_its_last_holder_lets_go() {
+    use vfs::writeback::Flush;
+    let dir = scratch("fsinfo-held-wb");
+    let img = mkfs(&dir, 40, 1, "BITSOS");
+    mkdir(&img, "/BITSOS2");
+    let dev = load(&img);
+    let vol = mount_stick(&dev);
+    let ns = view(&vol);
+    let c = Ctx::kernel(&ns);
+    let f = c.open(None, b"/boot/BITSOS2/INITRD", O_CREAT | O_RDWR, 0o644).unwrap();
+    f.write(&pattern(300_000, 3)).unwrap();
+    f.inode().unwrap().sync(SyncKind::Fsync).unwrap();
+    vol.flush(SyncKind::Background).unwrap();
+    assert_clean(&dir, &dev.image());
+    c.unlink(None, b"/boot/BITSOS2/INITRD").unwrap();
+    vol.flush(SyncKind::Background).unwrap();
+    let (_, out) = fsck(&dir, &dev.image());
+    assert!(out.contains("Free cluster summary uninitialized"), "still held: {out}");
+    drop(f);
+    vol.flush(SyncKind::Background).unwrap();
+    assert_clean(&dir, &dev.image());
+    // A file closed normally is no change: the pass after it writes nothing.
+    let g = c.open(None, b"/boot/BITSOS2/KERNEL", O_CREAT | O_RDWR, 0o644).unwrap();
+    g.write(&pattern(4000, 5)).unwrap();
+    g.inode().unwrap().sync(SyncKind::Fsync).unwrap();
+    vol.flush(SyncKind::Background).unwrap();
+    drop(g);
+    let writes = dev.image();
+    vol.flush(SyncKind::Background).unwrap();
+    assert!(dev.image() == writes, "closing a linked file changed the disk");
+    assert_clean(&dir, &dev.image());
 }

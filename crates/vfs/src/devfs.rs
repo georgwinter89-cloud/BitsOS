@@ -257,6 +257,8 @@ impl crate::synth::DirSource for ProcSysFs {
         use crate::synth::{SynthEntry, Text};
         Ok(alloc::vec![
             SynthEntry::file("file-max", 0o444, Arc::new(Text(alloc::format!("{}\n", i64::MAX)))).cookie(1),
+            // `fs.mount-max`: root-writable (0644), 1 and up.
+            SynthEntry::file("mount-max", 0o644, Arc::new(crate::sysctl::IntKnob { get: crate::mount_ns::mount_max, set: crate::mount_ns::set_mount_max })).cookie(6),
             SynthEntry::file("nr_open", 0o444, Arc::new(Text(alloc::format!("{}\n", abi::NR_OPEN)))).cookie(2),
             // FS-3: the pipe limits, root-writable as on Linux (0644). pipe-max-size rules F_SETPIPE_SZ and new
             // pipes; the user-pages numbers are kept but not enforced (R1).

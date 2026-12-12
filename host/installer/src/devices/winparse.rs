@@ -4,6 +4,7 @@
 //! Windows SDK (winioctl.h).
 
 use super::{Disk, disk_id};
+use std::io;
 use std::path::PathBuf;
 
 /// `STORAGE_BUS_TYPE::BusTypeUsb`.
@@ -19,11 +20,11 @@ pub struct Descriptor {
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    b.get(at..)?.first_chunk().map(|c| u32::from_le_bytes(*c))
 }
 
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+    b.get(at..)?.first_chunk().map(|c| u64::from_le_bytes(*c))
 }
 
 /// A NUL-terminated ASCII string at `off` inside the descriptor; 0 (and anything outside it) means none.
@@ -76,6 +77,51 @@ pub fn page_file_drive(s: &str) -> Option<String> {
     let s = s.strip_prefix("\\??\\").unwrap_or(s);
     let b = s.as_bytes();
     (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| format!("{}:\\", b[0].to_ascii_uppercase() as char))
+}
+
+/// The drives of the page files in an `ExistingPageFiles` value. No value is no page file; a value that cannot be
+/// read, or an entry that names no drive, is an error: the page file could be on any disk.
+pub fn page_file_drives(value: io::Result<Vec<u16>>) -> Result<Vec<String>, String> {
+    let Some(w) = crate::ui::absent(value).map_err(|e| format!("cannot read where the page files are ({e}); no disk is offered"))? else { return Ok(Vec::new()) };
+    multi_sz(&w).iter().map(|p| page_file_drive(p).ok_or_else(|| format!("cannot tell the drive of the page file {p}; no disk is offered"))).collect()
+}
+
+/// ERROR_INVALID_FUNCTION, ERROR_NOT_READY and ERROR_NO_MEDIA_IN_DRIVE (winerror.h; `windows-sys` is not built for
+/// the host's tests): the disk-extents query on a volume that is no disk volume (an optical drive) or has no medium.
+const ERROR_INVALID_FUNCTION: i32 = 1;
+const ERROR_NOT_READY: i32 = 21;
+const ERROR_NO_MEDIA_IN_DRIVE: i32 = 1112;
+
+/// `DEVICE_TYPE`s of `STORAGE_DEVICE_NUMBER` (winioctl.h).
+const FILE_DEVICE_CD_ROM: u32 = 0x02;
+const FILE_DEVICE_DISK: u32 = 0x07;
+const FILE_DEVICE_DVD: u32 = 0x33;
+
+/// `STORAGE_DEVICE_NUMBER`: (device type, device number).
+pub fn device_number(b: &[u8]) -> Option<(u32, u32)> {
+    Some((u32_at(b, 0)?, u32_at(b, 4)?))
+}
+
+/// The disks volume `name` lies on, from its disk-extents query (`answer`); `None` for a volume that is gone since
+/// the list. A volume without extents (no medium, no disk volume) is placed by its storage device (`device`, the
+/// raw STORAGE_DEVICE_NUMBER): a disk's volume is that disk's, an optical drive's lies on no disk. Anything else
+/// that cannot be read, or an answer cut short, is an error: the volume could lie on the stick and stay unlocked
+/// while the stick is written.
+pub fn volume_disks(name: &str, answer: io::Result<Vec<u8>>, device: impl FnOnce() -> io::Result<Vec<u8>>) -> Result<Option<Vec<u32>>, String> {
+    let cut = |what: &str, n: usize| format!("the {what} of {name} came back cut short ({n} bytes); no disk is offered");
+    let why = match answer {
+        Ok(b) => return extents(&b).map(Some).ok_or_else(|| cut("disks", b.len())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if matches!(e.raw_os_error(), Some(ERROR_INVALID_FUNCTION | ERROR_NOT_READY | ERROR_NO_MEDIA_IN_DRIVE)) => e,
+        Err(e) => return Err(format!("cannot read which disks {name} lies on ({e}); no disk is offered")),
+    };
+    let Some(b) = crate::ui::absent(device()).map_err(|e| format!("cannot read which disks {name} lies on ({why}), nor its device ({e}); no disk is offered"))? else { return Ok(None) };
+    match device_number(&b) {
+        Some((FILE_DEVICE_DISK, n)) => Ok(Some(vec![n])),
+        Some((FILE_DEVICE_CD_ROM | FILE_DEVICE_DVD, _)) => Ok(None),
+        Some((t, _)) => Err(format!("cannot read which disks {name} lies on ({why}); its device is of type {t:#x}, no disk or optical drive; no disk is offered")),
+        None => Err(cut("device number", b.len())),
+    }
 }
 
 /// One volume as the list sees it.
@@ -182,6 +228,57 @@ mod tests {
         assert_eq!(page_file_drive("\\??\\c:\\pagefile.sys").as_deref(), Some("C:\\"));
         assert_eq!(page_file_drive("D:\\pagefile.sys").as_deref(), Some("D:\\"));
         assert_eq!(page_file_drive("?:\\pagefile.sys"), None);
+    }
+
+    /// No ExistingPageFiles value is no page file; a value that cannot be read, or an entry that names no drive,
+    /// offers no disk.
+    #[test]
+    fn page_files_that_cannot_be_read_offer_no_disk() {
+        let value = |s: &str| Ok(s.encode_utf16().collect::<Vec<u16>>());
+        assert_eq!(page_file_drives(value("\\??\\C:\\pagefile.sys\0\\??\\d:\\swapfile.sys\0\0")).unwrap(), ["C:\\", "D:\\"]);
+        assert!(page_file_drives(Err(io::ErrorKind::NotFound.into())).unwrap().is_empty());
+        assert!(page_file_drives(Ok(vec![0, 0])).unwrap().is_empty());
+        let e = page_file_drives(Err(io::Error::from(io::ErrorKind::PermissionDenied))).unwrap_err();
+        assert!(e.contains("page files") && e.ends_with("no disk is offered"), "{e}");
+        let e = page_file_drives(value("\\??\\C:\\pagefile.sys\0\\Device\\HarddiskVolume3\\pagefile.sys\0\0")).unwrap_err();
+        assert!(e.contains("HarddiskVolume3") && e.ends_with("no disk is offered"), "{e}");
+    }
+
+    /// STORAGE_DEVICE_NUMBER as Windows fills it in: type, number, partition.
+    fn raw_number(kind: u32, n: u32) -> io::Result<Vec<u8>> {
+        Ok([kind, n, 1].iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+
+    /// A volume gone since the list has no disks; one whose extents cannot be read is placed by its storage device
+    /// (a card reader's slot without a card on that disk, an optical drive on none); any other error, or an answer
+    /// cut short, offers no disk, so no volume of the stick is left unlocked.
+    #[test]
+    fn a_volume_whose_disks_cannot_be_read_offers_no_disk() {
+        let never = || -> io::Result<Vec<u8>> { panic!("the device is asked only when the extents do not say") };
+        let mut e = vec![0u8; 8 + 24];
+        e[0..4].copy_from_slice(&1u32.to_le_bytes());
+        e[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(volume_disks("V", Ok(e.clone()), never).unwrap(), Some(vec![2]));
+        assert_eq!(volume_disks("V", Err(io::ErrorKind::NotFound.into()), never).unwrap(), None);
+        for code in [ERROR_INVALID_FUNCTION, ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE] {
+            let no_extents = || Err(io::Error::from_raw_os_error(code));
+            assert_eq!(volume_disks("V", no_extents(), || raw_number(FILE_DEVICE_DISK, 4)).unwrap(), Some(vec![4]), "{code}");
+            assert_eq!(volume_disks("V", no_extents(), || raw_number(FILE_DEVICE_CD_ROM, 0)).unwrap(), None, "{code}");
+            assert_eq!(volume_disks("V", no_extents(), || raw_number(FILE_DEVICE_DVD, 0)).unwrap(), None, "{code}");
+            assert_eq!(volume_disks("V", no_extents(), || Err(io::ErrorKind::NotFound.into())).unwrap(), None, "{code}: gone");
+            let r = volume_disks("\\\\?\\Volume{e}\\", no_extents(), || Err(io::Error::from_raw_os_error(5))).unwrap_err();
+            assert!(r.contains("Volume{e}") && r.contains("nor its device") && r.ends_with("no disk is offered"), "{code}: {r}");
+            let r = volume_disks("V", no_extents(), || raw_number(0x24, 0)).unwrap_err();
+            assert!(r.contains("type 0x24") && r.ends_with("no disk is offered"), "{code}: {r}");
+            assert!(volume_disks("V", no_extents(), || Ok(vec![7, 0, 0])).unwrap_err().contains("device number of V came back cut short"));
+        }
+        // ERROR_ACCESS_DENIED, ERROR_MORE_DATA (more extents than the buffer), anything else.
+        for code in [5, 234, 1117] {
+            let r = volume_disks("\\\\?\\Volume{e}\\", Err(io::Error::from_raw_os_error(code)), never).unwrap_err();
+            assert!(r.contains("Volume{e}") && r.ends_with("no disk is offered"), "{code}: {r}");
+        }
+        assert!(volume_disks("V", Ok(e[..10].to_vec()), never).unwrap_err().contains("cut short"));
+        assert!(volume_disks("V", Ok(vec![]), never).unwrap_err().contains("cut short"));
     }
 
     #[test]

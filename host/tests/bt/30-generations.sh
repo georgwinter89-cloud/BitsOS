@@ -7,6 +7,10 @@
 # older OK generation; a pin; an unmarked newest generation above a confirmed one; hostile PIN files and odd
 # entries below SYS; and bitsboot's only write is a new empty TRY below \BITSOS2\SYS\ (whole image compared
 # file by file before and after; NEW stays, nothing is renamed or deleted).
+# proves: bitsboot follows the generation marker rule over two boots (an unconfirmed try falls back, a confirmed one stays, pins, hostile files) and only writes a new empty TRY
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 . "$(dirname "$0")/lib.bash"
 
 # 1. Generation 1 confirmed, generation 2 freshly installed (NEW).

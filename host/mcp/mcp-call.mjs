@@ -1,7 +1,7 @@
-// mcp-call.mjs (V2): a small MCP client for BitsOS V2's kernel MCP server, as a command and as a module for
+// mcp-call.mjs (V2): a small MCP client for BitsOS V2's MCP service bitsmcp, as a command and as a module for
 // reload.mjs and echt.mjs. Same command line as V1's BitsOS-Plattform/mcp-call.mjs:
 //   node mcp-call.mjs <host[:port]> <tool> [json arguments | @args.json] [--token-file <path>] [--png <file>] [--save <file>]
-//                     [--tls <key store>]
+//                     [--tls <key store>|auto]
 //   e.g. node mcp-call.mjs 192.168.100.113 hw_info '{"section":"cpu"}' --token-file token.txt
 //        node mcp-call.mjs 127.0.0.1:25300 screen '{}' --png screen.png
 //        node mcp-call.mjs 127.0.0.1:25300 read_file '{"path":"/bin/hello"}' --save hello.elf
@@ -12,11 +12,11 @@
 // Gaming-PC's token file with --gaming-pc (token.mjs: .config/bitsos-gaming-pc/token.txt below %USERPROFILE% or ~); it is never printed and
 // never in a URL. The answer is awaited timeout_ms + 30 s (the tool's own deadline plus
 // room), so long calls work.
-// MC-8b: --tls <key store> (pair.mjs made it; e.g. ~/.config/bitsos-mcp) speaks mutual TLS to the user-space MCP
-// service once it is paired: this host's key from the store, the Mini-PC's key pinned (pins/<host>.der). A
-// connection that shows another key is refused loudly before a byte is sent (exit 2). The token still goes along
-// (inside TLS): the kernel judges it as before. Without --tls everything is plain HTTP as before (the kernel's
-// own server always is).
+// MC-8b, wave 65: every call is mutual TLS with the key store pair.mjs made (--tls <dir>, default auto:
+// BITSOS_MCP_STORE, else bitsos-mcp/ next to the token file, else ~/.config/bitsos-mcp): this host's key from the
+// store, the machine's key pinned (pins/<host>.der). A connection that shows another key is refused loudly before
+// a byte is sent (exit 2). The token still goes along (inside TLS): the kernel judges it as before. There is no
+// plain way any more; the one plain request is the pairing itself (`plainRequest`, pair.mjs).
 // Exit code 0 when the tool did its work, 1 when it answered with an error (isError), 2 when BitsOS could not
 // be asked (not reachable, the token refused, an answer that is no MCP).
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -24,7 +24,7 @@ import { request } from 'node:http';
 import { connect as tlsConnect } from 'node:tls';
 import { fingerprint, KeyError, storeOf, tlsFor } from './mcp-keys.mjs';
 import { isMain } from './is-main.mjs';
-import { defaultTokenFile, tokenFileFor } from './token.mjs';
+import { defaultTokenFile, deskFiles } from './token.mjs';
 
 export const PROTOCOL = '2025-06-18';
 
@@ -78,12 +78,13 @@ function send(url, token, body, ms, tls) {
       const req = request(url, opts, (res) => {
         const parts = [];
         res.on('data', (d) => parts.push(d));
-        res.on('end', () => done({ status: res.statusCode, text: Buffer.concat(parts).toString('utf8') }));
+        res.on('end', () => done({ status: res.statusCode, headers: res.headers, text: Buffer.concat(parts).toString('utf8') }));
         res.on('error', failed);
       });
       req.on('error', failed);
       req.end(body);
     };
+    // Only the pairing goes without TLS (plainRequest).
     if (!tls) { go(null); return; }
     const u = new URL(url);
     pinnedSocket(tls, u.hostname, Number(u.port), ms).then(go, failed);
@@ -99,17 +100,25 @@ async function post(url, token, message, ms, tls) {
     if (e instanceof McpError) throw e;
     if (e.name === 'AbortError' || e.name === 'TimeoutError') throw new McpError('timeout', `no answer from BitsOS at ${url} within ${Math.round(ms / 1000)} s`);
     // Over TLS the service closes on a key it has not paired, after the handshake (TLS 1.3): say what that means.
-    const hint = tls ? ' over TLS: if it closes at once, this host\'s key is not paired there (or the service serves plain HTTP: drop --tls)' : '';
+    const hint = tls ? ' over TLS: if it closes at once, this host\'s key is not paired there' : '';
     throw new McpError('unreachable', `BitsOS does not answer at ${url} (${e.code ?? e.message})${hint}`);
   }
   if (res.status === 401) throw new McpError('token', 'BitsOS refused the token (401): it must be the token= of its CONFIG.TXT');
   if (res.status === 202) return null;
-  if (res.status === 403 && !tls) throw new McpError('answer', `BitsOS answered HTTP 403 at ${url}: under mcp=service plain HTTP carries only the pairing (pair.mjs); call with --tls <store> (or --tls auto)`);
+  if (res.status === 403 && !tls) throw new McpError('answer', `BitsOS answered HTTP 403 at ${url}: plain HTTP carries only the pairing, and this one was refused`);
   if (res.status !== 200) throw new McpError('answer', `BitsOS answered HTTP ${res.status} at ${url}`);
   let json;
   try { json = JSON.parse(res.text); } catch { throw new McpError('answer', 'BitsOS sent an answer that is no JSON'); }
   if (json.error) throw new McpError('answer', `BitsOS: ${json.error.message} (${json.error.code})`);
   return json.result;
+}
+
+// One raw POST of `body` over the pinned TLS connection -> { status, headers, text } (a test client that judges the
+// HTTP layer itself: host/tests/mcp/echt.mjs). McpError 'pin' for a store or pin that does not fit.
+export function postTls(host, token, body, { ms = 30000, tls = 'auto', tokenFile } = {}) {
+  let t;
+  try { t = tlsFor(storeOf(tls, tokenFile), host); } catch (e) { if (e instanceof KeyError) throw new McpError('pin', e.message); throw e; }
+  return send(mcpUrl(host), token, body, ms, t);
 }
 
 // MC-11: bitsinstall waits up to 20 s for /data before it reports; 45 s covers that and a slow start.
@@ -122,11 +131,12 @@ let grantsGaveUp = false;
 
 // initialize and notifications/initialized -> a session: url, server (name, version),
 // call(tool, args, ms) -> { isError, text, texts (each text part), image }, request(method, params) -> result.
-// tls: the key store of --tls (MC-8b), or undefined for plain HTTP.
-// grantWaitMs (MC-11, TLS only): how long to wait while the service says the grants are not loaded yet (0: not).
-export async function connect(host, { token, ms = 30000, tls, tokenFile, grantWaitMs = GRANT_WAIT_MS } = {}) {
+// tls: the key store of --tls (MC-8b; default auto). Wave 65: there is no plain session; a falsy tls is refused.
+// grantWaitMs (MC-11): how long to wait while the service says the grants are not loaded yet (0: not).
+export async function connect(host, { token, ms = 30000, tls = 'auto', tokenFile, grantWaitMs = GRANT_WAIT_MS } = {}) {
+  if (!tls) throw new McpError('pin', 'BitsOS\'s MCP speaks TLS only: give a key store (--tls DIR|auto)');
   let t;
-  try { t = tls ? tlsFor(storeOf(tls, tokenFile), host) : undefined; } catch (e) { if (e instanceof KeyError) throw new McpError('pin', e.message); throw e; }
+  try { t = tlsFor(storeOf(tls, tokenFile), host); } catch (e) { if (e instanceof KeyError) throw new McpError('pin', e.message); throw e; }
   const url = mcpUrl(host);
   let id = 0;
   const rpc = (method, params, wait = ms) => post(url, token, { jsonrpc: '2.0', id: ++id, method, params }, wait, t);
@@ -134,7 +144,7 @@ export async function connect(host, { token, ms = 30000, tls, tokenFile, grantWa
   if (!init?.protocolVersion) throw new McpError('answer', `${url} answered initialize without a protocol version: no MCP server`);
   await post(url, token, { jsonrpc: '2.0', method: 'notifications/initialized' }, ms, t);
   const session = {
-    url: t ? url.replace(/^http:/, 'https:') : url,
+    url: url.replace(/^http:/, 'https:'),
     server: init.serverInfo ?? {},
     request: (method, params, wait) => rpc(method, params, wait),
     async call(name, args = {}, wait = Math.max(ms, Number(args.timeout_ms ?? 0) + 30000)) {
@@ -144,11 +154,17 @@ export async function connect(host, { token, ms = 30000, tls, tokenFile, grantWa
       return { isError: r?.isError === true, text: texts.join(''), texts, image: content.find((c) => c.type === 'image') };
     },
   };
-  if (t && grantWaitMs > 0 && !grantsGaveUp) {
+  if (grantWaitMs > 0 && !grantsGaveUp) {
     const r = await waitGrants(session, grantWaitMs);
     if (!r.isError && r.text.startsWith(NOT_LOADED)) grantsGaveUp = true;
   }
   return session;
+}
+
+// connect's options from a tool's command line: the token, --tls and the key store's place (token.mjs deskFiles).
+export function deskOpts(opts, gamingPc) {
+  const f = deskFiles(opts, gamingPc);
+  return { token: readToken(f.token), tls: opts.tls, tokenFile: f.store };
 }
 
 // MC-11: the first words of access_status while the Mini-PC's installer has not handed the kernel its grants.
@@ -171,8 +187,8 @@ export async function waitGrants(session, limitMs, sleep = (ms) => new Promise((
   }
 }
 
-// MC-10: one plain JSON-RPC request without the MCP handshake (the pairing, which under mcp=service is the only
-// thing plain HTTP carries) -> the result; McpError otherwise.
+// MC-10: one plain JSON-RPC request without the MCP handshake: the pairing (pair.mjs), the only thing plain HTTP
+// carries and the only plain request of these tools -> the result; McpError otherwise.
 export function plainRequest(host, token, method, params, ms = 30000) {
   return post(mcpUrl(host), token, { jsonrpc: '2.0', id: 1, method, params }, ms, undefined);
 }
@@ -215,7 +231,7 @@ export async function upload(session, buf, path, { mode = '0644', parents = fals
   return { bytes: buf.length, ms: Date.now() - t0, fnv };
 }
 
-// The command line: <host[:port]> <tool> [json] [--token-file <path>] [--png <file>] [--save <file>] -> exit code
+// The command line: <host[:port]> <tool> [json] [--token-file <path>] [--png <file>] [--save <file>] [--tls DIR|auto] -> exit code
 async function main(argv) {
   const opts = {}, rest = [];
   for (let i = 0; i < argv.length; i++) {
@@ -225,9 +241,9 @@ async function main(argv) {
   }
   const [host, tool, json] = rest;
   if (!host || !tool || rest.length > 3 || Object.values(opts).includes(undefined)) {
-    console.error('usage: node mcp-call.mjs <host[:port]> <tool> [json arguments | @file.json] [--token-file <path>] [--png <file>] [--save <file>] [--tls <key store>] [--gaming-pc]\n'
-      + 'the token from BITSOS_TOKEN or --token-file (--gaming-pc: else from the Gaming-PC\'s token file, host/mcp/token.mjs); --tls: mutual TLS with the key store pair.mjs made (a directory, or auto:\n'
-      + 'BITSOS_MCP_STORE, else bitsos-mcp/ next to the token file, else ~/.config/bitsos-mcp)');
+    console.error('usage: node mcp-call.mjs <host[:port]> <tool> [json arguments | @file.json] [--token-file <path>] [--png <file>] [--save <file>] [--tls <key store>|auto] [--gaming-pc]\n'
+      + 'the token from BITSOS_TOKEN or --token-file (--gaming-pc: else from the Gaming-PC\'s token file, host/mcp/token.mjs); --tls: mutual TLS with the key store pair.mjs made (a directory, or auto,\n'
+      + 'the default: BITSOS_MCP_STORE, else bitsos-mcp/ next to the token file, else ~/.config/bitsos-mcp)');
     return 2;
   }
   let args = {};
@@ -242,7 +258,7 @@ async function main(argv) {
     if (typeof args !== 'object' || args === null || Array.isArray(args)) { console.error('the arguments must be a JSON object'); return 2; }
   }
   try {
-    const session = await connect(host, { token: readToken(tokenFileFor(opts['token-file'], opts['gaming-pc'])), tls: opts.tls, tokenFile: opts['token-file'] });
+    const session = await connect(host, deskOpts(opts));
     const r = await session.call(tool, args);
     if (opts.save && !r.isError) {
       let data;

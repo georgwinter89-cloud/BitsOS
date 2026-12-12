@@ -115,9 +115,19 @@ fn console_log_set(v: &str) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Sticks (Georg 28.11.2026): the mount points below /media, one per line; root writes one of them to eject it
+/// (`fs_fat::media::eject`; bitseject does for the file view, after its own checks).
+fn eject_set(v: &str) -> Result<(), Errno> {
+    let r = fs_fat::media::eject(v);
+    klog::event!(Info, "vfs", "sys_bitsos.set", name = "eject", errno = r.err().unwrap_or(0));
+    r
+}
+
 fn start() -> Result<(), &'static str> {
     register("loglevel", loglevel_get, loglevel_set);
     register("console_log", console_log_get, console_log_set);
+    register_ro("stick", fs_fat::stick::state_line);
+    register("eject", fs_fat::media::points, eject_set);
     Ok(())
 }
 kreg::initcall!(kreg::Level::Service, "sys-bitsos", start);
@@ -151,3 +161,28 @@ fn sys_bitsos() -> ktest::TestResult {
     Ok(())
 }
 ktest::ktest!("fs.sys.bitsos", Safe, sys_bitsos);
+
+/// `/sys/bitsos/stick` tells uid 1000 the boot stick's write decision as the FAT layer has it, and refuses writes.
+fn sys_stick() -> ktest::TestResult {
+    use alloc::format;
+    use ktest::kassert;
+    use vfs::abi::{O_RDONLY, O_WRONLY};
+    use vfs::ops::Ctx;
+    let ns = vfs::root_ns();
+    let subject = policy::Subject { program: policy::ProgramId(1), pid: 0x7fff_0000, uid: 1000, tree: 0 };
+    let user = Ctx { ns: &ns, root: ns.root_path(), cwd: ns.root_path(), cred: Cred { uid: 1000, gid: 1000 }, umask: 0o022, subject };
+    let path = b"/sys/bitsos/stick";
+    // The decision may end between two reads: the file's line is the state before or after its read.
+    let before = fs_fat::stick::state_line();
+    let r = user.open(None, path, O_RDONLY, 0).map_err(|e| format!("open as uid 1000: {e}"))?;
+    let mut buf = [0u8; 256];
+    let n = r.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+    let after = fs_fat::stick::state_line();
+    let got = core::str::from_utf8(&buf[..n]).map_err(|_| "the line is not UTF-8")?;
+    kassert!(got == format!("{before}\n") || got == format!("{after}\n"), "read {got:?}, the FAT layer says {before:?} / {after:?}");
+    let word = got.split_whitespace().next().unwrap_or("");
+    kassert!(["deciding", "rw", "ro", "none"].contains(&word), "unknown state {got:?}");
+    kassert!(user.open(None, path, O_WRONLY, 0).err() == Some(EACCES), "uid 1000 opened it for writing");
+    Ok(())
+}
+ktest::ktest!("fs.sys.stick", Safe, sys_stick);

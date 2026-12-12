@@ -25,10 +25,6 @@ pub const fn set_mute(iface: u8, unit: u8, channel: u8, on: bool) -> (Setup, [u8
     (request(IF_OUT, CS_CUR, MUTE, channel, unit, iface, 1), [on as u8])
 }
 
-pub const fn get_mute(iface: u8, unit: u8, channel: u8) -> Setup {
-    request(IF_IN, CS_CUR, MUTE, channel, unit, iface, 1)
-}
-
 pub const fn volume_range(iface: u8, unit: u8, channel: u8) -> Setup {
     request(IF_IN, CS_RANGE, VOLUME, channel, unit, iface, VOLUME_RANGE_BYTES)
 }

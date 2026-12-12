@@ -1,6 +1,9 @@
 //! `xtask stable-list`: reads every kept log for test results and writes `host/tests/stable.txt`, the tests that were
 //! never red in any of them and green in at least `--min-green` (CONTRACTS section 4 stays: the full gate runs them all).
 use crate::stable::{self, FILE};
+use crate::testreg::id::TestId;
+use crate::testreg::libtest::{Seen as LibSeen, Tracker};
+use crate::testreg::record::Outcome;
 use crate::util::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -13,7 +16,7 @@ const MAX_LOG_BYTES: u64 = 400 << 20;
 /// no test of that group is listed, so an interim boot keeps what it needs. Measured 13.11.: both fail in every boot
 /// without the stable `fs.` tests (also with every `mm.` test kept) and pass with only those kept in (about 52 s of
 /// the 291 s an interim plain boot saves). A test that sets up its own memory needs no line here.
-const NEEDS_EARLIER: &[(&str, &str)] = &[("mm.compact.restore", "fs."), ("mm.migrate.compact", "fs.")];
+pub(crate) const NEEDS_EARLIER: &[(&str, &str)] = &[("mm.compact.restore", "fs."), ("mm.migrate.compact", "fs.")];
 const MIN_LOG_AGE: std::time::Duration = std::time::Duration::from_secs(600);
 /// Deeper folders are build trees and copied stages, not logs.
 const MAX_DEPTH_SLASHES: usize = 9;
@@ -99,30 +102,25 @@ const SELF_SKIP_RED_FROM: &str = "2026-10-30";
 fn scan_log(text: &str) -> (Vec<Seen>, bool) {
     let mut out = Vec::new();
     let mut gate_log = false;
-    // The binary the `test ... ok` lines belong to: Some((Some(crate), target)) placed, Some((None, target)) old layout.
-    let mut bin: Option<(Option<String>, String)> = None;
+    // The binary the `test ... ok` lines belong to (the record hook reads them the same way).
+    let mut bin = Tracker::new(None);
     for l in text.lines() {
         if let Some(r) = ktest_line(l) {
             out.extend(ktest_seen(r));
-        } else if let Some((krate, _, target)) = stable::running_binary(l) {
-            bin = Some((krate, target));
-        } else if l.trim_start().starts_with("Doc-tests ") {
-            bin = None;
-        } else if let Some(r) = l.strip_prefix("test ") {
-            let Some((path, res)) = r.split_once(" ... ") else { continue };
-            let green = match res.trim_end() {
-                "ok" => true,
-                "FAILED" => false,
-                _ => continue,
+        } else if let Some(seen) = bin.line(l) {
+            let LibSeen::Test { id, outcome, .. } = seen else { continue };
+            let green = match outcome {
+                Outcome::Pass => true,
+                Outcome::Fail => false,
+                Outcome::Ignored => continue,
             };
-            if path.contains(' ') {
-                continue;
+            match id {
+                // Doc tests are left out of the list: `--interim` leaves tests out by `--skip`, which lists no doc test.
+                Ok(TestId::Host { target, .. }) if target.starts_with("doc:") => {}
+                Ok(id) => out.push(Seen::Result(id.to_string(), green)),
+                Err((t, path)) if !path.contains(' ') => out.push(Seen::Unplaced(t, path, green)),
+                Err(_) => {}
             }
-            out.push(match &bin {
-                Some((Some(k), t)) => Seen::Result(format!("host:{k}::{t}::{path}"), green),
-                Some((None, t)) => Seen::Unplaced(Some(t.clone()), path.to_string(), green),
-                None => Seen::Unplaced(None, path.to_string(), green),
-            });
         } else if let Some(steps) = summary_steps(l) {
             gate_log = true;
             out.extend(steps.into_iter().map(|(n, g)| Seen::Result(format!("step:{n}"), g)));
@@ -193,7 +191,9 @@ impl History {
 }
 
 /// The log files below `dirs`, the way the desk's scanner chose them (`*.log`, `*output*.txt`; no build trees).
-fn log_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+/// A folder or file that is gone (a run took it away since) is skipped; one that cannot be read is an error, since a red
+/// in it would never be seen and its test could be listed as stable.
+fn log_files(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     let mut todo: Vec<PathBuf> = dirs.to_vec();
     while let Some(d) = todo.pop() {
@@ -201,9 +201,11 @@ fn log_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         if ["/ref", "/deps", "/build/", "/.git", "/incremental"].iter().any(|x| ds.contains(x)) || ds.matches('/').count() > MAX_DEPTH_SLASHES {
             continue;
         }
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let Ok(ft) = e.file_type() else { continue };
+        let err = |e: std::io::Error| format!("stable-list: cannot list {}: {e}", d.display());
+        let Some(rd) = absent(std::fs::read_dir(&d)).map_err(err)? else { continue };
+        for e in rd {
+            let Some(e) = absent(e).map_err(err)? else { continue };
+            let Some(ft) = absent(e.file_type()).map_err(err)? else { continue };
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             if ft.is_dir() {
@@ -214,7 +216,7 @@ fn log_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 fn days_of(t: std::time::SystemTime) -> i64 {
@@ -244,15 +246,19 @@ pub fn digest(bytes: &[u8]) -> u64 {
 }
 
 /// Adds every log below `dirs` that `h` has not counted yet (a copy of a log counts once: same bytes). Not settled.
-pub fn read_logs(dirs: &[PathBuf], mut h: History) -> History {
-    for p in log_files(dirs) {
-        let Ok(md) = std::fs::metadata(&p) else { continue };
-        // A log still being written would count again, with another digest, once it is complete.
-        let fresh = md.modified().ok().and_then(|t| t.elapsed().ok()).is_none_or(|age| age < MIN_LOG_AGE);
+/// A log that went away since it was listed is skipped; one that cannot be read is an error (see `log_files`).
+pub fn read_logs(dirs: &[PathBuf], mut h: History) -> Result<History, String> {
+    for p in log_files(dirs)? {
+        let err = |e: std::io::Error| format!("stable-list: cannot read {}: {e}", p.display());
+        let Some(md) = absent(std::fs::metadata(&p)).map_err(err)? else { continue };
+        let mtime = md.modified().expect("Linux keeps an mtime");
+        // A log still being written would count again, with another digest, once it is complete. One stamped after
+        // now (the clock went back) counts as still being written.
+        let fresh = mtime.elapsed().ok().is_none_or(|age| age < MIN_LOG_AGE);
         if md.len() > MAX_LOG_BYTES || fresh {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&p) else { continue };
+        let Some(bytes) = absent(std::fs::read(&p)).map_err(err)? else { continue };
         let has = |m: &[u8]| bytes.windows(m.len()).any(|w| w == m);
         if !(has(b"KTEST ") || has(b"test result") || has(b"scenario") || has(b"GREEN") || has(b"RED")) {
             continue;
@@ -261,9 +267,9 @@ pub fn read_logs(dirs: &[PathBuf], mut h: History) -> History {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        h.add(scan_log(&text), md.modified().map_or(0, days_of));
+        h.add(scan_log(&text), days_of(mtime));
     }
-    h
+    Ok(h)
 }
 
 /// The list: never red, green in `min_green` logs or more, and runnable on its own in an interim run.
@@ -319,7 +325,7 @@ pub fn cmd_stable_list(root: &Path, mut a: Args) -> Result<(), String> {
     let dry = a.flag("--dry-run");
     let cache = a.value("--cache")?.map_or_else(|| xdir(root).join("stable-cache.tsv"), PathBuf::from);
     a.positionals()?;
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = env_var("HOME").unwrap_or_default();
     if dirs.is_empty() {
         dirs.push(PathBuf::from(SHARED_LOGS));
         if home.starts_with('/') {
@@ -328,16 +334,21 @@ pub fn cmd_stable_list(root: &Path, mut a: Args) -> Result<(), String> {
     }
     // Scripts and boots overwrite their run folders, so most logs live until the next run: what was read once stays
     // counted through the cache (`--cache`), and a red result stays red after its log is gone.
-    let old = std::fs::read_to_string(&cache).map(|t| History::parse_cache(&t)).unwrap_or_else(|_| Ok(History::default()))?;
+    // No cache yet: a first count. One that cannot be read is an error: the reds it holds would be lost.
+    let old = match read_or_absent(&cache)? {
+        Some(t) => History::parse_cache(&t)?,
+        None => History::default(),
+    };
     let known_before = old.files;
-    let mut h = read_logs(&dirs, old);
+    let mut h = read_logs(&dirs, old)?;
     if !dry {
-        let _ = std::fs::create_dir_all(cache.parent().unwrap_or(Path::new(".")));
+        let parent = cache.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         std::fs::write(&cache, h.cache_text()).map_err(|e| format!("{}: {e}", cache.display()))?;
     }
     println!("stable-list: {} logs counted, {} of them new; cache {}", h.files, h.files - known_before, cache.display());
     h.settle();
-    let st = select(&h, min_green, &stable::source_names(root), |s| root.join("host/tests").join(format!("{s}.sh")).is_file());
+    let st = select(&h, min_green, &stable::source_names(root)?, |s| root.join("host/tests").join(format!("{s}.sh")).is_file());
     let shown: Vec<String> = dirs.iter().map(|d| d.to_string_lossy().replacen(&home, "$HOME", usize::from(home.len() > 1))).collect();
     let (from, to) = h.span.map_or(("-".into(), "-".into()), |(a, b)| (date(a), date(b)));
     let header = vec![
@@ -356,9 +367,8 @@ pub fn cmd_stable_list(root: &Path, mut a: Args) -> Result<(), String> {
     let red: Vec<(&String, &Tally)> = h.tests.iter().filter(|(_, t)| t.red > 0).collect();
     println!("stable-list: {} logs, {} tests seen, {} ever red; listed {} host, {} ktest, {} scenario, {} step", h.files, h.tests.len(), red.len(), st.host.len(), st.ktest.len(), st.scenario.len(), st.step.len());
     let hist = xdir(root).join("stable-history.txt");
-    let _ = std::fs::create_dir_all(xdir(root));
     let table: String = h.tests.iter().map(|(k, t)| format!("{k}\t{}\t{}\n", t.green, t.red)).collect();
-    let _ = std::fs::write(&hist, table);
+    report(std::fs::create_dir_all(xdir(root)).and_then(|()| std::fs::write(&hist, table)), || format!("cannot write {}", hist.display()));
     println!("stable-list: every test with its green logs and red results: {}", hist.display());
     if dry {
         return Ok(());
@@ -373,7 +383,7 @@ mod tests {
     use super::*;
 
     const GATE: &str = "xtask: cargo test (host crates)\n     Running unittests src/lib.rs (target/debug/build/hidparse/1/out/hidparse-1)\n\
-        test tests::a ... ok\ntest tests::b ... FAILED\ntest tests::c ... ignored\n   Doc-tests hidparse\ntest src/lib.rs - f (line 3) ... ok\n\
+        test tests::a ... ok\ntest tests::b ... FAILED\ntest tests::c ... ignored\ntest tests::d ... ok <0.012s>\n   Doc-tests hidparse\ntest src/lib.rs - f (line 3) ... ok\n\
         KTEST start count=3 filter=\n[1.0] KTEST ok mm.alloc (3 ms)\nKTEST FAIL mm.free: 3 != 4\nKTEST note mm.map: nmi sample: Timeout\n\
         KTEST skip nv.irq: class Run(\"nv/10-nvme\") belongs to another run\nKTEST skip nv.x: no card\n\
         KTEST skip rb.nest: class Run(\"gate/nmi-nested\") belongs to another run\nKTEST skip old.x: class QemuOnly not allowed here\n\
@@ -388,6 +398,8 @@ mod tests {
         for want in [
             r("host:hidparse::src/lib.rs::tests::a", true),
             r("host:hidparse::src/lib.rs::tests::b", false),
+            // The record hook's `--report-time` lines count as before.
+            r("host:hidparse::src/lib.rs::tests::d", true),
             r("ktest:mm.alloc", true),
             r("ktest:mm.free", false),
             r("ktest:mm.map", false),
@@ -447,13 +459,33 @@ mod tests {
                 std::fs::File::options().write(true).open(dir.join(f)).unwrap().set_modified(old).unwrap();
             }
         }
-        let h = read_logs(std::slice::from_ref(&dir), History::default());
+        let h = read_logs(std::slice::from_ref(&dir), History::default()).unwrap();
         assert_eq!((h.files, h.tests["ktest:a.b"].red), (1, 0));
         // Read again with the cache: nothing new; the log deleted afterwards still counts.
-        let h = read_logs(std::slice::from_ref(&dir), h);
+        let h = read_logs(std::slice::from_ref(&dir), h).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        let h = read_logs(std::slice::from_ref(&dir), h);
+        let h = read_logs(std::slice::from_ref(&dir), h).unwrap();
         assert_eq!((h.files, h.tests["ktest:a.b"].green), (1, 1));
+    }
+
+    /// Made honest: a log folder or log that cannot be read is an error; a red in it could otherwise list its test as
+    /// stable. One that is gone (a run took it away) is passed over.
+    #[test]
+    fn an_unreadable_log_is_an_error_and_a_gone_one_is_not() {
+        let dir = std::env::temp_dir().join(format!("xtask-history-shut-{}", std::process::id()));
+        crate::util::unstick(&dir);
+        let shut = dir.join("lane/runs");
+        crate::util::unreadable_dir(&shut);
+        assert!(read_logs(std::slice::from_ref(&dir), History::default()).unwrap_err().contains("cannot list"));
+        std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let log = shut.join("a.log");
+        std::fs::write(&log, "KTEST FAIL a.b: x\n").unwrap();
+        std::fs::File::options().write(true).open(&log).unwrap().set_modified(std::time::SystemTime::now() - 2 * MIN_LOG_AGE).unwrap();
+        crate::util::unreadable(&log);
+        assert!(read_logs(std::slice::from_ref(&dir), History::default()).unwrap_err().contains("cannot read"));
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(read_logs(&[dir.join("gone")], History::default()).unwrap().files, 0);
+        crate::util::unstick(&dir);
     }
 
     #[test]
@@ -520,5 +552,25 @@ mod tests {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(20405), "2025-11-13");
         assert_eq!(date(-1), "1969-12-31");
+    }
+
+    /// Made honest: a cache that cannot be read is an error; the reds it holds would be lost and their tests listed
+    /// stable. No cache is a first count.
+    #[test]
+    fn an_unreadable_cache_is_an_error() {
+        let d = std::env::temp_dir().join(format!("xt-stable-cache-{}", std::process::id()));
+        crate::util::unstick(&d);
+        std::fs::create_dir_all(d.join("logs")).unwrap();
+        let cache = d.join("cache.tsv");
+        let run = |root: &Path| {
+            let a = ["--cache".into(), cache.display().to_string(), "--logs".into(), d.join("logs").display().to_string(), "--dry-run".into()];
+            cmd_stable_list(root, Args::new(a.to_vec()))
+        };
+        std::fs::write(&cache, "").unwrap();
+        crate::util::unreadable(&cache);
+        assert!(run(&d).unwrap_err().contains("cache.tsv"));
+        std::fs::remove_file(&cache).unwrap();
+        run(&d).unwrap();
+        crate::util::unstick(&d);
     }
 }

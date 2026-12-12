@@ -96,8 +96,7 @@ impl Json {
     pub fn str(s: &str) -> Json {
         Json::Str(String::from(s))
     }
-    /// G0 API: callers in no_std crates use it without importing `ToString`.
-    #[allow(clippy::inherent_to_string)]
+    #[allow(clippy::inherent_to_string, reason = "G0 API: callers in no_std crates use it without importing ToString")]
     pub fn to_string(&self) -> String {
         let mut s = String::new();
         self.write_to(&mut s);

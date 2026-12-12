@@ -11,6 +11,8 @@ pub fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// A number knob; one that is set but not a number ends the test build with the reason (a mistyped knob would
+/// make a test check something else).
 pub fn millis(name: &str) -> Option<u64> {
-    var(name).and_then(|v| v.parse().ok())
+    var(name).map(|v| v.parse().unwrap_or_else(|_| panic!("{name}={v:?}: not a number")))
 }

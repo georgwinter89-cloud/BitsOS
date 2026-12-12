@@ -1,23 +1,23 @@
 //! GX-3 kernel glue: the scanout pair of the attached display (`scanout::Scanout` over `DcnRegs`, the kernel
 //! clock, the live GOP framebuffer's window for A0 and a new write-combining window for A1), taken over when the
 //! PCI binder probes the 780M's display function (boot thread, after the scan, no lock held: the attach reads PCI
-//! configuration and a settle may sleep up to 50 ms), installed into gopfb's fbdev (`gopfb::fbdev::flip`) by an
-//! initcall, and its Quiesce (Reload/reboot/panic: A0 back if GX flipped). QEMU has no such function: nothing
-//! binds, fbdev copies into the GOP framebuffer (the text console's picture, no engine).
+//! configuration and a settle may sleep up to 50 ms), installed into gopfb's fbdev (`gopfb::fbdev::flip`) once it
+//! was taken over, when the 780M shows the console's picture (`consoleslot`, wave 47: the card's start installs its
+//! own on the Gaming-PC; before, an initcall installed this one on every machine), and its Quiesce
+//! (Reload/reboot/panic: A0 back if GX flipped). QEMU has no such function: nothing binds, gopfb's slot stays empty
+//! and fbdev copies into the GOP framebuffer (the text console's picture, no engine).
 
 use crate::attach::{self, BACK_OFFSET, Regs};
 use crate::cursor::{self, CursorError, Shape};
 use crate::dcn::{DcnError, DcnRegs};
-use crate::flip::Rw;
+use crate::flip::{Dcn314, Rw};
 use crate::gpu::Gpu;
 use crate::layout as l;
+use crate::scanflip::Flips;
 use crate::scanout::{self, Clock, Scanout, Timing};
 use alloc::string::String;
 use alloc::sync::Arc;
-use devmodel::DevError;
-use devmodel::display::{DisplayDevice, Fence};
 use gopfb::GopFb;
-use gopfb::fbdev::flip::{CursorError as FbCursorError, DirectBuffer, DirectFrame, FlipError, ScanoutFlip, Vblank};
 
 /// The register owner as the flip sequences see it.
 pub struct Live(pub &'static DcnRegs);
@@ -57,10 +57,22 @@ pub fn get() -> Option<&'static KScanout> {
 }
 
 /// Takes the display over on first use. Thread context with no lock held, after the PCI scan (the binder's
-/// probe; the MCP tool and the ktests call it too, later).
+/// probe; the MCP tool and the ktests call it too, later). The first take-over installs gopfb's flip engine.
 pub fn attach() -> Option<&'static KScanout> {
-    crate::devs::registry().first(crate::devs::Family::Phoenix)?.scanout.get_or_init(build).as_ref()
+    let d = crate::devs::registry().first(crate::devs::Family::Phoenix)?;
+    let s = d.scanout.get_or_init(build).as_ref()?;
+    INSTALLED.get_or_init(|| {
+        let r = crate::consoleslot::take(d, install);
+        if let Err(why) = &r {
+            klog::event!(Warn, "dcn", "flip.not_installed", why = why.as_str(); "the 780M flips, but gopfb's frames do not go through it");
+        }
+        r
+    });
+    Some(s)
 }
+
+/// gopfb's slot as the 780M's take-over found it (tried once).
+static INSTALLED: ksync::Once<Result<(), String>> = ksync::Once::new();
 
 fn refuse(why: &str) -> Option<KScanout> {
     klog::event!(Info, "dcn", "flip.off", why = why; "no page flips: the display keeps the copy path");
@@ -198,77 +210,11 @@ impl devmodel::Quiesce for FlipQuiesce {
 }
 
 /// gopfb's view (`gopfb::fbdev::flip`).
-struct Provider;
-
-impl ScanoutFlip for Provider {
-    fn ready(&self) -> bool {
-        get().is_some()
-    }
-    fn active(&self) -> bool {
-        get().is_some()
-    }
-    fn present_shown(&self, src: &[u32], stride: u32, rect: (u32, u32, u32, u32)) -> Result<Fence, DevError> {
-        get().ok_or(DevError::Unsupported)?.present_shown(src, stride, rect)
-    }
-    fn begin(&self, src: &[u32], stride: u32) -> Result<&dyn DisplayDevice, FlipError> {
-        let d: &dyn DisplayDevice = get().ok_or(FlipError::Off)?.begin(src, stride)?;
-        Ok(d)
-    }
-    fn commit(&self) -> Result<u64, FlipError> {
-        get().ok_or(FlipError::Off)?.commit()
-    }
-    fn wait(&self, seq: u64) -> Result<(), FlipError> {
-        get().ok_or(FlipError::Off)?.wait(seq)
-    }
-    fn vblank(&self) -> Option<Vblank> {
-        get()?.vblank()
-    }
-    fn direct_buffer(&self, window: usize) -> Option<DirectBuffer> {
-        get()?.direct_buffer(window)
-    }
-    fn direct_begin(&self) -> Result<DirectFrame, FlipError> {
-        get().ok_or(FlipError::Off)?.direct_begin()
-    }
-    fn direct_flip(&self, window: usize) -> Result<u64, FlipError> {
-        get().ok_or(FlipError::Off)?.direct_flip(window)
-    }
-    fn shown(&self) -> Option<usize> {
-        Some(get()?.shown())
-    }
-    fn read_window(&self, window: usize, rect: (u32, u32, u32, u32), dst: &mut [u32]) -> bool {
-        get().is_some_and(|s| s.read_window(window, rect, dst))
-    }
-    fn cursor_ready(&self) -> bool {
-        cursor_ready()
-    }
-    fn cursor_image(&self, w: u32, h: u32, hot: (u32, u32), straight: bool, px: &[u32], at: (i32, i32)) -> Result<(), FbCursorError> {
-        let alpha = if straight { cursor::Alpha::Straight } else { cursor::Alpha::Premultiplied };
-        let shape = Shape::new(w, h, hot.0, hot.1, alpha).map_err(fb_cursor_error)?;
-        cursor_image(shape, px, at).map_err(fb_cursor_error)
-    }
-    fn cursor_move(&self, at: (i32, i32)) -> Result<(), FbCursorError> {
-        cursor_move(at).map_err(fb_cursor_error)
-    }
-    fn cursor_hide(&self) -> Result<(), FbCursorError> {
-        cursor_hide().map_err(fb_cursor_error)
-    }
-}
-
-fn fb_cursor_error(e: CursorError) -> FbCursorError {
-    match e {
-        CursorError::NoDevice(_) => FbCursorError::NoDevice,
-        CursorError::Invalid(_) => FbCursorError::Invalid,
-        CursorError::Busy => FbCursorError::Busy,
-        CursorError::Reg(_) => FbCursorError::Failed,
-    }
-}
-
-static PROVIDER: Provider = Provider;
+static PROVIDER: Flips<Live, KClock, Dcn314> = Flips::new(get);
 
 fn install() -> Result<(), &'static str> {
     if gopfb::fbdev::flip::install(&PROVIDER) { Ok(()) } else { Err("another flip engine is installed") }
 }
-kreg::initcall!(kreg::Level::Device, "amdgpu.flip", install);
 
 /// The 780M's display function (Phoenix 1002:15BF, Phoenix 2 1002:1900; `ip::known_blocks`). No class match:
 /// other display functions (QEMU's VGA) never reach this probe.

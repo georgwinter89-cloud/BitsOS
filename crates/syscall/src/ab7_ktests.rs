@@ -10,6 +10,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use ktest::{TestResult, kassert, ktest};
+use crate::ktest_kit::have;
 use uapi::errno::*;
 
 const SEC: u64 = 1_000_000_000;
@@ -19,10 +20,6 @@ const KNOWN: &str = include_str!("../../../user/abi-tests/expected/ab7.known");
 pub(crate) fn text(path: &str) -> Result<String, String> {
     let b = vfs::root_ns().read_file(path, 1 << 20).map_err(|e| format!("{path}: errno {e}"))?;
     String::from_utf8(b).map_err(|_| format!("{path}: not UTF-8"))
-}
-
-pub(crate) fn have(path: &str) -> bool {
-    vfs::root_ns().lookup(path).is_ok()
 }
 
 fn held(argv: &[&str], env: &[&str]) -> Result<Arc<proc::Process>, String> {
@@ -66,6 +63,30 @@ fn memory_numbers(status: &str, statm: &str, maps: &str, smaps: &str, roll: &str
 }
 
 ktest!("ab7.proc.pid_files", Safe, pid_files);
+
+/// What /proc shows of MAP_NORESERVE and MAP_GROWSDOWN (overcommit mode 0, the default): smaps' VmFlags of a
+/// VM_NORESERVE mapping say `nr` and not `ac` (fs/proc/task_mmu.c `show_smap_vma_flags`), and a VM_GROWSDOWN
+/// mapping counts in VmStk (Linux `is_stack_mapping`).
+fn noreserve_and_stack() -> TestResult {
+    const P: u64 = 4096;
+    let mut h = crate::ktest_kit::Held::new("ab7-vmflags")?;
+    let dir = format!("/proc/{}", h.p.pid);
+    let nr = h.call(uapi::nr::MMAP, &[0, 8 * P, 3, 0x22 | mm::linux::MAP_NORESERVE, u64::MAX, 0]);
+    kassert!(nr > 0, "mmap MAP_NORESERVE: {nr}");
+    let smaps = text(&format!("{dir}/smaps"))?;
+    let head = format!("{:08x}-", nr);
+    let flags = smaps.lines().skip_while(|l| !l.starts_with(&head)).find_map(|l| l.strip_prefix("VmFlags:")).ok_or_else(|| format!("no VmFlags for {head}: {smaps}"))?;
+    let words: Vec<&str> = flags.split_whitespace().collect();
+    kassert!(words.contains(&"nr") && !words.contains(&"ac"), "VmFlags of a MAP_NORESERVE mapping: {flags:?}");
+    let stk = || text(&format!("{dir}/status")).and_then(|s| kb_of(&s, "VmStk").ok_or_else(|| format!("no VmStk: {s}")));
+    let before = stk()?;
+    let g = h.call(uapi::nr::MMAP, &[0, 8 * P, 3, 0x22 | mm::linux::MAP_GROWSDOWN, u64::MAX, 0]);
+    kassert!(g > 0, "mmap MAP_GROWSDOWN: {g}");
+    let after = stk()?;
+    kassert!(after == before + 32, "VmStk {before} kB -> {after} kB after an 8-page MAP_GROWSDOWN mapping");
+    Ok(())
+}
+ktest!("ab7.proc.noreserve_and_stack", Safe, noreserve_and_stack);
 /// Every name of /proc/<pid> and the content the kernel can check without the program running.
 fn pid_files() -> TestResult {
     if !have("/bin/hello") {

@@ -52,6 +52,7 @@ impl CpuTimes {
 static USER_MARKED: AtomicBool = AtomicBool::new(false);
 
 /// Whether any thread ever marked user mode (the proc side calls `user_enter`).
+/// Ktest seam: used by syscall's ktests.
 pub fn user_marked() -> bool {
     USER_MARKED.load(Ordering::Relaxed)
 }

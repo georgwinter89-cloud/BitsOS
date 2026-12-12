@@ -51,7 +51,7 @@ fn head_reads_klogs_rendering() {
 #[test]
 fn quiet_console_shows_warnings_and_important_events_only() {
     let noise = [
-        line(Level::Info, "mcp", "http.request", "peer=192.168.100.20 method=POST path=/mcp"),
+        line(Level::Info, "mcp", "svc.call", "tool=hw_info peer=192.168.100.20:4000 result=ok"),
         line(Level::Info, "net", "tcp.listen", "port=8765"),
         line(Level::Info, "mm", "report", "free_mb=30000"),
         line(Level::Info, "usb", "device.attached", "slot=1"),
@@ -65,7 +65,7 @@ fn quiet_console_shows_warnings_and_important_events_only() {
         line(Level::Info, "net", "link.up", "ifname=igc0 speed_mbps=1000"),
         line(Level::Info, "net", "iface.link_up", "ifname=igc0"),
         line(Level::Info, "net", "dhcp.lease", "addr=192.168.100.113/24"),
-        line(Level::Info, "mcp", "server.start", "port=8765"),
+        line(Level::Info, "mcp", "gate.armed", "mode=service port=8765"),
         line(Level::Info, "watchdog", "armed", "timeout_s=60"),
         line(Level::Info, "ul", "init.start", "path=/bin/init"),
         line(Level::Info, "kexec", "reload.requested", ""),

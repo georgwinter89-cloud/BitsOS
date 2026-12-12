@@ -313,12 +313,12 @@ impl<H: Hw> Controller<H> {
         self.codecs.lock().clone()
     }
     /// (timeouts, strays) of the command link.
-    pub fn link_stats(&self) -> (u64, u64) {
+    pub(crate) fn link_stats(&self) -> (u64, u64) {
         self.link.lock().as_ref().map_or((0, 0), |l| (l.timeouts, l.strays))
     }
 
     /// What the last bring-up found running and stopped first (`hda.stale_dma`): stream descriptors, rings.
-    pub fn last_stale(&self) -> (u32, bool) {
+    pub(crate) fn last_stale(&self) -> (u32, bool) {
         (self.stale_streams.load(Ordering::Acquire), self.stale_rings.load(Ordering::Acquire))
     }
 
@@ -477,11 +477,6 @@ impl<H: Hw> Controller<H> {
                 "the engine did not stop: buffer held until the next link reset");
         }
         self.kept.lock().push(m);
-    }
-
-    /// Buffers held for a stuck engine (tests).
-    pub fn kept_buffers(&self) -> usize {
-        self.kept.lock().len()
     }
 
     /// Streams open now (SN-13 w25: the `snd` status tells "HDMI sound on" (`streaming`) from a DMA stream).

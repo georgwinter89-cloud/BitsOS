@@ -120,7 +120,9 @@ fn new_file(c: &Caller<'_>, key: i32, size: u64, flg: i32) -> Result<Arc<OpenFil
         return Err(EINVAL);
     }
     let name = alloc::format!("SYSV{:08x}", key as u32);
-    vfs::memfd::create_sysv(name.as_bytes(), size, flg & SHM_NORESERVE != 0, c.cred.fs())
+    // shm.c:764: "Do not allow no accounting for OVERCOMMIT_NEVER, even if it's asked for".
+    let noreserve = flg & SHM_NORESERVE != 0 && mm::overcommit::honours_noreserve(mm::overcommit::mode());
+    vfs::memfd::create_sysv(name.as_bytes(), size, noreserve, c.cred.fs())
 }
 
 /// shmget (`ksys_shmget`, `newseg` shm.c:703).

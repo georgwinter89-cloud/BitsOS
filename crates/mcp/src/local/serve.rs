@@ -137,6 +137,10 @@ impl Local {
                         break "no memory for the message";
                     }
                     buf.extend_from_slice(&chunk[..n]);
+                    // The message that was unfinished ends here: its call is not timed by the line deadline.
+                    if chunk[..n].contains(&b'\n') {
+                        conn.begun_ns.store(0, Ordering::Release);
+                    }
                 }
             }
             let mut start = 0;
@@ -167,6 +171,12 @@ impl Local {
             }
             buf.drain(..start);
             scanned = buf.len();
+            // A part of the next message is here: its time runs (the watchdog ends it at `LINE_WAIT_NS`).
+            if buf.is_empty() {
+                conn.begun_ns.store(0, Ordering::Release);
+            } else if conn.begun_ns.load(Ordering::Acquire) == 0 {
+                conn.begun_ns.store(self.env.now_ns().max(1), Ordering::Release);
+            }
             if buf.len() > LINE_MAX {
                 break self.too_long(&conn, buf.len());
             }

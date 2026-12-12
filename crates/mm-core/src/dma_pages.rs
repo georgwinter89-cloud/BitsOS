@@ -29,6 +29,7 @@ pub static KEPT_IRQ_OFF: AtomicU64 = AtomicU64::new(0);
 static LIVE_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 /// Frames all sets hold now (see `LIVE_FRAMES`).
+/// Ktest seam: used by the ktests of mm and drm.
 pub fn live_frames() -> u64 {
     LIVE_FRAMES.load(Ordering::Relaxed)
 }

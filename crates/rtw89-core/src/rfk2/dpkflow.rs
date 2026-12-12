@@ -62,7 +62,7 @@ fn dpk_main<B: Bus + ?Sized>(
     dpk_kip_preset(bus, st, phy, path, kidx)?;
     dpk_kip_set_rxagc(bus, st, phy, path)?;
     dpk_table_select(bus, path, kidx, gain)?;
-    txagc = dpk_agc(bus, st, phy, path, kidx, txagc, false, c)?;
+    txagc = dpk_agc(bus, st, phy, path, kidx, txagc, c)?;
     let is_fail = txagc == DPK_TXAGC_INVAL;
     if is_fail {
         let p = path as usize; // slot() checked the path

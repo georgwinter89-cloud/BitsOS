@@ -61,7 +61,7 @@ pub fn new_socket(stack: &Stack, rx: usize, tx: usize) -> Result<stcp::Socket<'s
 }
 
 /// TCP tuning (NW-4), applied to every new socket and again to a kept socket before it listens once more (smoltcp's
-/// `listen` resets the connection state, not these settings):
+/// `listen` resets the connection state, not these settings; `tune_listen` also turns keep-alive off):
 /// - 30 s without progress end a connection (`stall_rule` narrows it to "waiting for the peer");
 /// - Nagle off: request/answer traffic (MCP) must not wait for Nagle + delayed ACK; bulk senders write large blocks;
 /// - Reno (Cubic needs f64, no SSE in the kernel, R10);
@@ -79,9 +79,12 @@ pub(crate) fn tune(s: &mut stcp::Socket<'static>) {
 /// Nagle sends the tail of a request only after our ACK of the segment before (node/Windows), and an answer must
 /// not wait for that. Costs one bare ACK per request segment; outgoing connections (downloads) ACK at once only
 /// in Linux's quick mode (NW-10, `quickack`) and keep the delay after it, which halves the ACKs of a bulk transfer.
+/// Keep-alive goes off: a kept socket (the reserve) may carry a connection that set SO_KEEPALIVE, and smoltcp's
+/// `listen` keeps it; the accepted connection takes it from its listener only (`InetSock::accept`), as on Linux.
 pub(crate) fn tune_listen(s: &mut stcp::Socket<'static>) {
     tune(s);
     s.set_ack_delay(None);
+    s.set_keep_alive(None);
 }
 
 /// TSval in milliseconds of the kernel clock (RFC 7323 §5.4: 1 ms to 1 s per tick). The clock restarts with every
@@ -93,7 +96,9 @@ fn tsval() -> u32 {
 pub struct SmolStream {
     /// NW-7: this connection's own wake-up (smoltcp's waker), so a wait sleeps until its connection changed.
     wake: Arc<SockWake>,
-    waker: Waker,
+    /// smoltcp's receive and send wakers (`SockWake::wakers`): each wakes the program socket with its key.
+    rx_waker: Waker,
+    tx_waker: Waker,
     stack: &'static Stack,
     iface: Arc<Iface>,
     handle: SocketHandle,
@@ -145,8 +150,10 @@ fn addr(e: IpEndpoint) -> SockAddr {
 impl SmolStream {
     fn new(stack: &'static Stack, iface: Arc<Iface>, handle: SocketHandle, local: SockAddr, peer: SockAddr, kept: bool, quick: bool) -> Self {
         let wake = SockWake::new(stack.wakes.clone());
+        let (rx_waker, tx_waker) = wake.wakers();
         SmolStream {
-            waker: Waker::from(wake.clone()),
+            rx_waker,
+            tx_waker,
             wake,
             kept,
             stack,
@@ -187,13 +194,9 @@ impl SmolStream {
         s
     }
 
-    /// Names the owner; a program's connection wakes `inet::READY` from its first change on (NW-7 fixer: not
-    /// only after the socket layer's first look).
+    /// Names the owner (its connection records name that program).
     fn own(&self, who: policy::Subject) {
         *self.subject.lock() = who;
-        if who != policy::Subject::KERNEL {
-            self.wake.set_prog(true);
-        }
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut stcp::Socket<'static>) -> R) -> R {
@@ -220,7 +223,7 @@ impl SmolStream {
                 _ if !s.may_recv() => Ok(Some(0)),
                 _ => {
                     // Under the same lock as the look: a segment after it wakes this connection.
-                    s.register_recv_waker(&self.waker);
+                    s.register_recv_waker(&self.rx_waker);
                     Ok(None)
                 }
             }
@@ -301,7 +304,7 @@ impl TcpStream for SmolStream {
                 if s.can_send() {
                     s.send_slice(&buf[off..]).map_err(|_| NetError::ConnectionReset)
                 } else {
-                    s.register_send_waker(&self.waker);
+                    s.register_send_waker(&self.tx_waker);
                     Ok(0)
                 }
             })?;
@@ -337,8 +340,8 @@ impl TcpStream for SmolStream {
         if !self.reset.swap(true, Ordering::AcqRel) {
             self.with(|s| s.abort());
             self.stack.kick();
-            self.wake.fire();
-            self.stack.wake_sockets();
+            self.wake.changed();
+            self.stack.wake_kernel_waiters();
         }
     }
 
@@ -555,11 +558,10 @@ impl crate::conn::Conn for SmolStream {
     fn state(&self) -> crate::conn::ConnState {
         let reset = self.reset.load(Ordering::Acquire);
         // NW-7: the socket layer's waits and polls look here first (kernel users never call `state`): the
-        // wakers make the next change wake `inet::READY`.
-        self.wake.set_prog(true);
+        // wakers make the next change wake the owning socket's queue (`set_wait_queue`).
         let (st, can_recv, may_recv, can_send) = self.with(|s| {
-            s.register_recv_waker(&self.waker);
-            s.register_send_waker(&self.waker);
+            s.register_recv_waker(&self.rx_waker);
+            s.register_send_waker(&self.tx_waker);
             (s.state(), s.can_recv(), s.may_recv(), s.can_send())
         });
         if matches!(st, State::CloseWait | State::LastAck | State::Closing | State::TimeWait) {
@@ -635,8 +637,8 @@ impl crate::conn::Conn for SmolStream {
         self.own(who);
     }
 
-    fn change_seq(&self) -> Option<u64> {
-        Some(self.wake.seq())
+    fn set_wait_queue(&self, q: Arc<vfs::poll::PollQueue>) {
+        self.wake.set_prog(q);
     }
 
     fn on_established(&self) -> Option<crate::conn::Opened> {

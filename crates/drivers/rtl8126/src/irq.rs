@@ -1,5 +1,6 @@
 //! Which interrupt bits matter (`rtl_set_irq_mask`, M:5321-5327). Linux runs this card on one vector, and so will
-//! this driver once it stops polling; the mask and acknowledge writes are `seq::MASK_ACK` and `seq::IRQ_ON`.
+//! this driver once it stops polling; the mask and acknowledge write is `seq::MASK_ACK`, the enable would be
+//! `rtl_irq_enable` (M:1661), `IRQ_MASK` into INTR_MASK.
 
 pub const RX_OK: u32 = 0x0001; // M:469
 pub const RX_ERR: u32 = 0x0002; // M:468

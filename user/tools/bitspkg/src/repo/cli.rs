@@ -6,12 +6,11 @@ use super::download::Fetcher;
 use super::refresh::{self, Outcome, Refresh};
 use super::search;
 use super::sources::{self, Config};
-use crate::settings::Settings;
 use crate::store::Store;
 use std::path::Path;
 
 fn now() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    crate::unix_now().as_secs() as i64
 }
 
 /// `NAME VALUE` taken out of `a`; NAME without a value is an error (never silently the defaults, R9).
@@ -26,10 +25,9 @@ pub fn config(st: &Store, file: Option<&str>) -> Result<Config, String> {
     if let Some(f) = file {
         return sources::from_file(Path::new(f));
     }
-    match st.hooks.settings_socket() {
-        Some(sock) => {
-            let s = Settings { socket: sock.to_path_buf() };
-            match sources::from_settings(&s) {
+    match st.hooks.settings() {
+        Some(s) => {
+            match sources::from_settings(s) {
                 Ok(c) => Ok(c),
                 Err(e) => {
                     refresh::event("pkg.sources.defaults", &[("reason", &e)]);
@@ -59,14 +57,34 @@ pub fn refresh_all(st: &Store, cfg: &Config, fetcher: &Fetcher) -> Result<Vec<re
     Refresh { root: st.root.clone(), fetcher, verifier, now: now() }.run(cfg)
 }
 
-pub fn run(st: &Store, cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
-    let file = take_opt(&mut a, "--sources")?;
+/// The options of the repository commands.
+struct RepoFlags {
+    file: Option<String>,
+    reset: Vec<String>,
+    repo_flag: bool,
+    scripts_flag: bool,
+    check_flag: bool,
+    /// `--with DEP` (repeatable): Zusätze of `install` and `plan install` (CR-PK-7a-2).
+    with: Vec<String>,
+}
+
+/// The options taken out of `a` (`--from-repo` only marks an install as one from the repositories); one that does
+/// not belong to `cmd`, or that this list does not know, is an error.
+fn repo_flags(cmd: &str, a: &mut Vec<String>) -> Result<RepoFlags, String> {
+    let file = take_opt(a, "--sources")?;
     let mut reset = Vec::new();
-    while let Some(r) = take_opt(&mut a, "--reset")? {
+    while let Some(r) = take_opt(a, "--reset")? {
         reset.push(r);
     }
     if !reset.is_empty() && cmd != "refresh" {
         return Err("--reset gehört zu bitspkg refresh".into());
+    }
+    let mut with = Vec::new();
+    while let Some(w) = take_opt(a, "--with")? {
+        with.push(w);
+    }
+    if !with.is_empty() && !matches!(cmd, "install" | "plan") {
+        return Err("--with gehört zu bitspkg install und plan install".into());
     }
     let mut flag = |f: &str| {
         let n = a.len();
@@ -75,7 +93,7 @@ pub fn run(st: &Store, cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
     };
     let repo_flag = flag("--repo");
     let scripts_flag = flag("--scripts");
-    let _from_repo = flag("--from-repo");
+    flag("--from-repo");
     let check_flag = flag("--check");
     if check_flag && cmd != "update" {
         return Err("--check gehört zu bitspkg update".into());
@@ -83,6 +101,12 @@ pub fn run(st: &Store, cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
     if let Some(x) = a.iter().find(|x| x.starts_with("--")) {
         return Err(format!("unknown option {x}"));
     }
+    Ok(RepoFlags { file, reset, repo_flag, scripts_flag, check_flag, with })
+}
+
+// After the options, one match over the repository commands: a flat table (each arm one command), kept whole.
+pub fn run(st: &Store, cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
+    let RepoFlags { file, reset, repo_flag, scripts_flag, check_flag, with } = repo_flags(cmd, &mut a)?;
     match (cmd, a.len()) {
         ("vercmp", 2) => {
             println!("{}", super::vercmp::vercmp(&a[0], &a[1]));
@@ -97,6 +121,10 @@ pub fn run(st: &Store, cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
             }
             let rs = refresh_all(st, &cfg, &Fetcher::standard())?;
             print!("{}", refresh::render(&rs, now()));
+            // PK-F: a program from a file installed while no list was loaded is checked against the lists now.
+            for l in super::localpkg::clash_lines(st, &search::indexes(&st.root, &cfg).0) {
+                println!("{l}");
+            }
             let bad = rs.iter().filter(|r| matches!(r.outcome, Outcome::Refused(_))).count();
             Ok(if bad > 0 { 1 } else { 0 })
         }
@@ -113,7 +141,11 @@ pub fn run(st: &Store, cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
                         let stale = if days > refresh::STALE_DAYS { ", veraltet" } else { "" };
                         format!("{} Pakete, neuestes vom {} ({days} Tage{stale})", i.pkgs.len(), search::date(i.newest))
                     }
-                    Err(_) => "noch nicht geladen".into(),
+                    // No database yet; one that cannot be loaded shows the same, its reason as an event.
+                    Err(e) => {
+                        refresh::event("pkg.sources.db_unreadable", &[("repo", &s.name), ("reason", &e)]);
+                        "noch nicht geladen".into()
+                    }
                 };
                 println!("{}: {state}; Datenbank-Signatur {}, Paket-Signatur {}, Schlüsselbund {}{cpu}", s.name, s.sig_db.name(), s.sig_pkg.name(), s.keyring);
                 println!("  Server: {}", s.servers.join(" "));
@@ -159,9 +191,31 @@ pub fn run(st: &Store, cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
             print!("{}", rep.text());
             Ok(if rep.failed > 0 { 1 } else { 0 })
         }
+        ("install", 1) if super::localpkg::is_package_file(&a[0]) => {
+            // PK-F: the file is read once into root's own copy, as bitspkgd does, and the copy is installed: the
+            // owner of the folder the file lies in cannot change the bytes between the check and the install.
+            let cfg = config(st, file.as_deref())?;
+            let path = Path::new(&a[0]);
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&a[0]);
+            let opened = crate::fsx::open_regular(path).and_then(|f| f.metadata().map(|m| (m.len(), f)).map_err(|e| crate::fsx::err(path, e)));
+            let read = opened
+                .map_err(|e| crate::kind::Refusal::new(crate::kind::Kind::Unreadable, e))
+                .and_then(|(size, f)| super::localpkg::take_copy(Box::new(f), size, name, &super::localpkg::copies_dir(&st.root), super::localpkg::unpack_room(st)?, Box::new(|_| true)));
+            let (copy, facts) = match read {
+                Ok(t) => t,
+                Err(e) => {
+                    println!("abgelehnt: {e}");
+                    return Ok(1);
+                }
+            };
+            let rep = super::apply::install_target(st, &cfg, super::apply::Target::File(&copy, &facts), &with, &Fetcher::standard());
+            super::localpkg::drop_copy(&copy);
+            print!("{}", rep.text());
+            Ok(if rep.refused.is_some() { 1 } else { 0 })
+        }
         ("install", 1) => {
             let cfg = config(st, file.as_deref())?;
-            let rep = super::apply::install(st, &cfg, &a[0], &Fetcher::standard());
+            let rep = super::apply::install(st, &cfg, &a[0], &with, &Fetcher::standard());
             print!("{}", rep.text());
             Ok(if rep.refused.is_some() { 1 } else { 0 })
         }
@@ -182,12 +236,12 @@ pub fn run(st: &Store, cmd: &str, mut a: Vec<String>) -> Result<i32, String> {
             }
             let u = super::resolve::Universe::new(&idx, cfg.level);
             // PK-6e hands in the previous version's packages; a first install has none.
-            let plan = super::resolve::Closure::resolve(&a[1], &u, &super::resolve::policy::Prefs::builtin(), &[]);
+            let plan = super::resolve::Closure::resolve_with(&a[1], &with, &u, &super::resolve::policy::Prefs::builtin(), &[]);
             print!("{}", plan.render());
             Ok(if plan.ok() { 0 } else { 1 })
         }
         _ => {
-            eprintln!("usage: bitspkg refresh [--reset REPO]|sources|search QUERY|info --repo [REPO/]NAME|info --scripts NAME|plan install [REPO/]NAME|install [--from-repo] [REPO/]NAME|update [NAME] [--check] [--sources FILE]; bitspkg vercmp A B");
+            eprintln!("usage: bitspkg refresh [--reset REPO]|sources|search QUERY|info --repo [REPO/]NAME|info --scripts NAME|plan install [REPO/]NAME [--with DEP]...|install [--from-repo] [REPO/]NAME [--with DEP]...|install FILE.pkg.tar.zst|update [NAME] [--check] [--sources FILE]; bitspkg vercmp A B");
             Ok(2)
         }
     }

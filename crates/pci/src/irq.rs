@@ -805,7 +805,7 @@ impl IrqSet {
 
     /// Unmasks index `i` (not while the guard holds a storm) and wakes the owner once, so an event that came
     /// while masked is not lost.
-    pub fn unmask(&self, i: usize) -> Result<(), IrqError> {
+    pub(crate) fn unmask(&self, i: usize) -> Result<(), IrqError> {
         let s = self.check(i)?;
         if s.line.set_soft_mask(false) {
             // A stormed line stays masked: the record says so.

@@ -140,9 +140,17 @@ pub const ATOM_WM_NAME: u32 = 39;
 pub const ATOM_WM_CLASS: u32 = 67;
 pub const ATOM_WM_TRANSIENT_FOR: u32 = 68;
 
-#[allow(clippy::too_many_arguments)]
-pub fn create_window(wid: u32, parent: u32, x: i16, y: i16, w: u16, h: u16, class: u16, mask: u32, values: &[u32]) -> Vec<u8> {
-    let mut r = Req::new(CREATE_WINDOW, 0).u32(wid).u32(parent).i16(x).i16(y).u16(w).u16(h).u16(0).u16(class).u32(0).u32(mask);
+/// A window's place and size as the X11 wire carries them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Geom {
+    pub x: i16,
+    pub y: i16,
+    pub w: u16,
+    pub h: u16,
+}
+
+pub fn create_window(wid: u32, parent: u32, g: Geom, class: u16, mask: u32, values: &[u32]) -> Vec<u8> {
+    let mut r = Req::new(CREATE_WINDOW, 0).u32(wid).u32(parent).i16(g.x).i16(g.y).u16(g.w).u16(g.h).u16(0).u16(class).u32(0).u32(mask);
     for v in values {
         r = r.u32(*v);
     }
@@ -182,10 +190,9 @@ pub fn configure_window(win: u32, x: i32, y: i32, w: u32, h: u32, raise: bool) -
 }
 
 /// A ConfigureWindow carrying exactly a ConfigureRequest's fields (for windows the WM does not place).
-#[allow(clippy::too_many_arguments)]
-pub fn configure_as_asked(win: u32, mask: u16, x: i16, y: i16, w: u16, h: u16, border: u16, sibling: u32, stack: u8) -> Vec<u8> {
+pub fn configure_as_asked(win: u32, mask: u16, g: Geom, border: u16, sibling: u32, stack: u8) -> Vec<u8> {
     let mut r = Req::new(CONFIGURE_WINDOW, 0).u32(win).u16(mask & 0x7f).u16(0);
-    let fields = [(CONFIG_X, x as i32 as u32), (CONFIG_Y, y as i32 as u32), (CONFIG_W, w as u32), (CONFIG_H, h as u32),
+    let fields = [(CONFIG_X, g.x as i32 as u32), (CONFIG_Y, g.y as i32 as u32), (CONFIG_W, g.w as u32), (CONFIG_H, g.h as u32),
         (CONFIG_BORDER, border as u32), (32, sibling), (CONFIG_STACK, stack as u32)];
     for (bit, v) in fields {
         if mask & bit != 0 {
@@ -353,7 +360,7 @@ mod tests {
 
     #[test]
     fn a_configure_request_is_passed_on_field_by_field() {
-        let r = configure_as_asked(9, CONFIG_W | CONFIG_H, 0, 0, 640, 480, 0, 0, 0);
+        let r = configure_as_asked(9, CONFIG_W | CONFIG_H, Geom { x: 0, y: 0, w: 640, h: 480 }, 0, 0, 0);
         assert_eq!(r.len(), 20);
         assert_eq!(u32_at(&r, 12), 640);
         assert_eq!(u32_at(&r, 16), 480);

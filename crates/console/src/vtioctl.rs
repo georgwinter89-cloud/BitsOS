@@ -61,9 +61,21 @@ static DEFAULT_LEDFLAGS: AtomicU8 = AtomicU8::new(0);
 /// KDSETLED's lights (`LED_SHOW_IOCTL`), 0xFF = the lights follow the lock flags (`LED_SHOW_FLAGS`).
 static LED_IOCTL: AtomicU8 = AtomicU8::new(0xFF);
 static META: AtomicU8 = AtomicU8::new(K_METABIT);
-/// KDSIGACCEPT: (pid, signal) for the keyboard's spawn request (no key sends it on BitsOS).
+/// KDSIGACCEPT: (pid, signal) for the keyboard's spawn request (Alt+Up, `spawn_con`).
 static SPAWN: AtomicU32 = AtomicU32::new(0);
+static SPAWN_SIG: AtomicU32 = AtomicU32::new(0);
 static LOCKED_SWITCH: AtomicU8 = AtomicU8::new(0);
+
+/// linux-7.3.1/drivers/tty/vt/keyboard.c `fn_spawn_con` (the KeyboardSignal key: Alt+Up in kbd's linux-keys-bare.inc,
+/// which Arch's de-latin1 loads; the kernel's defkeymap binds no KeyboardSignal):
+/// the process that asked with KDSIGACCEPT gets its signal; one that is gone is forgotten. BitsOS's init switches the
+/// text console between the user's shell and root's with it (STB).
+pub fn spawn_con() {
+    let pid = SPAWN.load(Ordering::Acquire);
+    if pid != 0 && !crate::jobs::procs().signal_proc(pid, SPAWN_SIG.load(Ordering::Acquire)) {
+        SPAWN.store(0, Ordering::Release);
+    }
+}
 
 fn put(mem: &dyn UserMem, arg: u64, data: &[u8]) -> Result<i64, Errno> {
     if mem.write(arg, data) { Ok(0) } else { Err(EFAULT) }
@@ -152,11 +164,12 @@ pub fn ioctl(cmd: u64, arg: u64, mem: &dyn UserMem, me: Option<&Caller>, perm: b
             } else if !(1..=NSIG).contains(&arg) || arg == SIGKILL {
                 Err(EINVAL)
             } else {
+                SPAWN_SIG.store(arg as u32, Ordering::Release);
                 SPAWN.store(me.map(|m| m.pid).unwrap_or(0), Ordering::Release);
                 Ok(0)
             }
         }
-        TIOCLINUX => tioclinux(arg, mem, perm || root, root),
+        TIOCLINUX => tioclinux(arg, mem, perm || root, root, me.map_or(0, |m| m.pid)),
         VT_SETMODE => {
             if !perm {
                 return Some(Err(EPERM));
@@ -288,8 +301,8 @@ fn kbdrep(arg: u64, mem: &dyn UserMem, root: bool) -> Result<i64, Errno> {
     put(mem, arg, &out)
 }
 
-/// TIOCLINUX: the first byte of the argument selects the call.
-fn tioclinux(arg: u64, mem: &dyn UserMem, perm: bool, root: bool) -> Result<i64, Errno> {
+/// TIOCLINUX: the first byte of the argument selects the call; `pid` is the caller's (0 without a process).
+fn tioclinux(arg: u64, mem: &dyn UserMem, perm: bool, root: bool, pid: u32) -> Result<i64, Errno> {
     if !perm {
         return Err(EPERM);
     }
@@ -298,8 +311,21 @@ fn tioclinux(arg: u64, mem: &dyn UserMem, perm: bool, root: bool) -> Result<i64,
         return Err(EFAULT);
     }
     match t[0] {
-        // TIOCL_UNBLANKSCREEN, TIOCL_BLANKSCREEN: the console does not blank.
-        4 | 14 => Ok(0),
+        // TIOCL_UNBLANKSCREEN (linux-7.3.1/drivers/tty/vt/vt.c:3586): the console never blanks, but the Gaming-PC's
+        // report page hides the text model as a blanked screen does: a program that must be seen on the console
+        // (bitsinstall's questions, wave 65) hides it while it asks.
+        4 => {
+            if crate::report_page::hide(pid) {
+                crate::vt::show_text();
+            }
+            Ok(0)
+        }
+        // TIOCL_BLANKSCREEN: the console itself does not blank; the program that hid the report page is done with
+        // the screen, and the page comes back (W65-4). From any other caller it changes nothing.
+        14 => {
+            crate::report_page::back(pid);
+            Ok(0)
+        }
         6 => put(mem, arg, &[shift_state()]),
         // TIOCL_GETMOUSEREPORTING, TIOCL_GETKMSGREDIRECT: no mouse reporting, kernel messages on the active VT.
         7 | 17 => put(mem, arg, &[0]),

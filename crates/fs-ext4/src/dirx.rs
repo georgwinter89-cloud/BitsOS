@@ -190,9 +190,6 @@ impl DirIndex {
         let need = u16::try_from(need).ok()?;
         self.by_room.range((need, 0)..).next().map(|&(_, b)| b)
     }
-    pub fn room_of(&self, block: u32) -> Option<u16> {
-        self.room.get(block as usize).copied()
-    }
     /// Every (hash, block, offset), for the tests' comparison with a fresh pass.
     pub fn places(&self) -> impl Iterator<Item = (u32, u32, u16)> + '_ {
         self.names.iter().copied()

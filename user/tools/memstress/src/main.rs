@@ -11,7 +11,7 @@
 //!   `--mmap`: each step is a fresh mmap(MAP_PRIVATE, PROT_READ|PROT_WRITE) instead (V2 charges at mmap too).
 //! - `memstress rules`: the errno rules of file and memfd mappings (rules.rs).
 //! - `memstress truncate`: a store past the end of a shrunk shared memfd map must be SIGBUS (rules.rs).
-//! - `memstress replay [--full] [--seconds S]`: libcobalt's memory pattern (Y-NUMBERS 1.1): 70.4 GB reserved in
+//! - `memstress replay [--full] [--seconds S]`: a video player's memory pattern (Y-NUMBERS 1.1): 70.4 GB reserved in
 //!   9 ranges (2 x 32 GB, 4 GB, 4 x 512 MB, 256 MB, 128 MB), 2,250 mprotect(RW) commits, MADV_DONTNEED of
 //!   4-20 KiB pieces plus one big call, madvise(18) once, /dev/shm files mapped MAP_SHARED twice each (writer
 //!   and reader view) and unmapped. Default sizes are small (64 MiB committed, 2,000 DONTNEEDs, 200 shm maps)
@@ -49,7 +49,7 @@ fn help() -> ! {
          \x20          give it back and do it again (must reach the same amount); --mmap: fresh private RW maps\n\
          \x20 rules    errno rules of file and memfd maps (EACCES, seals, mremap, munmap holes)\n\
          \x20 truncate a store past the end of a shrunk shared memfd map: SIGBUS (exit 0) or not (exit 1)\n\
-         \x20 replay   libcobalt's pattern (Y-NUMBERS 1.1): 70.4 GB reserved, 2,250 commits, DONTNEED pieces,\n\
+         \x20 replay   a video player's pattern (Y-NUMBERS 1.1): 70.4 GB reserved, 2,250 commits, DONTNEED pieces,\n\
          \x20          /dev/shm shared maps; small by default, --full for the real sizes, --seconds S for its rate\n\
          exit codes: 0 ok, 1 a check failed, 2 usage\n"
     );
@@ -68,6 +68,29 @@ impl Rng {
     }
     pub fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+/// An error the run goes on after (B6): one line to stderr and the journal, the first time per name (the
+/// patterns repeat their calls); stdout keeps only the run's lines.
+pub fn report(name: &str, fields: &str) {
+    svcevents::shared("memstress").emit_once(svcevents::Level::Warn, name, fields);
+}
+
+/// MADV_NOHUGEPAGE is a hint for the counts; a kernel that refuses it still runs the pattern.
+pub fn no_huge(m: &Mapping, off: usize, len: usize) {
+    if let Err(e) = m.advise(off, len, MADV_NOHUGEPAGE) {
+        report("advise.refused", &format!("advice=nohugepage err={}", e.name()));
+    }
+}
+
+/// Unlinks a name this run made; a name that is not there (its create failed, which the caller returns) is no
+/// work.
+pub fn remove_name(path: &str) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        report("remove.failed", &svcevents::io_fields(std::path::Path::new(path), &e));
     }
 }
 
@@ -106,7 +129,7 @@ fn touch(mb: usize, rounds: usize) {
     let len = mb * MIB;
     let pages = len / PAGE;
     let m = Mapping::anon(len, PROT_READ | PROT_WRITE, 0).unwrap_or_else(|e| fail(&format!("mmap {mb} MiB: {}", e.name())));
-    let _ = m.advise(0, len, MADV_NOHUGEPAGE);
+    no_huge(&m, 0, len);
     let mut rng = Rng(0x5eed);
     for r in 0..rounds {
         for (k, (name, order)) in orders(pages, &mut rng).into_iter().enumerate() {
@@ -154,7 +177,7 @@ fn commit_mmap_once(mb: usize, step: usize) -> (usize, bool) {
             Err(e) if e.0 == ENOMEM => return (done, true),
             Err(e) => fail(&format!("mmap(MAP_PRIVATE, RW) at {done} MiB: {}", e.name())),
         };
-        let _ = m.advise(0, n * MIB, MADV_NOHUGEPAGE);
+        no_huge(&m, 0, n * MIB);
         m.set(0, 1);
         m.set(n * MIB - 1, 2);
         if m.get(0) != Some(1) || m.get(n * MIB - 1) != Some(2) {
@@ -181,7 +204,7 @@ fn commit_once(mb: usize, step: usize, by_mmap: bool) -> (usize, bool) {
             Err(e) if e.0 == ENOMEM => return (done, true),
             Err(e) => fail(&format!("mprotect(RW) at {done} MiB: {}", e.name())),
         }
-        let _ = m.advise(done * MIB, n * MIB, MADV_NOHUGEPAGE);
+        no_huge(&m, done * MIB, n * MIB);
         m.set(done * MIB, 1);
         m.set((done + n) * MIB - 1, 2);
         if m.get(done * MIB) != Some(1) || m.get((done + n) * MIB - 1) != Some(2) {

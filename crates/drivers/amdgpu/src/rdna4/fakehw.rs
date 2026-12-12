@@ -1,6 +1,6 @@
 //! The model's bus: every register read and write, VRAM through the card's memory, the doorbells and the clock,
 //! as the driver reaches the card through `Hw`. Each block's model answers for its own registers first
-//! (`fakering`, `fakecp`, `fakenb`, `fakepmfw`, `fakegc`, `fakesdma`); what is left is the secure processor's and the SMU's mailbox
+//! (`fakering`, `fakecp`, `fakenb`, `fakepmfw`, `fakegc`, `fakesdma`, `fakedmub`, `fakedal`, `fakedcn`); what is left is the secure processor's and the SMU's mailbox
 //! (`fakemodel`, `fakeboot`, `fakecmd`, `fakesmu`).
 
 use super::fakemodel::{MC_BASE, Model, same, stack_at};
@@ -12,6 +12,12 @@ use rdna4_core::regmap::SMN_MP1_FIRMWARE_FLAGS;
 impl Hw for Model {
     fn reg_read(&mut self, byte: u32) -> Option<u32> {
         self.deepest = self.deepest.min(stack_at());
+        if self.refuses_asleep(byte) {
+            return None;
+        }
+        if let Some(v) = self.late_read(byte) {
+            return Some(v);
+        }
         if let Some(v) = self.ring_read(byte) {
             return Some(v);
         }
@@ -25,6 +31,15 @@ impl Hw for Model {
             return Some(v);
         }
         if let Some(v) = self.sdma_read(byte) {
+            return Some(v);
+        }
+        if let Some(v) = self.dmub_read(byte) {
+            return Some(v);
+        }
+        if let Some(v) = self.dal_read(byte) {
+            return Some(v);
+        }
+        if let Some(v) = self.dcn.read(byte) {
             return Some(v);
         }
         // The bytes by value: the bootloader's reads change the model.
@@ -65,6 +80,12 @@ impl Hw for Model {
     fn reg_write(&mut self, byte: u32, value: u32) -> bool {
         self.deepest = self.deepest.min(stack_at());
         self.writes.push((byte, value));
+        if self.refuses_asleep(byte) {
+            return false;
+        }
+        if let Some(reached) = self.late_write(byte, value) {
+            return reached;
+        }
         // The rings' registers, then the command processor's: its VMID selections and unhalts are writes of
         // `fakegc`'s registers.
         if let Some(reached) = self.ring_write(byte, value) {
@@ -81,6 +102,12 @@ impl Hw for Model {
             return reached;
         }
         if let Some(reached) = self.sdma_write(byte, value) {
+            return reached;
+        }
+        if let Some(reached) = self.dmub_write(byte, value) {
+            return reached;
+        }
+        if let Some(reached) = self.dal_write(byte, value) {
             return reached;
         }
         let Some(reg) = self.reg_of(byte) else { return self.refuse(format!("byte {byte:#x}: a register G2 does not know")) };
@@ -128,6 +155,7 @@ impl Hw for Model {
         }
         self.nb_mem_note(at, data);
         self.sdma_mem_note(at, data);
+        self.vm_mem_note(at, data);
         self.poke(at, data);
         self.unflushed = true;
         true

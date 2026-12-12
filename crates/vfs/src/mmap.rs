@@ -36,7 +36,8 @@ pub const MAP_PRIVATE: u64 = 0x02;
 pub const MAP_SHARED_VALIDATE: u64 = 0x03;
 pub const MAP_TYPE: u64 = 0x0f;
 pub const MAP_GROWSDOWN: u64 = 0x100;
-pub const MAP_SYNC: u64 = 0x8_0000;
+#[cfg(test)]
+pub(crate) const MAP_SYNC: u64 = 0x8_0000;
 /// linux-7.3.1/include/linux/mman.h:42 `LEGACY_MAP_MASK`: SHARED, PRIVATE, FIXED, ANONYMOUS, DENYWRITE,
 /// EXECUTABLE, UNINITIALIZED, GROWSDOWN, LOCKED, NORESERVE, POPULATE, NONBLOCK, STACK, HUGETLB, 32BIT,
 /// ABOVE4G, HUGE_2MB, HUGE_1GB (x86-64 values).

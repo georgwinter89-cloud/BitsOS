@@ -277,13 +277,13 @@ impl Chip<'_> {
         self.chan.channel_flags(band, ch)
     }
 
-    // Linux: rtw89_chip_rfk_scan (core.h:8738) -> rtw8852b_rfk_scan (rtw8852b.c:738)
-    pub fn rfk_scan<B: Bus + ?Sized>(
+    /// rfk1's calls with the neighbours they reach: BTC and the MAC as hooks beside rfk2's state, and the channel
+    /// context's channel
+    fn with_rfk_link<R>(
         &mut self,
-        bus: &mut B,
-        start: bool,
         chan: Option<Chan>,
-    ) -> Rtw89Result<()> {
+        f: impl FnOnce(&mut Phy, &mut RfkState, &mut Rfk2Link<'_, BtcRfk<'_>>) -> R,
+    ) -> R {
         let run = &mut *self.run;
         let mut hooks = BtcRfk {
             btc: Some(&mut *self.btc),
@@ -298,7 +298,17 @@ impl Chip<'_> {
             hooks: &mut hooks,
             chan,
         };
-        rfk1::rfk_scan(bus, &mut run.phy, start, &mut link, RTW89_PHY_0)
+        f(&mut run.phy, &mut *self.rfk, &mut link)
+    }
+
+    // Linux: rtw89_chip_rfk_scan (core.h:8738) -> rtw8852b_rfk_scan (rtw8852b.c:738)
+    pub fn rfk_scan<B: Bus + ?Sized>(
+        &mut self,
+        bus: &mut B,
+        start: bool,
+        chan: Option<Chan>,
+    ) -> Rtw89Result<()> {
+        self.with_rfk_link(chan, |phy, _, link| rfk1::rfk_scan(bus, phy, start, link, RTW89_PHY_0))
     }
 
     // Linux: rtw89_chip_rfk_channel (core.c:521) -> rtw8852b_rfk_channel (rtw8852b.c:711), with
@@ -309,28 +319,7 @@ impl Chip<'_> {
             crate::phy::io::rf_r(bus, path, RR_VCO, RR_VCO_SEL | RR_VCO_STS)?;
             crate::phy::io::rf_r(bus, path, RR_SYNFB, RFREG_MASK)?;
         }
-        let run = &mut *self.run;
-        let mut hooks = BtcRfk {
-            btc: Some(&mut *self.btc),
-            mac: MacLink {
-                mac: &mut run.mac,
-                fw: &mut run.fw,
-                rings: run.rings.as_mut(),
-            },
-        };
-        let mut link = Rfk2Link {
-            st: &mut *self.rfk2,
-            hooks: &mut hooks,
-            chan: Some(chan),
-        };
-        rfk1::rfk_channel(
-            bus,
-            &mut run.phy,
-            self.rfk,
-            Some(&chan),
-            &mut link,
-            RTW89_PHY_0,
-        )
+        self.with_rfk_link(Some(chan), |phy, rfk, link| rfk1::rfk_channel(bus, phy, rfk, Some(&chan), link, RTW89_PHY_0))
     }
 
     // Linux: rtw89_chip_rfk_track (core.h) -> rtw8852b_rfk_track (rtw8852b.c:746)
@@ -339,21 +328,7 @@ impl Chip<'_> {
         bus: &mut B,
         chan: Option<Chan>,
     ) -> Rtw89Result<()> {
-        let run = &mut *self.run;
-        let mut hooks = BtcRfk {
-            btc: Some(&mut *self.btc),
-            mac: MacLink {
-                mac: &mut run.mac,
-                fw: &mut run.fw,
-                rings: run.rings.as_mut(),
-            },
-        };
-        let mut link = Rfk2Link {
-            st: &mut *self.rfk2,
-            hooks: &mut hooks,
-            chan,
-        };
-        rfk1::rfk_track(bus, &mut run.phy, &mut link)
+        self.with_rfk_link(chan, |phy, _, link| rfk1::rfk_track(bus, phy, link))
     }
 
     // Linux: rtw89_btc_ntfy_scan_start (coex.c:8784) / _scan_finish (coex.c:8814), PHY 0

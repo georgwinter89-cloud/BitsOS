@@ -4,8 +4,14 @@
 #  1. reboot: injected `poweroff` (MCP send_keys) refused by init, MCP run's poweroff/poweroff -f/reboot EPERM,
 #     a shell program gets SIGTERM before the reset, `reboot` typed on the (QEMU USB) keyboard ends QEMU.
 #  2. poweroff: `poweroff` typed on the keyboard: init ends the programs, ACPI S5, QEMU ends.
+# proves: reboot and poweroff typed on the keyboard end the programs and the machine, while injected and MCP power requests are refused
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/ul-50-power}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -29,7 +35,7 @@ trap cleanup EXIT
 boot() {
     local mode="$1" name="$BITSOS_LANE-power-$1"
     LOG="$RUN_DIR/serial-$mode.log"
-    cargo xtask image --name "$name" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image-$mode.txt" 2>&1
+    mcp_image --name "$name" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image-$mode.txt" 2>&1
     rm -f "$LOG" "$QMP"
     cargo xtask qemu --name "$name" --net virtio --hostfwd "$FWD:8765" --timeout 400 --serial-log "$LOG" -- \
         -machine i8042=off -device qemu-xhci,id=xb -device usb-kbd,bus=xb.0,port=1,id=kbd1 \

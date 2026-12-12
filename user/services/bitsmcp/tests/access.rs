@@ -1,8 +1,11 @@
 //! MC-10 over real sockets against a fake gate: the TLS client's key goes with every list and call (a grant the
 //! gate holds opens more tools to that key only), `request_access`/`access_status` are the service's own tools,
-//! under mcp=service (strict) a token over plain HTTP opens nothing but the pairing and the pairing waits for the
-//! installer's yes; a recorded TLS session replayed on a new connection gets no HTTP byte.
+//! a token over plain HTTP opens nothing but the pairing and the pairing waits for the
+//! installer's yes; a recorded TLS session replayed on a new connection gets no HTTP byte. The gate here is a
+//! fake of its own (unlike `common`'s, it keeps grants and answers `access`); the sockets are `common`'s.
 
+mod common;
+use common::{Conn, Sock, Wire, answer_or_end, key_dir, request, tls_over};
 use bitsmcp::link::{EACCES, EPERM, Link, Pool};
 use bitsmcp::serve::{self, Limits, Service};
 use bitsmcp::{cert, keys, tls::Tls};
@@ -87,43 +90,15 @@ impl Link for FakeGate {
     }
 }
 
-fn start(tls: Arc<Tls>, strict: bool) -> (u16, Arc<Service>, Arc<World>) {
+fn start(tls: Arc<Tls>) -> (u16, Arc<Service>, Arc<World>) {
     let w = Arc::new(World::default());
     let links: Vec<Box<dyn Link>> = (0..5).map(|_| Box::new(FakeGate { authed: false, w: w.clone() }) as Box<dyn Link>).collect();
-    let svc = Service::with_tls(Pool::new(links), Limits::new(4), Some(tls));
-    svc.set_strict(strict);
+    let svc = Service::new(Pool::new(links), Limits::new(4), tls);
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let s2 = svc.clone();
     std::thread::spawn(move || serve::run(l, s2));
     (port, svc, w)
-}
-
-fn key_dir(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("bitsmcp-access-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
-}
-
-#[derive(Debug)]
-struct PinnedServer {
-    cert: Vec<u8>,
-    algs: rustls::crypto::WebPkiSupportedAlgorithms,
-}
-
-impl rustls::client::danger::ServerCertVerifier for PinnedServer {
-    fn verify_server_cert(&self, ee: &rustls::pki_types::CertificateDer<'_>, _: &[rustls::pki_types::CertificateDer<'_>], _: &rustls::pki_types::ServerName<'_>, _: &[u8], _: rustls::pki_types::UnixTime) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if ee.as_ref() == self.cert.as_slice() { Ok(rustls::client::danger::ServerCertVerified::assertion()) } else { Err(rustls::Error::InvalidCertificate(rustls::CertificateError::ApplicationVerificationFailure)) }
-    }
-    fn verify_tls12_signature(&self, _: &[u8], _: &rustls::pki_types::CertificateDer<'_>, _: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.3 only".into()))
-    }
-    fn verify_tls13_signature(&self, m: &[u8], c: &rustls::pki_types::CertificateDer<'_>, d: &rustls::DigitallySignedStruct) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(m, c, d, &self.algs)
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algs.supported_schemes()
-    }
 }
 
 /// A TCP stream that keeps a copy of every byte the client wrote (for the replay).
@@ -134,6 +109,11 @@ struct Rec {
 impl Read for Rec {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         self.tcp.read(b)
+    }
+}
+impl Sock for Rec {
+    fn tcp(&self) -> &TcpStream {
+        &self.tcp
     }
 }
 impl Write for Rec {
@@ -147,67 +127,40 @@ impl Write for Rec {
     }
 }
 
-type Client = rustls::StreamOwned<rustls::ClientConnection, Rec>;
+type Client = Conn<rustls::StreamOwned<rustls::ClientConnection, Rec>>;
 
 fn tls_client(port: u16, server: &[u8], key: &(Vec<u8>, Vec<u8>)) -> (Client, Arc<Mutex<Vec<u8>>>) {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-    let p = bitsmcp::tls::provider();
-    let pin = Arc::new(PinnedServer { cert: server.to_vec(), algs: p.signature_verification_algorithms });
-    let cfg = rustls::ClientConfig::builder_with_provider(p)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(pin)
-        .with_client_auth_cert(vec![CertificateDer::from(key.1.clone())], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.0.clone())))
-        .unwrap();
-    let conn = rustls::ClientConnection::new(Arc::new(cfg), ServerName::try_from("bitsos").unwrap()).unwrap();
     let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let sent = Arc::new(Mutex::new(Vec::new()));
-    (rustls::StreamOwned::new(conn, Rec { tcp, sent: sent.clone() }), sent)
+    (tls_over(Rec { tcp, sent: sent.clone() }, server, Some(key)), sent)
 }
 
-fn request(token: &str, body: &str) -> String {
-    format!("POST /mcp HTTP/1.1\r\nHost: bitsos\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+fn plain(port: u16) -> Conn<TcpStream> {
+    let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    Conn::new(c)
 }
 
-/// One answer's (status, body) from `s`.
-fn answer(s: &mut impl Read) -> (u16, String) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        if let Some(h) = mcp_wire::http::head_end(&buf, 0) {
-            let head = String::from_utf8_lossy(&buf[..h]).into_owned();
-            let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
-            if buf.len() >= h + len {
-                return (head[9..12].parse().unwrap(), String::from_utf8_lossy(&buf[h..h + len]).into_owned());
-            }
-        }
-        let n = s.read(&mut chunk).unwrap_or(0);
-        if n == 0 {
-            return (0, String::from_utf8_lossy(&buf).into_owned());
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-}
-
-fn rpc(s: &mut (impl Read + Write), token: &str, method: &str, params: &str) -> (u16, Json) {
+/// (0, Null) when the connection ended without an answer (a handshake that failed).
+fn rpc(s: &mut impl Wire, token: &str, method: &str, params: &str) -> (u16, Json) {
     let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
     if s.write_all(request(token, &body).as_bytes()).and_then(|()| s.flush()).is_err() {
         return (0, Json::Null);
     }
-    let (st, b) = answer(s);
-    (st, Json::parse(&b).unwrap_or(Json::Null))
+    match answer_or_end(s) {
+        Ok((st, _, b)) => (st, Json::parse(&b).unwrap_or(Json::Null)),
+        Err(_) => (0, Json::Null),
+    }
 }
 
-fn call(s: &mut (impl Read + Write), name: &str, args: &str) -> (bool, String) {
+fn call(s: &mut impl Wire, name: &str, args: &str) -> (bool, String) {
     let (_, j) = rpc(s, TOKEN, "tools/call", &format!(r#"{{"name":"{name}","arguments":{args}}}"#));
     let r = j.get("result").cloned().unwrap_or(Json::Null);
     let text = r.get("content").and_then(Json::as_array).and_then(|c| c.first()).and_then(|c| c.get("text")).and_then(Json::as_str).unwrap_or("").to_string();
     (r.get("isError").and_then(Json::as_bool) != Some(true), text)
 }
 
-fn names(s: &mut (impl Read + Write)) -> Vec<String> {
+fn names(s: &mut impl Wire) -> Vec<String> {
     let (_, j) = rpc(s, TOKEN, "tools/list", "{}");
     j.get("result").and_then(|r| r.get("tools")).and_then(Json::as_array).map(|t| t.iter().filter_map(|x| x.get("name").and_then(Json::as_str).map(String::from)).collect()).unwrap_or_default()
 }
@@ -227,15 +180,15 @@ fn the_client_key_goes_along_and_a_grant_opens_more_for_it_only() {
     let (tls, desk, _, dir) = paired("grant");
     let server = tls.cert().to_vec();
     let fp = cert::fingerprint(&desk.1);
-    let (port, svc, w) = start(tls, true);
+    let (port, svc, w) = start(tls);
     let (mut t, _) = tls_client(port, &server, &desk);
-    assert_eq!(names(&mut t), ["hw_info", "access_status", "request_access"]);
+    assert_eq!(names(&mut t), ["access_status", "hw_info", "request_access"]);
     assert!(call(&mut t, "access_status", "{}").1.starts_with("no full access"));
     let (ok, why) = call(&mut t, "run", "{}");
     assert!(!ok && why.contains("not offered"), "{why}");
     let (ok, said) = call(&mut t, "request_access", r#"{"hours":24,"reason":"Welle 21"}"#);
     assert!(ok && said.contains("full access"), "{said}");
-    assert_eq!(names(&mut t), ["hw_info", "run", "access_status", "request_access"]);
+    assert_eq!(names(&mut t), ["access_status", "hw_info", "request_access", "run"]);
     assert_eq!(call(&mut t, "run", "{}"), (true, String::from("ran as root")));
     assert!(call(&mut t, "access_status", "{}").1.contains("until 2027-01-15 09:00"));
     assert!(w.seen.lock().unwrap().iter().all(|c| *c == fp), "every list and call named the client's key");
@@ -249,11 +202,10 @@ fn under_service_a_token_alone_opens_nothing_and_pairing_waits_for_a_yes() {
     let rng = ring::rand::SystemRandom::new();
     let desk = cert::generate(&rng, "bitsos-desk").unwrap();
     let tls = Arc::new(Tls::new(keys::open(&dir).unwrap()).unwrap());
-    let (port, svc, w) = start(tls.clone(), true);
+    let (port, svc, w) = start(tls.clone());
     // Unpaired, the right token, plain HTTP: 403 for every MCP method, nothing reaches a tool.
     for m in ["initialize", "tools/list", "tools/call"] {
-        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut c = plain(port);
         assert_eq!(rpc(&mut c, TOKEN, m, r#"{"name":"hw_info"}"#).0, 403, "{m}");
     }
     assert!(w.seen.lock().unwrap().is_empty());
@@ -261,22 +213,24 @@ fn under_service_a_token_alone_opens_nothing_and_pairing_waits_for_a_yes() {
     mcp_wire::b64::encode_into(&desk.1, &mut b);
     let pair = format!(r#"{{"certificate":"{b}"}}"#);
     // Georg says no: nothing paired.
-    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut c = plain(port);
     let (_, j) = rpc(&mut c, TOKEN, "bitsos/pair", &pair);
     assert!(w.pair_asked.load(Ordering::SeqCst), "asked at the keyboard");
     assert!(j.get("error").and_then(|e| e.get("message")).and_then(Json::as_str).is_some_and(|m| m.contains("said no")), "{}", j.to_string());
     assert!(!tls.on());
     // A wrong token is not even asked about.
     w.pair_asked.store(false, Ordering::SeqCst);
-    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut c = plain(port);
     assert_eq!(rpc(&mut c, "wrong-token", "bitsos/pair", &pair).0, 401);
     assert!(!w.pair_asked.load(Ordering::SeqCst));
-    // Yes: paired, and then TLS only.
+    // After a wrong token its address waits as long as the kernel held the session (serve::seats).
     w.pair_yes.store(true, Ordering::SeqCst);
-    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut c = plain(port);
+    assert_eq!(rpc(&mut c, TOKEN, "bitsos/pair", &pair).0, 429, "a pairing right after a wrong token");
+    assert!(!w.pair_asked.load(Ordering::SeqCst));
+    std::thread::sleep(std::time::Duration::from_nanos(mcp_wire::gate::AUTH_FAIL_NS));
+    // Yes: paired, and then TLS only.
+    let mut c = plain(port);
     let (_, j) = rpc(&mut c, TOKEN, "bitsos/pair", &pair);
     assert!(j.get("result").is_some(), "{}", j.to_string());
     assert!(tls.on());
@@ -292,7 +246,7 @@ fn under_service_a_token_alone_opens_nothing_and_pairing_waits_for_a_yes() {
 fn a_replayed_session_and_a_wrong_key_get_nothing() {
     let (tls, desk, stranger, dir) = paired("replay");
     let server = tls.cert().to_vec();
-    let (port, svc, w) = start(tls, true);
+    let (port, svc, w) = start(tls);
     let (mut t, sent) = tls_client(port, &server, &desk);
     assert_eq!(call(&mut t, "hw_info", "{}"), (true, String::from("cpu facts")));
     drop(t);

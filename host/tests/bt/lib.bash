@@ -66,6 +66,24 @@ refuse() {
     fi
 }
 
+# $1 = run tag, $2 = fixed string: the number of the first log line with $2 (empty when none has it).
+first_line() {
+    grep -anF -- "$2" "$(logf "$1")" | head -1 | cut -d: -f1
+}
+
+# $1 = run tag, $2 and $3 = fixed strings, $4 = what it proves: the first line with $2 comes before the first with $3.
+want_order() {
+    local a b
+    a="$(first_line "$1" "$2")"
+    b="$(first_line "$1" "$3")"
+    if [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]; then
+        echo "  ok: $4"
+    else
+        echo "  RED: $4 (first '$2' at line '$a', first '$3' at line '$b')"
+        FAILED=1
+    fi
+}
+
 # The kernel came up through bitsboot and its ktest passed.
 want_kernel_ok() {
     want "$1" "bitsboot: ExitBootServices done" "bitsboot handed over"

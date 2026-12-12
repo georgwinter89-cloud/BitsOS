@@ -69,15 +69,18 @@ fn get(sock: &str, key: &str) -> Result<Json, String> {
     ask(sock, &Json::obj(vec![("op", Json::str("get")), ("key", Json::str(key))]).to_string())
 }
 
-/// Applies one value to the settings (out-of-range hours are clamped; a wrong type keeps the old value).
-pub fn set(s: &mut Settings, key: &str, v: &Json) {
-    let h = |old: u32| v.as_i64().map_or(old, |n| n.clamp(0, 23) as u32);
+/// Applies one value to the settings (out-of-range hours are clamped). A wrong type keeps the old value and is
+/// the error (settingsd checks the type the keys were registered with, so it means the two disagree).
+pub fn set(s: &mut Settings, key: &str, v: &Json) -> Result<(), String> {
+    let wrong = || format!("{key}: not the registered type: {v}");
+    let h = || v.as_i64().map(|n| n.clamp(0, 23) as u32).ok_or_else(wrong);
     match key {
-        ON => s.on = v.as_bool().unwrap_or(s.on),
-        FROM => s.from_h = h(s.from_h),
-        TO => s.to_h = h(s.to_h),
+        ON => s.on = v.as_bool().ok_or_else(wrong)?,
+        FROM => s.from_h = h()?,
+        TO => s.to_h = h()?,
         _ => {}
     }
+    Ok(())
 }
 
 /// The current values, registered first when settingsd does not know them. The note says why defaults (or
@@ -101,8 +104,10 @@ pub fn load(sock: &str) -> (Settings, Option<String>) {
         let a = if key == ON { Ok(j.clone()) } else { get(sock, key) };
         match a {
             Ok(a) if a.get("ok").and_then(Json::as_bool) == Some(true) => {
-                if let Some(v) = a.get("value") {
-                    set(&mut s, key, v);
+                if let Some(v) = a.get("value")
+                    && let Err(e) = set(&mut s, key, v)
+                {
+                    note = Some(e);
                 }
             }
             Ok(a) => note = Some(format!("{key}: {a}")),

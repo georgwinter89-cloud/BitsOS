@@ -35,6 +35,7 @@ pub mod mwait;
 #[cfg(test)]
 pub(crate) mod real_265k;
 pub mod reset;
+pub mod spec_bugs;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuidResult {
@@ -313,7 +314,8 @@ pub struct Features {
 }
 
 /// Names `Features` reads from `FLAGS` (the host test checks each exists).
-pub const FEATURE_NAMES: &[&str] = &[
+#[cfg(test)]
+pub(crate) const FEATURE_NAMES: &[&str] = &[
     "nx", "smep", "smap", "umip", "fsgsbase", "pcid", "invpcid", "x2apic", "xsave", "xsaves", "avx", "avx512f",
     "rdrand", "rdseed", "rdtscp", "rdpid", "constant_tsc", "tsc_deadline_timer", "pdpe1gb", "mce", "mca", "smca",
     "pge", "pat", "la57", "pku", "shstk", "ibt", "hypervisor",
@@ -368,6 +370,7 @@ pub fn detect() -> Features {
 // ---------------------------------------------------------------------------------------------------------
 // Control registers and XCR0: the wanted values (pure, host-tested) and the set-up of one CPU
 
+/// CR0's and CR4's bits, the whole layout (SDM 2.5): not every bit has a reader.
 pub const CR0_PE: u64 = 1 << 0;
 pub const CR0_MP: u64 = 1 << 1;
 pub const CR0_EM: u64 = 1 << 2;
@@ -489,6 +492,7 @@ pub fn tsc_aux_value(cpu: u32, node: u32) -> u64 {
 }
 
 /// (cpu, node) from an IA32_TSC_AUX value written by `tsc_aux_value`.
+/// Ktest seam: used by platform's ktests.
 pub fn tsc_aux_split(aux: u64) -> (u32, u32) {
     ((aux & TSC_AUX_CPU_MASK) as u32, (aux >> TSC_AUX_CPU_BITS) as u32)
 }
@@ -501,6 +505,7 @@ pub fn tsc_aux_cpu_fits(cpu: u32) -> bool {
 static SMAP_ON: AtomicBool = AtomicBool::new(false);
 
 /// True when SMAP is on, so user copies must bracket accesses with stac/clac.
+/// Ktest seam: used by platform's ktests.
 pub fn smap_enabled() -> bool {
     SMAP_ON.load(Ordering::Relaxed)
 }
@@ -931,7 +936,8 @@ pub const AP_REQUIRED: &[&str] = &[
 ];
 
 /// The first required feature the BSP has and the AP lacks (pure).
-pub fn ap_missing(bsp: &CpuidView, ap: &CpuidView) -> Option<&'static str> {
+#[cfg(test)]
+pub(crate) fn ap_missing(bsp: &CpuidView, ap: &CpuidView) -> Option<&'static str> {
     AP_REQUIRED.iter().copied().find(|n| bsp.has(n) && !ap.has(n))
 }
 
@@ -1294,6 +1300,7 @@ pub fn facts() -> CpuFacts {
 // ---------------------------------------------------------------------------------------------------------
 // Machine check: `init_this_cpu` sets CR4.MCE; at boot the banks are read (never written) and logged.
 
+/// IA32_MCi_STATUS's flag bits, the whole set (SDM 16.3.2.2): not every flag has a reader.
 pub const MCI_STATUS_VAL: u64 = 1 << 63;
 pub const MCI_STATUS_OVER: u64 = 1 << 62;
 pub const MCI_STATUS_UC: u64 = 1 << 61;

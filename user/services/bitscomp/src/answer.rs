@@ -130,6 +130,7 @@ impl App {
             return false;
         }
         let mut objects = Vec::new();
+        // The one error is a client that left: it has no objects, and the `None` arm below says so once.
         let _ = self.dh.backend_handle().with_all_objects_for(client.id(), |o| {
             if o.interface().name == "xdg_wm_base" {
                 objects.push(o);

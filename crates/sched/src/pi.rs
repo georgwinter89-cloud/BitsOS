@@ -461,6 +461,12 @@ pub(crate) fn holds_waited() -> bool {
     me != 0 && book().owned_by(me).next().is_some()
 }
 
+/// Whether thread `id` sleeps for a kernel `Mutex` now (W67: a lock holder's state as a waiter names it). No lock
+/// is taken while nobody waits at all.
+pub(crate) fn waits_on_mutex(id: u64) -> bool {
+    RECS.load(Ordering::Acquire) != 0 && matches!(book().waiting(id), Some(LockId::Mutex(_)))
+}
+
 /// `SchedHooks::pi_wait`.
 pub(crate) fn mutex_wait(lock: usize, owner: &AtomicU64) -> bool {
     let Some(me) = crate::current_thread() else { return false };

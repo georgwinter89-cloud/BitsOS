@@ -66,6 +66,8 @@ pub struct Facts {
     pub dark: bool,
     /// The accessibility bus's socket when atspid runs (Durchblick, DB5a).
     pub a11y_bus: Option<String>,
+    /// The person's session bus's socket when portald runs (wave 62: the file dialogs through the portal).
+    pub session_bus: Option<String>,
     /// The caller's XCURSOR_SIZE when it is a number.
     pub cursor_size: Option<String>,
 }
@@ -118,10 +120,12 @@ pub fn adjust(p: &mut Plan, b: &Browser, f: &Facts) {
     let mut set = |k: &str, v: &str| {
         env.insert(k.to_string(), v.to_string());
     };
-    // No portal, D-Bus or PulseAudio here: Chromium then uses ALSA; GSettings from memory (no dconf).
+    // No system bus or PulseAudio here: Chromium then uses ALSA; GSettings from memory (no dconf). The session bus
+    // only while portald runs: Chromium's file dialogs go to its portal then (no switch: Chromium asks the bus).
+    let session = f.session_bus.as_ref().map_or_else(|| "disabled:".to_string(), |b| format!("unix:path={b}"));
+    set("DBUS_SESSION_BUS_ADDRESS", &session);
     for (k, v) in [
         ("GTK_USE_PORTAL", "0"),
-        ("DBUS_SESSION_BUS_ADDRESS", "disabled:"),
         ("DBUS_SYSTEM_BUS_ADDRESS", "disabled:"),
         ("PULSE_SERVER", "none"),
         ("GSETTINGS_BACKEND", "memory"),

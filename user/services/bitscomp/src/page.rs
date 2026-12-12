@@ -42,6 +42,8 @@ pub enum Kind {
     /// WY-SET: several keys in one row (a consolidation, `page_join`): each a small switch or a number chip that
     /// is typed into. The row's value is the keys' values joined by `;`.
     Subs(Vec<Sub>),
+    /// AS-3: `desktop.animset` as one card per installed animation set (`page_anim`).
+    Sets(crate::page_anim::Sets),
 }
 
 /// WY-SET: one key of a `Subs` row.
@@ -239,6 +241,13 @@ pub enum Part {
     Fold(usize),
     Reset(usize),
     Sub(usize, usize),
+    /// AS-3: card `k` of a `Sets` row: its picture (the preview of every event), "Wählen", program `o`'s "Vorschau".
+    SetLoop(usize, usize),
+    SetPick(usize, usize),
+    SetPlay(usize, usize, usize),
+    /// FP-1: a program window's clickable part `i` (of the last frame's layout, pwin/lay.rs) and its edited field.
+    Win(usize),
+    WinField,
 }
 
 /// The name of `p` in `ctl hot` (scenarios click by it): `choice=KEY=VALUE`, `switch=KEY`, `less=KEY` ...
@@ -288,11 +297,17 @@ pub fn part_name(rows: &[Row], p: Part) -> String {
             Some(Kind::Subs(s)) => format!("sub={}", s.get(k).map_or("?", |s| s.key.as_str())),
             _ => "sub".into(),
         },
+        Part::SetLoop(r, _) | Part::SetPick(r, _) | Part::SetPlay(r, _, _) => match rows.get(r).map(|r| &r.kind) {
+            Some(Kind::Sets(s)) => crate::page_anim::part_name(s, p),
+            _ => "set".into(),
+        },
         Part::Button(r, o) => match rows.get(r).map(|r| &r.kind) {
             Some(Kind::Buttons(b)) => format!("button={}={}", key(r), b.get(o).map_or("?", |b| b.0.as_str())),
             Some(Kind::Secret { .. }) => format!("button={}=clear", key(r)),
             _ => "button".into(),
         },
+        Part::Win(i) => format!("win={i}"),
+        Part::WinField => "win-field".into(),
     }
 }
 
@@ -447,6 +462,7 @@ pub(crate) fn controls(row: &Row, r: usize, x: i32, y: i32, avail: i32) -> Vec<(
             v
         }
         Kind::Link(_) => vec![(Part::Link(r), at(0, button_w(LINK_TEXT)))],
+        Kind::Sets(s) => crate::page_anim::controls(s, r, x, y, avail),
         Kind::Buttons(b) => {
             let mut dx = 0;
             let mut v = Vec::new();
@@ -498,7 +514,11 @@ pub fn control_place_beside(row: &Row, x: i32, y: i32, w: i32, narrow: bool, ext
         (x + w - 20 - wide + extra, y + (ROW_H - CTL_H) / 2, wide - extra, ROW_H)
     } else {
         let avail = (w - 40).max(1);
-        (x + 20, y + 58, avail, ROW_H_NARROW + (lines(row, avail) - 1) * (CTL_H + LINE_GAP))
+        let h = match &row.kind {
+            Kind::Sets(s) => 58 + crate::page_anim::height(s, avail) + 8,
+            _ => ROW_H_NARROW + (lines(row, avail) - 1) * (CTL_H + LINE_GAP),
+        };
+        (x + 20, y + 58, avail, h)
     }
 }
 

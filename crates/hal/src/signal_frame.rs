@@ -42,10 +42,6 @@ pub const UC_STRICT_RESTORE_SS: u64 = 4;
 /// everything else keeps its current value (IOPL, IF, VM, NT, ID never come from a program).
 pub const FIX_EFLAGS: u64 = 0x0005_0DD5;
 
-/// Linux's user selectors, V2's own since AB-10a (`gdt::USER_CS`/`USER_DS`).
-pub const LINUX_USER_CS: u16 = crate::gdt::USER_CS;
-pub const LINUX_USER_DS: u16 = crate::gdt::USER_DS;
-
 pub const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
 pub const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
 /// The software bytes' offset in an image (48 bytes; the caller reads them first).
@@ -189,7 +185,8 @@ pub fn restored_rflags(current: u64, frame: u64) -> u64 {
 /// run there; V2 refuses it), so sigreturn treats it as a bad frame. For 64-bit code SS is looked at only with
 /// UC_STRICT_RESTORE_SS (otherwise Linux forces it valid, `force_valid_ss`, only `if user_64bit_mode`); for
 /// 32-bit code always, as Linux's IRET uses it as it is.
-pub fn selectors_ok(cs: u16, ss: u16, uc_flags: u64) -> bool {
+#[cfg(test)]
+pub(crate) fn selectors_ok(cs: u16, ss: u16, uc_flags: u64) -> bool {
     selector_fault(cs, ss, uc_flags).is_none()
 }
 

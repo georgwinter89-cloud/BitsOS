@@ -6,8 +6,14 @@
 # (SIGSEGV + the V2 message), Rust std hello (static-PIE) and xtask's musl C hello (static ET_EXEC).
 # The C/C++ programs are built with UL-1's wrappers (user/sysroot/bin/v2-cc, v2-c++); the sysroot comes from
 # $V2_SYSROOT, else user/sysroot/out/sysroot (built with user/sysroot/build.sh when its sources exist).
+# proves: programs started over MCP `run` print the same argv, environment, auxv, output and fault as the same binaries on this Linux host
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 export BITSOS_ROOT="$(pwd)"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/ab-10-run-programs}"
 mkdir -p "$RUN_DIR"
@@ -49,7 +55,7 @@ else
 fi
 
 # 2. Image with MCP on, the test programs added to its initramfs.
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 IMG="target/xtask/$NAME.img"
 INITRD=$(mdir -b -i "$IMG" ::/BITSOS2/SYS/ | head -1)
 mcopy -o -i "$IMG" "${INITRD}/INITRD" "$RUN_DIR/initrd.orig"

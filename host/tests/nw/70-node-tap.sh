@@ -9,8 +9,14 @@
 # file's FNV-1a 64. The tap side is captured (filter-dump, headers only) and summarised by pcap_tcp.py: pauses of
 # the sender, ACK rate, the guest's window. Rates are printed, never judged (QEMU); the Mini-PC check compares them.
 # Without node or user namespaces on this host the scenario says so and passes.
+# proves: node.js and python downloads to V2 against the host kernel's TCP arrive whole over fetch and wget, with the sender's pauses and window measured
+# run: fullrun
+# vcpus: 4
+# mem: 4G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nw-70-node-tap}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -35,7 +41,7 @@ if [ "${1:-}" != "--inside" ]; then
         command -v "$t" > /dev/null || { echo "nw node-tap: skipped ($t is not installed)"; exit 0; }
     done
     unshare -rn true 2> /dev/null || { echo "nw node-tap: skipped (no user namespaces here)"; exit 0; }
-    [ -n "${NW10_NO_IMAGE:-}" ] || cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+    [ -n "${NW10_NO_IMAGE:-}" ] || mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
     head -c $((MIB * 1024 * 1024)) /dev/urandom > "$RUN_DIR/file.bin"
     exec unshare -rn "$0" --inside
 fi

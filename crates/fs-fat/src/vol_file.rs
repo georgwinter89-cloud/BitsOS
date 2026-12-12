@@ -7,6 +7,7 @@
 
 use crate::dirent::ATTR_ARCHIVE;
 use crate::fat::EOC;
+use crate::protect::Class;
 use crate::vol::{State, Volume};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -101,7 +102,7 @@ impl Volume {
     }
 
     /// The extents of a read of `len` bytes at `off`, and the file's size (None extents: nothing to read).
-    fn read_plan(&self, st: &mut State, ino: u64, off: u64, len: usize) -> Result<(Vec<Extent>, u64), i64> {
+    pub(crate) fn read_plan(&self, st: &mut State, ino: u64, off: u64, len: usize) -> Result<(Vec<Extent>, u64), i64> {
         let size = Self::node(st, ino)?.e.size as u64;
         if off >= size {
             return Ok((Vec::new(), size));
@@ -112,7 +113,7 @@ impl Volume {
         Ok((self.extents(chain, off, rounded.min(len)), size))
     }
 
-    fn read_extents(&self, plan: &(Vec<Extent>, u64), off: u64, buf: &mut [u8]) -> Result<(), i64> {
+    pub(crate) fn read_extents(&self, plan: &(Vec<Extent>, u64), off: u64, buf: &mut [u8]) -> Result<(), i64> {
         let (ext, size) = (&plan.0, plan.1);
         buf.fill(0);
         let mut tmp = Vec::new();
@@ -172,18 +173,23 @@ impl Volume {
         Ok(())
     }
 
-    /// One page-cache run: `data` at file offset `off` (sector aligned) of a file now `size` bytes long.
-    pub fn write_data(&self, ino: u64, off: u64, data: &[u8], size: u64) -> Result<(), i64> {
+    /// One page-cache run: `data` at file offset `off` (sector aligned) of a file now `size` bytes long, its
+    /// CONFIG.TXT lines checked by the caller (`config_checked`) or not. Ok(false), nothing written: the file is
+    /// CONFIG.TXT but the run was not checked as such (a rename made it so after the caller looked, audit A4).
+    pub fn write_data(&self, ino: u64, off: u64, data: &[u8], size: u64, config_checked: bool) -> Result<bool, i64> {
         if size > MAX_SIZE {
             return Err(EFBIG);
         }
         let mut st = self.lock()?;
         let class = Self::node(&st, ino)?.class;
+        if class == Class::Config && !config_checked {
+            return Ok(false);
+        }
         // The content was admitted by `write_at` (SYS: under the grant); this runs on the flusher's thread too.
         self.rules().writeback(class).map_err(|e| self.refused("write", ino, e))?;
         self.reap(&mut st)?;
         if off >= size {
-            return Ok(());
+            return Ok(true);
         }
         let len = (data.len() as u64).min(size - off) as usize;
         let old = Self::node(&st, ino)?.e.size as u64;
@@ -197,11 +203,10 @@ impl Volume {
         }
         let have = self.chain(&mut st, ino)?.len();
         let need = size.div_ceil(cb) as usize;
-        let keep = (off, off + len as u64);
         let new_from = have as u64 * cb;
         // Data of the run that lands in clusters not allocated yet goes after `grow`; zeros first, then data.
         if need > have {
-            self.grow_with_data(&mut st, ino, size, keep, off, &data[..len], new_from)?;
+            self.grow_with_data(&mut st, ino, size, off, &data[..len], new_from)?;
         } else {
             let chain = self.chain(&mut st, ino)?.clone();
             let ext = self.extents(&chain, off, len);
@@ -210,14 +215,16 @@ impl Volume {
         if size != old {
             Self::node_mut(&mut st, ino)?.e.size = size as u32;
         }
-        self.stamp_write(&mut st, ino)
+        self.stamp_write(&mut st, ino)?;
+        Ok(true)
     }
 
     /// Allocates clusters so the chain of `ino` covers `size` bytes. Order: the run's bytes inside the old chain,
-    /// then each new cluster written (the run's bytes where [keep) covers it, zeros elsewhere), then the new FAT
-    /// entries, then the link from the old last cluster. The entry's first cluster changes in memory only.
-    #[allow(clippy::too_many_arguments)]
-    fn grow_with_data(&self, st: &mut State, ino: u64, size: u64, keep: (u64, u64), off: u64, data: &[u8], new_from: u64) -> Result<(), i64> {
+    /// then each new cluster written (the run's bytes `data` at `off` where they cover it, zeros elsewhere), then
+    /// the new FAT entries, then the link from the old last cluster. The entry's first cluster changes in memory
+    /// only.
+    fn grow_with_data(&self, st: &mut State, ino: u64, size: u64, off: u64, data: &[u8], new_from: u64) -> Result<(), i64> {
+        let keep = (off, off + data.len() as u64);
         // The part of the run inside the old chain goes first (overwrites in place).
         if off < new_from {
             let n = ((new_from - off) as usize).min(data.len());
@@ -312,7 +319,7 @@ impl Volume {
             // A growth inside the last cluster needs none.
             if need > chain.len() {
                 let from = chain.len() as u64 * cb;
-                self.grow_with_data(&mut st, ino, size, (0, 0), from, &[], from)?;
+                self.grow_with_data(&mut st, ino, size, from, &[], from)?;
             }
             Self::node_mut(&mut st, ino)?.e.size = size as u32;
             self.stamp_write(&mut st, ino)?;

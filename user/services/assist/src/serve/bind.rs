@@ -45,7 +45,8 @@ pub fn assistant(uid: u32, peer: &Peer, me: Option<&str>) -> bool {
 
 /// The socket of user `uid` at `path`, asking the kernel who listens there already.
 pub fn bind(path: &Path, uid: u32) -> Result<Bound, Fail> {
-    let me = std::env::current_exe().ok().and_then(|p| p.into_os_string().into_string().ok());
+    // Without its own path a listener seen through /proc is not taken for this program (it is replaced), said.
+    let me = std::env::current_exe().map_err(|e| crate::report::failed("serve.no_own_path", "current_exe", e)).ok().and_then(|p| p.into_os_string().into_string().ok());
     bind_by(path, &|s| settingsd::peer::of(s), &|p| assistant(uid, p, me.as_deref()))
 }
 
@@ -79,7 +80,7 @@ mod tests {
     use super::*;
 
     fn peer(uid: u32, exe: Option<&str>, by: Source) -> Peer {
-        Peer { pid: 7, uid: Some(uid), exe: exe.map(str::to_string), by }
+        Peer { pid: 7, uid: Some(uid), exe: exe.map(str::to_string), by, mcp_run: Some(false) }
     }
 
     #[test]
@@ -102,7 +103,7 @@ mod tests {
         // A host without the record: the listening pid runs this very file.
         assert!(assistant(1000, &peer(1000, me, Source::Proc), me));
         assert!(!assistant(1000, &peer(1000, me, Source::Proc), None));
-        let nobody = Peer { pid: 0, uid: None, exe: None, by: Source::Given };
+        let nobody = Peer { pid: 0, uid: None, exe: None, by: Source::Given, mcp_run: Some(false) };
         assert!(!assistant(1000, &nobody, me));
     }
 
@@ -127,8 +128,18 @@ mod tests {
         let _c = UnixStream::connect(&path).unwrap();
         assert!(l.accept().is_ok());
         assert!(squatter.accept().is_err());
-        // A socket nobody answers on is replaced without a word, a file that is no socket never.
+        // A socket nobody answers on is replaced without a word, a file that is no socket never. A parallel test's
+        // child holds a copy of every descriptor between its fork and its exec (CLOEXEC closes them only there),
+        // the listener's too, which lives on meanwhile and would answer a probe. A connection left in its backlog
+        // sees its real end: the reset or the end of the stream that the last close gives it.
+        let waiting = UnixStream::connect(&path).unwrap();
         drop(l);
+        waiting.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        match std::io::Read::read(&mut &waiting, &mut [0u8; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("the listener did not close within 10 s: {other:?}"),
+        }
         let (_l, replaced) = bind_by(&path, &|_| unreachable!(), &|_| unreachable!()).unwrap();
         assert!(replaced.is_none());
         std::fs::remove_file(&path).unwrap();

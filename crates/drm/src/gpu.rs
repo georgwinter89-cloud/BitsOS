@@ -80,8 +80,12 @@ pub struct ChipProfile {
     pub name: &'static str,
     /// `AMDGPU_INFO_DEV_INFO` as the chip answers it (identity, clocks, CUs, VA layout, caches).
     pub dev_info: drm_amdgpu_info_device,
-    /// By `AMDGPU_HW_IP_*`; None = the chip has no block of the type (HW_IP_INFO zeros, HW_IP_COUNT 0).
+    /// By `AMDGPU_HW_IP_*`; None = the chip has no block of the type (HW_IP_INFO zeros).
     pub hw_ip: [Option<HwIp>; HW_IP_NUM],
+    /// `AMDGPU_INFO_HW_IP_COUNT` by type as Linux 7.3.1 answers it (amdgpu_kms.c:705-776): the block's instances,
+    /// None = no such block (EINVAL). None for the whole table: the answer the uAPI gave before wave 47, one for a
+    /// type with a block and 0 for one without (the 780M's, kept as it was; spec gpu-rdna4.md section 7, `ip-count`).
+    pub ip_count: Option<[Option<u32>; HW_IP_NUM]>,
     pub firmware: &'static [Firmware],
     pub registers: &'static [Register],
     /// Decode and encode capabilities by codec index; None = the chip has no video codec table (EINVAL).
@@ -263,6 +267,20 @@ pub trait GpuDevice: Send + Sync {
     /// pinned system pages to `owner` (the DRM file). ENOMEM when the place is full or a pin limit refuses; the
     /// uAPI then tries the next place the request allows. Called without any uAPI lock held.
     fn bo_memory(&self, place: BoPlace, pages: u64, align_pages: u32, wc: bool, owner: &Arc<PinOwner>) -> Result<Arc<dyn Exporter>, Errno>;
+    /// GX-10 wave 46: `bo_memory` for an object with its GEM flags (`AMDGPU_GEM_CREATE_*` as the uAPI holds them at
+    /// placement: VRAM_WIPE_ON_RELEASE added, CPU_ACCESS_REQUIRED still set). A backend whose placement depends
+    /// on them (GFX 12's DCC alignment) overrides it; the default ignores them.
+    fn bo_memory_flags(&self, place: BoPlace, pages: u64, align_pages: u32, wc: bool, flags: u64, owner: &Arc<PinOwner>) -> Result<Arc<dyn Exporter>, Errno> {
+        let _ = flags;
+        self.bo_memory(place, pages, align_pages, wc, owner)
+    }
+    /// GX-10 wave 46: the object flags that make a mapping's entries uncached, applied by the uAPI to the VA
+    /// flags it hands on (`PtOp::Map::flags`). GFX 11's rule is the default (`gem::UC_FLAGS`,
+    /// linux-7.3.1/drivers/gpu/drm/amd/amdgpu/gmc_v11_0.c:509); GFX 12 makes only UNCACHED objects uncached
+    /// (gmc_v12_0.c:545-546).
+    fn uc_bo_flags(&self) -> u64 {
+        crate::gem::UC_FLAGS
+    }
     /// DR-7: the page tables of a new client VM (`amdgpu_vm_init`), 48-bit, empty. Dropping the last `Arc` is
     /// `amdgpu_vm_fini`: the backend frees the tables and lets go of every memory its mappings hold once no job
     /// of the VM runs any more. Without a VM backend the uAPI answers GEM_VA with this error. GX-8a: `client` is the
@@ -293,7 +311,9 @@ pub enum PtOp {
     /// `pages` pages at `va` to the memory of an object from its page `first` (amdgpu_vm_bo_update). The op
     /// holds the memory; the backend keeps it while its tables can reach it (until a `Clear` of the range ran
     /// and the GPU flushed its TLB), so a closed object never frees pages the GPU still sees.
-    Map { va: u64, pages: u64, mem: Arc<dyn Exporter>, first: u64, place: Option<BoPlace>, uswc: bool, flags: u32 },
+    /// `bo_flags`: the object's GEM flags (0 without an object of the uAPI), for a backend whose entries carry
+    /// them (GFX 12's DCC bit).
+    Map { va: u64, pages: u64, mem: Arc<dyn Exporter>, first: u64, place: Option<BoPlace>, uswc: bool, flags: u32, bo_flags: u64 },
     /// A partially resident range without memory (AMDGPU_VM_PAGE_PRT): reads give zero, writes are dropped.
     Prt { va: u64, pages: u64, flags: u32 },
     /// No translation in `[va, va + pages)` any more: whole mappings or the parts of them inside the range.

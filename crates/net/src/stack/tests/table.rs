@@ -1,8 +1,11 @@
 //! A card's socket table (`slots.rs`): it grows with the connections, with no lock held, and every socket keeps
-//! its handle; a table that cannot grow refuses programs, not the MCP reserve. A socket added without a free
+//! its handle; a table that cannot grow refuses programs, not the reserve (bitsmcp's listener). A socket added without a free
 //! slot, or a list beside the table that would grow under the card's lock, ends these tests (debug assertions
 //! in `Sockets::add`, `Iface::orphan`, `refill`).
 
+use super::reserve::{conn_read, conn_write, take, MCP};
+use crate::loopback::Side;
+use crate::stack::sockets::ProgBufs;
 use super::*;
 use crate::stack::slots::FIRST_SLOTS;
 use crate::UdpSocket;
@@ -57,18 +60,22 @@ fn the_table_grows_with_listeners_connections_and_orphans() {
     assert_eq!(check(&ca).0, slots);
 }
 
-/// V2-PLAN §6 for the table: programs fill it, memory for a larger one is refused, and MCP still gets its three
-/// connections with their listening sockets refilled, out of the slots that were held back for the kept pool.
+/// V2-PLAN §6 for the table: programs fill it, memory for a larger one is refused, and the reserved listener
+/// (bitsmcp's) still gets its three connections with their listening sockets refilled, out of the slots that were
+/// held back for the kept pool. Without the held-back slots the programs take them and the refill finds none.
+/// R2 too: a plain listener's sockets made before the table filled still take a connection (the held-back slots
+/// do not keep a socket already in the table from working).
 #[test]
 fn a_table_that_cannot_grow_refuses_programs_not_the_reserve() {
     let n = net();
-    let mcp = n.b.tcp_listen_private(at(Ipv4::ANY, 7410), 3).unwrap();
+    let mcp = n.b.listen_prog(at(Ipv4::ANY, 7410), Side::V4, 3, MCP, ProgBufs::Reserve).unwrap();
     let shared = n.b.listeners.lock().iter().find(|x| x.port == 7410).cloned().unwrap();
     let card = n.b.ifaces.lock()[0].clone();
-    let want = iface::listen_want(&shared);
+    let want = iface::listen_per_card(&shared);
     eventually("spares made", || n.b.kept_info().idle == iface::RESERVE_MIN);
-    let pool_room = n.b.kept.lock().capacity();
+    let pool_room = n.b.kept.list.lock().capacity();
     assert!(pool_room >= n.b.kept_info().cap, "the pool has its room before a socket comes back: {pool_room}");
+    let plain = n.b.tcp_listen(at(Ipv4::ANY, 7411), 3).unwrap();
     // Programs take every slot they may.
     let mut udp: Vec<Box<dyn UdpSocket>> = Vec::new();
     while card.inner.lock().admits(n.b, 0, 1) {
@@ -89,15 +96,22 @@ fn a_table_that_cannot_grow_refuses_programs_not_the_reserve() {
     }
     assert_eq!(n.b.udp_bind(at(Ipv4::ANY, 7499)).err(), Some(NetError::NoMemory));
     assert_eq!(n.b.tcp_connect(at(A, 9), T).err(), Some(NetError::NoMemory));
+    // The plain listener's sockets were in the table before it filled: a connection still gets through. It stays
+    // open to the end (closed, its slot would be free and the table no longer full).
+    let pc = n.a.tcp_connect(at(B, 7411), T).expect("a listening socket from before");
+    let ps = plain.accept(T).unwrap();
+    pc.write_all(b"log", T).unwrap();
+    assert_eq!(read_all(&*ps, 3), b"log");
+    assert_eq!(check(&card), (FIRST_SLOTS, FIRST_SLOTS - iface::RESERVE_MIN), "the table did not grow");
     for round in 0..3 {
         let returned = n.b.kept_info().returned;
         let cs: Vec<Box<dyn TcpStream>> = (0..3).map(|_| n.a.tcp_connect(at(B, 7410), T).expect("reserve takes it")).collect();
-        let ss: Vec<Box<dyn TcpStream>> = (0..3).map(|_| mcp.accept(T).unwrap()).collect();
+        let ss: Vec<Box<dyn crate::conn::Conn>> = (0..3).map(|_| take(&mcp)).collect();
         eventually("listening sockets refilled into the held slots", || card.listen_count(&shared) == want);
         assert_eq!(check(&card), (FIRST_SLOTS, FIRST_SLOTS), "round {round}: the table is full and did not grow");
         for (c, s) in cs.iter().zip(&ss) {
             c.write_all(b"log", T).unwrap();
-            assert_eq!(read_all(&**s, 3), b"log");
+            assert_eq!(conn_read(&**s, 3), b"log");
         }
         drop(ss);
         drop(cs);
@@ -105,7 +119,7 @@ fn a_table_that_cannot_grow_refuses_programs_not_the_reserve() {
             n.b.kept_info().returned >= returned + 3 && card.listen_count(&shared) == want && card.orphan_count() == 0
         });
     }
-    assert_eq!(n.b.kept.lock().capacity(), pool_room, "the pool never grew under its lock");
+    assert_eq!(n.b.kept.list.lock().capacity(), pool_room, "the pool never grew under its lock");
     // Memory is back: the next program socket gets a larger table, and every socket is still itself.
     n.b.inject_no_memory(0, None);
     udp.push(n.b.udp_bind(at(Ipv4::ANY, 7500 + udp.len() as u16)).unwrap());
@@ -120,9 +134,11 @@ fn a_table_that_cannot_grow_refuses_programs_not_the_reserve() {
         assert_eq!(buf[..len], (i as u16).to_be_bytes());
     }
     let c = n.a.tcp_connect(at(B, 7410), T).unwrap();
-    let s = mcp.accept(T).unwrap();
-    s.write_all(b"still here", T).unwrap();
+    let s = take(&mcp);
+    conn_write(&*s, b"still here");
     assert_eq!(read_all(&*c, 10), b"still here");
+    pc.write_all(b"bye", T).unwrap();
+    assert_eq!(read_all(&*ps, 3), b"bye", "the plain listener's connection lived through it all");
 }
 
 /// Sockets come from several threads while the table doubles under them: a slot made with the lock dropped may

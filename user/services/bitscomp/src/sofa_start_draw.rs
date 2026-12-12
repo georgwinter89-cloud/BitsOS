@@ -1,9 +1,10 @@
 //! GM-6b: the look of the sofa mode's Start screen (DS rule "new look files"; plan/spec/sofa-mode.md §1, 2.1, board
 //! Main.dc.html): the hero tile in the game's kontext colour with its two ring shapes (bg at 14 % and 12 %), the
 //! label, the name, "Zuletzt gespielt heute um 19:40 · 2 Std. 15 Min." and the buttons Spielen and Details (the
-//! empty state: "Bibliothek" with the count of programs and one button); the YouTube and Musik cards (the music card
-//! greyed "Musik: noch nicht da" without a player); "Zuletzt gespielt" with "Alle ansehen", its tiles and the dashed
-//! "Steam öffnen". Physical px = board px x k; always the dark tokens. A pure drawing: sofa_draw.rs caches it.
+//! empty state: "Bibliothek" with the count of programs and one button); the Musik card in the lower place of the
+//! right column (greyed "Musik: noch nicht da" without a player); "Zuletzt gespielt" with "Alle ansehen", its tiles
+//! and the dashed "Steam öffnen". Physical px = board px x k; always the dark tokens. A pure drawing: sofa_draw.rs
+//! caches it.
 
 use crate::canvas::{Box2, Canvas};
 use crate::layout::Rect;
@@ -25,8 +26,6 @@ pub struct StartLook {
     pub bh: i32,
     pub hero: Hero,
     pub recent: Vec<Tile>,
-    /// The YouTube tile (its line and whether it waits, S1).
-    pub youtube: Tile,
     pub music: Option<Music>,
     pub items: Vec<Item>,
     pub focus: Option<String>,
@@ -36,8 +35,6 @@ pub struct StartLook {
     pub passend: Vec<(String, String)>,
 }
 
-pub const YT_LABEL: &str = "YouTube · Weiterschauen";
-pub const YT_TITLE: &str = "YouTube öffnen";
 pub const MUSIC_LABEL: &str = "Musik · Zuletzt gehört";
 pub const MUSIC_NONE: &str = "Musik: noch nicht da";
 pub const RECENT_TITLE: &str = "Zuletzt gespielt";
@@ -158,8 +155,6 @@ fn cards(c: &mut Canvas, l: &StartLook, o: Rect, ink: &Ink) {
             td::focus_ring(c, b, 28.0 * k, k, ink);
         }
     };
-    let yt = &l.youtube;
-    card(c, "card:youtube", HERO.y, YT_LABEL, YT_TITLE, if yt.greyed { &yt.meta } else { "" }, yt.greyed);
     let y2 = HERO.y + ch + 32;
     match &l.music {
         Some(m) => {

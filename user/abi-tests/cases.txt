@@ -1,8 +1,11 @@
 # How `cargo xtask abi-diff` runs the programs of user/abi-tests (one line per run):
 #   <program> [arguments...] [stdin=<text>]
 # Words are separated by spaces; "double quotes" group, and inside them \n, \t, \" and \\ work.
-# A program without a line runs once with no arguments and empty stdin. Environment on both sides:
-# PATH=/bin HOME=/ ABI_TEST=1; working directory /.
+# A program without a line runs once with no arguments and empty stdin. Every case runs twice on both sides, as
+# uid 1000 (abi-whoami proves it; it is never a case): first with PATH=/bin HOME=/ ABI_TEST=1 in /, then as
+# `<case>@user` in the normal user's own home (HOME and the working directory /data/home/1000 on V2, a fresh
+# folder of the run on CachyOS; XDG_RUNTIME_DIR=/run/user/1000). A *.known line `<case>: ...` holds for both runs,
+# `<case> @user: ...` for the second only.
 abi-ids
 abi-signals
 abi-time
@@ -109,6 +112,13 @@ abi-ab5 misc
 abi-ab5 flock
 abi-ab5 fcntl
 abi-ab5 created
+abi-fslocks order
+abi-fslocks sqlite
+abi-fslocks owners
+abi-fslocks proc
+abi-fslocks deadlock
+abi-fslocks closed
+abi-fslocks replace
 abi-sigframe info
 abi-sigframe context
 abi-sigframe mask
@@ -200,6 +210,12 @@ dyn-locale lang
 abi-pidfd
 # AB-17: process_vm_readv/writev (data, short counts, error order, EPERM, zombie, private file map) and kcmp + F_DUPFD_QUERY.
 abi-procvm
+# RV-2: Yama ptrace_scope 1 (process_vm_readv, /proc/<pid>/mem, pidfd_getfd; PR_SET_PTRACER, execve, fork).
+abi-yama
+# RV-8: limits that act: RLIMIT_FSIZE (SIGXFSZ), RLIMIT_CPU (SIGXCPU, then SIGKILL at the hard limit), RLIMIT_NPROC.
+abi-rlimits fsize
+abi-rlimits cpu
+abi-rlimits nproc
 abi-kcmp
 # IN-7: ptys (ptmx, slave, job control on a pty, hangup, /dev/tty).
 abi-pty basics
@@ -207,6 +223,7 @@ abi-pty jobs
 abi-pty hangup
 abi-pty devtty
 abi-pty peer
+abi-pty notty
 # IN-PTY: ptys of a devpts instance of its own (posix_openpt in a new mount namespace, numbers per instance).
 abi-ptyns
 abi-nplb

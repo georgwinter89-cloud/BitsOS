@@ -17,7 +17,8 @@ fn is_space(c: u8) -> bool {
 
 /// One unsigned value from a sysctl write: Ok(None) when there is only white space. EINVAL for a sign, no
 /// digit, an overflow, 21 characters, or anything but ' ', '\t', '\n' right behind the number.
-pub fn parse_ulong(data: &[u8]) -> Result<Option<u64>, Errno> {
+#[cfg(test)]
+pub(crate) fn parse_ulong(data: &[u8]) -> Result<Option<u64>, Errno> {
     match parse(data)? {
         Some(n) if n.neg => Err(EINVAL),
         n => Ok(n.map(|n| n.mag)),
@@ -144,7 +145,7 @@ impl FileSource for Knob {
 }
 
 /// One int number under /proc/sys (`proc_dointvec`, `_minmax`), written as `write_int` takes it. Read as
-/// unsigned: no V2 knob keeps a negative value (the two that take one do not honour it).
+/// unsigned: a knob that keeps a negative value has its own source (`vm.overcommit_ratio`, `kernel.randomize_va_space`).
 pub struct IntKnob {
     pub get: fn() -> u64,
     pub set: fn(i64) -> Result<(), Errno>,

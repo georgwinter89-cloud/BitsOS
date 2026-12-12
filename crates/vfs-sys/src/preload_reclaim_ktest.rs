@@ -1,5 +1,5 @@
 //! FS-13b ktest `fs.preload.reclaim` (QemuOnly: it fills the machine's memory; skips above 2.5 GiB RAM;
-//! host/tests/fs/53-preload-reclaim.sh runs it with 512M). A read file (its pages used), then a preload pass with
+//! host/tests/fs/53-preload-reclaim.sh runs it with 1G). A read file (its pages used), then a preload pass with
 //! the service's floor (`memory_floor`) over a file larger than free memory: the pass fills the cache until free
 //! memory reaches the floor (`Stop::Memory`). Then program memory beyond what is free (an allocation spike):
 //! every page arrives, reclaim takes the preloaded pages nobody used first (`vfs.reclaim.preloaded_pages`), the
@@ -62,11 +62,6 @@ fn free_pages() -> u64 {
     mm_core::frames().map_or(0, |f| f.stats().free_bytes / P)
 }
 
-/// The pages program memory may take beyond the file (strict commit: the room left under the limit).
-fn commit_room() -> u64 {
-    mm::commit::limit().saturating_sub(mm::commit::committed()).saturating_sub(8 * MIB / P)
-}
-
 /// Looks for a millisecond without reclaim after the spike.
 const SETTLE_TRIES: u64 = 2000;
 
@@ -107,11 +102,9 @@ fn preload_reclaim() -> TestResult {
     }
     let before_spike = Budget::new(u64::MAX, 0, false);
     let (s0, d0) = (vr::stats(), mm_core::reclaim::direct_stats());
-    // The spike: what is free plus half of the preloaded pages.
-    let n = (free_pages() + b.pages / 2).min(commit_room());
-    if n < free_pages() + 4 * MIB / P {
-        return ktest::fail("the commit limit leaves no room past the free memory");
-    }
+    // The spike: what is free plus half of the preloaded pages (one mapping well below RAM: overcommit mode 0
+    // grants it).
+    let n = free_pages() + b.pages / 2;
     let a = AddressSpace::with_fill(Fill::OnFault).map_err(|e| format!("address space: {e:?}"))?;
     let m = a.map_anywhere(n * P, Prot::rw()).map_err(|e| format!("mmap of {} MiB: {e:?}", n * P / MIB))?;
     for i in 0..n {

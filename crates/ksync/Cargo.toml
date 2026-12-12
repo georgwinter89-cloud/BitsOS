@@ -4,9 +4,16 @@ version = "0.1.0"
 edition = "2024"
 description = "Locks, wait queues, completions (trusted base) (owner: SC)"
 
+# RV-15: the per-class lock statistics, only in the test kernel (the kernel's `ktest` feature turns it on).
+[features]
+lockstat = []
+
 [dependencies]
 hal = { path = "../hal" }
 
+# The host tests check the statistics, so they build ksync as the test kernel does.
+[dev-dependencies]
+ksync = { path = ".", features = ["lockstat"] }
 
 [lints]
 workspace = true

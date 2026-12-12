@@ -62,7 +62,7 @@ pub fn end_group(child: &mut Child, grace: Duration) {
     let pid = child.id() as isize;
     let end = Instant::now() + grace;
     if matches!(child.try_wait(), Ok(None)) {
-        let _ = usys::kill(-pid, 15);
+        signal(pid, 15);
         while Instant::now() < end {
             if !matches!(child.try_wait(), Ok(None)) {
                 break;
@@ -71,9 +71,22 @@ pub fn end_group(child: &mut Child, grace: Duration) {
         }
     }
     // Leftovers of the group (helpers the launcher started) go too.
-    let _ = usys::kill(-pid, 9);
-    let _ = child.kill();
-    let _ = child.wait();
+    signal(pid, 9);
+    if let Err(e) = child.kill() {
+        crate::events::failed("group.kill_failed", "child", e);
+    }
+    if let Err(e) = child.wait() {
+        crate::events::failed("group.wait_failed", "child", e);
+    }
+}
+
+/// `sig` to the group `pid` leads; a group that is gone already (ESRCH) is no news.
+fn signal(pid: isize, sig: usize) {
+    if let Err(e) = usys::kill(-pid, sig)
+        && e != usys::ESRCH
+    {
+        crate::events::failed("group.kill_failed", &format!("group {pid} signal {sig}"), e);
+    }
 }
 
 /// `runs` values of `one`, checking for input before each.
@@ -92,8 +105,15 @@ pub fn ms(d: Duration) -> f64 {
 
 /// A log file for a program, its folder made (None: output goes nowhere).
 pub fn log_file(p: &std::path::Path) -> std::process::Stdio {
+    // The open below fails then too, and says it.
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    std::fs::OpenOptions::new().create(true).append(true).open(p).map_or_else(|_| std::process::Stdio::null(), std::process::Stdio::from)
+    match std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        Ok(f) => std::process::Stdio::from(f),
+        Err(e) => {
+            crate::events::failed("log.unopened", &p.display().to_string(), e);
+            std::process::Stdio::null()
+        }
+    }
 }

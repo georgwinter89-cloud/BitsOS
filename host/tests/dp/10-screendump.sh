@@ -5,6 +5,10 @@
 # layouts presented over the same scanout (scene_check.py models each layout independently of the kernel).
 # Two boots: the native 2560x1440 (default since BT-2) and 1024x768 (screen=). The ktest dp.scene.screendump
 # talks to this script over a second UART (COM2 socket); in the normal gate it skips.
+# proves: what QEMU shows equals the kernel's RAM frame for the boot layout and RGB and bit-mask layouts, with full and damage-only presents, at two resolutions
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 export CARGO_TARGET_DIR="$BITSOS_ROOT/target"

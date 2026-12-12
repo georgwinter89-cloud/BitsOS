@@ -4,6 +4,7 @@
 //! DRAINING/XRUN come from the client (`Playback::state`), SETUP and OPEN are this file's own.
 
 use super::abi::*;
+use super::common::{self, Sw};
 use super::params::{self, Constraints, HwParams};
 use super::xfer::{self, Src};
 use crate::client::{Playback, SndError, State};
@@ -77,15 +78,6 @@ pub(super) struct Run {
     pub frame_bytes: usize,
 }
 
-pub(super) struct Sw {
-    pub tstamp_mode: i32,
-    pub avail_min: u64,
-    pub start_threshold: u64,
-    pub stop_threshold: u64,
-    pub silence_threshold: u64,
-    pub silence_size: u64,
-}
-
 pub(super) struct St {
     pub phase: Phase,
     pub run: Option<Run>,
@@ -111,7 +103,7 @@ impl St {
         St {
             phase: Phase::Open,
             run: None,
-            sw: Sw { tstamp_mode: 0, avail_min: 1, start_threshold: 1, stop_threshold: 0, silence_threshold: 0, silence_size: 0 },
+            sw: Sw::OPEN,
             appl: 0,
             epoch: 0,
             busy: 0,
@@ -213,6 +205,8 @@ impl St {
         }))
     }
 }
+
+common::impl_stream!();
 
 /// The client's wakes after a reset, run once `snd.pcm` is unlocked: they reach the poll queue, whose epoll
 /// subscribers take their own locks (and an epoll harvest calls `events()`, which takes `snd.pcm`).
@@ -343,55 +337,13 @@ impl PcmFile {
     }
 
     fn hw_free(&self) -> Result<(), Errno> {
-        let mut st = self.st.lock();
-        if st.busy > 0 || st.reconf {
-            return Err(EBUSY);
-        }
-        if !matches!(st.state(), STATE_SETUP | STATE_PREPARED) {
-            return Err(EBADFD);
-        }
-        let old = st.run.take();
-        st.phase = Phase::Open;
-        drop(st);
-        drop(old);
-        Ok(())
+        common::hw_free(self.st.lock())
     }
 
     /// `snd_pcm_sw_params` (pcm_native.c:913); `b` is copied back whatever the result (boundary filled in).
     fn sw_params(&self, b: &mut [u8]) -> Result<(), Errno> {
         let mut st = self.st.lock();
-        if st.state() == STATE_OPEN {
-            return Err(EBADFD);
-        }
-        let Some(r) = &st.run else { return Err(EBADFD) };
-        let (buffer, boundary) = (r.buffer, r.boundary);
-        let mode = get_i32(b, sw::TSTAMP_MODE);
-        let proto = get_u32(b, sw::PROTO);
-        let ttype = get_u32(b, sw::TSTAMP_TYPE);
-        let avail_min = get_u64(b, sw::AVAIL_MIN);
-        let (sil_thr, sil_size) = (get_u64(b, sw::SILENCE_THRESHOLD), get_u64(b, sw::SILENCE_SIZE));
-        if !(0..=TSTAMP_ENABLE).contains(&mode) {
-            return Err(EINVAL);
-        }
-        let new_proto = proto >= (2 << 16) | 12;
-        if new_proto && ttype > TSTAMP_TYPE_LAST {
-            return Err(EINVAL);
-        }
-        if avail_min == 0 {
-            return Err(EINVAL);
-        }
-        if sil_size >= boundary {
-            if sil_thr != 0 {
-                return Err(EINVAL);
-            }
-        } else if sil_size > sil_thr || sil_thr > buffer {
-            return Err(EINVAL);
-        }
-        st.sw = Sw { tstamp_mode: mode, avail_min, start_threshold: get_u64(b, sw::START_THRESHOLD), stop_threshold: get_u64(b, sw::STOP_THRESHOLD), silence_threshold: sil_thr, silence_size: sil_size };
-        if new_proto {
-            st.tstamp_type = ttype;
-        }
-        put_u64(b, sw::BOUNDARY, boundary);
+        let boundary = common::set_sw(&mut *st, b)?;
         // stop_threshold < boundary: an empty ring stops the stream (XRUN); >= boundary: silence, plays on.
         if let Some(r) = &st.run {
             r.pb.set_stop_on_underrun(st.sw.stop_threshold < boundary);
@@ -564,39 +516,14 @@ impl PcmFile {
     }
 
     fn rewind_forward(&self, arg: u64, mem: &dyn UserMem, forward: bool) -> Result<i64, Errno> {
-        let mut b = [0u8; 8];
-        if !mem.read(arg, &mut b) || !mem.write(arg, &[0; 8]) {
-            return Err(EFAULT);
-        }
-        let frames = u64::from_le_bytes(b);
-        let r: Result<u64, Errno> = if frames == 0 {
-            Ok(0)
-        } else {
+        common::rewind_forward(mem, arg, |frames| {
             let mut st = self.st.lock();
-            match st.hwsync() {
-                // NO_REWINDS: a backward move of appl_ptr is refused (pcm_lib.c:2179), so rewind does 0.
-                Ok(()) if !forward => Ok(0),
-                Ok(()) => xfer::forward(&mut st, frames),
-                Err(e) => Err(e),
-            }
-        };
-        let v = match r {
-            Ok(n) => n as i64,
-            Err(e) => -e,
-        };
-        if !mem.write(arg, &v.to_le_bytes()) {
-            return Err(EFAULT);
-        }
-        r.map(|_| 0)
+            st.hwsync()?;
+            // NO_REWINDS: a backward move of appl_ptr is refused (pcm_lib.c:2179), so rewind does 0.
+            if forward { xfer::forward(&mut st, frames) } else { Ok(0) }
+        })
     }
 
-    fn read_arg<const N: usize>(mem: &dyn UserMem, arg: u64) -> Result<[u8; N], Errno> {
-        let mut b = [0u8; N];
-        if mem.read(arg, &mut b) { Ok(b) } else { Err(EFAULT) }
-    }
-    fn put(mem: &dyn UserMem, arg: u64, b: &[u8]) -> Result<i64, Errno> {
-        if mem.write(arg, b) { Ok(0) } else { Err(EFAULT) }
-    }
 
     /// `snd_pcm_common_ioctl` (pcm_native.c:3288).
     pub fn ioctl(&self, cmd: u64, arg: u64, mem: &dyn UserMem) -> Result<i64, Errno> {
@@ -610,68 +537,26 @@ impl PcmFile {
             return Err(EBADFD);
         }
         match cmd {
-            PCM_PVERSION => Self::put(mem, arg, &SNDRV_PCM_VERSION.to_le_bytes()),
+            PCM_PVERSION => common::put(mem, arg, &SNDRV_PCM_VERSION.to_le_bytes()),
             PCM_INFO => {
                 let mut b = [0u8; PCM_INFO_SIZE];
                 super::pcm_info(&mut b, 0);
-                Self::put(mem, arg, &b)
+                common::put(mem, arg, &b)
             }
             PCM_TSTAMP => Ok(0),
             PCM_TTSTAMP => {
-                let v = i32::from_le_bytes(Self::read_arg::<4>(mem, arg)?);
-                if v < 0 || v as u32 > TSTAMP_TYPE_LAST {
-                    return Err(EINVAL);
-                }
-                self.st.lock().tstamp_type = v as u32;
+                self.st.lock().tstamp_type = common::tstamp_type(mem, arg)?;
                 Ok(0)
             }
             PCM_USER_PVERSION => {
-                self.st.lock().user_pversion = u32::from_le_bytes(Self::read_arg::<4>(mem, arg)?);
+                self.st.lock().user_pversion = u32::from_le_bytes(common::read_arg::<4>(mem, arg)?);
                 Ok(0)
             }
-            PCM_HW_REFINE | PCM_HW_PARAMS => {
-                let raw = Self::read_arg::<HW_PARAMS_SIZE>(mem, arg)?;
-                let mut p = HwParams::decode(&raw);
-                if cmd == PCM_HW_REFINE {
-                    self.cons.refine(&mut p)?;
-                    self.cons.fixup(&mut p)?;
-                } else {
-                    self.hw_params(&mut p)?;
-                }
-                Self::put(mem, arg, &p.encode())
-            }
+            PCM_HW_REFINE | PCM_HW_PARAMS => common::hw_refine_or_params(&self.cons, cmd, mem, arg, |p| self.hw_params(p)),
             PCM_HW_FREE => self.hw_free().map(|_| 0),
-            PCM_SW_PARAMS => {
-                let mut b = Self::read_arg::<SW_PARAMS_SIZE>(mem, arg)?;
-                let r = self.sw_params(&mut b);
-                Self::put(mem, arg, &b)?;
-                r.map(|_| 0)
-            }
-            PCM_STATUS | PCM_STATUS_EXT => {
-                let mut b = [0u8; STATUS_SIZE];
-                if cmd == PCM_STATUS_EXT && !mem.read(arg.wrapping_add(status::AUDIO_TSTAMP_DATA as u64), &mut b[status::AUDIO_TSTAMP_DATA..status::AUDIO_TSTAMP_DATA + 4]) {
-                    return Err(EFAULT);
-                }
-                self.status(&mut b, cmd == PCM_STATUS_EXT);
-                Self::put(mem, arg, &b)
-            }
-            PCM_CHANNEL_INFO => {
-                let mut b = Self::read_arg::<CHANNEL_INFO_SIZE>(mem, arg)?;
-                let ch = get_u32(&b, 0);
-                let st = self.st.lock();
-                if st.state() == STATE_OPEN {
-                    return Err(EBADFD);
-                }
-                if ch >= st.run.as_ref().map_or(0, |r| r.channels) {
-                    return Err(EINVAL);
-                }
-                drop(st);
-                // No MMAP in the setup's info: offset -1 (pcm_lib.c:1732).
-                b.fill(0);
-                put_u32(&mut b, 0, ch);
-                put_u64(&mut b, 8, u64::MAX);
-                Self::put(mem, arg, &b)
-            }
+            PCM_SW_PARAMS => common::sw_params(mem, arg, |b| self.sw_params(b)),
+            PCM_STATUS | PCM_STATUS_EXT => common::status(cmd, mem, arg, |b, ext| self.status(b, ext)),
+            PCM_CHANNEL_INFO => common::channel_info(mem, arg, || common::setup_channels(&*self.st.lock())),
             PCM_PREPARE => self.prepare().map(|_| 0),
             PCM_RESET => self.reset_ioctl().map(|_| 0),
             PCM_START => self.start().map(|_| 0),
@@ -682,32 +567,15 @@ impl PcmFile {
             PCM_RESUME => Err(ENOSYS),
             PCM_XRUN => self.xrun().map(|_| 0),
             PCM_HWSYNC => self.st.lock().hwsync().map(|_| 0),
-            PCM_DELAY => {
-                let d = {
-                    let mut st = self.st.lock();
-                    st.hwsync()?;
-                    st.delay()
-                };
-                Self::put(mem, arg, &d.to_le_bytes())
-            }
-            PCM_SYNC_PTR => {
-                let mut b = Self::read_arg::<SYNC_PTR_SIZE>(mem, arg)?;
-                self.sync_ptr(&mut b)?;
-                Self::put(mem, arg, &b)
-            }
+            PCM_DELAY => common::delay(mem, arg, || self.st.lock()),
+            PCM_SYNC_PTR => common::sync_ptr(mem, arg, |b| self.sync_ptr(b)),
             PCM_REWIND => self.rewind_forward(arg, mem, false),
             PCM_FORWARD => self.rewind_forward(arg, mem, true),
             // A playback substream writes for both (`snd_pcm_xferi_frames_ioctl` looks at the stream only).
             PCM_WRITEI_FRAMES | PCM_READI_FRAMES => xfer::xferi(self, arg, mem),
             PCM_WRITEN_FRAMES | PCM_READN_FRAMES => {
-                if self.st.lock().state() == STATE_OPEN {
-                    return Err(EBADFD);
-                }
-                if !mem.write(arg, &[0; 8]) {
-                    return Err(EFAULT);
-                }
-                // RW_INTERLEAVED only: the non-interleaved transfer is refused (pcm_lib.c:2230).
-                Err(EINVAL)
+                let opened_only = self.st.lock().state() == STATE_OPEN;
+                common::xfern(mem, arg, opened_only)
             }
             _ => Err(ENOTTY),
         }

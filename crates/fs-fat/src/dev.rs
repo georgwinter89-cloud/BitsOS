@@ -34,6 +34,7 @@ pub struct MemDev {
     fail_writes: AtomicBool,
     fail_reads: AtomicBool,
     /// Host tests: microseconds every read waits before it copies (widens race windows).
+    #[cfg(test)]
     slow_reads_us: AtomicU64,
     /// FS-14b: bytes read so far (the host tests' `usb.msd.read_bytes`).
     read_bytes: AtomicU64,
@@ -50,6 +51,7 @@ impl MemDev {
             flushes: AtomicU64::new(0),
             fail_writes: AtomicBool::new(false),
             fail_reads: AtomicBool::new(false),
+            #[cfg(test)]
             slow_reads_us: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
@@ -74,7 +76,8 @@ impl MemDev {
     pub fn fail_reads(&self, on: bool) {
         self.fail_reads.store(on, Ordering::Relaxed);
     }
-    pub fn slow_reads(&self, us: u64) {
+    #[cfg(test)]
+    pub(crate) fn slow_reads(&self, us: u64) {
         self.slow_reads_us.store(us, Ordering::Relaxed);
     }
     /// Bytes read so far.

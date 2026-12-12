@@ -1,7 +1,7 @@
 //! The Gaming-PC's expected report, as the wave notes of 14.11. give each getter's lines for this machine, laid out
 //! on the console grid of 2560x1440 (160 x 45 cells): `cargo run -p gp-report --example gaming_pc [cols rows]`.
 //! For the round's notes (the round-1 page: plan/hw/gaming-pc-round1-2026-11-15/GP000001.TXT); rows marked [U] in the notes are guesses.
-use gp_report::rows::{self, Clock, Cpus, FileState, Remote, Watchdog};
+use gp_report::rows::{self, Clock, Cpus, FileState, Pairing, Remote, ServerKey, Watchdog};
 use gp_report::{Group, Report};
 
 fn main() {
@@ -86,6 +86,8 @@ fn main() {
         r.push(Group::Network, l);
     }
     r.push(Group::Network, rows::remote(&Remote::Reachable { addr: String::from("192.168.100.20"), port: 8765 }));
+    // Wave 65: before the first pairing; the key as bitsmcp's start line prints it (made up here).
+    r.push(Group::Network, rows::pairing(&Pairing::NotYet { writable: true }, &ServerKey::Made(String::from("3f2a9c1b00e47d5566778899aabbccddeeff00112233445566778899aabbccdd"))));
     r.push(Group::Gpu, "Grafikkarte 1 (zeigt das Bild): erkannt, 16 GB Speicher, Bauteilliste gelesen (wie unter Linux gemessen). Nichts verändert.");
     r.push(Group::Watchdog, rows::watchdog(Watchdog::Halted));
     r.push(Group::Sound, rows::sound(&[String::from("dem USB-Tongerät xhci1-10.3 (2 Kanäle)")]));

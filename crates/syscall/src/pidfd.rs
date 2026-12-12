@@ -8,7 +8,6 @@ use crate::SysCtx;
 use alloc::sync::Arc;
 use proc::pidfd::Target;
 use proc::signal::{SigInfo, To};
-use proc::Process;
 use uapi::ab::pidfd::*;
 use uapi::ab::siginfo::{SI_TKILL, SI_USER};
 use uapi::errno::*;
@@ -168,11 +167,6 @@ fn user_info(c: &SysCtx<'_>, sig: i32, uinfo: u64, to_self: bool, target: u32) -
     Ok(info)
 }
 
-/// `ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)` without an LSM (`Process::may_ptrace`, AB-13).
-pub(crate) fn may_attach(me: &Process, target: &Process) -> bool {
-    me.may_ptrace(target, false)
-}
-
 /// `pidfd_getfd(pidfd, targetfd, flags)`: a duplicate of another process's fd (the same open file), installed
 /// close-on-exec in the caller's table. ESRCH once the pid has no task, EPERM without ptrace rights, ESRCH while
 /// the task is exiting (`PF_EXITING`), EBADF when the fd is not open there.
@@ -187,7 +181,8 @@ fn sys_pidfd_getfd(c: &mut SysCtx<'_>) -> i64 {
     };
     // `get_pid_task(pid, PIDTYPE_PID)`: the leader until the reap, a thread until it ended.
     let Some(target) = proc::pidfd::process_of(&t.group).filter(|_| t.attached()) else { return -ESRCH };
-    if !may_attach(c.proc, &target) {
+    // `ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)` with Yama (AB-13, RV-2).
+    if !c.proc.may_attach(&target, false) {
         klog::event!(Info, "syscall", "pidfd.getfd_refused", pid = c.proc.pid, uid = c.proc.cred().uid, target = target.pid, target_uid = target.cred().uid);
         return -EPERM;
     }

@@ -1,5 +1,6 @@
-//! The order, as data, and the steps of it that this crate can do. `Stage` also says who does what: the `Glue` stages
-//! need memory, PCI or a kernel: `device::Card` does them, in this order.
+//! The bring-up's stages and the steps of it that this crate can do (Linux's order of them is kept by the tests).
+//! `Stage` also says who does what: the `Glue` stages need memory, PCI or a kernel: `device::Card` does them, in
+//! that order.
 
 use crate::chip::{self, Chip, ChipError};
 use crate::hw::Hw;
@@ -63,27 +64,6 @@ impl Stage {
         }
     }
 }
-
-/// Probe, then open. The first rounds on the card can stop after any line (`plan/spec/gaming-pc.md` section 6): up to `SetMac` no
-/// DMA exists, up to `PhyUp` no ring exists.
-pub const BRING_UP: [Stage; 13] = [
-    Stage::MapBar,
-    Stage::Identify,
-    Stage::ProbeSeq,
-    Stage::ReadMac,
-    Stage::SetMac,
-    Stage::AllocRings,
-    Stage::LoadFirmware,
-    Stage::BusMaster,
-    Stage::PhyUp,
-    Stage::Cleanup,
-    Stage::ArmRx,
-    Stage::HwStart,
-    Stage::Link,
-];
-
-/// Linux takes the bus master away before it stops the chip.
-pub const TEAR_DOWN: [Stage; 2] = [Stage::BusMasterOff, Stage::Stop];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeError {

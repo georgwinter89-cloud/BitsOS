@@ -63,6 +63,8 @@ impl Layout {
     /// Adds `p` to the record.
     pub fn remember(&self, p: &Path) -> Result<(), String> {
         let r = self.record();
+        // decision for Georg, cleanup-survey.md: no record yet starts one; a record that cannot be read is started
+        // afresh too, which forgets what --uninstall should remove; stopping would be right.
         let mut t = std::fs::read_to_string(&r).unwrap_or_default();
         let line = p.display().to_string();
         if !t.lines().any(|l| l == line) {
@@ -76,6 +78,8 @@ impl Layout {
     /// What `--uninstall` removes: the folder's own files and the recorded ones, each only if it is still there, is
     /// a file (or a link, removed itself) and carries one of QEMU mode's names.
     pub fn to_remove(&self) -> Vec<PathBuf> {
+        // decision for Georg, cleanup-survey.md: a record that cannot be read lists nothing, so --uninstall removes
+        // less (a launcher on the desktop stays) without a word; refusing with the error would be right.
         let recorded: Vec<PathBuf> = std::fs::read_to_string(self.record()).unwrap_or_default().lines().map(PathBuf::from).filter(|p| p.is_absolute()).collect();
         let mut out: Vec<PathBuf> = Vec::new();
         for p in self.own().into_iter().chain(recorded) {
@@ -119,7 +123,9 @@ pub fn default_dir(os: Os, env: &dyn Fn(&str) -> Option<String>) -> Option<PathB
 pub fn desktop_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let home = env("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)?;
     let config = env("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
-    let from_file = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|t| {
+    // No user-dirs.dirs: the plain names; one that cannot be read is noted and counts the same.
+    let dirs_file = config.join("user-dirs.dirs");
+    let from_file = crate::ui::report_absent(std::fs::read_to_string(&dirs_file), || format!("cannot read {}", dirs_file.display())).and_then(|t| {
         t.lines().find_map(|l| {
             let v = l.trim().strip_prefix("XDG_DESKTOP_DIR=")?.trim().trim_matches('"');
             Some(match v.strip_prefix("$HOME") {

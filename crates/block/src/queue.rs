@@ -13,9 +13,21 @@
 //!   (`BlockInfo::max_blocks_per_request`, max_sectors). FUA writes merge only with FUA writes, a write with
 //!   a flush before it never merges, discards merge up to `max_discard_blocks`, and every pending flush is
 //!   answered by one device flush. A merge never takes a request past an older overlapping one (the rule above).
+//! - **Cost (EL, wave 69):** the queue and what the device has are indexed (`Ranges`: by arrival per class with
+//!   the oldest queue time per subtree, by place with the furthest end per subtree), so a pick, a lookup and an
+//!   order check cost O(log n) and many thousand queued reads O(n log n); a walk through the queue per check made
+//!   bitsvol's read-ahead of about 12 000 pages hang release 201 on the Mini-PC.
 //!
 //! Linux: blk-mq's merge rules (block/blk-merge.c `blk_rq_merge_ok`, `blk_try_merge`: back and front merge,
 //! REQ_NOMERGE_FLAGS for flushes/FUA) and mq-deadline's FIFO expiry (block/mq-deadline.c) as the aging idea.
+
+mod ranges;
+mod treap;
+#[cfg(test)]
+mod model_tests;
+
+pub use ranges::Ranges;
+use treap::NIL;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -127,8 +139,8 @@ impl Entry {
 }
 
 /// BL-2: whether `e` must wait for one of `busy` (older requests at the device) by the order rule.
-pub fn held_by(busy: &[Entry], e: &Entry) -> bool {
-    busy.iter().any(|o| o.orders_before(e))
+pub fn held_by(busy: &Ranges, e: &Entry) -> bool {
+    busy.ordering(e, |_| true)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -178,8 +190,8 @@ pub fn effective(e: &Entry, now_ns: u64, age_ns: u64) -> u8 {
 
 #[derive(Default)]
 pub struct Elevator {
-    /// Arrival order (ids grow).
-    entries: Vec<Entry>,
+    /// The queued requests (EL: by arrival, by class and age, by place).
+    q: Ranges,
     /// Host tests: the next this many picks find no memory.
     #[cfg(test)]
     pub(crate) oom_picks: u32,
@@ -187,7 +199,7 @@ pub struct Elevator {
 
 impl Drop for Elevator {
     fn drop(&mut self) {
-        for e in &self.entries {
+        for e in self.q.iter() {
             note_queued(e, false);
         }
     }
@@ -196,68 +208,111 @@ impl Drop for Elevator {
 impl Elevator {
     pub const fn new() -> Elevator {
         Elevator {
-            entries: Vec::new(),
+            q: Ranges::new(),
             #[cfg(test)]
             oom_picks: 0,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.q.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.q.is_empty()
     }
 
     /// Under the queue's lock: whether `push` has room for one more now; false: drop the lock, `spare.grow()`,
-    /// lock and ask again (`Disk::submit_via`: the list is not grown under the spin lock).
-    pub fn fits(&mut self, spare: &mut ksync::Spare<Vec<Entry>>) -> bool {
-        spare.fits(&mut self.entries, 1)
+    /// lock and ask again (`Disk::submit_via`: the queue is not grown under the spin lock).
+    pub fn fits(&mut self, spare: &mut ksync::Spare<Ranges>) -> bool {
+        spare.fits(&mut self.q, 1)
     }
 
-    /// Queues `e` in id order (ids are taken before the queue lock, so two submitters may arrive swapped by a
-    /// few nanoseconds). Err: no memory for the slot.
+    /// Queues `e` (ids are taken before the queue lock, so two submitters may arrive swapped by a few nanoseconds:
+    /// the order is the ids'). Err: no memory for the slot.
     pub fn push(&mut self, e: Entry) -> Result<(), Entry> {
-        if self.entries.try_reserve(1).is_err() {
+        if !self.q.try_reserve(1) {
             return Err(e);
         }
-        let at = self.entries.partition_point(|x| x.id < e.id);
         note_queued(&e, true);
-        self.entries.insert(at, e);
+        self.q.push(e);
         Ok(())
     }
 
     /// Takes a request back out (cancelled before the device got it).
     pub fn remove(&mut self, id: u64) -> Option<Entry> {
-        let i = self.entries.iter().position(|e| e.id == id)?;
-        Some(self.take(i))
+        let e = self.q.remove(id)?;
+        note_queued(&e, false);
+        Some(e)
     }
 
-    pub fn contains(&self, id: u64) -> bool {
-        self.entries.iter().any(|e| e.id == id)
-    }
-
-    fn take(&mut self, i: usize) -> Entry {
-        let e = self.entries.remove(i);
+    fn take(&mut self, s: u32) -> Entry {
+        let e = self.q.remove_slot(s);
         note_queued(&e, false);
         e
     }
 
-    /// The pending entries in arrival order (tests, the MCP view).
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
+    /// The pending entries in arrival order (tests, the stop).
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.q.iter()
     }
 
     /// BL-2 fix: the class request `id` competes in now (None: not queued).
     pub fn class_of(&self, id: u64, now_ns: u64, age_ns: u64) -> Option<u8> {
-        self.entries.iter().find(|e| e.id == id).map(|e| effective(e, now_ns, age_ns))
+        self.q.get(id).map(|e| effective(e, now_ns, age_ns))
     }
 
     /// BL-2 fix: the best class among the requests that can go now beside `busy` (what `pick_with` serves next;
     /// an older request the best one waits for inherits it). None: nothing can go.
-    pub fn best_class(&self, now_ns: u64, age_ns: u64, busy: &[Entry]) -> Option<u8> {
-        self.entries.iter().filter(|e| !held_by(busy, e)).map(|e| effective(e, now_ns, age_ns)).min()
+    pub fn best_class(&self, now_ns: u64, age_ns: u64, busy: &Ranges) -> Option<u8> {
+        self.best(now_ns, age_ns, busy).map(|(c, _)| c)
+    }
+
+    /// The request that goes first by class and arrival among those `busy` does not hold: (its class now, its
+    /// slot). Class by class from the best, the oldest arrival of each own class that waited long enough for it.
+    fn best(&self, now_ns: u64, age_ns: u64, busy: &Ranges) -> Option<(u8, u32)> {
+        let step = age_ns.max(1);
+        for want in 0..3u8 {
+            let mut best = NIL;
+            for own in want..3u8 {
+                // `effective` is `want` or better once the request waited `up` steps: queued at or before `t`.
+                let up = u64::from(own - want);
+                let t = match up.checked_mul(step) {
+                    Some(0) => u64::MAX,
+                    Some(w) if w <= now_ns => now_ns - w,
+                    _ => continue,
+                };
+                let mut s = self.q.aged(own, t, NIL);
+                while s != NIL {
+                    let e = self.q.entry(s);
+                    if best != NIL && self.q.entry(best).id < e.id {
+                        break;
+                    }
+                    if !held_by(busy, e) {
+                        best = s;
+                        break;
+                    }
+                    s = self.q.aged(own, t, s);
+                }
+            }
+            if best != NIL {
+                return Some((want, best));
+            }
+        }
+        None
+    }
+
+    /// The oldest queued request that must go before `e` (older, overlapping, a write involved).
+    fn oldest_before(&self, e: &Entry) -> u32 {
+        let mut first = NIL;
+        self.q.ordering(e, |s| {
+            let o = self.q.entry(s);
+            if o.id < e.id && (first == NIL || o.id < self.q.entry(first).id) {
+                first = s;
+            }
+            false
+        });
+        first
     }
 
     /// Chooses the next batch and takes its members out of the queue. None: the queue is empty.
@@ -265,27 +320,29 @@ impl Elevator {
     /// (the caller fails it with ENOMEM), so every call makes progress and a dispatcher never spins on a
     /// queue it cannot serve.
     pub fn pick(&mut self, now_ns: u64, lim: &Limits) -> Option<Result<Batch, Entry>> {
-        self.pick_with(now_ns, lim, &[], &|_| true)
+        self.pick_with(now_ns, lim, &Ranges::new(), &|_| true)
     }
 
     /// BL-2: `pick` beside what the device has now (`busy`, older than everything queued): a request one of them
     /// orders before waits (the order rule across a device's slots), and so does every merge candidate it holds
     /// back. `accept` is asked about the chosen request before anything is taken: false leaves the queue as it
     /// was (a dispatcher that only takes reads into frames beside its first batch). None: nothing can go now.
-    pub fn pick_with(&mut self, now_ns: u64, lim: &Limits, busy: &[Entry], accept: &dyn Fn(&Entry) -> bool) -> Option<Result<Batch, Entry>> {
+    pub fn pick_with(&mut self, now_ns: u64, lim: &Limits, busy: &Ranges, accept: &dyn Fn(&Entry) -> bool) -> Option<Result<Batch, Entry>> {
         let age = lim.age_ns;
-        let held = |e: &Entry| busy.iter().any(|o| o.orders_before(e));
-        let mut c = (0..self.entries.len()).filter(|&i| !held(&self.entries[i])).min_by_key(|&i| (effective(&self.entries[i], now_ns, age), self.entries[i].id))?;
         // The class of the best request: one it waits for inherits it (the device hears this priority).
-        let wanted = effective(&self.entries[c], now_ns, age);
+        let (wanted, mut c) = self.best(now_ns, age, busy)?;
         // An older request it overlaps (with a write involved) goes first; the oldest such, repeatedly.
-        while let Some(i) = self.entries[..c].iter().position(|o| o.orders_before(&self.entries[c])) {
-            c = i;
+        loop {
+            let o = self.oldest_before(self.q.entry(c));
+            if o == NIL {
+                break;
+            }
+            c = o;
         }
-        if held(&self.entries[c]) || !accept(&self.entries[c]) {
+        let head = *self.q.entry(c);
+        if held_by(busy, &head) || !accept(&head) {
             return None;
         }
-        let head = self.entries[c];
         let aged = effective(&head, now_ns, age) < class(head.prio);
         #[cfg(test)]
         let oom = self.oom_picks > 0 && {
@@ -294,55 +351,67 @@ impl Elevator {
         };
         #[cfg(not(test))]
         let oom = false;
-        let mut take: Vec<usize> = Vec::new();
+        let mut take: Vec<u32> = Vec::new();
         if oom || take.try_reserve(1).is_err() {
             return Some(Err(self.take(c)));
         }
         take.push(c);
+        self.q.mark(c, true);
         let (mut lba, mut end) = (head.lba, head.end());
         if head.kind == Kind::Flush {
-            for (i, e) in self.entries.iter().enumerate() {
-                if i != c && e.kind == Kind::Flush && take.try_reserve(1).is_ok() {
-                    take.push(i);
+            let q = &self.q;
+            q.flushes(|s| {
+                if s != c && take.try_reserve(1).is_ok() {
+                    take.push(s);
                 }
-            }
+            });
         } else {
             let limit = if head.kind == Kind::Discard { lim.max_discard_blocks } else { lim.max_blocks }.max(1);
             loop {
-                let found = self.entries.iter().enumerate().position(|(i, e)| {
-                    !take.contains(&i)
-                        && e.kind.merges_with(head.kind)
-                        && (e.lba == end || e.end() == lba)
-                        && (end - lba).checked_add(e.blocks).is_some_and(|n| n <= limit)
-                        // Not past an older overlapping request that stays behind, nor one at the device.
-                        && !self.entries[..i].iter().enumerate().any(|(j, o)| !take.contains(&j) && o.orders_before(e))
-                        && !held(e)
+                // The oldest request that continues the batch at either end.
+                let mut found = NIL;
+                self.q.partners(head.kind, lba, end, |s| {
+                    let e = self.q.entry(s);
+                    if self.q.marked(s)
+                        || !e.kind.merges_with(head.kind)
+                        || (found != NIL && self.q.entry(found).id < e.id)
+                        || !(e.lba == end || e.end() == lba)
+                        || !(end - lba).checked_add(e.blocks).is_some_and(|n| n <= limit)
+                    {
+                        return;
+                    }
+                    // Not past an older overlapping request that stays behind, nor one at the device.
+                    if !self.q.ordering(e, |o| self.q.entry(o).id < e.id && !self.q.marked(o)) && !held_by(busy, e) {
+                        found = s;
+                    }
                 });
-                let Some(i) = found else { break };
-                if take.try_reserve(1).is_err() {
+                if found == NIL || take.try_reserve(1).is_err() {
                     break;
                 }
-                let e = self.entries[i];
+                let e = *self.q.entry(found);
                 if e.lba == end {
                     end = e.end();
                 } else {
                     lba = e.lba;
                 }
-                take.push(i);
+                take.push(found);
+                self.q.mark(found, true);
             }
         }
         let mut members: Vec<Entry> = Vec::new();
         if members.try_reserve_exact(take.len()).is_err() {
+            for &s in &take {
+                self.q.mark(s, false);
+            }
             return Some(Err(self.take(c)));
         }
-        members.extend(take.iter().map(|&i| self.entries[i]));
+        members.extend(take.iter().map(|&s| *self.q.entry(s)));
         if head.kind != Kind::Flush {
             members.sort_by_key(|e| e.lba);
         }
         let best = members.iter().map(|e| effective(e, now_ns, age)).min().unwrap_or(class(head.prio)).min(wanted);
-        take.sort_unstable();
-        for &i in take.iter().rev() {
-            self.take(i);
+        for &s in &take {
+            self.take(s);
         }
         let blocks = if head.kind == Kind::Flush { 0 } else { end - lba };
         Some(Ok(Batch { kind: head.kind, lba: if head.kind == Kind::Flush { 0 } else { lba }, blocks, prio: prio_of(best), members, aged }))
@@ -369,6 +438,16 @@ mod tests {
     /// `pick` where memory never runs out.
     fn pk(q: &mut Elevator, now: u64, l: &Limits) -> Option<Batch> {
         q.pick(now, l).map(|r| r.expect("no memory in a host test"))
+    }
+
+    /// What a device has now.
+    fn at_device(es: &[Entry]) -> Ranges {
+        let mut r = Ranges::new();
+        assert!(r.try_reserve(es.len()));
+        for x in es {
+            r.push(*x);
+        }
+        r
     }
 
     fn ids(b: &Batch) -> Vec<u64> {
@@ -538,7 +617,7 @@ mod tests {
         q.oom_picks = 1;
         // The best request goes out as the failed one (progress, no spin); the rest is served normally.
         assert_eq!(q.pick(0, &lim(64)).map(|r| r.err().map(|x| x.id)), Some(Some(3)));
-        assert_eq!(q.entries().iter().map(|x| x.id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(q.entries().map(|x| x.id).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(ids(&pk(&mut q, 0, &lim(64)).unwrap()), [1, 2]);
         assert!(q.pick(0, &lim(64)).is_none());
     }
@@ -640,20 +719,20 @@ mod tests {
         for x in [e(2, Kind::Read, 10, 4, Interactive, 0), e(3, Kind::Read, 14, 4, Normal, 0), e(4, Kind::Read, 100, 1, Background, 0)] {
             q.push(x).unwrap();
         }
-        let busy = [e(1, W, 12, 1, Normal, 0)];
+        let busy = at_device(&[e(1, W, 12, 1, Normal, 0)]);
         assert!(held_by(&busy, &e(9, Kind::Read, 12, 1, Normal, 0)) && !held_by(&busy, &e(9, Kind::Read, 13, 1, Normal, 0)));
         // 10..14 overlaps the write at the device: the Interactive request waits, 14..18 goes alone (no merge with
         // the held one in front of it).
         let b = q.pick_with(0, &lim(64), &busy, &|_| true).unwrap().unwrap();
         assert_eq!((b.lba, b.blocks, b.members.len()), (14, 4, 1));
         // Refused by `accept`: nothing taken.
-        assert!(q.pick_with(0, &lim(64), &[], &|_| false).is_none());
+        assert!(q.pick_with(0, &lim(64), &Ranges::new(), &|_| false).is_none());
         assert_eq!(q.len(), 2);
         // Beside a read at the device the Interactive request goes.
-        let b = q.pick_with(0, &lim(64), &[e(1, Kind::Read, 12, 1, Normal, 0)], &|_| true).unwrap().unwrap();
+        let b = q.pick_with(0, &lim(64), &at_device(&[e(1, Kind::Read, 12, 1, Normal, 0)]), &|_| true).unwrap().unwrap();
         assert_eq!((b.lba, b.blocks), (10, 4));
         // Everything held: nothing can go, the queue stays.
-        assert!(q.pick_with(0, &lim(64), &[e(1, W, 0, 1000, Normal, 0)], &|_| true).is_none());
+        assert!(q.pick_with(0, &lim(64), &at_device(&[e(1, W, 0, 1000, Normal, 0)]), &|_| true).is_none());
         assert_eq!(q.len(), 1);
     }
 }

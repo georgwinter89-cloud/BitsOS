@@ -206,13 +206,19 @@ pub struct Config {
     pub cu_per_sa: u32,
 }
 
-/// What the constants learned (`backend_enable_mask`, `num_rbs`, `cu_info.number`).
+/// What the constants learned (`backend_enable_mask`, `num_rbs`, `cu_info.number`; wave 46: `cu_info.bitmap` and
+/// `ta_cntl2_truncate_coord_mode` for DEV_INFO).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Learned {
     pub active_sa: u32,
     pub active_rb: u32,
     pub rbs: u32,
     pub cus: u32,
+    /// The CUs of each active shader array in `get_cu_info`'s layout (:5625-5638): SE `i`'s array `j` at
+    /// `[i % 4][j + (i / 4) * 2]`.
+    pub bitmap: [[u32; 4]; 4],
+    /// TA_CNTL2.TRUNCATE_COORD_MODE (:1838-1840).
+    pub trunc_coord: bool,
 }
 
 /// The card's registers as the constants reach them: a read, and one operation of a sequence.
@@ -256,19 +262,24 @@ pub fn constants<B: Bus>(b: &mut B, c: &Config) -> Result<Learned, B::E> {
     let max_sa = c.shader_engines.saturating_mul(c.sa_per_se);
     let active_rb = (0..max_sa.min(32)).filter(|i| active_sa & (1 << i) != 0).fold(0u32, |m, i| m | per_sa.checked_shl(i * width).unwrap_or(0)) & global_rb;
     let mut cus = 0;
+    let mut bitmap = [[0u32; 4]; 4];
     for se in 0..c.shader_engines {
         for sa in 0..c.sa_per_se {
             if (sa_active(b, c)? >> (se * c.sa_per_se + sa)) & 1 == 0 {
                 continue;
             }
             b.op(Op::Write(GRBM_GFX_INDEX, select_se_sa(Some(se), Some(sa))))?;
-            cus += cus_active(b, c)?.count_ones().min(c.cu_per_sa);
+            let active = cus_active(b, c)?;
+            if let Some(slot) = bitmap.get_mut((se % 4) as usize).and_then(|r| r.get_mut((sa + (se / 4) * 2) as usize)) {
+                *slot = active;
+            }
+            cus += (active & bitmask(c.cu_per_sa)).count_ones();
         }
     }
     b.op(Op::Write(GRBM_GFX_INDEX, select_se_sa(None, None)))?;
-    b.read(TA_CNTL2)?;
+    let trunc_coord = f::TRUNCATE_COORD_MODE.get(b.read(TA_CNTL2)?) != 0;
     b.op(Op::Modify(DB_RING_CONTROL, db_ring_counter))?;
-    Ok(Learned { active_sa, active_rb, rbs: active_rb.count_ones(), cus })
+    Ok(Learned { active_sa, active_rb, rbs: active_rb.count_ones(), cus, bitmap, trunc_coord })
 }
 
 /// The constants' two VMID loops (:1840-1856 and `gfx_v12_0_init_compute_vmid` :1784-1812): per graphics VMID

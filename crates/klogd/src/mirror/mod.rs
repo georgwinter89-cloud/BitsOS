@@ -16,8 +16,8 @@
 //!   the screen stream (`S`, its own positions), which the listener shows as a `scr|` line. `flush_emergency`
 //!   then gives the card `SETTLE_NS` to send.
 //! - **Pause** (RB-15, a reboot or power-off: `klog::shutdown`): before the storage stop and the CPU park the
-//!   thread leaves the stack (it finishes the datagram it is in, then idles), the stack gets a moment for what
-//!   it queued, and from then on what is logged goes out on the raw path at each shutdown step, the stack's
+//!   thread leaves the stack (it finishes the datagram it is in, then idles), the stack hands what it queued to
+//!   the card (`pause.rs`), and from then on what is logged goes out on the raw path at each shutdown step, the stack's
 //!   last 8 KiB repeated once. After each raw round the mirror asks the card (`klog::shutdown::TxDone`) until it
 //!   has sent everything: no mirror datagram is half-way through smoltcp or the card's NAPI path when the CPUs
 //!   are parked, and none is in the card's DMA when the reset comes (the Mini-PC's FCH answers a reset with
@@ -40,6 +40,7 @@ pub mod buf;
 mod crumbs;
 #[cfg(target_os = "none")]
 mod kernel;
+mod pause;
 pub mod ktests;
 pub mod wire;
 
@@ -62,8 +63,9 @@ pub const SETTLE_NS: u64 = 20_000_000;
 pub const STOP_NS: u64 = 200_000_000;
 /// Pause: how long the thread may take to finish the datagram it is sending.
 pub const PAUSE_WAIT_NS: u64 = 200_000_000;
-/// Pause: the stack's moment for the datagrams the thread queued (its own thread still runs then).
-pub const STACK_SETTLE_NS: u64 = 20_000_000;
+/// Pause: how long the stack's queue of the thread's datagrams may stay without shrinking before the pause
+/// sends raw anyway (its poll thread still runs then; a queue that moves is waited for however long it takes).
+pub const STACK_STUCK_NS: u64 = 200_000_000;
 /// How long the card may take to report the raw frames sent (TDH == TDT, every descriptor written back).
 pub const DONE_NS: u64 = 100_000_000;
 /// After the card said done: the last frame's way from the card's FIFO to the wire.
@@ -89,6 +91,7 @@ klog::counter!(STOPS, "mirror.stops");
 klog::counter!(STOP_FAILURES, "mirror.stops_without_end");
 klog::counter!(PAUSES, "mirror.pauses");
 klog::counter!(PAUSE_THREAD_BUSY, "mirror.pause_thread_busy");
+klog::counter!(STACK_STUCK, "mirror.pause_stack_stuck");
 klog::counter!(DONE_TIMEOUTS, "mirror.card_done_timeouts");
 klog::counter!(DONE_UNKNOWN, "mirror.card_done_unknown");
 
@@ -147,6 +150,8 @@ pub struct Mirror {
     wq: WaitQueue,
     /// RB-16: positions of the breadcrumb stream that follows the end datagram (`crumbs`).
     crumb_pos: AtomicU64,
+    /// The thread's socket since it first went live (`pause::set_stack`), kept after a stop for its next start.
+    stack: IrqSpinLock<Option<Arc<dyn UdpSocket>>>,
 }
 
 fn fnv(s: &str) -> u64 {
@@ -229,6 +234,7 @@ impl Mirror {
             kicked: AtomicBool::new(false),
             wq: WaitQueue::new(),
             crumb_pos: AtomicU64::new(0),
+            stack: IrqSpinLock::named("klog.mirror.sock", None),
         })
     }
 
@@ -254,13 +260,13 @@ impl Mirror {
     }
 
     /// (written, sent, oldest, lost, capacity) of the ring (tests, status).
-    pub fn ring_state(&self) -> (u64, u64, u64, u64, usize) {
+    pub(crate) fn ring_state(&self) -> (u64, u64, u64, u64, usize) {
         let g = self.st.lock();
         (g.ring.written(), g.ring.sent(), g.ring.oldest(), g.ring.lost(), g.ring.capacity())
     }
 
     /// The ring's bytes from `from` (tests: what the mirror holds).
-    pub fn ring_text(&self, from: u64, max: usize) -> alloc::vec::Vec<u8> {
+    pub(crate) fn ring_text(&self, from: u64, max: usize) -> alloc::vec::Vec<u8> {
         let g = self.st.lock();
         let from = from.max(g.ring.oldest());
         (from..g.ring.written()).take(max).filter_map(|p| g.ring.at(p)).collect()
@@ -592,71 +598,6 @@ impl Mirror {
                 wait(SETTLE_NS);
                 (false, true)
             }
-        }
-    }
-
-    /// RB-15 step 1 (thread context, `sleep` may sleep): the normal path off, the thread out of its send, the
-    /// stack's moment for what the thread queued, then what waits out raw (the stack's tail once more: what it
-    /// still held when its card stops is not lost; the listener drops what it has), and the card's done.
-    pub fn pause(&self, sleep: &dyn Fn(u64)) -> PauseReport {
-        let mut out = PauseReport::default();
-        // Set even before the mirror is live: a thread that goes live during the shutdown then idles too. A
-        // shutdown that does not end in a reset (a failed power-off) takes it back with `unpause`.
-        if self.paused.swap(true, Ordering::SeqCst) || !self.is_live() {
-            return out;
-        }
-        out.was_live = true;
-        PAUSES.inc();
-        let t0 = (self.clock)();
-        while self.busy.load(Ordering::SeqCst) > 0 {
-            if (self.clock)().saturating_sub(t0) >= PAUSE_WAIT_NS {
-                out.thread_busy = true;
-                PAUSE_THREAD_BUSY.inc();
-                break;
-            }
-            sleep(1_000_000);
-        }
-        sleep(STACK_SETTLE_NS);
-        self.raw_round(true, sleep, &mut out);
-        out
-    }
-
-    /// After a shutdown step (thread context): what was logged since the last round out raw, the card's done.
-    /// Nothing when the mirror is not paused (or stopped).
-    pub fn checkpoint(&self, sleep: &dyn Fn(u64)) -> PauseReport {
-        let mut out = PauseReport::default();
-        if !self.is_live() || !self.is_paused() {
-            return out;
-        }
-        out.was_live = true;
-        self.raw_round(false, sleep, &mut out);
-        out
-    }
-
-    fn raw_round(&self, tail: bool, sleep: &dyn Fn(u64), out: &mut PauseReport) {
-        let Some(r) = self.route() else {
-            out.done_unknown = true;
-            return;
-        };
-        let mut rep = EmergencyReport::default();
-        let deadline = (self.clock)().saturating_add(STOP_NS);
-        let _ = self.raw_rest(&r, tail, deadline, sleep, &mut rep);
-        out.frames = rep.frames;
-        out.dropped = rep.dropped;
-        // At the pause the card is asked even when nothing went out raw: the stack and the card's NAPI path
-        // may have queued datagrams just before it (RB-15 fixer). A later checkpoint that sent nothing has
-        // nothing new in the card (the pause or the round before asked already).
-        if rep.frames > 0 || tail {
-            (out.done, out.done_unknown) = self.wait_done(&r, sleep);
-        } else {
-            out.done = true;
-        }
-    }
-
-    /// The normal path back (a power-off that did not reach the quiesce; tests): the thread sends again.
-    pub fn unpause(&self) {
-        if self.paused.swap(false, Ordering::SeqCst) {
-            self.kick();
         }
     }
 

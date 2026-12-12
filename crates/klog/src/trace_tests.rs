@@ -37,19 +37,18 @@ fn a_ring_wraps_and_keeps_the_newest_entries() {
 fn writers_on_many_threads_never_show_a_torn_entry() {
     let r = Arc::new(Ring::new(0, 64));
     let stop = Arc::new(AtomicBool::new(false));
+    let checked = Arc::new(AtomicU64::new(0));
     let reader = {
-        let (r, stop) = (r.clone(), stop.clone());
+        let (r, stop, checked) = (r.clone(), stop.clone(), checked.clone());
         std::thread::spawn(move || {
-            let mut checked = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 r.scan(false, |e| {
                     assert_eq!(e.b, e.a ^ (e.thread << 40), "torn entry {e:?}");
                     assert_eq!(e.time_ns, e.a);
-                    checked += 1;
+                    checked.fetch_add(1, Ordering::Relaxed);
                     true
                 });
             }
-            checked
         })
     };
     let writers: Vec<_> = (0..4u64)
@@ -65,8 +64,15 @@ fn writers_on_many_threads_never_show_a_torn_entry() {
     for w in writers {
         w.join().unwrap();
     }
+    // A loaded host may not have run the reader yet while the writers ran through: it stops only after it read
+    // something (the ring keeps its newest 64 entries), so it always got to check entries.
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while checked.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     stop.store(true, Ordering::Relaxed);
-    assert!(reader.join().unwrap() > 0);
+    reader.join().unwrap();
+    assert!(checked.load(Ordering::Relaxed) > 0, "the reader checked no entry within 10 s");
     assert_eq!(r.span().1, 200_000);
 }
 
@@ -356,4 +362,43 @@ fn config_keys_take_effect() {
     assert_eq!(got.0, Limits { syscall_ns: 5_000_000, lock_wait_ns: 7_000, irq_per_s: 900, faults_per_window: 11 });
     assert_eq!(got.1, "irq,fault");
     assert_eq!(got.2, (50, 5));
+}
+
+/// W67: a long-wait report becomes one `trace.lock_hold` entry that names the holder, what it does, where it took
+/// the lock and how long it has held it at least; a hand-over without an owner is shown as unknown and counted, not
+/// dropped, and so is a holder id too wide for the entry (never shown as another thread). Fails if the entry loses
+/// any of the four, if an unnamed holder is skipped, or if a wide id is cut to a wrong one.
+#[test]
+fn a_long_wait_names_the_holder_in_the_ring() {
+    let _g = serial_limited();
+    host_clock();
+    trace::init(1 << 30);
+    let r = trace::ring(0).expect("ring of CPU 0");
+    let (_, before) = r.span();
+    let site = core::panic::Location::caller();
+    let held = ksync::Holder { id: 4711, state: ksync::HolderState::OnLock };
+    let unknown_before = crate::metrics::snapshot().find(|c| c.0 == "trace.hold_unknown").map_or(0, |c| c.1);
+    trace::lock_hold(&ksync::LongWait { name: "rb.hold", holder: Some(held), site: Some(site), held_ns: 750_000_000 });
+    trace::lock_hold(&ksync::LongWait { name: "rb.hold", holder: None, site: None, held_ns: 0 });
+    let unfit_before = crate::metrics::snapshot().find(|c| c.0 == "trace.hold_id_unfit").map_or(0, |c| c.1);
+    let wide = ksync::Holder { id: 1 << 32, state: ksync::HolderState::Running };
+    trace::lock_hold(&ksync::LongWait { name: "rb.hold", holder: Some(wide), site: None, held_ns: 0 });
+    let mut got = Vec::new();
+    r.scan(false, |e| {
+        if e.pos >= before && e.kind == Kind::LockHold {
+            got.push(*e);
+        }
+        true
+    });
+    assert_eq!(got.len(), 3, "every report is in the ring");
+    assert_eq!((got[0].subsystem(), got[0].name(), got[0].level()), ("lock", "trace.lock_hold", Level::Info));
+    let want = std::format!("lock=rb.hold holder=4711 state=on_lock site={}:{} held_ms=750 cpu=0 thread=", site.file(), site.line());
+    assert!(got[0].text().starts_with(&want), "{} does not start with {want}", got[0].text());
+    assert!(got[1].text().starts_with("lock=rb.hold holder=unknown state=unknown site=unknown held_ms=0 "), "{}", got[1].text());
+    let unknown = crate::metrics::snapshot().find(|c| c.0 == "trace.hold_unknown").map_or(0, |c| c.1);
+    assert_eq!(unknown, unknown_before + 1, "the unnamed holder is counted");
+    assert!(got[2].text().starts_with("lock=rb.hold holder=unknown state=running "), "{}", got[2].text());
+    let unfit = crate::metrics::snapshot().find(|c| c.0 == "trace.hold_id_unfit").map_or(0, |c| c.1);
+    assert_eq!(unfit, unfit_before + 1, "the id too wide for the entry is counted");
+    assert_eq!(Kind::parse("hold"), Some(Kind::LockHold));
 }

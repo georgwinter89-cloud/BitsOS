@@ -1,15 +1,14 @@
 //! MC-L host tests: the local tools socket (`mcp::local`) over std's Unix sockets. Who is admitted (the door is
 //! the test's own here; the kernel's door over real processes is `mc.local.user_*` in crates/proc), what it
 //! lists and calls (only tools marked `local`), and that a client that misbehaves costs only its own
-//! connection: the network endpoint beside it keeps answering.
+//! connection: the kernel's call machinery beside it (what the gate, bitsmcp's way in, calls through) keeps
+//! answering.
 
 mod common;
 use common::*;
 use mcp::host::{StdEnv, StdListen};
 use mcp::local::{Door, Local, Pass, Peer};
-use mcp::{Json, Registry, ServerConfig, ServerHandle, ToolContext, ToolOutput, ToolResult};
-use net::host::StdSockets;
-use net::{Ipv4, SockAddr};
+use mcp::{Json, Registry, ToolContext, ToolOutput, ToolResult};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -17,8 +16,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-static STD: StdSockets = StdSockets;
 
 // Local test tools (this binary only).
 fn l_info(_: &ToolContext, a: &Json) -> ToolResult {
@@ -172,10 +169,9 @@ fn error_of(a: &Json) -> (i64, String) {
     (e.get("code").and_then(Json::as_f64).unwrap_or(0.0) as i64, e.get("message").and_then(Json::as_str).unwrap_or("").to_string())
 }
 
-/// The network server with a services registry, and the local door beside it.
+/// The call machinery with a services registry (the network side), and the local door beside it.
 struct Both {
-    port: u16,
-    srv: ServerHandle,
+    srv: Srv,
     reg: Arc<Registry>,
     svc_path: PathBuf,
     svc_lis: Arc<StdListen>,
@@ -205,17 +201,8 @@ impl Both {
         let lis = Arc::new(StdListen::bind(&path).expect("bind"));
         lis.set_peer_uid(1000);
         local.listen(lis.clone()).expect("listen");
-        for _ in 0..50 {
-            let port = free_port();
-            let mut cfg = ServerConfig::new(TOKEN);
-            cfg.addr = SockAddr { ip: Ipv4::LOCALHOST, port };
-            match mcp::start_with(&STD, Arc::new(StdEnv), cfg, mcp::TOOLS.entries(), Some(reg.clone())) {
-                Ok(srv) => return Both { port, srv, reg, svc_path, svc_lis, local, path, lis, assist, me, stranger },
-                Err(mcp::StartError::Listen(net::NetError::AddrInUse)) => continue,
-                Err(e) => panic!("server start: {e:?}"),
-            }
-        }
-        panic!("no free port");
+        let srv = serve_with(Some(reg.clone()), |_| {});
+        Both { srv, reg, svc_path, svc_lis, local, path, lis, assist, me, stranger }
     }
     /// Connects as the program with `pid`. The listener stamps the pid at accept, so the caller reads the
     /// door's first line (an answer or the refusal) before the next program connects.
@@ -233,11 +220,11 @@ impl Both {
     }
     fn net_ok(&self) -> bool {
         let t0 = Instant::now();
-        let a = ask(self.port, &tool_call(1, "t_echo", r#"{"text":"net"}"#), 5000).expect("the network side answers").0;
+        let a = ask(&self.srv, &tool_call(1, "t_echo", r#"{"text":"net"}"#), 5000).expect("the network side answers");
         texts(&a) == "net" && t0.elapsed() < Duration::from_secs(2)
     }
     fn net_names(&self) -> Vec<String> {
-        let (a, _) = ask(self.port, &rpc(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#), 5000).expect("tools/list");
+        let a = ask(&self.srv, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, 5000).expect("tools/list");
         let tools = result_of(&a).get("tools").and_then(Json::as_array).expect("tools").to_vec();
         tools.iter().filter_map(|t| t.get("name").and_then(Json::as_str).map(String::from)).collect()
     }
@@ -366,7 +353,7 @@ fn a_local_tool_answers_and_any_other_is_unknown() {
     let (code, msg) = error_of(&me.call(6, "l_info", r#"{"text":"a","kind":"events"}"#));
     assert!(code == -32602 && msg.contains("kind is not an argument of l_info"), "{msg}");
     assert_eq!(text_of(&me.call(7, "l_info", r#"{"text":"a","timeout_ms":5000}"#)), "info a");
-    let net = ask(b.port, &tool_call(8, "t_echo", r#"{"text":"n","kind":"events"}"#), 5000).expect("an answer").0;
+    let net = ask(&b.srv, &tool_call(8, "t_echo", r#"{"text":"n","kind":"events"}"#), 5000).expect("an answer");
     assert_eq!(texts(&net), "n", "the network side changed its rule for undeclared arguments");
     let ev = events("local.call");
     let pid = format!("pid={}", b.me);
@@ -427,7 +414,7 @@ fn a_service_tool_is_local_only_when_a_root_service_marks_it() {
     assert!(names.iter().any(|n| n == "s_loc") && !names.iter().any(|n| n == "s_net" || n == "s_no"), "{names:?}");
     // The service is told which local program called; a call over the network side names none.
     assert_eq!(text_of(&me.call(1, "s_loc", r#"{"n":4}"#)), format!(r#"svc {{"n":4}} caller {{"pid":{},"uid":1000}}"#, b.me));
-    let net = ask(b.port, &tool_call(9, "s_loc", r#"{"n":5}"#), 5000).expect("an answer").0;
+    let net = ask(&b.srv, &tool_call(9, "s_loc", r#"{"n":5}"#), 5000).expect("an answer");
     assert_eq!(texts(&net), r#"svc {"n":5}"#);
     assert!(error_of(&me.call(2, "s_net", "{}")).1.starts_with("Unknown tool"));
     // The network side has all three.
@@ -472,6 +459,61 @@ fn garbage_and_half_lines_cost_only_the_connection() {
     assert_eq!(text_of(&b.prog(b.me).call(2, "l_info", r#"{"text":"b"}"#)), "info b");
     assert!(b.net_ok());
     assert!(until(2000, || b.local.connections() == 0), "{} connections left", b.local.connections());
+    b.end();
+}
+
+/// RV-11: a message begun must be whole `LINE_WAIT_NS` after its first byte. Half a line and silence, or a
+/// byte every two seconds, is closed then; a connection that rests between messages (the assistant holds one
+/// while it waits for the person) stays open and answers afterwards.
+/// Judges time: the close comes within 3 s after the deadline (the watchdog looks once a second).
+#[test]
+fn an_unfinished_message_ends_at_the_line_deadline_a_resting_connection_stays() {
+    let b = Both::start();
+    let wait = Duration::from_nanos(uapi::mc::LINE_WAIT_NS);
+    let mut resting = b.prog(b.me);
+    assert_eq!(text_of(&resting.call(1, "l_info", "{}")), "info ");
+    let mut half = b.prog(b.me);
+    let t = Instant::now();
+    assert!(half.send(r#"{"jsonrpc":"2.0","id":5,"meth"#));
+    let mut trickle = b.prog(b.me);
+    let mut w = trickle.w.try_clone().unwrap();
+    let feeder = std::thread::spawn(move || {
+        for byte in br#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#.iter() {
+            if w.write_all(&[*byte]).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    let ms = (wait + Duration::from_secs(3)).as_millis() as u64;
+    assert!(half.ended(ms), "half a line held its connection");
+    let took = t.elapsed();
+    assert!(took >= wait - Duration::from_millis(100), "closed after {took:?}, before the deadline");
+    assert!(trickle.ended(3000), "a trickle held its connection");
+    assert!(has(&events("local.line_unfinished"), &[&format!("pid={}", b.me)]));
+    feeder.join().unwrap();
+    assert_eq!(text_of(&resting.call(2, "l_info", r#"{"text":"later"}"#)), "info later", "the resting connection");
+    b.end();
+}
+
+/// RV-11: the line deadline times a message only until its end. A message that came in two parts (the line, then
+/// its newline, as `call` sends it) whose call then runs longer than `LINE_WAIT_NS` is answered: the watchdog does
+/// not close the connection under its own call.
+#[test]
+fn a_call_longer_than_the_line_deadline_is_answered() {
+    let b = Both::start();
+    let mut me = b.prog(b.me);
+    let ms = Duration::from_nanos(uapi::mc::LINE_WAIT_NS).as_millis() as u64 + 2000;
+    assert!(me.send(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"l_slow","arguments":{{"ms":{ms},"timeout_ms":{}}}}}}}"#, ms + 8000)));
+    // The newline on its own, once the door holds the unfinished line.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(me.send("\n"));
+    match me.got(ms + 8000) {
+        Got::Line(l) => assert_eq!(text_of(&Json::parse(&l).unwrap()), format!("slept {ms}")),
+        Got::Eof => panic!("the door closed the connection under its own call"),
+        Got::Timeout => panic!("no answer"),
+    }
+    assert_eq!(text_of(&me.call(2, "l_info", r#"{"text":"after"}"#)), "info after", "the connection stays");
     b.end();
 }
 
@@ -643,7 +685,7 @@ fn the_journal_arguments_of_metrics_are_not_offered() {
     }
     assert!(has(&events("local.call"), &[&format!("pid={}", b.me), "tool=metrics", "outcome=refused"]));
     // The network side keeps them.
-    let net = ask(b.port, &tool_call(3, "metrics", r#"{"since":"12:00"}"#), 5000).expect("an answer").0;
+    let net = ask(&b.srv, &tool_call(3, "metrics", r#"{"since":"12:00"}"#), 5000).expect("an answer");
     assert_eq!(texts(&net), r#"metrics {"since":"12:00"}"#);
     b.end();
 }

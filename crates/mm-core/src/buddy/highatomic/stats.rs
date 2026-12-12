@@ -7,7 +7,7 @@
 use super::super::{Buddy, PB, ZONES};
 use crate::callers::{site_event, RESERVE_TAKERS as TAKERS};
 use crate::{Kind, KINDS};
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 klog::counter!(pub(super) HIGHATOMIC_ALLOCS, "mm.frames.highatomic_allocs");
 // Frames ever taken (`highatomic_free` goes down and up).
@@ -62,6 +62,8 @@ pub(in super::super) struct Reserve {
     last_tries: AtomicU64,
     pub(super) refilled: AtomicU64,
     pub(super) handed: AtomicU64,
+    /// Per zone: a refill began (the reserve was low) and has not reached its high mark yet (`refill::refill_due`).
+    pub(super) refilling: [AtomicBool; ZONES],
 }
 
 /// A copy of an allocator's reserve numbers (`Buddy::reserve_stats`).
@@ -83,6 +85,7 @@ pub struct ReserveStats {
 }
 
 impl ReserveStats {
+    /// Ktest seam: used by mm's ktests.
     pub fn total_takes(&self) -> u64 {
         self.takes.iter().sum()
     }
@@ -100,6 +103,7 @@ impl Reserve {
             last_tries: AtomicU64::new(0),
             refilled: AtomicU64::new(0),
             handed: AtomicU64::new(0),
+            refilling: [const { AtomicBool::new(false) }; ZONES],
         }
     }
 }

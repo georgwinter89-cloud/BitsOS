@@ -131,10 +131,6 @@ impl NsId {
     pub fn format(&self) -> Option<LbaFormat> {
         self.formats.get(self.format_index()).copied()
     }
-    /// Metadata interleaved with the data (FLBAS bit 4).
-    pub fn extended_lba(&self) -> bool {
-        self.flbas & 0x10 != 0
-    }
     /// Why the block layer cannot use this namespace (None = usable): blocks outside 512 B..4 KiB (Linux sets
     /// such a disk's capacity to 0, core.c `nvme_update_disk_info`), metadata (this driver passes none) or an
     /// empty namespace.

@@ -10,6 +10,8 @@ klog = { path = "../klog" }
 # ktests only: the ask ktests answer from a second thread.
 ktest = { path = "../ktest" }
 sched = { path = "../sched" }
+# ERESTARTSYS for an ask a signal ended.
+uapi = { path = "../uapi" }
 
 [lints]
 workspace = true

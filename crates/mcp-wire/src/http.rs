@@ -1,8 +1,10 @@
 //! HTTP/1.1 for the MCP server, V1's rules (`mcp/httpreq.asm`, `httpout.asm`): only `POST /mcp` with the
 //! bearer token goes on; every other request is answered here with its status and the connection closes.
-//! Pure functions over byte slices; the connection loop (`conn.rs`) feeds them.
+//! Pure functions over byte slices; the connection loop (`conn.rs`) feeds them. The head's split (`request`) is
+//! the shared one: user/lib/httpd builds its general server on it.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write;
 
 /// A request head (request line, headers, empty line) longer than this is answered 431: a bound against
@@ -91,46 +93,50 @@ pub fn same_token(got: &[u8], token: &[u8]) -> bool {
 const BAD: Head = Head { status: 400, length: 0, close: true, expect: false };
 
 /// `Connection` is a comma-separated list of options (RFC 9110 7.6.1): close if one of them is `close`.
-fn says_close(value: &[u8]) -> bool {
+pub fn says_close(value: &[u8]) -> bool {
     value.split(|&b| b == b',').any(|t| same(t.trim_ascii(), b"close"))
 }
 
-/// Reads a whole head (as `head_end` delimits it). Order of the answers as V1: 400 for a malformed head,
-/// then 404, 401, 403, 405, 411, 413; V2 adds 417 for an `Expect` other than `100-continue` last.
-pub fn parse_head(h: &[u8], token: &[u8]) -> Head {
-    parse_head_by(h, &mut |got| same_token(got, token))
+/// A request head cut into its parts, the one parser every HTTP/1.1 server of BitsOS shares (this MCP rule set
+/// and user/lib/httpd's): the request line's words, then one field per line, `name: value` with the value's outer
+/// blanks cut, CR LF or LF line ends. What the fields mean is each server's own rule.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Request<'a> {
+    pub method: &'a [u8],
+    pub target: &'a [u8],
+    /// The protocol word; None on a bare request line (`GET /`).
+    pub version: Option<&'a [u8]>,
+    pub fields: Vec<(&'a [u8], &'a [u8])>,
 }
 
-/// `parse_head` with the token judged by `check` (MC-8a: the user-space service asks the kernel, which keeps
-/// the token); `check` sees each bearer token of the head, the request goes on if one passes.
-pub fn parse_head_by(h: &[u8], check: &mut dyn FnMut(&[u8]) -> bool) -> Head {
-    let (mut auth, mut origin, mut coded, mut big, mut close) = (false, false, false, false, false);
-    let (mut expect, mut odd_expect) = (false, false);
-    let mut length: Option<usize> = None;
+/// Splits a whole head (as `head_end` delimits it). None for a malformed one: no blank after the method, a line
+/// without its end, a blank or control byte in a field name (this refuses obs-fold, RFC 9112 5.2), a line
+/// without a colon, a NUL in a value.
+pub fn request(h: &[u8]) -> Option<Request<'_>> {
     let m_end = word(h, 0);
     if h.get(m_end) != Some(&b' ') {
-        return BAD;
+        return None;
     }
-    let post = &h[..m_end] == b"POST";
     let p_end = word(h, m_end + 1);
-    let mcp = &h[m_end + 1..p_end] == b"/mcp";
     let mut i = p_end;
+    let mut version = None;
     if h.get(i) == Some(&b' ') {
         let v_end = word(h, i + 1);
-        close = &h[i + 1..v_end] == b"HTTP/1.0";
+        version = Some(&h[i + 1..v_end]);
         i = v_end;
     }
-    let Some(mut i) = eol(h, i) else { return BAD };
+    let mut i = eol(h, i)?;
+    let mut fields = Vec::new();
     while i < h.len() && h[i] != b'\r' && h[i] != b'\n' {
         let name_start = i;
         while i < h.len() && h[i] != b':' {
             if h[i] <= b' ' {
-                return BAD;
+                return None;
             }
             i += 1;
         }
         if i >= h.len() {
-            return BAD;
+            return None;
         }
         let name = &h[name_start..i];
         i += 1;
@@ -140,7 +146,7 @@ pub fn parse_head_by(h: &[u8], check: &mut dyn FnMut(&[u8]) -> bool) -> Head {
         let v_start = i;
         while i < h.len() && h[i] != b'\r' && h[i] != b'\n' {
             if h[i] == 0 {
-                return BAD;
+                return None;
             }
             i += 1;
         }
@@ -148,9 +154,32 @@ pub fn parse_head_by(h: &[u8], check: &mut dyn FnMut(&[u8]) -> bool) -> Head {
         while v_end > v_start && matches!(h[v_end - 1], b' ' | b'\t') {
             v_end -= 1;
         }
-        let value = &h[v_start..v_end];
-        let Some(next) = eol(h, i) else { return BAD };
-        i = next;
+        fields.push((name, &h[v_start..v_end]));
+        i = eol(h, i)?;
+    }
+    Some(Request { method: &h[..m_end], target: &h[m_end + 1..p_end], version, fields })
+}
+
+/// Reads a whole head (as `head_end` delimits it). Order of the answers as V1: 400 for a malformed head,
+/// then 404, 401, 403, 405, 411, 413; V2 adds 417 for an `Expect` other than `100-continue` last.
+pub fn parse_head(h: &[u8], token: &[u8]) -> Head {
+    parse_head_by(h, &mut |got| same_token(got, token))
+}
+
+/// `parse_head` with the token judged by `check` (MC-8a: the user-space service asks the kernel, which keeps
+/// the token); `check` sees the head's one bearer token, once the whole head was read. Authorization is a
+/// single field (RFC 9110 11.6.2): a second one is a malformed head (400) and nothing is checked, so a head full
+/// of guesses costs one check, not one per line (audit B5: each failed check holds a gate session 100 ms).
+pub fn parse_head_by(h: &[u8], check: &mut dyn FnMut(&[u8]) -> bool) -> Head {
+    let Some(r) = request(h) else { return BAD };
+    let (mut origin, mut coded, mut big) = (false, false, false);
+    let mut close = r.version == Some(b"HTTP/1.0");
+    let mut token: Option<&[u8]> = None;
+    let (mut expect, mut odd_expect) = (false, false);
+    let mut length: Option<usize> = None;
+    let post = r.method == b"POST";
+    let mcp = r.target == b"/mcp";
+    for &(name, value) in &r.fields {
         if same(name, b"content-length") {
             if length.is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
                 return BAD;
@@ -160,7 +189,9 @@ pub fn parse_head_by(h: &[u8], check: &mut dyn FnMut(&[u8]) -> bool) -> Head {
             big = n.is_none_or(|n| n > BODY_MAX);
             length = Some(n.unwrap_or(usize::MAX));
         } else if same(name, b"authorization") {
-            auth = auth || bearer(value).is_some_and(|got| check(got));
+            if token.replace(value).is_some() {
+                return BAD;
+            }
         } else if same(name, b"connection") {
             close = close || says_close(value);
         } else if same(name, b"expect") {
@@ -175,6 +206,7 @@ pub fn parse_head_by(h: &[u8], check: &mut dyn FnMut(&[u8]) -> bool) -> Head {
             origin = true;
         }
     }
+    let auth = token.and_then(bearer).is_some_and(|got| check(got));
     let status = if !mcp {
         404
     } else if !auth {
@@ -218,7 +250,10 @@ pub fn what(h: &[u8]) -> String {
 pub fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         202 => "Accepted",
+        204 => "No Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -228,6 +263,7 @@ pub fn reason(status: u16) -> &'static str {
         411 => "Length Required",
         413 => "Content Too Large",
         417 => "Expectation Failed",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -307,6 +343,40 @@ mod tests {
         assert_eq!(parse_head(b"POST /mcp HTTP/1.1\rX: 1\r\n\r\n", T).status, 400, "a CR alone");
     }
 
+    /// B5: Authorization is a single field. Two of them are a malformed head, whatever they hold, and the
+    /// token is checked once per request at most: never for a head that is refused as malformed.
+    #[test]
+    fn a_second_authorization_is_400_and_checks_nothing() {
+        let wrong = "Authorization: Bearer test-token-1235";
+        for h in [&[A, A][..], &[wrong, A], &[A, wrong], &[A, "authorization: Basic x"], &[A, L, "AUTHORIZATION:"]] {
+            let mut v: std::vec::Vec<&str> = std::vec![L];
+            v.extend_from_slice(h);
+            let r = req("POST", "/mcp", &v, "\r\n");
+            let mut checks = 0;
+            let head = parse_head_by(r.as_bytes(), &mut |got| {
+                checks += 1;
+                same_token(got, T)
+            });
+            assert_eq!((head.status, head.close, checks), (400, true, 0), "{h:?}");
+        }
+        // A head of many guesses: one 400, no check at all.
+        let many: std::vec::Vec<&str> = core::iter::repeat_n(wrong, 500).collect();
+        let r = req("POST", "/mcp", &many, "\r\n");
+        let mut checks = 0;
+        assert_eq!(parse_head_by(r.as_bytes(), &mut |_| { checks += 1; false }).status, 400);
+        assert_eq!(checks, 0);
+        // One header: one check, passed or failed.
+        for (h, status) in [(A, 0), (wrong, 401)] {
+            let r = req("POST", "/mcp", &[h, L], "\r\n");
+            let mut checks = 0;
+            let head = parse_head_by(r.as_bytes(), &mut |got| {
+                checks += 1;
+                same_token(got, T)
+            });
+            assert_eq!((head.status, checks), (status, 1), "{h}");
+        }
+    }
+
     #[test]
     fn token_rules() {
         for (h, ok) in [
@@ -380,6 +450,21 @@ mod tests {
         let long = format!("POST /{} HTTP/1.1\r\n", "a".repeat(2000));
         assert_eq!(what(long.as_bytes()).len(), 60);
         assert_eq!(what("GET /ä HTTP/1.1".as_bytes()), "GET /??");
+    }
+
+    /// The shared split gives a general server what the MCP rules ignore (any method and target, every field in
+    /// order, the version word) and refuses what they refuse; without it httpd would need a parser of its own.
+    #[test]
+    fn the_shared_split_keeps_every_field() {
+        let r = request(b"GET /items?x=1 HTTP/1.1\r\nHost: a\r\nX-B:  two words \r\nhost: b\n\r\n").unwrap();
+        assert_eq!((r.method, r.target, r.version), (&b"GET"[..], &b"/items?x=1"[..], Some(&b"HTTP/1.1"[..])));
+        let fields: std::vec::Vec<(&[u8], &[u8])> = std::vec![(b"Host", b"a"), (b"X-B", b"two words"), (b"host", b"b")];
+        assert_eq!(r.fields, fields);
+        assert_eq!(request(b"GET /\r\n\r\n").unwrap().version, None);
+        for bad in [&b"GET\r\n\r\n"[..], b"GET / HTTP/1.1\r\n folded: x\r\n\r\n", b"GET / HTTP/1.1\r\nno colon\r\n\r\n", b"GET / HTTP/1.1\rX: 1\r\n\r\n"] {
+            assert_eq!(request(bad), None, "{bad:?}");
+        }
+        assert!(says_close(b"keep-alive, Close") && !says_close(b"closed"));
     }
 
     #[test]

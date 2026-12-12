@@ -102,12 +102,58 @@ fn wr(hw: &mut dyn Hw, byte: u32, v: u32) -> Result<(), SmuStop> {
     if hw.reg_write(byte, v) { Ok(()) } else { Err(SmuStop::Refused { byte }) }
 }
 
-/// `__smu_msg_v1_poll_stat` (smu_cmn.c:294-309): the answer, or `None` when it stayed 0 for all of Linux's reads.
-fn poll(hw: &mut dyn Hw, byte: u32) -> Result<Option<u32>, SmuStop> {
-    match psp::wait_reads(hw, byte, ANSWERED, ANSWER_READS, "smu answer") {
-        Ok(v) => Ok(Some(v)),
-        Err(PspError::Timeout { .. }) => Ok(None),
-        Err(e) => Err(gone(e, byte)),
+/// A mailbox to the PMFW: its three registers and how Linux waits for its answer. Wave 58: the driver's (66, 82,
+/// 90) and the display's (74, 51, 52, DC's clock manager) are the same form of one message; only the registers
+/// and the wait differ, and the display's has no first message without a pre-poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mailbox {
+    pub message: u32,
+    pub argument: u32,
+    pub answer: u32,
+    pub wait: Wait,
+}
+
+/// How Linux polls the answer register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// `__smu_msg_v1_poll_stat`: `ANSWER_READS` reads 1 us apart.
+    Driver,
+    /// `dcn401_smu_wait_for_response(10, 200000)` (dcn401_clk_mgr_smu_msg.c:37-53): `dalsmc::WAIT_READS` reads
+    /// 10 us apart.
+    Dal,
+}
+
+impl Mailbox {
+    pub fn driver(r: &Regs14) -> Mailbox {
+        Mailbox { message: r.smu_message, argument: r.smu_argument, answer: r.smu_answer, wait: Wait::Driver }
+    }
+    pub fn dal(r: &Regs14) -> Mailbox {
+        Mailbox { message: r.dal_message, argument: r.dal_argument, answer: r.dal_answer, wait: Wait::Dal }
+    }
+}
+
+/// The answer, or `None` when it stayed 0 for all of Linux's reads. On the display's mailbox `line.waited_us` grows
+/// by the waits between reads, as DC sums them for its hard-minimum wait (dcn401_clk_mgr_smu_msg.c:100-114).
+fn poll(hw: &mut dyn Hw, mb: &Mailbox, line: &mut Line) -> Result<Option<u32>, SmuStop> {
+    let byte = mb.answer;
+    match mb.wait {
+        // `__smu_msg_v1_poll_stat` (smu_cmn.c:294-309).
+        Wait::Driver => match psp::wait_reads(hw, byte, ANSWERED, ANSWER_READS, "smu answer") {
+            Ok(v) => Ok(Some(v)),
+            Err(PspError::Timeout { .. }) => Ok(None),
+            Err(e) => Err(gone(e, byte)),
+        },
+        Wait::Dal => {
+            for _ in 0..rdna4_core::dalsmc::WAIT_READS {
+                let v = rd(hw, byte)?;
+                if v != 0 {
+                    return Ok(Some(v));
+                }
+                hw.delay_us(rdna4_core::dalsmc::WAIT_STEP_US);
+                line.waited_us += rdna4_core::dalsmc::WAIT_STEP_US;
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -135,27 +181,35 @@ pub struct Line {
     pub sent: bool,
     /// What went out last has its answer (whatever it was).
     pub answered: bool,
+    /// Microseconds waited between the answer register's reads so far (the display's hard-minimum wait sums them).
+    pub waited_us: u64,
 }
 
 /// One message, Linux's way. `want`: Linux reads the argument register after an OK.
 pub fn send(hw: &mut dyn Hw, r: &Regs14, line: &mut Line, msg: u16, arg: u32, want: bool) -> Result<Option<u32>, SmuStop> {
+    send_on(hw, &Mailbox::driver(r), line, msg, arg, want)
+}
+
+/// One message on `mb`, Linux's way. Stricter than DC, which goes on after a pre-poll that saw no answer and
+/// sends to a PMFW whose answer register holds a hung code: neither sends here.
+pub fn send_on(hw: &mut dyn Hw, mb: &Mailbox, line: &mut Line, msg: u16, arg: u32, want: bool) -> Result<Option<u32>, SmuStop> {
     if !line.first {
-        match poll(hw, r.smu_answer)? {
+        match poll(hw, mb, line)? {
             Some(v) if core14::decode(v).lets_send() => {}
             Some(v) => return Err(SmuStop::Hung { value: v }),
             None => return Err(SmuStop::Busy { last: 0 }),
         }
     }
-    wr(hw, r.smu_answer, 0)?;
+    wr(hw, mb.answer, 0)?;
     (line.first, line.sent, line.answered) = (false, true, false);
-    wr(hw, r.smu_argument, arg)?;
-    wr(hw, r.smu_message, u32::from(msg))?;
-    let code = poll(hw, r.smu_answer)?.ok_or(SmuStop::Timeout { msg })?;
+    wr(hw, mb.argument, arg)?;
+    wr(hw, mb.message, u32::from(msg))?;
+    let code = poll(hw, mb, line)?.ok_or(SmuStop::Timeout { msg })?;
     line.answered = true;
     if core14::decode(code) != Resp::Ok {
         return Err(SmuStop::Answer { msg, code });
     }
-    if want { rd(hw, r.smu_argument).map(Some) } else { Ok(None) }
+    if want { rd(hw, mb.argument).map(Some) } else { Ok(None) }
 }
 
 /// One question of the look: its answer code and the argument register after it. `sent` turns true once a write

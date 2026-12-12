@@ -6,6 +6,10 @@
 # OVMF leaves bus master on and QEMU does not model it, so the ktests clear it on every bridge first and
 # check that enable_device sets it on the whole path and logs one bridge.bus_master line per bridge
 # (spec/usb.md §8). The QEMU-only tests must pass here, not skip.
+# proves: enable_device and disable_device set bus master along the whole bridge path with one line per bridge, for devices no driver binds
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

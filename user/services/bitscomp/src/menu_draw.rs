@@ -4,7 +4,7 @@
 
 use crate::canvas::{Box2, Canvas};
 use crate::layout::Rect;
-use crate::menu::{Items, RING_IN, RING_OUT, extent, item_rect};
+use crate::menu::{Items, RING_IN, RING_OUT, extent, item_box};
 use crate::text::{Family, Font, Weight};
 use crate::theme::{Theme, alpha};
 
@@ -15,12 +15,17 @@ pub fn item_font(t: &Theme) -> Font {
     t.font(Family::Ui, 13.0, Weight::Regular)
 }
 
+/// An item's hint lines under its label.
+pub fn hint_font(t: &Theme) -> Font {
+    t.font(Family::Ui, 11.0, Weight::Regular)
+}
+
 pub fn menu(items: &Items, hover: Option<usize>, t: &Theme) -> Canvas {
     let s = t.scale;
-    let (ex, ey) = extent(t);
+    let (ex, ey) = extent(items, t);
     let px = |v: i32| (v as f64 * s).round() as i32;
     let v = |l: i32| (l as f64 * s) as f32;
-    let font = item_font(t);
+    let (font, small) = (item_font(t), hint_font(t));
     let mut c = Canvas::new(px(2 * ex), px(2 * ey));
     let (cx, cy) = (px(ex) as f32, px(ey) as f32);
     let r = v(t.menu_radius);
@@ -34,7 +39,7 @@ pub fn menu(items: &Items, hover: Option<usize>, t: &Theme) -> Canvas {
     c.ring(cx, cy, v(22) - 0.75, 1.5 * s as f32, t.accent);
     for (d, it) in items.iter().enumerate() {
         let Some(it) = it else { continue };
-        let ir = item_rect(d, t);
+        let ir = item_box(d, it, t);
         let b = Box2 { x: cx + v(ir.x), y: cy + v(ir.y), w: v(ir.w), h: v(ir.h) };
         let on = hover == Some(d) && it.enabled;
         let rad = v(t.radius_small);
@@ -46,8 +51,13 @@ pub fn menu(items: &Items, hover: Option<usize>, t: &Theme) -> Canvas {
             c.rrect(b, rad, t.chip);
         }
         c.rrect_line(b, rad, (s as f32).max(1.0), if on { t.accent } else { t.line });
-        let band = Rect { x: b.x as i32 + px(ITEM_PAD), y: b.y as i32, w: b.w as i32 - 2 * px(ITEM_PAD), h: b.h as i32 };
-        c.text_mid(&font, band, it.label, if it.enabled { t.text } else { t.muted });
+        let line = |k: i32, h: i32| Rect { x: b.x as i32 + px(ITEM_PAD), y: b.y as i32 + k, w: b.w as i32 - 2 * px(ITEM_PAD), h };
+        // With hint lines the label takes a little less than a plain item's height, so the lines sit close under it.
+        let (top, label_h) = if it.hint.is_empty() { (0, px(t.menu_item_size.1)) } else { (px(2), px(t.menu_item_size.1 - 4)) };
+        c.text_mid(&font, line(top, label_h), it.label, if it.enabled { t.text } else { t.muted });
+        for (k, l) in it.hint.iter().enumerate() {
+            c.text_mid(&small, line(top + label_h + px(k as i32 * t.menu_hint_line), px(t.menu_hint_line)), l, t.muted);
+        }
     }
     c
 }

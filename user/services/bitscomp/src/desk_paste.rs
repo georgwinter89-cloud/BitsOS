@@ -38,7 +38,7 @@ pub struct Paste {
     owner: Option<ClientId>,
 }
 
-fn devices(dh: &DisplayHandle, client: &Client) -> Vec<WlDataDevice> {
+pub(crate) fn devices(dh: &DisplayHandle, client: &Client) -> Vec<WlDataDevice> {
     (1..MAX_ID).filter_map(|id| client.object_from_protocol_id::<WlDataDevice>(dh, id).ok()).filter(|d| d.is_alive()).collect()
 }
 
@@ -96,6 +96,9 @@ impl App {
         set_data_device_focus(&self.dh, &self.seat, None);
         let focused = self.seat.get_keyboard().and_then(|k| k.current_focus()).and_then(|s| self.dh.get_client(s.id()).ok());
         set_data_device_focus(&self.dh, &self.seat, focused.or_else(|| Some(client.clone())));
+        // Wave 62: a program of the other room gets bitscomp's offer again (`clip_relay`).
+        let focused = self.seat.get_keyboard().and_then(|k| k.current_focus());
+        self.clip_relay(focused.as_ref());
     }
 
     fn paste_serve(&mut self, n: u64, mime: &str, fd: OwnedFd) {
@@ -106,7 +109,7 @@ impl App {
         self.paste.served += 1;
         // A program that never reads cannot hold the loop: the pipe is written on a thread of its own.
         let spawned = std::thread::Builder::new().name("bitscomp-paste".into()).spawn(move || {
-            let _ = std::fs::File::from(fd).write_all(text.as_bytes());
+            crate::report::written("paste.write_failed", "paste pipe", std::fs::File::from(fd).write_all(text.as_bytes()));
         });
         if let Err(e) = spawned {
             eprintln!("bitscomp: durchblick: no thread for the paste: {e}");

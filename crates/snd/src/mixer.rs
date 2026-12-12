@@ -99,7 +99,6 @@ pub struct Shared {
     opens: AtomicU64,
     open_failures: AtomicU64,
     streams: AtomicUsize,
-    real: AtomicBool,
     endpoint: SpinLock<Option<String>>,
 }
 
@@ -154,7 +153,6 @@ impl Shared {
             opens: AtomicU64::new(0),
             open_failures: AtomicU64::new(0),
             streams: AtomicUsize::new(0),
-            real: AtomicBool::new(false),
             endpoint: SpinLock::named("snd.mix.endpoint", None),
         }
     }
@@ -235,10 +233,6 @@ impl Shared {
                 underruns: ld(&c.underruns),
             })
             .collect()
-    }
-    /// Whether a real (not null) output is open.
-    pub fn real_output(&self) -> bool {
-        self.real.load(Ordering::Acquire)
     }
 }
 
@@ -893,7 +887,6 @@ impl<B: Backend> Core<B> {
             self.published = name.clone();
             *self.sh.endpoint.lock() = name;
         }
-        self.sh.real.store(self.active.as_ref().is_some_and(|a| a.ep.is_some()), Ordering::Release);
         self.sh.streams.store(self.active.is_some() as usize + self.retiring.len(), Ordering::Release);
         self.sh.mixed.store(self.mixed, Ordering::Release);
         if self.active.is_none() {
@@ -1014,10 +1007,6 @@ impl<B: Backend> Core<B> {
         self.mixed = after;
     }
 
-    /// The endpoint of the active output (tests).
-    pub fn active_endpoint(&self) -> Option<Option<Endpoint>> {
-        self.active.as_ref().map(|a| a.ep.clone())
-    }
     pub fn retiring(&self) -> usize {
         self.retiring.len()
     }

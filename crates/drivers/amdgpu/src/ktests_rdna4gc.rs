@@ -144,7 +144,8 @@ fn refusals() -> ktest::TestResult {
     m.refused.clear();
     let (d, mut m) = stage::run(&mut s, Opts { stage: Stage::GcHub }, &c, m, &mut Stick::full());
     kassert!(d.pass && m.refused.is_empty(), "{} {:?}", d.line, m.refused);
-    refused(&mut m, eng(GC.eng0_req), 0x00F8_0002, "Linux flushes VMID 0 with 0xf80001")?;
+    // With the contexts on, a client VMID's request is Linux's (wave 45, `fakevm12`); one for two VMIDs never.
+    refused(&mut m, eng(GC.eng0_req), 0x00F8_0006, "not Linux's request for one client VMID")?;
     refused(&mut m, eng(GC.eng0_sem), 0, "a register G2 does not know")?;
     Ok(())
 }
@@ -214,7 +215,11 @@ fn again() -> ktest::TestResult {
     let (regs, n) = names(&r)?;
     let run = |s: &mut Session, m: Model, st: Stage| stage::run(s, Opts { stage: st }, &c, m, &mut Stick::full());
     let mut s = Session::default();
-    let mut m = up(&c, &mut s, model(), &[])?;
+    // The DMUB fused off: its stage passes with nothing written, so the later `fw`s are not refused for it
+    // (`dmubstage::before_fw`, wave 46) and the graphics block's edges are reached.
+    let mut fused = model();
+    fused.fuse_dmub_off();
+    let mut m = up(&c, &mut s, fused, &[])?;
     m.gc.not_yet = 3;
     let (d, mut m) = run(&mut s, m, Stage::GcBoot);
     kassert!(d.pass && s.gc.boot.is_some_and(|b| b.rounds == 4) && d.lines.last().is_some_and(|l| l == "linuxseq gc-boot: equal"), "{} {:?}", d.line, d.lines.last());
@@ -238,7 +243,7 @@ fn again() -> ktest::TestResult {
     kassert!(!s.passed(Stage::Pmfw) && !s.pmfw.gc_powered() && !m.gc_powered(), "the second fw left the power controller's start standing");
     // The chain to its end again, a third ring, and a session that forgot its hub: the model takes no firmware
     // over a GFXHUB that is on.
-    for st in [Stage::Autoload, Stage::FwRest, Stage::Ta, Stage::Pmfw, Stage::GcBoot, Stage::GcHub, Stage::Destroy, Stage::Ring, Stage::Toc, Stage::Tmr] {
+    for st in [Stage::Autoload, Stage::FwRest, Stage::Ta, Stage::Pmfw, Stage::Dmub, Stage::GcBoot, Stage::GcHub, Stage::Destroy, Stage::Ring, Stage::Toc, Stage::Tmr] {
         let (d, back) = run(&mut s, m, st);
         m = back;
         kassert!(d.pass && m.refused.is_empty(), "{st:?} again: {} {:?}", d.line, m.refused);

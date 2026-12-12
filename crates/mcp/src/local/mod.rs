@@ -8,10 +8,13 @@
 //!   `tools/list` shows nothing else, and a call of anything else is "Unknown tool", as if it did not exist.
 //!   `output` and `stop` are not local, so a call cannot be left running behind its caller: at its deadline
 //!   the caller gets an error, the tool is asked to stop and its late answer is dropped.
-//! - The network side is untouched: this door has its own threads (accept, watch, one reader per connection),
-//!   its own workers and call table (`Shared::headless`), and takes none of the lifeline's connection places
-//!   (B4). A client that sends garbage, never ends a line or never reads costs its own connection only: lines
-//!   are capped (`LINE_MAX`), answers must be taken within `WRITE_STALL_NS`, bad messages in a row close it.
+//! - The network side (the gate, bitsmcp) is untouched: this door has its own threads (accept, watch, one
+//!   reader per connection), its own workers and call table (a `Shared` of its own), and takes none of the gate's
+//!   sessions (B4). A client that sends garbage, never ends a line or never reads costs its own connection only: lines
+//!   are capped (`LINE_MAX`), a message must be whole `uapi::mc::LINE_WAIT_NS` after its first byte (RV-11: a trickle or a
+//!   half line and silence), answers must be taken within `WRITE_STALL_NS`, bad messages in a row close it. A
+//!   connection that rests between messages stays: the assistant holds it open while it waits for the person
+//!   (`assist --call --tool-socket`), and it ends with the program (the watchdog).
 //! - A call waits for its tool at most `CALL_MAX_NS`, and not at all once the program hung up. A tool that did
 //!   not end at its deadline is not called again from here until it did (no thread piles up behind it).
 //! - Every call is an event (`local.call`: pid, uid, tool, outcome; a tool of class change or delete_overwrite
@@ -23,15 +26,16 @@ pub mod door;
 mod ktests;
 mod serve;
 
-use crate::server::{Env, Shared, SpawnFailed, ThreadKind};
+use crate::shared::{Env, Shared, SpawnFailed};
 use crate::svc::link::{Link, Listen};
-use crate::{ServerConfig, ToolEntry};
+use crate::{Config, ToolEntry};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 pub use door::{Door, Pass};
 use ksync::{SpinLock, WaitQueue};
+use uapi::mc::LINE_WAIT_NS;
 
 pub use crate::svc::{By, Peer};
 
@@ -72,6 +76,8 @@ pub(crate) struct Conn {
     pass: Box<dyn Pass>,
     /// Closed by the watchdog or `stop`; the reader ends at its next look.
     gone: AtomicBool,
+    /// When the message the reader holds a part of began (`now_ns`), 0 while no message is unfinished.
+    begun_ns: AtomicU64,
 }
 
 /// The local door: its listener, its connections and its own call machinery.
@@ -97,8 +103,8 @@ pub struct Local {
 impl Local {
     /// A door over `statics` and the services' tools; nothing listens yet.
     pub fn new(env: Arc<dyn Env>, statics: &'static [ToolEntry], services: Option<Arc<crate::svc::Registry>>, door: Arc<dyn Door>) -> Arc<Local> {
-        // No listener and no token are ever used: only the workers, deadlines and the call table.
-        let sh = Shared::headless(ServerConfig::new(""), env.clone(), statics, services);
+        // No token is ever used here: only the workers, deadlines and the call table.
+        let sh = Shared::new(Config::new(""), env.clone(), statics, services);
         Arc::new(Local {
             env,
             sh,
@@ -133,9 +139,9 @@ impl Local {
         self.threads.fetch_add(2, Ordering::AcqRel);
         let (a, w) = (self.clone(), self.clone());
         let l2 = l.clone();
-        let ok = self.env.spawn("mcp-local-accept", ThreadKind::Worker, Box::new(move || a.accept_loop(l2))).is_ok();
+        let ok = self.env.spawn("mcp-local-accept", crate::shared::Urgency::Normal, Box::new(move || a.accept_loop(l2))).is_ok();
         // Without the watchdog a connection whose process ended could stay (a child may still hold the socket).
-        let ok2 = ok && self.env.spawn("mcp-local-watch", ThreadKind::Worker, Box::new(move || w.watch_loop())).is_ok();
+        let ok2 = ok && self.env.spawn("mcp-local-watch", crate::shared::Urgency::Normal, Box::new(move || w.watch_loop())).is_ok();
         if !ok2 {
             self.threads.fetch_sub(if ok { 1 } else { 2 }, Ordering::AcqRel);
             klog::event!(Error, "mcp", "local.listen_failed", reason = "spawn");
@@ -215,13 +221,13 @@ impl Local {
         if self.conns.lock().iter().filter(|c| c.peer.pid == peer.pid).count() >= PER_PEER {
             return self.refuse(&*link, "too many connections of this process", false);
         }
-        let conn = Arc::new(Conn { id: self.next_conn.fetch_add(1, Ordering::AcqRel), peer, link, pass, gone: AtomicBool::new(false) });
+        let conn = Arc::new(Conn { id: self.next_conn.fetch_add(1, Ordering::AcqRel), peer, link, pass, gone: AtomicBool::new(false), begun_ns: AtomicU64::new(0) });
         self.conns.lock().push(conn.clone());
         self.threads.fetch_add(1, Ordering::AcqRel);
         LOCAL_CONNECTS.inc();
         klog::event!(Info, "mcp", "local.connect", conn = conn.id, pid = peer.pid, uid = peer.uid);
         let (me, c2) = (self.clone(), conn.clone());
-        if self.env.spawn("mcp-local", ThreadKind::Worker, Box::new(move || me.serve(c2))).is_err() {
+        if self.env.spawn("mcp-local", crate::shared::Urgency::Normal, Box::new(move || me.serve(c2))).is_err() {
             self.threads.fetch_sub(1, Ordering::AcqRel);
             self.forget(&conn);
             conn.link.close();
@@ -234,12 +240,21 @@ impl Local {
     }
 
     /// Every `WATCH_NS`: closes connections whose peer is no longer the admitted program (it ended, its pid
-    /// went to another process, it became another program), also when nobody sends on them.
+    /// went to another process, it became another program), also when nobody sends on them, and those whose
+    /// message is not whole `LINE_WAIT_NS` after its first byte (the reader waits in `read` meanwhile).
     fn watch_loop(self: Arc<Self>) {
         while !self.stopping() {
             let conns: Vec<Arc<Conn>> = self.conns.lock().clone();
+            let now = self.env.now_ns();
             for c in conns {
-                if let Err(why) = c.pass.still()
+                let begun = c.begun_ns.load(Ordering::Acquire);
+                if begun != 0
+                    && now.saturating_sub(begun) >= LINE_WAIT_NS
+                    && !c.gone.swap(true, Ordering::AcqRel)
+                {
+                    klog::event!(Warn, "mcp", "local.line_unfinished", conn = c.id, pid = c.peer.pid, waited_ms = now.saturating_sub(begun) / 1_000_000; "closed a connection whose message did not end in time");
+                    c.link.close();
+                } else if let Err(why) = c.pass.still()
                     && !c.gone.swap(true, Ordering::AcqRel)
                 {
                     klog::event!(Info, "mcp", "local.peer_gone", conn = c.id, pid = c.peer.pid, reason = why.as_str());
@@ -304,6 +319,8 @@ impl Drop for Local {
     }
 }
 
+/// Keeps the kernel's local door open for the whole boot: the boot lets the handle `start_kernel` returns go,
+/// and the door's drop would close its socket.
 static KERNEL_LOCAL: SpinLock<Option<Arc<Local>>> = SpinLock::named("mcp.local.kernel", None);
 
 /// A door on the kernel's AF_UNIX socket `path` (made as the registry's: mode 0666, the folder if missing, a
@@ -330,9 +347,4 @@ pub fn start_kernel(statics: &'static [ToolEntry], services: Option<Arc<crate::s
             None
         }
     }
-}
-
-/// The kernel's local door, once `start_kernel` made it.
-pub fn kernel_local() -> Option<Arc<Local>> {
-    KERNEL_LOCAL.lock().clone()
 }

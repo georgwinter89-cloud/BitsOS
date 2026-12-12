@@ -35,6 +35,20 @@ static NEXT_NS: AtomicU64 = AtomicU64::new(1);
 static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
 /// Views made by `copy_for` that still live (callers skip per-call work while there are none).
 static COPIES: AtomicUsize = AtomicUsize::new(0);
+/// `fs.mount-max` (linux-7.3.1/fs/namespace.c:42 `sysctl_mount_max`): the mounts one view holds at most; a new
+/// mount or bind past it is ENOSPC (`count_mounts`, `mount_tree::room`). Root changes it through
+/// /proc/sys/fs/mount-max (`proc_dointvec_minmax`, 1 and up).
+static MOUNT_MAX: AtomicU32 = AtomicU32::new(100_000);
+
+pub fn mount_max() -> u64 {
+    u64::from(MOUNT_MAX.load(Ordering::Relaxed))
+}
+
+pub fn set_mount_max(v: i64) -> Result<(), Errno> {
+    let v = u32::try_from(v).ok().filter(|&v| v >= 1 && v <= i32::MAX as u32).ok_or(EINVAL)?;
+    MOUNT_MAX.store(v, Ordering::Relaxed);
+    Ok(())
+}
 
 /// AB-7c: per-mount flags (Linux `mnt_flags`, include/linux/mount.h).
 pub const MNT_NOSUID: u32 = 0x01;
@@ -171,7 +185,7 @@ impl Path {
         self.mnt.flags() & MNT_NODEV != 0
     }
     /// Linux `path_nosuid`-style test of `bprm_fill_uid` (linux-7.3.1/fs/exec.c:1643): set-id bits are ignored.
-    /// No caller yet: V2 has no set-id exec; when it comes, exec calls it next to `noexec` (CONTRACTS §7a).
+    /// exec's `fill_uid` asks it (CONTRACTS §7a).
     pub fn nosuid(&self) -> bool {
         self.mnt.flags() & MNT_NOSUID != 0
     }
@@ -202,9 +216,12 @@ pub(crate) struct Topo {
     /// reference is the one in `hash`, so a busy check's reference count stays as it was).
     groups: BTreeMap<(u64, u64), Weak<Mount>>,
     masters: BTreeMap<(u64, u64), Weak<Mount>>,
+    /// View id -> its mounts in the table (Linux `mnt_namespace::nr_mounts`), kept by `index`, `unindex` and
+    /// `set_view`: a mount counts for the view it has while it is in the table.
+    per_view: BTreeMap<u64, usize>,
 }
 
-pub(crate) static TOPO: SpinLock<Topo> = SpinLock::named("vfs.mounts", Topo { hash: BTreeMap::new(), owners: BTreeMap::new(), keys: BTreeMap::new(), groups: BTreeMap::new(), masters: BTreeMap::new() });
+pub(crate) static TOPO: SpinLock<Topo> = SpinLock::named("vfs.mounts", Topo { hash: BTreeMap::new(), owners: BTreeMap::new(), keys: BTreeMap::new(), groups: BTreeMap::new(), masters: BTreeMap::new(), per_view: BTreeMap::new() });
 
 /// The places of `hash` (parent mount id != 0) for path walks: taken alone, or innermost under `TOPO`.
 static COVER: SpinLock<BTreeMap<(u64, u64), Weak<Mount>>> = SpinLock::named("vfs.mounts.cover", BTreeMap::new());
@@ -221,6 +238,7 @@ impl Topo {
             self.unindex(o);
         }
         self.keys.insert(m.id, key);
+        self.count(m.ns_id(), true);
         let (g, ms) = m.propagation();
         if g != 0 {
             self.groups.insert((g, m.id), Arc::downgrade(m));
@@ -243,7 +261,9 @@ impl Topo {
         Some(old)
     }
     fn unindex(&mut self, m: &Arc<Mount>) {
-        self.keys.remove(&m.id);
+        if self.keys.remove(&m.id).is_some() {
+            self.count(m.ns_id(), false);
+        }
         let (g, ms) = m.propagation();
         self.groups.remove(&(g, m.id));
         self.masters.remove(&(ms, m.id));
@@ -251,6 +271,32 @@ impl Topo {
     /// Whether `m` is in the table.
     pub(crate) fn has(&self, m: &Mount) -> bool {
         self.keys.contains_key(&m.id)
+    }
+    /// The mounts of view `ns` in the table.
+    pub(crate) fn view_count(&self, ns: u64) -> usize {
+        self.per_view.get(&ns).copied().unwrap_or(0)
+    }
+    /// `m` belongs to view `ns` from now on (0: none), counted there while it is in the table.
+    pub(crate) fn set_view(&mut self, m: &Arc<Mount>, ns: u64) {
+        let old = core::mem::replace(&mut m.st.lock().ns, ns);
+        if old != ns && self.has(m) {
+            self.count(old, false);
+            self.count(ns, true);
+        }
+    }
+    fn count(&mut self, ns: u64, up: bool) {
+        if ns == 0 {
+            return;
+        }
+        let n = self.per_view.entry(ns).or_insert(0);
+        match (up, n.checked_sub(1)) {
+            (true, _) => *n += 1,
+            (false, Some(less)) => *n = less,
+            (false, None) => klog::event!(Error, "vfs", "mount.count_underflow", ns = ns; "a view's mount count went below 0"),
+        }
+        if *n == 0 {
+            self.per_view.remove(&ns);
+        }
     }
     /// Sets `m`'s peer group and master, the indexes with them.
     pub(crate) fn set_prop(&mut self, m: &Arc<Mount>, group: u64, master: u64) {
@@ -490,7 +536,7 @@ impl MountNs {
     }
     /// A copy of the view for the same owner (host tests; the kernel's unshare and clone call `copy_for`).
     #[cfg(test)]
-    pub fn copy_view(&self) -> MountNs {
+    pub(crate) fn copy_view(&self) -> MountNs {
         self.copy_for(self.owner)
     }
     /// `copy_mnt_ns` (linux-7.3.1/fs/namespace.c:4398): a new view owned by `owner` with copies of every mount.

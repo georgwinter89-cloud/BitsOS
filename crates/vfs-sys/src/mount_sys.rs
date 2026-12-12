@@ -73,11 +73,20 @@ impl MountPerms for Perms<'_> {
     fn pid_ns(&self) -> Option<Arc<dyn core::any::Any + Send + Sync>> {
         Some(self.p.pid_ns.clone())
     }
+    fn mqueue_instance(&self, make: &mut dyn FnMut() -> (Arc<SuperBlock>, Arc<vfs::Dentry>)) -> (Arc<SuperBlock>, Arc<vfs::Dentry>) {
+        let set = self.p.nsset();
+        let mut slot = set.ipc.mqueue.lock();
+        let m = slot.get_or_insert_with(|| {
+            let (sb, root) = make();
+            vfs::Mount::new(sb, root, false)
+        });
+        (m.sb.clone(), m.root.clone())
+    }
 }
 
 fn call(c: &mut SysCtx<'_>, f: fn(&Sys<'_>, Args, &dyn MountPerms) -> i64) -> i64 {
     let p = c.proc;
-    let mem = ProcMem(p);
+    let mem = ProcMem(p, c.thread);
     let fs = c.thread.fs(p);
     let ns = mount_view(p);
     let s = Sys { mem: &mem, fds: &p.fds, fs: &fs, ns: &ns, cred: p.fs_cred(), subject: p.subject() };

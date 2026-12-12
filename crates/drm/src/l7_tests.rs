@@ -74,10 +74,10 @@ fn l7_doorbell_objects_share_the_bar() {
 fn l7_uncached_objects_map_uncached() {
     let rw = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_WRITEABLE;
     for f in [AMDGPU_GEM_CREATE_COHERENT, AMDGPU_GEM_CREATE_EXT_COHERENT, AMDGPU_GEM_CREATE_UNCACHED] {
-        assert_eq!(crate::vm::pte_flags(f as u64, rw | AMDGPU_VM_MTYPE_NC), rw | AMDGPU_VM_MTYPE_UC, "{f:#x}");
+        assert_eq!(crate::vm::pte_flags(f as u64, crate::gem::UC_FLAGS, rw | AMDGPU_VM_MTYPE_NC), rw | AMDGPU_VM_MTYPE_UC, "{f:#x}");
     }
-    assert_eq!(crate::vm::pte_flags(0, rw | AMDGPU_VM_MTYPE_NC), rw | AMDGPU_VM_MTYPE_NC);
-    assert_eq!(crate::vm::pte_flags(AMDGPU_GEM_CREATE_CPU_GTT_USWC as u64, rw), rw);
+    assert_eq!(crate::vm::pte_flags(0, crate::gem::UC_FLAGS, rw | AMDGPU_VM_MTYPE_NC), rw | AMDGPU_VM_MTYPE_NC);
+    assert_eq!(crate::vm::pte_flags(AMDGPU_GEM_CREATE_CPU_GTT_USWC as u64, crate::gem::UC_FLAGS, rw), rw);
 }
 
 /// One core ioctl with `arg` bytes at the test memory's start.

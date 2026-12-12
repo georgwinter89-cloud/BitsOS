@@ -1,0 +1,37 @@
+parent: F_SETLK F_WRLCK 0..9 = 0
+thread: F_SETLK F_WRLCK 0..9 (the process's own lock) = 0
+thread: F_GETLK F_WRLCK 0..9 = 0: none
+thread: F_SETLK F_UNLCK 0..4 = 0
+child3: F_GETLK at 2 (the thread cut it) = 0: none
+child3: F_GETLK at 7 = 0: type 1 start 5 len 5 pid parent
+parent: F_OFD_SETLK F_WRLCK 20..29 on o = 0
+parent: flock(o, LOCK_EX) = 0
+child1: F_GETLK F_WRLCK 0.. on the inherited fd = 0: type 1 start 5 len 5 pid parent
+child1: F_SETLK F_WRLCK 7..7 on the inherited fd = -EAGAIN
+child1: F_OFD_SETLK F_WRLCK 20..29 on the inherited o = 0
+child1: flock(o, LOCK_EX|LOCK_NB) on the inherited o = 0
+child1: F_OFD_SETLK F_WRLCK 20..29 on its own open = -EAGAIN
+child1: flock(own, LOCK_EX|LOCK_NB) = -EAGAIN
+child1: F_SETLK F_WRLCK 40.. on its own open (flock is no record lock) = 0
+parent: flock(o, LOCK_UN) = 0
+parent: F_OFD_SETLK F_UNLCK on o = 0
+child3: F_GETLK at 7 after the parent closed o = 0: none
+parent: F_SETLK F_WRLCK 0..9 again = 0
+child3: F_GETLK at 7 before closing a second open = 0: type 1 start 0 len 10 pid parent
+child3: F_GETLK at 7 after = 0: none
+child1: F_SETLK F_WRLCK 40..49 = 0
+parent: F_GETLK F_WRLCK 40.. after child1's end = 0: none
+child1: F_SETLK F_WRLCK 50..59 on a close-on-exec fd = 0
+parent: F_GETLK F_WRLCK 50.. before child1's exec = 0: type 1 start 50 len 10 pid child1
+parent: F_GETLK F_WRLCK 50.. after it = 0: none
+parent: F_SETLK F_WRLCK 0..9 again = 0
+child1: F_SETLKW F_WRLCK 0..0 (a signal ends the wait) = -EINTR
+child1: unshare(CLONE_NEWUSER|CLONE_NEWPID): yes
+child2: pid 1 in the new namespace: yes
+child2: F_GETLK F_WRLCK 5.. (the holder is not visible) = 0: type 1 start 0 len 10 pid 0
+child2: F_SETLK F_WRLCK 70..79 = 0
+parent: F_GETLK F_WRLCK 70.. (child2 in our numbers) = 0: type 1 start 70 len 10 pid child2
+link: yes
+child1: F_GETLK F_WRLCK 5.. through the hard link = 0: type 1 start 0 len 10 pid parent
+child1: F_GETLK F_WRLCK 5.. after both names went = 0: type 1 start 0 len 10 pid parent
+fslocks owners: done

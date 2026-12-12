@@ -1,7 +1,7 @@
 //! Tool calls in flight (MC-2; spec/net.md §5.1 "`output` and `stop` are answered by the server itself, for any
 //! running code"). Each `tools/call` that goes to a worker becomes a `Call`: its result, the progress text the
 //! tool writes with `ToolContext::output`, its stop flag, and an action to run after the answer (the
-//! answer-first-then-restart rule). A call whose caller got "Still running" stays in the server's table until
+//! answer-first-then-restart rule). A call whose caller got "Still running" stays in the machinery's table until
 //! `output` or `stop` hands its result over, or `KEEP_NS` after it finished.
 //!
 //! Only an abandoned call (its caller got "Still running") is ever handed over by `output`/`stop`: a call whose
@@ -10,10 +10,10 @@
 //!
 //! A tool reaches its call through the `ToolContext` it was given: the worker registers the context's address
 //! for the time the handler runs. So the G0 context type stays as it is (two public fields), and a context made
-//! outside a server (a ktest calling a handler directly) simply has no call: no output kept, never stopped, no
+//! outside the machinery (a ktest calling a handler directly) simply has no call: no output kept, never stopped, no
 //! action after an answer.
 
-use crate::server::{Env, Shared};
+use crate::shared::{Env, Shared};
 use crate::{Json, ToolContext, ToolError, ToolOutput, ToolResult};
 use alloc::boxed::Box;
 use alloc::format;
@@ -27,15 +27,16 @@ use ksync::{SpinLock, WaitQueue};
 pub const KEEP_NS: u64 = 600_000_000_000;
 /// Unread progress text kept per call; older text gives way (a bound against a chatty tool, not a count).
 pub const OUTPUT_KEEP: usize = 1 << 20;
-/// `stop` waits this long for the tool to notice before it answers. The wait sleeps in the connection's own
-/// KernelRt thread (one thread per connection, so no other connection waits with it); kept short (B4) because a
-/// tool that looks at its flag at all looks far more often than this (`ktest`: between two tests).
+/// `stop` waits this long for the tool to notice before it answers. The wait sleeps in the calling bitsmcp
+/// connection's thread inside the gate's syscall (one thread per connection, so no other connection waits with
+/// it); kept short (B4) because a tool that looks at its flag at all looks far more often than this (`ktest`:
+/// between two tests).
 pub const STOP_WAIT_NS: u64 = 500_000_000;
 /// MC-5b (spec/net.md §5.2: "stop = SIGINT, then SIGKILL after a grace"): how long a program named by `pid`
 /// gets between SIGINT and SIGKILL when `stop` names no `grace_ms`. `stop {"call"}` and `stop {}` keep A1's
 /// contract (MC-5a: SIGKILL at once, grace 0) unless `grace_ms` is given. `stop` waits the grace longer.
 pub const DEFAULT_GRACE_MS: u64 = 1_000;
-/// The longest grace `stop` takes: it waits in the connection's own thread (B4: bounded).
+/// The longest grace `stop` takes: it waits in the calling bitsmcp connection's thread (B4: bounded).
 pub const MAX_GRACE_MS: u64 = 10_000;
 
 /// Something to do once the answer is out (a restart, a Reload).
@@ -272,7 +273,7 @@ pub(crate) fn forget(sh: &Shared, call: &Arc<Call>) {
     sh.calls.lock().retain(|c| !Arc::ptr_eq(c, call));
 }
 
-/// `output` and `stop` run in the connection's thread, never in a worker: they must answer while every worker
+/// `output` and `stop` run in the caller's thread, never in a worker: they must answer while every worker
 /// is stuck inside a tool.
 pub(crate) fn server_tool(name: &str) -> Option<fn(&Shared, &Json) -> ToolResult> {
     match name {
@@ -282,7 +283,7 @@ pub(crate) fn server_tool(name: &str) -> Option<fn(&Shared, &Json) -> ToolResult
     }
 }
 
-/// MC-5b: `output`/`stop` for a process that no call of this server runs (a console job, a program another
+/// MC-5b: `output`/`stop` for a process that no call of this machinery runs (a console job, a program another
 /// program started): proc installs them (`set_process_tools`; mcp cannot reach the process table).
 #[derive(Clone, Copy)]
 pub struct ProcessTools {

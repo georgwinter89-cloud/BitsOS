@@ -13,8 +13,12 @@ pub const SIGUSR1: u32 = 10;
 pub const SIGUSR2: u32 = 12;
 pub const SIGTERM: u32 = 15;
 pub const SIGCONT: u32 = 18;
+/// STB: the console's switch key (Alt+Up, KDSIGACCEPT) reaches init as SIGWINCH from the kernel.
+pub const SIGWINCH: u32 = 28;
 /// `si_code` of kill(2).
 pub const SI_USER: i32 = 0;
+/// linux-7.3.1 uapi siginfo.h: a signal the kernel sent (the keyboard's spawn request among them).
+pub const SI_KERNEL: i32 = 0x80;
 
 pub const POWER_SOCKET: &str = "/run/bitsos/power.sock";
 pub const POWER_FILE: &str = "/proc/bitsos/power";
@@ -26,7 +30,7 @@ pub const KILL_WAIT_MS: u64 = 2_000;
 /// The desktop's user (bitscomp after it gave root up) and the one program of that user the socket serves.
 pub const DESKTOP_UID: u32 = 1000;
 /// The desktop: bitscomp on the stick, beside the Mesa tree it runs with.
-pub const DESKTOP_EXE: &str = "/boot/BITSOS2/bin/bitscomp";
+pub const DESKTOP_EXE: &str = usys::label::DESKTOP_EXE;
 /// A request line is at most this long (GM-6w's JSON line `{"op":"poweroff","input":"physical"}` and UL-7's
 /// plain words fit many times over; a longer line is cut and then not understood).
 pub const REQUEST_MAX: usize = 256;
@@ -46,9 +50,15 @@ impl Action {
     }
 }
 
-/// The signals init takes through its signalfd (bit n-1 = signal n).
+/// The signals init takes through its signalfd (bit n-1 = signal n): busybox's power signals and the console's
+/// switch key (STB).
 pub fn signal_mask() -> u64 {
-    [SIGINT, SIGUSR1, SIGUSR2, SIGTERM].iter().fold(0, |m, s| m | 1u64 << (s - 1))
+    [SIGINT, SIGUSR1, SIGUSR2, SIGTERM, SIGWINCH].iter().fold(0, |m, s| m | 1u64 << (s - 1))
+}
+
+/// Whether a SIGWINCH is the console's switch key: sent by the kernel (SI_KERNEL), not by a program.
+pub fn is_switch_key(sig: u32, code: i32) -> bool {
+    sig == SIGWINCH && code == SI_KERNEL
 }
 
 pub fn action_of(sig: u32) -> Option<Action> {
@@ -66,7 +76,8 @@ pub fn signal_refusal(action: Action, code: i32, pid: u32) -> Option<&'static st
 }
 
 /// The processes of MCP's `run` that `/proc/bitsos/power` names (its line `mcp_run=1,2`): a power-off one of
-/// them asks for is refused (R8f), whatever the input says.
+/// them asks for by a signal is refused (R8f), whatever the input says. The socket's peer is told by the kernel's
+/// label of connect instead (`usys::label::mcp_run`): a process that asks and exits is no longer in this list.
 pub fn mcp_run_pids(text: &str) -> Vec<u32> {
     text.lines()
         .find_map(|l| l.strip_prefix("mcp_run="))
@@ -74,13 +85,15 @@ pub fn mcp_run_pids(text: &str) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-/// R8f for a power-off `pid` asks for (a signal's sender, the socket's peer): refused when the kernel names
-/// it a process of MCP's `run`, else the kernel's input judgement.
-pub fn verdict_for(text: &str, pid: u32) -> Result<(), String> {
-    if mcp_run_pids(text).contains(&pid) {
-        return Err(format!("pid {pid} was started by MCP's run (power off only from real input)"));
+/// R8f for a power-off `who` asks for: refused when MCP's `run` started it (`mcp_run`: the socket's label of
+/// connect, or the kernel's list for a signal's sender; None: a label init cannot read), else the kernel's input
+/// judgement in `text`.
+pub fn verdict(who: &str, mcp_run: Option<bool>, text: &str) -> Result<(), String> {
+    match mcp_run {
+        Some(false) => power_file_verdict(text),
+        Some(true) => Err(format!("{who} was started by MCP's run (power off only from real input)")),
+        None => Err(format!("{who}: the kernel's label of the program could not be read")),
     }
-    power_file_verdict(text)
 }
 
 /// `/proc/bitsos/power`'s answer: Ok when it allows a power-off, else its reason in words.
@@ -142,7 +155,9 @@ mod tests {
         assert_eq!(action_of(SIGUSR1), Some(Action::PowerOff));
         assert_eq!(action_of(SIGUSR2), Some(Action::PowerOff));
         assert_eq!(action_of(SIGKILL), None);
-        assert_eq!(signal_mask(), (1 << 1) | (1 << 9) | (1 << 11) | (1 << 14));
+        // STB added SIGWINCH (bit 27), the console's switch key.
+        assert_eq!(signal_mask(), (1 << 1) | (1 << 9) | (1 << 11) | (1 << 14) | (1 << 27));
+        assert!(is_switch_key(SIGWINCH, SI_KERNEL) && !is_switch_key(SIGWINCH, 0) && !is_switch_key(SIGTERM, SI_KERNEL), "only the kernel's SIGWINCH switches");
         assert!(signal_refusal(Action::PowerOff, SI_USER, 0).is_some());
         assert_eq!(signal_refusal(Action::Restart, SI_USER, 0), None);
         assert_eq!(signal_refusal(Action::PowerOff, SI_USER, 42), None);
@@ -159,9 +174,17 @@ mod tests {
         assert_eq!(mcp_run_pids(t), vec![7, 12]);
         assert_eq!(mcp_run_pids("poweroff=allowed\nx\nmcp_run=\n"), Vec::<u32>::new());
         assert_eq!(mcp_run_pids(""), Vec::<u32>::new());
-        assert_eq!(verdict_for(t, 9), Ok(()));
-        assert!(verdict_for(t, 12).is_err_and(|e| e.contains("MCP's run")));
-        assert!(verdict_for("poweroff=refused why=stale\nold\nmcp_run=\n", 9).is_err());
+        let by_list = |text: &str, pid: u32| verdict(&format!("pid {pid}"), Some(mcp_run_pids(text).contains(&pid)), text);
+        assert_eq!(by_list(t, 9), Ok(()));
+        assert!(by_list(t, 12).is_err_and(|e| e.contains("MCP's run")));
+        assert!(by_list("poweroff=refused why=stale\nold\nmcp_run=\n", 9).is_err());
+        // The socket's peer by its label: MCP's run, or a label init cannot read, is refused although the input
+        // allows; another program goes to the input judgement.
+        let allowed = "poweroff=allowed age_ms=3 cad=1\nthe last Enter\nmcp_run=\n";
+        let label = |l: &[u8]| verdict("pid 9", usys::label::mcp_run(Some(l)), allowed);
+        assert!(label(b"bitsos:program:2:1:init:3:42:/boot/BITSOS2/bin/bitscomp").is_err_and(|e| e.contains("MCP's run")));
+        assert!(label(b"bitsos:program:1:init:3:42:/boot/BITSOS2/bin/bitscomp").is_err_and(|e| e.contains("could not be read")));
+        assert_eq!(label(b"bitsos:program:2:0:init:3:42:/boot/BITSOS2/bin/bitscomp"), Ok(()));
     }
 
     #[test]

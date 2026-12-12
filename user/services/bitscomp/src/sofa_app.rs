@@ -212,12 +212,11 @@ impl App {
         if let Some(i) = self.desk.names.iter().position(|n| n == sofa::WORKSPACE) {
             return i;
         }
-        self.desk.names.push(sofa::WORKSPACE.into());
-        self.desk.parked.push(Default::default());
+        let i = self.room_push(sofa::WORKSPACE.into(), crate::room::RoomKind::BitsOs);
         eprintln!("bitscomp: sofa: workspace {} made (kept in the workspace list)", sofa::WORKSPACE);
         self.absicht_register();
         self.session_dirty();
-        self.desk.names.len() - 1
+        i
     }
 
     fn sofa_enter(&mut self, way: Way) {

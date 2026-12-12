@@ -171,7 +171,7 @@ pub const FLUSHED: u64 = u64::MAX;
 pub const THROUGH: u64 = u64::MAX - 1;
 
 /// Whether a log entry at `at` is a mark, not a write.
-pub fn is_mark(at: u64) -> bool {
+pub(crate) fn is_mark(at: u64) -> bool {
     at >= THROUGH
 }
 
@@ -216,7 +216,7 @@ impl MemDev {
         self.img.lock().clone()
     }
     /// The image, without a copy.
-    pub fn into_image(self) -> Vec<u8> {
+    pub(crate) fn into_image(self) -> Vec<u8> {
         self.img.into_inner()
     }
     pub fn fail_writes(&self, on: bool) {
@@ -508,7 +508,7 @@ impl CachedDiskDev {
         self.cache.pages()
     }
     /// BL-3: file reads (`read_pages`) that went through this device's cache instead of straight to the disk.
-    pub fn file_reads_via_cache(&self) -> u64 {
+    pub(crate) fn file_reads_via_cache(&self) -> u64 {
         self.via_cache.load(Ordering::Relaxed)
     }
     fn at(&self, at: u64, len: usize) -> Result<u64, i64> {
@@ -774,7 +774,7 @@ impl Dev for CachedDiskDev {
     fn lift(&self) -> Option<&Lift> {
         Some(&self.lift)
     }
-    /// Its write-back answers ETIMEDOUT per request (`DiskFile::page_cache_telling_timeouts`): the disk-wide flag
+    /// Its write-back answers ETIMEDOUT per request (`DiskFile::page_cache_owner_flushes`): the disk-wide flag
     /// is not asked (another request's timeout would excuse a media error of a commit).
     fn take_timed_out(&self) -> bool {
         false

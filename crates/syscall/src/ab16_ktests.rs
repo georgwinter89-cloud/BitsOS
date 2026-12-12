@@ -41,18 +41,7 @@ fn known_labels() -> Vec<&'static str> {
 
 /// Lines of `got` that differ from CachyOS's `want`, except those whose step is a listed known difference.
 fn diff(got: &str, want: &str, known: &[&str]) -> Vec<String> {
-    let g: Vec<&str> = got.lines().collect();
-    let mut d = Vec::new();
-    for (i, w) in want.lines().enumerate() {
-        let gl = g.get(i).copied().unwrap_or("<missing>");
-        if gl != w && !(label(gl) == label(w) && known.contains(&label(w))) {
-            d.push(format!("line {}: linux '{w}' got '{gl}'", i + 1));
-        }
-    }
-    if g.len() > want.lines().count() {
-        d.push(format!("{} extra lines", g.len() - want.lines().count()));
-    }
-    d
+    crate::ktest_kit::diff_known(got, want, &|gl, w| label(gl) == label(w) && known.contains(&label(w)))
 }
 
 /// What a finished `storm` life must have printed (its rounds compare with its first one; the first round's
@@ -110,8 +99,8 @@ fn sample(wait_ns: u64) -> Result<hal::nmi::Round, String> {
 
 ktest!("ab.signal.nmi_storm", QemuOnly, nmi_storm);
 fn nmi_storm() -> TestResult {
-    if !crate::ab7_ktests::have("/bin/abi-sigstorm") {
-        if crate::ab7_ktests::have("/bin/abi-ids") {
+    if !crate::ktest_kit::have("/bin/abi-sigstorm") {
+        if crate::ktest_kit::have("/bin/abi-ids") {
             return Err(String::from("the image has ABI programs but not /bin/abi-sigstorm (did it fail to build?)"));
         }
         return ktest::fail("the user/abi-tests programs are not in this image (no musl sysroot when it was built)");

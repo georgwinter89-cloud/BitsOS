@@ -5,9 +5,25 @@
 use crate::SysCtx;
 use uapi::errno::*;
 
+/// RV-8: the caller's RLIMIT_AS and RLIMIT_DATA, which `may_expand_vm` reads from `current` on Linux.
+pub(crate) fn vm_caller(c: &SysCtx<'_>) -> mm::Caller {
+    use uapi::ab::rlimit::{RLIMIT_AS, RLIMIT_DATA};
+    let get = |r| c.proc.limits.get(r).map_or((u64::MAX, u64::MAX), |l| (l.cur, l.max));
+    let ((as_bytes, _), (data_bytes, data_max)) = (get(RLIMIT_AS), get(RLIMIT_DATA));
+    mm::Caller { as_bytes, data_bytes, data_max }
+}
+
 fn sys_brk(c: &mut SysCtx<'_>) -> i64 {
     c.proc.mm.refresh_future_limit(|| lock_limit(c));
-    c.proc.mm.sys_brk(c.args[0]) as i64
+    let who = vm_caller(c);
+    // `check_data_rlimit` counts the ELF data segment with the heap; read only when RLIMIT_DATA is finite.
+    let data_seg = if who.data_bytes == mm::limits::INFINITY {
+        0
+    } else {
+        let i = c.proc.image_info.lock();
+        i.end_data.saturating_sub(i.start_data)
+    };
+    c.proc.mm.sys_brk_by(&who, c.args[0], data_seg) as i64
 }
 crate::syscall!(BRK, sys_brk);
 
@@ -18,6 +34,7 @@ crate::syscall!(BRK, sys_brk);
 fn sys_mmap(c: &mut SysCtx<'_>) -> i64 {
     let [addr, len, prot, flags, fd, off] = c.args;
     c.proc.mm.refresh_future_limit(|| lock_limit(c));
+    let who = vm_caller(c);
     if flags & uapi::mman::MAP_ANONYMOUS == 0 {
         if off & 0xfff != 0 {
             return -EINVAL;
@@ -32,17 +49,17 @@ fn sys_mmap(c: &mut SysCtx<'_>) -> i64 {
         // MM-5b: a registered device file (fbdev, GPU surfaces) maps through its fault hook; DR-6 (CR-DR6-1): a
         // file whose memory depends on the offset (a render node's GEM objects) answers for the range.
         match mm::device::lookup_at(&f, off >> 12, len.div_ceil(4096)) {
-            Some(Ok(map)) => return c.proc.mm.sys_mmap_device(addr, len, prot, flags, off, &f, &map).map(|a| a as i64).unwrap_or_else(|e| -e),
+            Some(Ok(map)) => return c.proc.mm.sys_mmap_device_by(&who, mm::linux::MmapArgs { addr, len, prot, flags, off }, &f, &map).map(|a| a as i64).unwrap_or_else(|e| -e),
             Some(Err(e)) => return -e,
             None => {}
         }
-        let r = c.proc.mm.sys_mmap_file(addr, len, prot, flags, off, &mut |len| vfs::mmap::check(&f, prot, flags, off >> 12, len));
+        let r = c.proc.mm.sys_mmap_file_by(&who, addr, len, prot, flags, off, &mut |len| vfs::mmap::check(&f, prot, flags, off >> 12, len));
         if let Ok(a) = r {
             perf_mmapped(c, a, len, prot);
         }
         return r.map(|a| a as i64).unwrap_or_else(|e| -e);
     }
-    let r = c.proc.mm.sys_mmap(addr, len, prot, flags, off);
+    let r = c.proc.mm.sys_mmap_by(&who, addr, len, prot, flags, off);
     if let Ok(a) = r {
         perf_mmapped(c, a, len, prot);
     }
@@ -70,7 +87,7 @@ fn sys_munmap(c: &mut SysCtx<'_>) -> i64 {
 crate::syscall!(MUNMAP, sys_munmap);
 
 fn sys_mprotect(c: &mut SysCtx<'_>) -> i64 {
-    c.proc.mm.sys_mprotect(c.args[0], c.args[1], c.args[2]).map(|_| 0).unwrap_or_else(|e| -e.code())
+    c.proc.mm.sys_mprotect_by(&vm_caller(c), c.args[0], c.args[1], c.args[2]).map(|_| 0).unwrap_or_else(|e| -e.code())
 }
 crate::syscall!(MPROTECT, sys_mprotect);
 
@@ -162,7 +179,7 @@ crate::syscall!(MADVISE, sys_madvise);
 /// MM-5b: mremap(addr, old_len, new_len, flags, new_addr) (mm/mremap.c's checks and order).
 fn sys_mremap(c: &mut SysCtx<'_>) -> i64 {
     let [addr, old_len, new_len, flags, new_addr, _] = c.args;
-    c.proc.mm.sys_mremap(addr, old_len, new_len, flags, new_addr).map(|a| a as i64).unwrap_or_else(|e| -e.code())
+    c.proc.mm.sys_mremap_by(&vm_caller(c), addr, old_len, new_len, flags, new_addr).map(|a| a as i64).unwrap_or_else(|e| -e.code())
 }
 crate::syscall!(MREMAP, sys_mremap);
 

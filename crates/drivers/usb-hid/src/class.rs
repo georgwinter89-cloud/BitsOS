@@ -13,7 +13,6 @@ pub const REQ_SET_REPORT: u8 = 0x09;
 pub const REQ_SET_IDLE: u8 = 0x0A;
 pub const REQ_SET_PROTOCOL: u8 = 0x0B;
 pub const PROTOCOL_BOOT: u16 = 0;
-pub const PROTOCOL_REPORT: u16 = 1;
 /// Report types in wValue's high byte of GET/SET_REPORT.
 pub const REPORT_OUTPUT: u16 = 2;
 pub const REPORT_FEATURE: u16 = 3;

@@ -142,35 +142,110 @@ fn gzip_members_zstd_frames_and_damage() {
     two.extend(gz(b"world"));
     two.extend([0u8; 7]);
     let mut s = String::new();
-    unpack::open(std::io::Cursor::new(two)).unwrap().read_to_string(&mut s).unwrap();
+    unpack::open(std::io::Cursor::new(two), 1 << 20, "Test").unwrap().read_to_string(&mut s).unwrap();
     assert_eq!(s, "hello world");
     let mut bad = gz(b"hello world, a longer text to hold a crc");
     let n = bad.len();
     bad[n - 6] ^= 0xff;
     let mut v = Vec::new();
-    let e = unpack::open(std::io::Cursor::new(bad)).unwrap().read_to_end(&mut v).unwrap_err();
+    let e = unpack::open(std::io::Cursor::new(bad), 1 << 20, "Test").unwrap().read_to_end(&mut v).unwrap_err();
     assert!(e.to_string().contains("Prüfsumme"), "{e}");
     let mut z = ruzstd::encoding::compress_to_vec(&b"zstd one "[..], ruzstd::encoding::CompressionLevel::Fastest);
     z.extend(ruzstd::encoding::compress_to_vec(&b"and two"[..], ruzstd::encoding::CompressionLevel::Fastest));
     let mut s = String::new();
-    unpack::open(std::io::Cursor::new(z.clone())).unwrap().read_to_string(&mut s).unwrap();
+    unpack::open(std::io::Cursor::new(z.clone()), 1 << 20, "Test").unwrap().read_to_string(&mut s).unwrap();
     assert_eq!(s, "zstd one and two");
     z.truncate(z.len() - 3);
     let mut v = Vec::new();
-    assert!(unpack::open(std::io::Cursor::new(z)).unwrap().read_to_end(&mut v).is_err());
+    assert!(unpack::open(std::io::Cursor::new(z), 1 << 20, "Test").unwrap().read_to_end(&mut v).is_err());
 
     // zstd(1) writes the frame checksum (XXH64): a frame whose content was changed but still decodes is refused.
     let data: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
     let z = zstd_cli(&data);
     let mut v = Vec::new();
-    unpack::open(std::io::Cursor::new(z.clone())).unwrap().read_to_end(&mut v).unwrap();
+    unpack::open(std::io::Cursor::new(z.clone()), 1 << 20, "Test").unwrap().read_to_end(&mut v).unwrap();
     assert_eq!(v, data);
     let at = z.windows(16).position(|w| w == &data[100..116]).expect("an uncompressed block in the frame") + 3;
     let mut bad = z;
     bad[at] ^= 0x55;
     let mut v = Vec::new();
-    let e = unpack::open(std::io::Cursor::new(bad)).unwrap().read_to_end(&mut v).unwrap_err();
+    let e = unpack::open(std::io::Cursor::new(bad), 1 << 20, "Test").unwrap().read_to_end(&mut v).unwrap_err();
     assert!(e.to_string().contains("Prüfsumme"), "{e}");
+}
+
+/// The unpack bound counts what comes out of the decoder (audit B3): 2 MiB of zeros packed into a few KiB is
+/// refused at a 1 MiB bound although the packed bytes are far below it, and unpacks whole at 2 MiB; gzip, zstd
+/// and an archive without compression alike.
+#[test]
+fn the_unpack_bound_counts_unpacked_bytes() {
+    let data = vec![0u8; 2 << 20];
+    let z = ruzstd::encoding::compress_to_vec(&data[..], ruzstd::encoding::CompressionLevel::Fastest);
+    for (what, packed) in [("gzip", gz(&data)), ("zstd", z), ("plain", data.clone())] {
+        assert!(what == "plain" || packed.len() < 64 << 10, "{what}: {} bytes packed", packed.len());
+        let mut v = Vec::new();
+        let e = unpack::open(std::io::Cursor::new(packed.clone()), 1 << 20, what).unwrap().read_to_end(&mut v).unwrap_err();
+        assert!(e.to_string().contains("entpackt mehr als 1 MiB"), "{what}: {e}");
+        let mut v = Vec::new();
+        unpack::open(std::io::Cursor::new(packed), 2 << 20, what).unwrap().read_to_end(&mut v).unwrap();
+        assert_eq!(v.len(), 2 << 20, "{what}");
+    }
+}
+
+/// gzip members of 1 MiB of zeros each (a few hundred bytes packed) after a tar header that announces `size`
+/// bytes for `name` (a folder: the unpacker reads past its data without writing it).
+fn gz_bomb(name: &str, size: u64) -> Vec<u8> {
+    let mib = vec![0u8; 1 << 20];
+    let member = gz(&mib);
+    let mut head = header(name, b'5', size, "").to_vec();
+    head.extend_from_slice(&mib[..(1 << 20) - 512]);
+    let mut bomb = gz(&head);
+    for _ in 1..size.div_ceil(1 << 20) + 2 {
+        bomb.extend_from_slice(&member);
+    }
+    bomb
+}
+
+/// A package is bounded by its database's %ISIZE%: with an ISIZE of 0 it may unpack to 64 MiB, so 65 MiB of
+/// zeros in well under 1 MiB of gzip is refused by the package path, which a bound on the packed file let through.
+#[test]
+fn a_package_bomb_stops_at_its_isize_bound() {
+    let d = tmp("pkg-bomb");
+    let st = bitspkg::store::Store::new(&d);
+    st.ensure_layout().unwrap();
+    let f = d.join("bomb-1-1-x86_64.pkg.tar.gz");
+    let bomb = gz_bomb("usr", 65 << 20);
+    assert!(bomb.len() < 1 << 20, "{} bytes packed", bomb.len());
+    std::fs::write(&f, &bomb).unwrap();
+    let stage = d.join("stage");
+    std::fs::create_dir(&stage).unwrap();
+    let mut lk = bitspkg::repo::pkgs::Linker::new(&st);
+    let e = bitspkg::repo::pkgs::unpack(&mut lk, &f, &stage, 0).map(|_| ()).unwrap_err();
+    assert!(e.contains("Paket entpackt mehr als"), "{e}");
+    assert_eq!(unpack::bound(0), 64 << 20);
+    assert_eq!(unpack::bound(8 << 20), (9 << 20) + (64 << 20));
+}
+
+/// A `.files` is bounded by the database it is read against: an entry above 32 MiB is refused from its header
+/// even where it would only be skipped, more foreign package folders than the database has and more entries than
+/// its packages can have are refused, and a list of the database's own packages still reads.
+#[test]
+fn file_lists_are_bounded_by_their_database() {
+    let sha = "ab".repeat(32);
+    let mut pkgs = std::collections::BTreeMap::new();
+    pkgs.insert("jq".to_string(), syncdb::Pkg { name: "jq".into(), version: "1.8-1".into(), sha256: sha.clone(), ..Default::default() });
+    let read = |t: Vec<u8>| bitspkg::repo::files::read(std::io::Cursor::new(t), "fx", &pkgs, "d", "f").map(|(l, _)| l.count());
+    let own = common::repodata::files_entries(&[("jq", "1.8-1", &sha, &["usr/bin/jq"])]);
+    assert_eq!(read(common::repodata::tar(&own)), Ok(1));
+    let mut big = header("other-1-1/files", b'0', 40 << 20, "").to_vec();
+    big.resize(64 << 10, b'a');
+    let e = read(big).unwrap_err();
+    assert!(e.contains("mehr als 32 MiB für einen Eintrag"), "{e}");
+    let e = read(tarball(&[("a-1-1/desc", b'0', b"x", ""), ("b-1-1/desc", b'0', b"x", "")])).unwrap_err();
+    assert!(e.contains("mehr fremde Pakete als die Datenbank hat"), "{e}");
+    let many: Vec<(String, u8, Vec<u8>)> = (0..7).map(|i| (format!("jq-1.8-1/x{i}"), b'0', b"x".to_vec())).collect();
+    let many: Vec<(&str, u8, &[u8], &str)> = many.iter().map(|(n, t, d)| (n.as_str(), *t, d.as_slice(), "")).collect();
+    let e = read(tarball(&many)).unwrap_err();
+    assert!(e.contains("mehr als 6 Einträge für 1 Pakete"), "{e}");
 }
 
 fn zstd_cli(data: &[u8]) -> Vec<u8> {
@@ -388,4 +463,34 @@ fn tar_bomb_and_huge_field_stop_at_their_bounds() {
     huge.resize(64 << 10, b'a');
     let e = parse_bytes(gz(&huge)).unwrap_err();
     assert!(e.contains("Beschreibung"), "{e}");
+}
+
+/// The command line's `--with` (CR-PK-7a-2) reaches the plan and the install: a Zusatz the program lists joins
+/// the plan, one it does not list refuses the plan and the install before anything is fetched, and `--with`
+/// belongs to install and plan install only.
+#[test]
+fn the_command_line_takes_with_into_plan_and_install() {
+    let r = tmp("cli-with");
+    let app = desc("app", "1-1", "%ARCH%\nx86_64\n\n%OPTDEPENDS%\nextra: more things\n\n");
+    let extra = desc("extra", "2-1", "%ARCH%\nx86_64\n\n");
+    let db = gz(&tarball(&[("app-1-1/desc", b'0', app.as_bytes(), ""), ("extra-2-1/desc", b'0', extra.as_bytes(), "")]));
+    std::fs::create_dir_all(r.join("data/bitspkg/sync")).unwrap();
+    std::fs::write(r.join("data/bitspkg/sync/fixture.db"), db).unwrap();
+    let src = r.join("src.toml");
+    std::fs::write(&src, "[[source]]\nname = \"fixture\"\nservers = [\"http://127.0.0.1:9/$repo\"]\nsig_db = \"optional\"\nkeyring = \"archlinux\"\n").unwrap();
+    let s = src.to_str().unwrap();
+    let run = |args: &[&str]| common::run(&r, &[&["--settings", "none"], args, &["--sources", s]].concat(), None);
+    let (code, out, err) = run(&["plan", "install", "app"]);
+    assert!(code == 0 && out.contains("Zusätze (nicht dabei") && !out.contains("Zusätze dabei"), "{out}{err}");
+    let (code, out, err) = run(&["plan", "install", "app", "--with", "extra"]);
+    assert!(code == 0 && out.contains("Zusätze dabei: extra"), "{out}{err}");
+    let (code, out, err) = run(&["plan", "install", "app", "--with", "extr"]);
+    assert!(code == 1 && out.contains("extr ist kein Zusatz von app"), "a near name is no Zusatz: {out}{err}");
+    let (code, out, err) = run(&["install", "app", "--with", "extr"]);
+    assert!(code == 1 && out.contains("extr ist kein Zusatz von app"), "{out}{err}");
+    assert!(!r.join("data/bitspkg/cache").exists() && !r.join("apps/app").exists(), "nothing fetched, nothing installed");
+    let (code, _, err) = run(&["search", "app", "--with", "extra"]);
+    assert!(code != 0 && err.contains("--with gehört zu bitspkg install und plan install"), "{err}");
+    let (code, _, err) = run(&["plan", "install", "app", "--with"]);
+    assert!(code != 0 && err.contains("--with braucht einen Wert"), "{err}");
 }

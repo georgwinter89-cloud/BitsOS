@@ -535,7 +535,7 @@ impl<H: Hw> Controller<H> {
     /// queue `pick(i)` (None: the caller's CPU's), up to `window` in flight (None: as many as the queue has tags
     /// when every buffer is reached in place, two through bounce pages); every byte lands in its buffer. Returns
     /// the most in flight.
-    pub fn read_vectored(&self, nsid: u32, reqs: &mut [(u64, &mut [u8])], pick: &dyn Fn(usize) -> Option<usize>, window: Option<usize>) -> Result<usize, CmdError> {
+    pub(crate) fn read_vectored(&self, nsid: u32, reqs: &mut [(u64, &mut [u8])], pick: &dyn Fn(usize) -> Option<usize>, window: Option<usize>) -> Result<usize, CmdError> {
         let (bs, blocks, xfer) = self.ns_geometry(nsid, true)?;
         for (lba, b) in reqs.iter() {
             if b.is_empty() || !b.len().is_multiple_of(bs) || b.len() > xfer || lba.checked_add((b.len() / bs) as u64).is_none_or(|e| e > blocks) {
@@ -845,7 +845,7 @@ impl<H: Hw> Controller<H> {
     /// the abort path runs there while the other queues go on; off gives the queue its timeout back. It rides on the
     /// queue's timeout word, which every placement reads anyway, so it costs nothing in normal use. A reset makes
     /// new queues without it. False: no such queue.
-    pub fn inject_timeouts(&self, qi: usize, on: bool) -> bool {
+    pub(crate) fn inject_timeouts(&self, qi: usize, on: bool) -> bool {
         let g = self.io.read();
         match g.as_ref().and_then(|s| s.queues.get(qi)) {
             Some(q) => {

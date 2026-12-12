@@ -11,6 +11,7 @@
 pub const MARK_LEN: usize = 26;
 pub const PREFIX: &[u8] = b"BITSOS-VERSION=";
 
+#[cfg(feature = "stamp")]
 include!(concat!(env!("OUT_DIR"), "/stamp.rs"));
 
 /// The initramfs entry that names the bundle's version (decimal, a newline after it).
@@ -81,6 +82,7 @@ mod tests {
         m
     }
 
+    #[cfg(feature = "stamp")]
     #[test]
     fn the_build_mark_reads_back_as_the_build_number() {
         assert_eq!(MARK.len(), MARK_LEN);

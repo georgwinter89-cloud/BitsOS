@@ -8,7 +8,7 @@
 //! of two; at most 100 ms, else the answer says to ask again).
 
 use super::{bad, number, opt_str};
-use crate::png::{self, PngError};
+use bitspng::PngError;
 use crate::{Json, ToolContext, ToolError, ToolOutput, ToolResult, mcp_tool, rpc};
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -68,7 +68,7 @@ pub fn shot_args(args: &Json, fw: u32, fh: u32) -> Result<Shot, ToolError> {
 pub fn scaled_row(region: &[u32], s: &Shot, oy: u32, out: &mut [u8]) {
     if s.scale == 1 {
         let at = (oy * s.w) as usize;
-        png::xrgb_to_rgb(&region[at..at + s.w as usize], out);
+        bitspng::xrgb_to_rgb(&region[at..at + s.w as usize], out);
         return;
     }
     let (ow, _) = s.out_size();
@@ -93,10 +93,10 @@ pub fn scaled_row(region: &[u32], s: &Shot, oy: u32, out: &mut [u8]) {
     }
 }
 
-/// Encodes a copied region as PNG (pure, host-tested together with `png`).
+/// Encodes a copied region as PNG (pure, host-tested together with `bitspng`).
 pub fn encode(region: &[u32], s: &Shot, limit: usize) -> Result<Vec<u8>, PngError> {
     let (ow, oh) = s.out_size();
-    png::encode_rgb(ow, oh, limit, |oy, buf| scaled_row(region, s, oy, buf))
+    bitspng::encode_rgb(ow, oh, limit, |oy, buf| scaled_row(region, s, oy, buf))
 }
 
 /// What the PNG answer says about itself (the "size/time" record of MC-3).
@@ -345,7 +345,7 @@ mod tests {
         display::copy_rect(&px, fw, fh, display::Rect::new(s.x, s.y, s.w, s.h), &mut region).unwrap();
         assert_eq!(region.len(), 30 * 17);
         let png = encode(&region, &s, usize::MAX).unwrap();
-        let (w, h, rgb) = crate::png::tests::decode(&png);
+        let (w, h, rgb) = bitspng::decode_rgb(&png).expect("a valid PNG");
         assert_eq!((w, h), (8, 5));
         // The last column averages a 2-wide block, the last row a 1-high block.
         for (oy, ox) in [(0u32, 0u32), (4, 7), (2, 3)] {
@@ -410,7 +410,7 @@ mod tests {
         let s = shot_args(&args(r#"{"scale":4}"#), fw, fh).unwrap();
         let png = encode(&px, &s, PNG_LIMIT).map_err(|e| too_big(e, &s)).unwrap();
         assert!(png.len() <= PNG_LIMIT);
-        let (w, h, rgb) = crate::png::tests::decode(&png);
+        let (w, h, rgb) = bitspng::decode_rgb(&png).expect("a valid PNG");
         assert_eq!((w, h), (640, 360));
         let mut want = vec![0u8; 640 * 3];
         scaled_row(&px, &s, 359, &mut want);

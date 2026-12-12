@@ -3,16 +3,14 @@
 
 mod args;
 mod conn;
-mod http;
 mod sink;
-mod tls;
-mod url;
 
 use args::Opts;
+use httpc::Url;
+use httpc::http::Response;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read};
 use std::time::{Duration, Instant, SystemTime};
-use url::Url;
 
 /// Exit codes (also in `--help`); stable, scripts and the ktests depend on them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,11 +51,16 @@ fn main() {
     std::process::exit(code);
 }
 
+/// An error fetch goes on after (B6): one line to stderr and the journal.
+pub fn report(name: &str, fields: &str) {
+    svcevents::shared("fetch").emit(svcevents::Level::Warn, name, fields);
+}
+
 /// A clock before 2024-01-01 is wrong (no certificate in use was issued that early and still valid).
 const SANE_CLOCK: u64 = 1_704_067_200;
 
 fn run(o: &Opts) -> Res<()> {
-    let mut url = Url::parse(&o.url).map_err(|m| Fail(Code::Usage, m))?;
+    let mut url = Url::parse(&o.url).map_err(|e| Fail(Code::Usage, format!("{}: {e}", o.url)))?;
     let out = o.out.clone().unwrap_or_else(|| url.file_name().unwrap_or("index.html").to_string());
     let mut tls_cfg = None;
     let mut redirects = 0u32;
@@ -67,8 +70,8 @@ fn run(o: &Opts) -> Res<()> {
     let origin = (url.https, url.host.to_ascii_lowercase(), url.port);
     let (mut body, total) = loop {
         if url.https && tls_cfg.is_none() {
-            let bundle = tls::bundle_path(o.ca.as_deref()).map_err(|m| Fail(Code::Tls, m))?;
-            tls_cfg = Some(tls::config(&bundle, o.verify_time).map_err(|m| Fail(Code::Tls, m))?);
+            let bundle = httpc::tls::bundle_path(o.ca.as_deref()).map_err(|m| Fail(Code::Tls, m))?;
+            tls_cfg = Some(httpc::tls::config(&bundle, o.verify_time).map_err(|m| Fail(Code::Tls, m))?);
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             if o.verify_time.is_none() && now < SANE_CLOCK && !o.quiet {
                 eprintln!("fetch: warning: the system clock says {now} s after 1970; certificates will look not yet valid (--verify-time SECS)");
@@ -76,17 +79,17 @@ fn run(o: &Opts) -> Res<()> {
         }
         let mut s = conn::open(&url, o.timeout, end, tls_cfg.as_ref())?;
         let bearer = token.as_deref().filter(|_| (url.https, url.host.to_ascii_lowercase(), url.port) == origin);
-        s.write_all(&http::request_with(&url.host_header(), &url.target, o.accept.as_deref(), bearer)).and_then(|_| s.flush()).map_err(|e| conn::classify(e, conn::Phase::Request, o.timeout))?;
-        let mut r = BufReader::with_capacity(64 * 1024, s);
-        let head = http::read_head(&mut r).map_err(|e| conn::http_fail(e, o.timeout))?;
+        let req = httpc::http::request_head("GET", &url.host_header(), &url.target, &conn::headers(o.accept.as_deref(), bearer), None).map_err(|e| conn::fail(e, "the request", o.timeout))?;
+        s.write_all(&req).map_err(|e| conn::fail(e, "sending the request", o.timeout))?;
+        let head = Response::read_head(s).map_err(|e| conn::fail(e, "reading the response", o.timeout))?;
         if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
             // wget treats a redirect without a target as a server error too (curl would keep the 3xx body).
-            let loc = head.get("location").ok_or_else(|| Fail(Code::Protocol, format!("HTTP {} redirect without a Location header", head.status)))?;
+            let loc = head.header("location").ok_or_else(|| Fail(Code::Protocol, format!("HTTP {} redirect without a Location header", head.status)))?;
             redirects += 1;
             if redirects > o.max_redirects {
                 return Err(Fail(Code::Protocol, format!("more than {} redirects (--max-redirects N)", o.max_redirects)));
             }
-            let next = url.join(loc).map_err(|m| Fail(Code::Protocol, m))?;
+            let next = url.join(loc).map_err(|e| Fail(Code::Protocol, format!("redirect to {loc}: {e}")))?;
             if url.https && !next.https {
                 return Err(Fail(Code::Protocol, format!("refusing a redirect from HTTPS to plain HTTP: {loc}")));
             }
@@ -99,14 +102,13 @@ fn run(o: &Opts) -> Res<()> {
         if !(200..300).contains(&head.status) {
             return Err(Fail(Code::Status, format!("HTTP {} {}", head.status, head.reason)));
         }
-        let framing = head.framing().map_err(|e| conn::http_fail(e, o.timeout))?;
-        let total = if let http::Framing::Length(n) = framing { Some(n) } else { None };
+        let total = head.length();
         if let (Some(t), Some(m)) = (total, o.max_size)
             && t > m
         {
             return Err(Fail(Code::Size, format!("the body has {t} bytes, more than --max-size {m}")));
         }
-        break (http::Body::new(r, framing), total);
+        break (head, total);
     };
     let mut sink = sink::Sink::open(&out)?;
     let hash = match copy(&mut body, &mut sink, total, o) {
@@ -145,18 +147,18 @@ fn read_token() -> Res<String> {
     Ok(t.to_string())
 }
 
-fn copy(body: &mut impl Read, sink: &mut sink::Sink, total: Option<u64>, o: &Opts) -> Res<[u8; 32]> {
+fn copy(body: &mut Response, sink: &mut sink::Sink, total: Option<u64>, o: &Opts) -> Res<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut p = Progress::new(total, o.quiet);
     loop {
-        let n = match body.read(&mut buf) {
+        let n = match Read::read(body, &mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 p.abort();
-                return Err(conn::classify(e, conn::Phase::Body, o.timeout));
+                return Err(conn::fail(httpc::NetError::from_io(e), "truncated download", o.timeout));
             }
         };
         if let Some(m) = o.max_size

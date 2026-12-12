@@ -151,7 +151,7 @@ fn fork_copy() -> TestResult {
     parent.protect(A + 0x20_0000, 4096, Prot::NONE).map_err(nomem)?;
     let brk0 = A + 0x40_0000;
     parent.init_brk(brk0);
-    kassert!(parent.sys_brk(brk0 + 3 * 4096) == brk0 + 3 * 4096, "parent brk");
+    kassert!(parent.brk(brk0 + 3 * 4096) == brk0 + 3 * 4096, "parent brk");
     parent.copy_to_user(brk0 + 4096, b"heap").map_err(nomem)?;
     parent.unmap(brk0 + 2 * 4096, 4096).map_err(nomem)?;
 
@@ -180,7 +180,7 @@ fn fork_copy() -> TestResult {
     kassert!(read(&parent, A, 64) == [1; 64], "a child write reached the parent");
     parent.copy_to_user(A + 3 * 4096, &[8; 64]).map_err(nomem)?;
     kassert!(read(&child, A + 3 * 4096, 64) == [3; 64], "a parent write reached the child");
-    kassert!(child.sys_brk(brk0 + 5 * 4096) == brk0 + 5 * 4096, "the child's brk does not grow");
+    kassert!(child.brk(brk0 + 5 * 4096) == brk0 + 5 * 4096, "the child's brk does not grow");
     Ok(())
 }
 

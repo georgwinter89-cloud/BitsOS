@@ -23,6 +23,31 @@ mod ui;
 
 use std::ffi::OsString;
 
+/// An error bits goes on after (B6): one svcevents line to stderr and the journal, the first time per name (a
+/// walk meets the same failure on many files). The answer on stdout stays what it was.
+pub fn report(name: &str, fields: &str) {
+    svcevents::shared("bits").emit_once(svcevents::Level::Warn, name, fields);
+}
+
+/// `report` for a failed I/O step on `path`.
+pub fn report_io(name: &str, path: &std::path::Path, e: &std::io::Error) {
+    report(name, &svcevents::io_fields(path, e));
+}
+
+/// The entries of a listing; one the kernel could not give (the listing breaks off there) is reported and skipped.
+pub fn listed<'a>(rd: std::fs::ReadDir, dir: &'a std::path::Path) -> impl Iterator<Item = std::fs::DirEntry> + 'a {
+    rd.filter_map(move |e| e.map_err(|e| report_io("readdir.failed", dir, &e)).ok())
+}
+
+/// Removes a temporary file of this call; one that is not there (the step that makes it failed) is no work.
+pub fn remove_tmp(path: &std::path::Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        report_io("tmp.remove_failed", path, &e);
+    }
+}
+
 use out::{Fail, R};
 
 /// The command topics (BITS.md has a few more help-only sections).

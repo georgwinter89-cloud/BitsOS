@@ -15,10 +15,15 @@ fn tier(key: &str) -> bool {
     crate::config::get(key).as_deref().map(str::trim) == Some("on")
 }
 
+/// The network tier is on (the stick's `gp_net=on`).
+pub(super) fn net_on() -> bool {
+    tier(gp_platform::tiers::NET_KEY)
+}
+
 /// The network's self-check has said where it stands: no network tier, a card's stage 6 (address or the 30 s
 /// note) or a stop, a stand-in card with an address (QEMU), or after 20 s no card at all.
 pub(super) fn network_settled(elapsed_s: u64) -> bool {
-    if !tier(gp_platform::tiers::NET_KEY) {
+    if !net_on() {
         return true;
     }
     let l = rtl8126::report_lines();
@@ -185,7 +190,7 @@ fn write_combining() -> Option<bool> {
 }
 
 fn network(r: &mut Report, mcp: &Result<u16, McpDown>) {
-    let net_on = tier(gp_platform::tiers::NET_KEY);
+    let net_on = net_on();
     let card_here = pci::tree().iter().any(|n| (n.vendor, n.device) == RTL);
     let stages = rtl8126::report_lines();
     if stages.is_empty() {
@@ -199,6 +204,8 @@ fn network(r: &mut Report, mcp: &Result<u16, McpDown>) {
         r.push(Group::Network, format!("Karte {}: {link}, {addr}", i.name));
     }
     let remote = match mcp {
+        // Without the network tier nothing could reach the machine either way: the row says the tier Georg chose.
+        Err(McpDown::NoServiceLine) if !net_on => Remote::NetOff,
         Err(why) => Remote::NotStarted(*why),
         Ok(_) if !net_on => Remote::NetOff,
         Ok(port) => match ifs.iter().find_map(|i| i.info.addr) {
@@ -207,6 +214,9 @@ fn network(r: &mut Report, mcp: &Result<u16, McpDown>) {
         },
     };
     r.push(Group::Network, rows::remote(&remote));
+    if super::pairing_shown() {
+        r.push(Group::Network, super::pairing::row());
+    }
 }
 
 fn watchdog() -> Watchdog {

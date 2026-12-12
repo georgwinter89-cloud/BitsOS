@@ -7,8 +7,16 @@
 # session holds it, so two boots (as 20-console.sh):
 #  1. shell (a normal boot): the programs typed at ash; `echo $?` says 130 after the Ctrl+C.
 #  2. monitor (test key ktest_init=off): the programs started with the monitor's `run`; it shows `exit code 130`.
+#     Wave 65: no user space, so no MCP (bitsmcp is a user program): this boot is read on the serial line (the
+#     monitor's run events, the exits, the evdev nodes). The shell boot reaches bitsmcp over TLS (lib/mcp.bash).
+# proves: a raw-mode program reads a Linux console's key sequences, VTIME times out and settings come back, and Ctrl+C ends a blocked canonical read with SIGINT (130)
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/in-30-tty}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -48,10 +56,16 @@ trap cleanup EXIT
 boot() {
     local mode="$1" extra="$2"
     LOG="$RUN_DIR/serial-$mode.log"
-    cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info$extra"
+    local net=()
+    if [ "$mode" = shell ]; then
+        mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info$extra"
+        net=(--net virtio --hostfwd "$FWD:8765")
+    else
+        cargo xtask image --name "$NAME" --config-extra "loglevel=info$extra"
+    fi
     stop_qemu
     rm -f "$LOG" "$QMP"
-    cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 300 --serial-log "$LOG" -- \
+    cargo xtask qemu --name "$NAME" "${net[@]}" --timeout 300 --serial-log "$LOG" -- \
         -machine i8042=off -device qemu-xhci,id=xb \
         -device usb-kbd,bus=xb.0,port=1,id=kbd1 -device usb-mouse,bus=xb.0,port=2,id=mouse1 \
         -qmp "unix:$QMP,server=on,wait=off" > "$RUN_DIR/qemu-$mode.out" 2>&1 &

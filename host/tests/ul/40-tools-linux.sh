@@ -2,6 +2,10 @@
 # UL-4b: procs, evtest, fbtest, memstress on CachyOS, the oracle for user/tools/cases.txt (exit codes
 # and the transcripts in user/tools/expected/). The ul.tools.cases ktest runs the same table on V2.
 # Never opens /dev/input/* or /dev/fb0 here (Georg's keyboard and screen): the evdev/fbdev cases use fake files.
+# proves: procs, evtest, fbtest and memstress on Linux give the exit codes and transcripts of user/tools/cases.txt, on fake device files
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -eu
 BITSOS_ROOT="${BITSOS_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 cd "$BITSOS_ROOT"

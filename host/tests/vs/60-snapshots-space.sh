@@ -3,9 +3,15 @@
 # VS-6 on V2 (QEMU): the snapshot space warning. A 64 MiB pool is filled past 80 % with manual snapshots of a changing
 # file; MCP `snapshots` warns and proposes the oldest for deletion, nothing is deleted; below 80 % no warning
 # (host/tests/vs/snap_space_check.py). Ports: lane range + 31.
+# proves: the snapshots warn past 80 % of the pool and propose the oldest without deleting anything, and do not warn below it
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 for t in python3 mcopy mkfs.fat; do command -v $t >/dev/null || { echo "SKIP: $t missing"; exit 0; }; done
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/vs-60-snapshots-space}"
 mkdir -p "$RUN_DIR"
@@ -17,7 +23,7 @@ LOG="$RUN_DIR/serial.log"
 NAME=vs-snap-space
 IMG="target/xtask/$NAME.img"
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64"
 kib=$(( $(stat -c %s "$IMG") / 1024 + 700 * 1024 ))
 rm -f "$IMG"
 mkfs.fat -F 32 -n BITSOS -C "$IMG" "$kib" > /dev/null

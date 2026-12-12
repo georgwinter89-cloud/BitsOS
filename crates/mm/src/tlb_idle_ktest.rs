@@ -4,7 +4,7 @@
 //! - `mm.tlb.idle_storm`: the test CPU shoots kernel pages and user pages down for a second, paced so the other
 //!   CPUs go back to `hlt` between rounds; every round must be answered, the idle CPUs take the IPIs, and under a
 //!   hypervisor at most a few rounds may need a resend (timing on the Mini-PC is judged from the event only).
-//! - `mm.tlb.resend_several`: a CPU busy 20 ms with interrupts off makes one round resend several times (Warn
+//! - `mm.tlb.resend_several`: a CPU deaf with interrupts off until the round's NMI sample makes one round resend several times (Warn
 //!   class), without a give-up; a CPU busy 5 ms is `mm.tlb.resend` (one resend, Info class).
 
 use crate::linux::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ};
@@ -163,13 +163,16 @@ ktest!("mm.tlb.idle_storm", Safe, idle_storm);
 
 // ---------------------------------------------------------------------------------------------------------
 
-static BUSY_NS: AtomicU64 = AtomicU64::new(0);
+/// The longest `busy_irq` stays deaf when no NMI sample comes, far below `tlb::GIVE_UP_NS`.
+const BUSY_MAX_NS: u64 = 200_000_000;
 /// The root `busy_irq` holds (not lazily) while it spins.
 static BUSY_ROOT: AtomicU64 = AtomicU64::new(0);
 static BUSY_STARTED: AtomicBool = AtomicBool::new(false);
 static BUSY_DONE: AtomicBool = AtomicBool::new(false);
 
-/// Spins with interrupts off without serving requests.
+/// Spins with interrupts off without serving requests until the waiting round sampled this CPU by NMI, which it
+/// does after `tlb::SAMPLE_AFTER_NS` (8 ms) of its own wait: the round's progress, not a time of this CPU's clock
+/// (20 ms of it before, which shrank to one resend when the host held the waiting vCPU back).
 fn busy_irq(_v: u8) {
     // MM-tlb3: the CPU may have switched to a kernel thread since it loaded the root and hold it only lazily,
     // which a flush no longer waits for: load it again (no-op while loaded), so the round must wait for it.
@@ -177,9 +180,11 @@ fn busy_irq(_v: u8) {
     if root != 0 {
         paging::activate(root);
     }
+    let me = hal::percpu::this_cpu();
+    let n0 = hal::nmi::answers(me);
     BUSY_STARTED.store(true, SeqCst);
-    let until = time::now_ns().saturating_add(BUSY_NS.load(SeqCst));
-    while time::now_ns() < until {
+    let until = time::now_ns().saturating_add(BUSY_MAX_NS);
+    while hal::nmi::answers(me) == n0 && time::now_ns() < until {
         core::hint::spin_loop();
     }
     BUSY_DONE.store(true, SeqCst);
@@ -198,13 +203,11 @@ fn wait_flag(f: &AtomicBool, what: &str) -> TestResult {
 
 fn resend_several() -> TestResult {
     let Some(&c) = others().first() else { return ktest::fail("one CPU") };
-    const BUSY: u64 = 20_000_000;
     let a = AddressSpace::with_fill(Fill::OnFault).map_err(e)?;
     let base = a.sys_mmap(0, P, RW, MAP_ANONYMOUS | MAP_PRIVATE, 0).map_err(e)?;
     a.write_u64(base, 1).map_err(e)?;
     kassert!(hal::smp::call_on(c, ap_activate, a.root(), time::now_ns, SEC).map_err(e)? == a.root());
     let v = hal::vectors::alloc(busy_irq, Some(c as u32)).map_err(e)?;
-    BUSY_NS.store(BUSY, SeqCst);
     BUSY_ROOT.store(a.root(), SeqCst);
     BUSY_STARTED.store(false, SeqCst);
     BUSY_DONE.store(false, SeqCst);
@@ -237,9 +240,15 @@ fn resend_several() -> TestResult {
     }
     klog::event!(Info, "mm", "ktest.tlb_resend_several", waited_us = waited / 1000, resends = d.resends, several = d.several,
         resent_once = d.resent_once, rounds = d.rounds);
-    kassert!(d.give_ups == 0, "gave up on a CPU busy for 20 ms");
-    // Resends at 2, 6 and 14 ms of the wait: at least two before the CPU is back (more if the wait began late).
-    kassert!(d.resends >= 2 && d.several >= 1, "busy 20 ms: {} resends, {} rounds with several", d.resends, d.several);
+    kassert!(d.give_ups == 0, "gave up on a CPU deaf until the round's NMI sample");
+    // Resends at 2 and 6 ms of the wait, the sample at 8 ms. A waiter the host held back looks less often and may
+    // resend once where it would twice (each look resends at most once), so under a hypervisor one resend is
+    // proof of the path and "several" is judged on hardware only (C1: no timing judged in QEMU).
+    if hal::cpu::live().has("hypervisor") {
+        kassert!(d.resends >= 1, "deaf until the round's NMI sample: no resend ({} rounds with several)", d.several);
+    } else {
+        kassert!(d.resends >= 2 && d.several >= 1, "deaf until the round's NMI sample: {} resends, {} rounds with several", d.resends, d.several);
+    }
     kassert!(waited >= tlb::RESEND_NS * 3, "the mprotect returned after {waited} ns while CPU {c} could not answer");
     kassert!(d.hist[3] + d.hist[4] >= 1, "no round in the 1 ms+ buckets: {:?}", d.hist);
     if !nmi {

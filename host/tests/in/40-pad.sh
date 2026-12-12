@@ -4,8 +4,14 @@
 # unplugged with buttons held and plugged in again (hot plug, no string descriptor asked for), a DualShock 3 that
 # reports only after GET_REPORT of feature report 0xF2, a high speed pad whose 8 ms bInterval gets the 1 ms wish.
 # pad_check.py reads every step back through the MCP tool `input`. Rates are shown, never judged (QEMU).
+# proves: gamepads over usb-redir are found, pressed, unplugged with buttons held and plugged in again, including a DualShock 3 and a high speed pad, as MCP `input` reads back
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/in-40-pad}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -46,7 +52,7 @@ cleanup() {
 trap cleanup EXIT
 
 pad() { echo "-chardev socket,id=pad$1,host=127.0.0.1,port=$2,server=on,wait=off,nodelay=on -device usb-redir,chardev=pad$1,bus=xb.0"; }
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info"
 stop_qemu
 rm -f "$LOG"
 # shellcheck disable=SC2046

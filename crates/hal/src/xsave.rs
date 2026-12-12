@@ -325,6 +325,7 @@ impl FpuState {
     }
 
     /// XCOMP_BV from the header (bit 63 = compacted format).
+    /// Ktest seam: used by sched's ktests.
     pub fn xcomp_bv(&self) -> u64 {
         let v = self.to_vec();
         u64::from_le_bytes(v[XCOMP_BV_OFFSET..XCOMP_BV_OFFSET + 8].try_into().unwrap_or([0; 8]))
@@ -382,6 +383,7 @@ impl Drop for Held<'_> {
 /// (non-optimising instruction) and a save right after its restore (optimising instruction) both give the
 /// registers back after a clobber; a fresh area restores the clean start state. `Ok(false)`: this CPU cannot
 /// use `mode`.
+/// Ktest seam: used by sched's ktests.
 pub fn selftest_roundtrip(mode: Mode) -> Result<bool, alloc::string::String> {
     use alloc::format;
     let Some(area) = FpuState::initial_with(mode) else { return Ok(false) };

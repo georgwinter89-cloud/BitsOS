@@ -9,6 +9,10 @@
 # --retire-v1 (backup equals the stick, only V1's paths gone, STICK.ID moved byte for byte), and the generation
 # cycle on the same image with boots through bitsboot in OVMF: NEW -> TRY -> confirm -> next bundle -> fallback
 # after an unconfirmed try -> a Reload-proven bundle takes its place as OK -> prune.
+# proves: xtask stick on real FAT32 image files refuses every wrong target, changes nothing in a dry run, retires V1 safely and runs the generation cycle through bitsboot
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 . "$(dirname "$0")/lib.bash"
 
 W="$RUN_DIR/stick"
@@ -213,7 +217,7 @@ fi
 # --- the A0 path on one image: V1 stick -> retire -> bundles and boots
 echo "--- a V1 stick (as Georg's, with test files) is retired"
 IMG="$X/bt-stick.img"
-# INT-W9: 1 GiB (sparse): a bundle with the stick programs and the cobalt tree (YT-2, 194 MB) needs about 300 MB.
+# INT-W9: 1 GiB (sparse): a bundle with the stick programs and a program tree of about 200 MB needs about 300 MB.
 mkimg "$IMG" BITSOS 32 1048576
 head -c 1000000 /dev/urandom >"$W/doom.bxe"
 echo "screen=native" >"$W/v1-config.txt"

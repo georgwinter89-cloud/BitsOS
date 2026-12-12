@@ -7,7 +7,7 @@ pub const NAME_MAX: usize = 64;
 pub const COMPONENT_MAX: usize = 255;
 pub const PATH_MAX: usize = 4096;
 
-/// A package name: a legal settings key segment that starts with a letter (`brave`, `cobalt`, `node-svc`).
+/// A package name: a legal settings key segment that starts with a letter (`brave`, `libreoffice`, `node-svc`).
 pub fn check_name(n: &str) -> Result<(), String> {
     let ok = !n.is_empty()
         && n.len() <= NAME_MAX

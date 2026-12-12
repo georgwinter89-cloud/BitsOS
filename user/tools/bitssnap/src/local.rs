@@ -210,6 +210,7 @@ pub fn answer(line: &str, peer: &Peer, judge: &dyn Fn(&Peer) -> Result<String, S
     };
     if changes {
         said.push(Said::Audit(match &r {
+            Ok(j) if crate::restore_tool::has_problems(j) => format!("desktop socket: {what}: {}", j.get("result").and_then(Json::as_str).unwrap_or("finished with problems")),
             Ok(_) => format!("desktop socket: {what}: done"),
             Err(e) => format!("desktop socket: {what}: failed: {}", q(e)),
         }));
@@ -263,27 +264,57 @@ fn say(lines: &[Said]) {
 /// Serves the socket at `path` from a thread of its own; each connection gets a thread (a restore copying a big
 /// folder holds up nobody else's list).
 pub fn start(path: &str) -> Result<(), String> {
-    let _ = std::fs::remove_file(path);
+    // An old socket that cannot go makes the bind below fail, which is the answer.
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::log_warn(&format!("{path}: the old socket stays: {e}"));
+    }
     let l = UnixListener::bind(path).map_err(|e| format!("{path}: {e}"))?;
     // Everybody may connect; who may ask is the peer check's (at accept, then `answer`).
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)).map_err(|e| format!("{path}: chmod: {e}"))?;
-    let sysdir = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::PathBuf::from));
+    // Without it the vouch looks at the system folders alone (settingsd::vouch::judge); said.
+    let sysdir = match std::env::current_exe() {
+        Ok(p) => p.parent().map(std::path::PathBuf::from),
+        Err(e) => {
+            crate::log_warn(&format!("desktop socket: own program unknown ({e})"));
+            None
+        }
+    };
     std::thread::Builder::new()
         .name("bitssnap-desk".into())
         .spawn(move || {
-            for s in l.incoming().flatten() {
-                let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut said_accept = None::<String>;
+            for s in l.incoming() {
+                let s = match s {
+                    Ok(s) => {
+                        said_accept = None;
+                        s
+                    }
+                    Err(e) => {
+                        // Once per change: a full fd table fails every accept the same way.
+                        let e = e.to_string();
+                        if said_accept.as_deref() != Some(e.as_str()) {
+                            crate::log_warn(&format!("desktop socket: accept failed ({e})"));
+                            said_accept = Some(e);
+                        }
+                        continue;
+                    }
+                };
+                if let Err(e) = s.set_write_timeout(Some(Duration::from_secs(5))) {
+                    crate::log_warn(&format!("desktop socket: no send timeout ({e})"));
+                }
                 // The kernel's record of who connected, taken right at accept (settingsd's two steps): anybody but
                 // root and the desktop's user is turned away before it holds a thread or a slot.
                 let seen = settingsd::peer::seen(&s);
                 if !matches!(seen.uid(), Some(0) | Some(OWNER)) {
                     let uid = seen.uid().map_or("-".into(), |u| u.to_string());
                     say(&[Said::Refusal(format!("desktop socket: refused pid={} uid={uid}: only root and uid {OWNER} may ask", seen.pid()))]);
-                    let _ = (&s).write_all(format!("{}\n", refuse("not_owner", format!("only root and uid {OWNER} may ask"))).as_bytes());
+                    send_refusal(&s, &refuse("not_owner", format!("only root and uid {OWNER} may ask")));
                     continue;
                 }
                 if !take(&SETTLING, SETTLING_MAX) {
-                    let _ = (&s).write_all(format!("{}\n", refuse("busy", "too many connections")).as_bytes());
+                    send_refusal(&s, &refuse("busy", "too many connections"));
                     continue;
                 }
                 let sysdir = sysdir.clone();
@@ -296,13 +327,14 @@ pub fn start(path: &str) -> Result<(), String> {
                     // pool of their own, so no other program of the user can keep Georg's view out.
                     let pool = if judge(&peer).is_ok() { &OPEN_VOUCHED } else { &OPEN };
                     if !take(pool, OPEN_MAX) {
-                        let _ = (&s).write_all(format!("{}\n", refuse("busy", "too many connections")).as_bytes());
+                        send_refusal(&s, &refuse("busy", "too many connections"));
                         return;
                     }
                     serve_one(s, peer, &judge);
                     pool.fetch_sub(1, Ordering::SeqCst);
                 });
-                if spawned.is_err() {
+                if let Err(e) = spawned {
+                    crate::log_warn(&format!("desktop socket: no thread for a connection ({e})"));
                     SETTLING.fetch_sub(1, Ordering::SeqCst);
                 }
             }
@@ -313,6 +345,15 @@ pub fn start(path: &str) -> Result<(), String> {
 }
 
 /// One more of `n` when fewer than `max` are taken.
+/// A refusal line to a peer that is turned away; one that left already needs none.
+fn send_refusal(s: &UnixStream, line: &Json) {
+    if let Err(e) = (&*s).write_all(format!("{line}\n").as_bytes())
+        && !crate::peer_gone(&e)
+    {
+        crate::log_warn(&format!("desktop socket: refusal not sent ({e})"));
+    }
+}
+
 fn take(n: &AtomicUsize, max: usize) -> bool {
     if n.fetch_add(1, Ordering::SeqCst) >= max {
         n.fetch_sub(1, Ordering::SeqCst);
@@ -328,9 +369,19 @@ fn next_line(s: &UnixStream, rd: &mut BufReader<UnixStream>, wait: Duration) -> 
     let mut buf = Vec::new();
     loop {
         let left = wait.checked_sub(start.elapsed()).filter(|d| !d.is_zero())?;
-        s.set_read_timeout(Some(left)).ok()?;
+        if let Err(e) = s.set_read_timeout(Some(left)) {
+            crate::log_warn(&format!("desktop socket: no read timeout ({e}); connection closed"));
+            return None;
+        }
         let got = match rd.fill_buf() {
-            Ok([]) | Err(_) => return None,
+            Ok([]) => return None,
+            // The wait ran out (WouldBlock/TimedOut) or the peer left: the connection's end, as before.
+            Err(e) => {
+                if !crate::peer_gone(&e) && !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+                    crate::log_warn(&format!("desktop socket: read failed ({e}); connection closed"));
+                }
+                return None;
+            }
             Ok(b) => b,
         };
         if let Some(i) = got.iter().position(|&b| b == b'\n') {
@@ -355,7 +406,7 @@ fn serve_one(s: UnixStream, peer: Peer, judge: &dyn Fn(&Peer) -> Result<String, 
         let buf = match next_line(&s, &mut rd, LINE_WAIT) {
             None => return,
             Some(Err(())) => {
-                let _ = (&s).write_all(format!("{}\n", refuse("bad_request", "line too long")).as_bytes());
+                send_refusal(&s, &refuse("bad_request", "line too long"));
                 return;
             }
             Some(Ok(b)) => b,
@@ -368,7 +419,10 @@ fn serve_one(s: UnixStream, peer: Peer, judge: &dyn Fn(&Peer) -> Result<String, 
             said.push(Said::Note(format!("desktop socket: dry run of {} walked {seen} entries in {} ms", q(path), t0.elapsed().as_millis())));
         }
         say(&said);
-        if (&s).write_all(format!("{a}\n").as_bytes()).is_err() {
+        if let Err(e) = (&s).write_all(format!("{a}\n").as_bytes()) {
+            if !crate::peer_gone(&e) {
+                crate::log_warn(&format!("desktop socket: answer not sent ({e})"));
+            }
             return;
         }
     }
@@ -377,7 +431,9 @@ fn serve_one(s: UnixStream, peer: Peer, judge: &dyn Fn(&Peer) -> Result<String, 
 /// `bitssnap ask JSON`: one request to the socket, the answer printed; Ok(true) when it says ok.
 pub fn ask(socket: &str, line: &str) -> Result<(bool, String), String> {
     let s = UnixStream::connect(socket).map_err(|e| format!("{socket}: {e}"))?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(600)));
+    if let Err(e) = s.set_read_timeout(Some(Duration::from_secs(600))) {
+        crate::log_warn(&format!("{socket}: no read timeout ({e}); waiting without one"));
+    }
     // A refusal at accept (another uid, busy) is written before our line is read and the socket closed: the
     // write then fails, the answer is still there to read.
     let wrote = (&s).write_all(format!("{}\n", line.trim()).as_bytes());

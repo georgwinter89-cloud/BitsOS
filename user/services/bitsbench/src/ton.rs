@@ -47,8 +47,16 @@ pub struct System;
 
 impl Mixer for System {
     fn open(&self, card: u32) -> Option<Box<dyn Ctl>> {
-        let f = std::fs::OpenOptions::new().read(true).write(true).open(format!("/dev/snd/controlC{card}")).ok()?;
-        Some(Box::new(Dev(f)))
+        let p = format!("/dev/snd/controlC{card}");
+        match std::fs::OpenOptions::new().read(true).write(true).open(&p) {
+            Ok(f) => Some(Box::new(Dev(f))),
+            // No such card.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                crate::events::failed("sound.card_unopened", &p, e);
+                None
+            }
+        }
     }
 }
 
@@ -63,7 +71,8 @@ pub fn read(c: &mut dyn Ctl) -> Result<[i64; 2], String> {
     let mut b = vec![0u8; VALUE_SIZE];
     id(&mut b);
     c.ioctl(CTL_ELEM_READ, &mut b)?;
-    let v = |i: usize| i64::from_le_bytes(b[VALUE + 8 * i..VALUE + 8 * i + 8].try_into().unwrap_or([0; 8]));
+    // Both values lie inside the VALUE_SIZE bytes.
+    let v = |i: usize| i64::from_le_bytes(std::array::from_fn(|k| b[VALUE + 8 * i + k]));
     Ok([v(0), v(1)])
 }
 
@@ -143,7 +152,7 @@ impl Drop for Muted<'_> {
     fn drop(&mut self) {
         let errs = put_back(self.mixer, &self.saved);
         if errs.is_empty() {
-            let _ = std::fs::remove_file(saved_path(&self.root));
+            crate::events::tidy_file(saved_path(&self.root));
             crate::events::event("sound.restored", &format!("cards={}", self.saved.len()));
         } else {
             // ton.json stays: the next start tries again.
@@ -157,11 +166,16 @@ pub fn recover(mixer: &dyn Mixer, root: &Path) -> usize {
     let p = saved_path(root);
     let saved = match crate::store::read_json(&p) {
         Ok(Some(j)) => saved_of(&j),
-        _ => return 0,
+        Ok(None) => return 0,
+        // It stays: the next start tries again.
+        Err(e) => {
+            crate::events::failed("sound.saved_unreadable", &p.display().to_string(), e);
+            return 0;
+        }
     };
     let errs = put_back(mixer, &saved);
     if errs.is_empty() {
-        let _ = std::fs::remove_file(&p);
+        crate::events::tidy_file(&p);
         crate::events::event("sound.recovered", &format!("cards={}", saved.len()));
         saved.len()
     } else {

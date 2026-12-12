@@ -39,6 +39,9 @@ pub const GRBM_GFX_CNTL: Reg = gc("GRBM_GFX_CNTL", 1, 0x0900);
 pub const CP_MEC_RS64_PRGRM_CNTR_START: Reg = gc("CP_MEC_RS64_PRGRM_CNTR_START", 1, 0x2900);
 pub const CP_MEC_RS64_CNTL: Reg = gc("CP_MEC_RS64_CNTL", 1, 0x2904);
 pub const CP_MEC_RS64_PRGRM_CNTR_START_HI: Reg = gc("CP_MEC_RS64_PRGRM_CNTR_START_HI", 1, 0x2938);
+/// Wave 47 (RD): the one register the round's copy-engine check asks the copy engine to write (amdgpu
+/// `rdna4::copycheck`); nothing of Linux's start touches it.
+pub const GRBM_SCRATCH_REG7: Reg = gc("GRBM_SCRATCH_REG7", 0, 0x0DE7);
 
 pub mod f {
     use super::Field;

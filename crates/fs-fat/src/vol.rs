@@ -57,6 +57,9 @@ pub struct Options {
     pub writable: bool,
     /// The stick rules of `protect` apply.
     pub stick: bool,
+    /// The (uid, gid) owning the volume's nodes, vfat's `uid=`/`gid=` mount options (a stick below /media is the
+    /// person's, as udisks mounts it; the boot stick root's). `\BITSOS2\home\` and `\BITSOS2\mcp\` keep theirs.
+    pub owner: (u32, u32),
 }
 
 /// A node the VFS knows.
@@ -86,6 +89,12 @@ pub struct Node {
 impl Node {
     pub fn is_dir(&self) -> bool {
         self.e.is_dir()
+    }
+
+    /// The disk's FAT holds clusters of it that no entry reaches yet: its entry is still to be written, or it was
+    /// removed while open and still holds its clusters (`finish` keeps FSInfo's count unknown meanwhile).
+    fn holds_fsinfo(&self) -> bool {
+        self.entry_dirty || (!self.linked && !self.is_dir() && self.e.first != 0 && self.parent != 0)
     }
 }
 
@@ -128,6 +137,8 @@ pub struct Volume {
     /// Writing was turned off for good (`set_read_only`).
     never: AtomicBool,
     pub stick: bool,
+    /// `Options::owner`.
+    pub owner: (u32, u32),
     gone: AtomicBool,
     /// Inodes whose last reference went (`file::FatFile` drop): their chains are freed under the lock later.
     orphans: SpinLock<Vec<u64>>,
@@ -164,11 +175,8 @@ impl Volume {
         {
             fat.hint = f.next;
         }
-        let root_chain = fat.chain(&*dev, geo.root).map_err(|_| "root directory chain broken")?;
+        let root_chain = fat.chain(&*dev, geo.root, chain_max(&geo, true)).map_err(|_| "root directory chain broken or longer than FAT allows")?;
         let cb = geo.cluster_bytes();
-        if root_chain.len() * cb > MAX_DIR_BYTES {
-            return Err("root directory longer than FAT allows");
-        }
         let mut raw = vec![0u8; root_chain.len() * cb];
         for (i, &c) in root_chain.iter().enumerate() {
             dev.read(geo.cluster_sector(c), &mut raw[i * cb..(i + 1) * cb]).map_err(|_| "root directory unreadable")?;
@@ -185,6 +193,7 @@ impl Volume {
             rw: AtomicBool::new(rw),
             never: AtomicBool::new(false),
             stick: opts.stick,
+            owner: opts.owner,
             gone: AtomicBool::new(false),
             orphans: SpinLock::named("fat.orphans", Vec::new()),
             sys_owner: SpinLock::named("fat.sys", None),
@@ -294,9 +303,12 @@ impl Volume {
 
     /// A node's cluster chain (read once, then kept).
     pub fn chain<'a>(&self, st: &'a mut State, ino: u64) -> Result<&'a Vec<u32>, i64> {
-        let first = Self::node(st, ino)?.e.first;
+        let (first, dir) = {
+            let n = Self::node(st, ino)?;
+            (n.e.first, n.is_dir())
+        };
         if Self::node(st, ino)?.chain.is_none() {
-            let c = st.fat.chain(&*self.dev, first)?;
+            let c = st.fat.chain(&*self.dev, first, chain_max(&self.geo, dir))?;
             Self::node_mut(st, ino)?.chain = Some(c);
         }
         Self::node(st, ino)?.chain.as_ref().ok_or(EIO)
@@ -307,10 +319,6 @@ impl Volume {
         if Self::node(st, ino)?.raw.is_none() {
             let chain = self.chain(st, ino)?.clone();
             let cb = self.geo.cluster_bytes();
-            if chain.len() * cb > MAX_DIR_BYTES {
-                klog::event!(Warn, "fat", "dir.too_long", ino = ino, clusters = chain.len(); "directory longer than FAT allows: refused");
-                return Err(EIO);
-            }
             let mut raw = Vec::new();
             raw.try_reserve_exact(chain.len() * cb).map_err(|_| ENOMEM)?;
             raw.resize(chain.len() * cb, 0);
@@ -380,11 +388,8 @@ impl Volume {
             if !it.e.is_dir() {
                 return Ok(None);
             }
-            let chain = st.fat.chain(&*self.dev, it.e.first)?;
+            let chain = st.fat.chain(&*self.dev, it.e.first, chain_max(&self.geo, true))?;
             let cb = self.geo.cluster_bytes();
-            if chain.len() * cb > MAX_DIR_BYTES {
-                return Err(EIO);
-            }
             raw = vec![0u8; chain.len() * cb];
             for (k, &c) in chain.iter().enumerate() {
                 self.dev.read(self.geo.cluster_sector(c), &mut raw[k * cb..(k + 1) * cb])?;
@@ -396,9 +401,9 @@ impl Volume {
     /// The first `max` bytes (at most) of the file of entry `e`.
     pub fn peek_read(&self, e: &Entry, max: usize) -> Result<Vec<u8>, i64> {
         let mut st = self.lock()?;
-        let chain = st.fat.chain(&*self.dev, e.first)?;
         let len = (e.size as usize).min(max);
         let cb = self.geo.cluster_bytes();
+        let chain = st.fat.head(&*self.dev, e.first, len.div_ceil(cb))?;
         let mut out = vec![0u8; len.div_ceil(cb) * cb];
         for (k, &c) in chain.iter().take(out.len() / cb).enumerate() {
             self.dev.read(self.geo.cluster_sector(c), &mut out[k * cb..(k + 1) * cb])?;
@@ -449,7 +454,7 @@ impl Volume {
             }
             let chain = match n.chain {
                 Some(c) => c,
-                None => st.fat.chain(&*self.dev, n.e.first)?,
+                None => st.fat.chain(&*self.dev, n.e.first, chain_max(&self.geo, n.is_dir()))?,
             };
             self.begin(st)?;
             st.fat.release(&*self.dev, &chain)?;
@@ -544,7 +549,7 @@ impl Volume {
         if !st.fsinfo_open {
             return Ok(());
         }
-        if st.nodes.values().any(|n| n.entry_dirty || (!n.linked && !n.is_dir() && n.e.first != 0 && n.parent != 0)) {
+        if st.nodes.values().any(Node::holds_fsinfo) {
             st.fat.write_out(&*self.dev)?;
             return Ok(());
         }
@@ -570,6 +575,14 @@ impl Volume {
             let mut st = self.lock()?;
             self.reap(&mut st)?;
             self.finish(&mut st)?;
+            // nv/43 (KNOWN-REDS): a cut now leaves FSInfo unknown and these clusters for fsck to reclaim; who holds
+            // them is what that red never told.
+            if durable && st.fsinfo_open {
+                for (ino, n) in st.nodes.iter().filter(|(_, n)| n.holds_fsinfo()) {
+                    klog::event!(Info, "fat", "sync.fsinfo_held", ino = *ino, first = n.e.first, unlinked = !n.linked, entry_dirty = n.entry_dirty;
+                        "a durable sync leaves FSInfo's count unknown");
+                }
+            }
         }
         if durable && self.writable() { self.dev.flush() } else { Ok(()) }
     }
@@ -598,8 +611,16 @@ impl vfs::writeback::Flush for Volume {
 }
 
 impl Volume {
-    /// `sync(true)` when anything changed since the last one by the write-back.
+    /// `sync(true)` when anything changed since the last one by the write-back. A removed file whose last
+    /// reference went since (`forget`) has its clusters freed here first, which is such a change (`begin`): the
+    /// next pass makes it durable instead of the volume's next change, which may never come before a power-off
+    /// (nv/43-boot-nvme: fsck.fat reclaimed the pruned generation's INITRD and found FSInfo unknown). Linux frees
+    /// at the last reference itself (`fat_evict_inode`); here the drop only queues it (storage.md 1.3).
     pub fn flush_if_changed(&self) -> Result<(), i64> {
+        if !self.orphans.lock().is_empty() {
+            let mut st = self.lock()?;
+            self.reap(&mut st)?;
+        }
         let changed = self.changes.load(Ordering::Relaxed);
         if changed == self.flushed_at.load(Ordering::Relaxed) {
             return Ok(());
@@ -611,6 +632,18 @@ impl Volume {
 }
 
 pub const MAX_DIR_BYTES: usize = 65536 * crate::dirent::ENTRY;
+
+/// The most clusters a chain may have before it is EIO (`Fat::chain`). A file's is Linux's: what the largest file
+/// size spans (`s_maxbytes >> cluster_bits` as the last cluster index, linux-7.3.1/fs/fat/cache.c:224,
+/// fs/fat/inode.c:1697). A directory's is V2's own, not Linux's: Linux reads a directory chain with the file
+/// bound too (`fat_calc_dir_size`, inode.c:486) and keeps FAT_MAX_DIR_SIZE (msdos_fs.h:34) only for adding
+/// entries (dir.c:1342, ENOSPC), because it reads directories block by block; V2 holds a directory whole in
+/// memory (`dir_raw`, `peek`), so a stick's directory longer than the 2 MiB a FAT driver ever writes is EIO
+/// here instead of gigabytes of kernel memory.
+pub fn chain_max(g: &crate::bpb::Geometry, dir: bool) -> usize {
+    let cb = g.cluster_bytes();
+    if dir { MAX_DIR_BYTES / cb } else { (crate::vol_file::MAX_SIZE / cb as u64) as usize + 1 }
+}
 
 /// The volume lock (`Volume::lock`); while held, the holder's disk requests are lifted (`lift`).
 pub(crate) struct VolGuard<'a> {

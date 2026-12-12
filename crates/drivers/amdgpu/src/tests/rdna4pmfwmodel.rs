@@ -145,7 +145,10 @@ fn the_model_takes_linuxs_messages_only_as_linux_sends_them() {
     for (msg, name) in SMU_NEVER {
         assert!(!raw(&mut m, u32::from(msg), 0) && last(&m).contains("never list"), "{name}");
     }
-    assert!(!raw(&mut m, 0x28, 0) && last(&m).contains("nobody reviewed"), "AllowGfxOff");
+    // Wave 50: AllowGfxOff is reviewed (`SMU_POWER`) and the model takes it only after the late stage's gating;
+    // a message nobody reviewed stays refused as such.
+    assert!(!raw(&mut m, 0x28, 0) && last(&m).contains("before the late stage's gating"), "AllowGfxOff: {}", last(&m));
+    assert!(!raw(&mut m, 0x26, 0) && last(&m).contains("nobody reviewed"), "SetVideoFps");
 }
 
 #[test]

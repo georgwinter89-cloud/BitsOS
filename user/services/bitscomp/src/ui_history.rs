@@ -32,7 +32,7 @@ static RING_OF_APP: std::sync::Mutex<Option<History>> = std::sync::Mutex::new(No
 
 /// bitscomp's one history (kept here, so no shared state file needs a field for it).
 pub fn with<R>(f: impl FnOnce(&mut History) -> R) -> R {
-    let mut g = RING_OF_APP.lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = crate::report::lock(&RING_OF_APP);
     f(g.get_or_insert_with(History::default))
 }
 
@@ -61,10 +61,8 @@ impl History {
         let from = secs.map_or(0, |s| now.saturating_sub(s));
         let mut out = String::new();
         for e in self.ring.iter().filter(|e| e.t >= from) {
-            if let Ok(l) = serde_json::to_string(e) {
-                out.push_str(&l);
-                out.push('\n');
-            }
+            out.push_str(&serde_json::to_string(e).expect("an Event of strings and numbers serialises"));
+            out.push('\n');
         }
         out
     }
@@ -82,7 +80,7 @@ fn ctxd_path() -> std::path::PathBuf {
 
 fn start_sender(socket: Option<std::path::PathBuf>) -> SyncSender<Event> {
     let (tx, rx) = sync_channel(QUEUE);
-    let _ = std::thread::Builder::new().name("bitscomp-habits".into()).spawn(move || send_loop(rx, socket));
+    crate::report::spawn("bitscomp-habits", move || send_loop(rx, socket));
     tx
 }
 
@@ -95,17 +93,32 @@ pub fn habit_line(n: u64, e: &Event) -> String {
     format!("{}\n", serde_json::json!({"id": format!("h{n}"), "op": "habit_event", "args": args}))
 }
 
+/// A connection to ctxd that fails for another reason than its absence, said once per change (every event tries).
+static CTXD: crate::report::Latch = crate::report::Latch::new();
+
+fn connect(path: &std::path::Path) -> std::io::Result<(UnixStream, BufReader<UnixStream>)> {
+    let s = UnixStream::connect(path)?;
+    s.set_write_timeout(Some(CTXD_WAIT))?;
+    s.set_read_timeout(Some(CTXD_WAIT))?;
+    Ok((s.try_clone()?, BufReader::new(s)))
+}
+
 fn send_loop(rx: Receiver<Event>, socket: Option<std::path::PathBuf>) {
     let mut conn: Option<(UnixStream, BufReader<UnixStream>)> = None;
     let mut next_try = Instant::now();
     let mut n = 0u64;
     while let Ok(e) = rx.recv() {
         if conn.is_none() && Instant::now() >= next_try {
-            conn = UnixStream::connect(socket.clone().unwrap_or_else(ctxd_path)).ok().and_then(|s| {
-                s.set_write_timeout(Some(CTXD_WAIT)).ok()?;
-                s.set_read_timeout(Some(CTXD_WAIT)).ok()?;
-                Some((s.try_clone().ok()?, BufReader::new(s)))
-            });
+            let path = socket.clone().unwrap_or_else(ctxd_path);
+            conn = connect(&path)
+                .inspect(|_| CTXD.works(""))
+                .map_err(|e| {
+                    // No ctxd (not started, or gone): the events are dropped, as the client says.
+                    if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) {
+                        CTXD.fail("", "habit.ctxd_failed", || svcevents::io_fields(&path, &e));
+                    }
+                })
+                .ok();
             if conn.is_none() {
                 next_try = Instant::now() + RETRY;
             }
@@ -113,7 +126,8 @@ fn send_loop(rx: Receiver<Event>, socket: Option<std::path::PathBuf>) {
         let Some((w, r)) = conn.as_mut() else { continue };
         n += 1;
         let mut answer = String::new();
-        // The answer is read and dropped (C4 says what it learned elsewhere); an error drops the connection.
+        // The answer is read and dropped (C4 says what it learned elsewhere); an error drops the connection, and
+        // the next connect says why when it cannot be made again.
         if w.write_all(habit_line(n, &e).as_bytes()).is_err() || r.read_line(&mut answer).is_err() {
             conn = None;
         }
@@ -140,6 +154,32 @@ mod tests {
         assert!(all.lines().next().unwrap().contains("\"t\":10,"), "the oldest fell out");
         assert_eq!(h.lines(Some(5), RING as u64 + 9).lines().count(), 6);
         assert!(h.tx.is_none(), "nothing of a script goes to ctxd");
+    }
+
+    #[test]
+    fn a_ctxd_that_cannot_be_reached_drops_the_events_and_is_said_once() {
+        let c = crate::report::tests::capture();
+        let dir = std::env::temp_dir().join(format!("bitscomp-habit-unreachable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = sync_channel(QUEUE);
+        tx.send(ev(1, "press")).unwrap();
+        tx.send(ev(2, "press")).unwrap();
+        drop(tx);
+        // No ctxd at all: dropped quietly, as the client says.
+        send_loop(rx, Some(dir.join("ctxd.sock")));
+        assert!(crate::report::tests::lines(&c).is_empty(), "a ctxd that is not there is quiet");
+        let file = dir.join("plain");
+        std::fs::write(&file, "").unwrap();
+        let (tx, rx) = sync_channel(QUEUE);
+        tx.send(ev(3, "press")).unwrap();
+        tx.send(ev(4, "press")).unwrap();
+        drop(tx);
+        // A socket path under a file: the connect fails for another reason, said once for both events.
+        send_loop(rx, Some(file.join("ctxd.sock")));
+        let said = crate::report::tests::lines(&c);
+        assert!(said.len() == 1 && said[0].starts_with("bitscomp habit.ctxd_failed path="), "{said:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

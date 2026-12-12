@@ -5,6 +5,10 @@
 # folder \BITSOS2\brave\ with a 512 MiB "binary" and a 40 MiB .pak. One ktest boot (fs.fat.cold): the binary is
 # faulted by two mappings from two threads at once, the next cold file read with read(); the stick's read bytes
 # stay <= 1.2 x the cold bytes, a warm pass reads nothing, Kind::PageCache (mem.used.pagecache) grows.
+# proves: a cold start from a FAT32 stick reads each byte of a big mapped file at most 1.2 times, a warm pass reads nothing, and the page cache grows
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"

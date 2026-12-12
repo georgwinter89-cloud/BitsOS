@@ -2,9 +2,9 @@
 //! syscalls to the `syscall` crate; user page faults go to the address space first (lazy fill), a fault it
 //! cannot serve ends the group with the V2 message (R3).
 //!
-//! `TASKS` keeps every user thread twice: by tid from its creation (`find_thread`, the id allocator; a clone's
-//! caller can tkill the new thread at once) and by the scheduler's thread id once it runs (`current_thread`,
-//! `current`). tids come from the same id space as pids (`crate::next_id`).
+//! `TASKS` keeps every user thread by tid from its creation (`find_thread`, the id allocator; a clone's caller can
+//! tkill the new thread at once). tids come from the same id space as pids (`crate::next_id`). The running thread
+//! finds itself without it, as Linux's `current`: its scheduler thread names it (`current_thread`, `current`).
 
 use crate::group::Group;
 use crate::signal::AltStack;
@@ -311,18 +311,14 @@ impl Thread {
 
 struct Tasks {
     by_tid: BTreeMap<u32, Arc<Thread>>,
-    by_kthread: BTreeMap<u64, Arc<Thread>>,
 }
 
-static TASKS: SpinLock<Tasks> = SpinLock::named("proc.tasks", Tasks { by_tid: BTreeMap::new(), by_kthread: BTreeMap::new() });
+static TASKS: SpinLock<Tasks> = SpinLock::named("proc.tasks", Tasks { by_tid: BTreeMap::new() });
 
-/// The user thread the calling kernel thread runs (None in kernel threads).
+/// The user thread the calling kernel thread runs (None in kernel threads, and once it left the table). Lock-free:
+/// its scheduler thread names it.
 pub fn current_thread() -> Option<Arc<Thread>> {
-    let k = sched::current_id();
-    if k == 0 {
-        return None;
-    }
-    TASKS.lock().by_kthread.get(&k).cloned()
+    sched::current_thread()?.user_thread()?.downcast::<Thread>().ok()
 }
 
 /// The live thread with id `tid` (tkill, tgkill, kill of a thread id).
@@ -345,21 +341,17 @@ fn register(t: &Arc<Thread>) {
     TASKS.lock().by_tid.insert(t.tid(), t.clone());
 }
 
-fn tasks_insert(k: u64, t: &Arc<Thread>) {
-    TASKS.lock().by_kthread.insert(k, t.clone());
-}
-
-/// The thread leaves both maps (its end). SX-2: a thread that is not the leader gives its numbers in the pid
-/// namespaces back (`release_task` of a non-leader); the leader's are the process's, given back at the reap.
+/// The thread leaves the table and its scheduler thread stops naming it (its end). SX-2: a thread that is not the
+/// leader gives its numbers in the pid namespaces back (`release_task` of a non-leader); the leader's are the
+/// process's, given back at the reap.
 pub(crate) fn unregister(t: &Thread) {
+    if let Some(k) = t.sched_thread() {
+        k.user_thread_left();
+    }
     let mut g = TASKS.lock();
     let mine = g.by_tid.get(&t.tid()).is_some_and(|x| core::ptr::eq(&**x, t));
     if mine {
         g.by_tid.remove(&t.tid());
-    }
-    let k = t.kthread();
-    if g.by_kthread.get(&k).is_some_and(|x| core::ptr::eq(&**x, t)) {
-        g.by_kthread.remove(&k);
     }
     drop(g);
     if mine && t.tid() != t.group.tgid {
@@ -418,14 +410,24 @@ pub(crate) fn release_tid_words(t: &Thread, p: &Arc<Process>, others_see_it: boo
     }
 }
 
-/// Starts thread `t` of `p`'s group in user mode at `ctx`. `fpu`: the creator's vector registers (fork and
-/// clone copy them, Linux `fpu_clone`); `segs`: its selectors and TLS slots (AB-10a, `copy_thread`; None for a
-/// new program); `child_settid`: CLONE_CHILD_SETTID's address in the new memory.
-/// `attrs_from`: the creator's kernel thread (fork and clone: its nice, policy and affinity go to the new thread
-/// before it runs user code, SC-6 `copy_attrs`; 0 for programs the kernel starts). `creator`: the cloning
-/// thread when `t` joins its group (CLONE_THREAD; SX-1 seccomp resync), else None.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn start(p: &Arc<Process>, t: Arc<Thread>, ctx: UserContext, fpu: Option<RegDump>, segs: Option<hal::entry::segs::Snapshot>, child_settid: u64, attrs_from: u64, creator: Option<&Thread>) -> Result<(), SpawnError> {
+/// How a new thread enters user mode (`start`).
+pub(crate) struct Start {
+    pub(crate) ctx: UserContext,
+    /// The creator's vector registers (fork and clone copy them, Linux `fpu_clone`).
+    pub(crate) fpu: Option<RegDump>,
+    /// Its selectors and TLS slots (AB-10a, `copy_thread`; None for a new program).
+    pub(crate) segs: Option<hal::entry::segs::Snapshot>,
+    /// CLONE_CHILD_SETTID's address in the new memory.
+    pub(crate) child_settid: u64,
+    /// The creator's kernel thread (fork and clone: its nice, policy and affinity go to the new thread before it
+    /// runs user code, SC-6 `copy_attrs`; 0 for programs the kernel starts).
+    pub(crate) attrs_from: u64,
+}
+
+/// Starts thread `t` of `p`'s group in user mode as `s` says. `creator`: the cloning thread when `t` joins its
+/// group (CLONE_THREAD; SX-1 seccomp resync), else None.
+pub(crate) fn start(p: &Arc<Process>, t: Arc<Thread>, s: Start, creator: Option<&Thread>) -> Result<(), SpawnError> {
+    let Start { ctx, fpu, segs, child_settid, attrs_from } = s;
     p.group().add_thread(&t, creator)?;
     // Before the thread runs and before its creator returns: no call of either sees the table as one thread's.
     t.count_on(&p.fds);
@@ -435,8 +437,8 @@ pub(crate) fn start(p: &Arc<Process>, t: Arc<Thread>, ctx: UserContext, fpu: Opt
     // program in front, B4) reaches it from its first instruction.
     match sched::spawn_in_group(&p.name, p.group().class, p.pid as u64, move || run(tc, ctx, fpu, segs, child_settid, attrs_from != 0)) {
         Ok(h) => {
-            // Only the thread itself enters `TASKS` (in `run`): a spawner inserting it could put back one that
-            // already ended. Kicks need only the id.
+            // Only the thread itself names itself on its scheduler thread (in `run`): a spawner doing it could
+            // name one that already ended. Kicks need only the id.
             t.set_kthread(h.id(), Some(h.thread().clone()));
             if attrs_from != 0 {
                 // SC-6: nice, policy and affinity of the creator (Linux `sched_fork` + the mask `dup_task_struct`
@@ -466,11 +468,13 @@ fn run(t: Arc<Thread>, mut ctx: UserContext, fpu: Option<RegDump>, segs: Option<
         let _ = t.attrs_ready.wait_timeout(1_000_000_000);
     }
     t.set_kthread(k, sched::current_thread());
-    // SELFOPT-1: the ids a sample names this thread by (read lock-free in the sampling interrupt).
+    // SELFOPT-1: the ids a sample names this thread by (read lock-free in the sampling interrupt). From here on
+    // `current_thread` finds it, until `unregister`.
     if let Some(s) = t.sched_thread() {
         s.set_user_ids(t.group.tgid, t.tid());
+        let weak: alloc::sync::Weak<Thread> = Arc::downgrade(&t);
+        s.set_user_thread(weak);
     }
-    tasks_insert(k, &t);
     t.group.note_kthread(k);
     // Held at spawn: wait for `release` (or a kill). A Normal-class thread may wait for that (B4).
     t.group.wait_go();

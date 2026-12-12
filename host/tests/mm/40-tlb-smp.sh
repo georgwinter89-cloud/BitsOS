@@ -3,6 +3,10 @@
 # MM-6 (+ MM-5b's fork): the TLB shootdown ktests (and every other MM test) with 16 CPUs, once with PCID and once with the CPU's
 # PCID/INVPCID hidden (`-cpu host,-pcid,-invpcid`: every switch flushes, full kernel flushes toggle CR4.PGE),
 # each ROUNDS times (default 2): the storm is a race test, one green run proves little. Functional checks only.
+# proves: the TLB shootdown and every other MM ktest pass with 16 CPUs, with PCID and with PCID and INVPCID hidden, in each round
+# run: fullrun
+# vcpus: 16
+# mem: 4G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mm-40-tlb-smp}"

@@ -59,6 +59,7 @@ impl App {
                 self.settings_live = false;
                 self.absicht_sent.clear();
                 self.sofa.keys_sent = false;
+                self.anim_page.sent = None;
                 self.page_dialogs_drop(None, "der Einstellungsdienst antwortet nicht");
             }
         }
@@ -96,7 +97,7 @@ impl App {
             // WY-11: a new pointer size: a new image (the scale changes it by itself) and the programs' XCURSOR_SIZE.
             if t.cursor_size != self.cursor.size {
                 self.cursor.size = t.cursor_size;
-                crate::terminal::cursor_env(|k| std::env::var(k).ok(), &mut self.spawn_env, t.cursor_size);
+                crate::terminal::cursor_env(crate::report::env, &mut self.spawn_env, t.cursor_size);
             }
             eprintln!(
                 "bitscomp: theme applied ({why}): mode={} accent={} scale={} layout address={} favourites={} workspaces={} sidebar={} status={}",
@@ -121,6 +122,8 @@ impl App {
             self.layout_dirty = true;
         }
         self.sofa_apply();
+        // AS-1: the chosen animation set and the tempo, from the next frame on.
+        self.anim_apply();
         // WY-5b: foot.ini follows (only rewritten when its text changes), running terminals follow the mode.
         self.foot_sync();
         self.chrome_dirty();

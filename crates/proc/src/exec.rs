@@ -179,6 +179,52 @@ fn open_exec(p: &Process, c: &Ctx<'_>, t: ExecTarget) -> Result<(Path, Arc<dyn v
     Ok((path, f, deny))
 }
 
+/// linux-7.3.1/fs/exec.c:1643 `bprm_fill_uid`: the ids a set-id program file gives. None where `mnt_may_suid`
+/// says no (a nosuid mount, a mount of another mount namespace, a file system made in a user namespace the caller
+/// is not in), under no_new_privs, when the exec permission is gone, or when the file's owner or group has no name
+/// in the caller's user namespace (so a user namespace's root never runs a set-id file as its owner).
+fn fill_uid(p: &Process, t: &Thread, c: &Ctx<'_>, file: &Path) -> crate::cred::FileIds {
+    use crate::ns::user::MapKind;
+    use vfs::abi::{S_ISGID, S_ISUID, S_IXGRP};
+    let none = crate::cred::FileIds::default();
+    let meta = &file.dentry.inode.meta;
+    if !may_suid(p, file) || t.prctl().no_new_privs() || meta.mode() & (S_ISUID | S_ISGID) == 0 {
+        return none;
+    }
+    // Mode, owner and the exec permission again under the inode's lock (BitsOS: the super block's names lock,
+    // which `Ctx::setattr` holds): chown clears S_ISUID there while it sets the owner, so an exec beside it never
+    // pairs the old mode with the new owner (CVE-2015-3339, Linux's "atomically reload" in bprm_fill_uid).
+    let (mode, uid, gid, allowed) = {
+        let _g = file.dentry.sb.lock_names();
+        (meta.mode(), meta.uid(), meta.gid(), file.dentry.inode.permission(c.cred, vfs::inode::MAY_EXEC).is_ok())
+    };
+    if !allowed {
+        return none;
+    }
+    let ns = &p.cred().user_ns;
+    if ns.from_kernel(MapKind::Uid, uid).is_none() || ns.from_kernel(MapKind::Gid, gid).is_none() {
+        return none;
+    }
+    crate::cred::FileIds {
+        uid: (mode & S_ISUID != 0).then_some(uid),
+        gid: (mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP).then_some(gid),
+    }
+}
+
+/// linux-7.3.1/fs/namespace.c:6669 `mnt_may_suid`: not nosuid, attached in the caller's mount namespace
+/// (`check_mnt`: a mount reached through an fd or /proc/<pid>/root of another namespace counts as nosuid), and its
+/// file system's user namespace is the caller's or above it (`current_in_userns(sb->s_user_ns)`).
+fn may_suid(p: &Process, file: &Path) -> bool {
+    if file.nosuid() || !p.mount_ns().check_mnt(&file.mnt) {
+        return false;
+    }
+    match file.dentry.sb.owner() {
+        None => true,
+        // `fs_owner` sets only user namespaces; anything else is no namespace the caller is in.
+        Some(o) => o.downcast::<crate::ns::user::UserNs>().is_ok_and(|ns| ns.is_ancestor_of(&p.cred().user_ns)),
+    }
+}
+
 /// linux-7.3.1/fs/exec.c:1359 `would_dump`: a program file the caller may not read makes the new image
 /// non-dumpable (`BINPRM_FLAGS_ENFORCE_NONDUMP`, then `suid_dumpable` 0 in `begin_new_exec` :1267), and the
 /// exec user namespace climbs to the first one privileged over the file, so a namespace's owner cannot read
@@ -368,6 +414,8 @@ pub fn execve(p: &Arc<Process>, t: &Arc<Thread>, ctx: &mut UserContext, r: &Exec
     let fname = filename(r.dirfd, &r.path);
     let mut argv = r.argv.clone();
     let OpenedProgram { mut file, mut f, mut deny } = opened;
+    // PM-3: the file execve named (a package's script too, not only its interpreter) decides the program id.
+    let named = file.clone();
     // `BINPRM_FLAGS_PATH_INACCESSIBLE` (linux-7.3.1/fs/exec.c:1551): the name a script's interpreter would get,
     // /dev/fd/N/..., dies with the close-on-exec fd N, so a script there is ENOENT (fs/binfmt_script.c:93).
     let path_inaccessible = r.dirfd != AT_FDCWD && r.path.first() != Some(&b'/') && p.fds.cloexec(r.dirfd as u32 as usize).unwrap_or(false);
@@ -424,7 +472,8 @@ pub fn execve(p: &Arc<Process>, t: &Arc<Thread>, ctx: &mut UserContext, r: &Exec
             Some((ip, ifile, ie, _ideny))
         }
     };
-    let stack = image::stack_size(p.limits.get(uapi::ab::rlimit::RLIMIT_STACK).map_or(uapi::ab::exec::STACK_RLIMIT, |l| l.cur));
+    let rlim_stack = p.limits.get(uapi::ab::rlimit::RLIMIT_STACK).map_or(uapi::ab::exec::STACK_RLIMIT, |l| l.cur);
+    let stack = image::stack_size(rlim_stack);
     let mm = AddressSpace::with_fill(mm::Fill::OnFault).map_err(|_| ENOMEM)?;
     let mut a: Vec<&[u8]> = Vec::new();
     a.try_reserve(argv.len()).map_err(|_| ENOMEM)?;
@@ -434,9 +483,25 @@ pub fn execve(p: &Arc<Process>, t: &Arc<Thread>, ctx: &mut UserContext, r: &Exec
     e.extend(r.envp.iter());
     let prog = image::Image { src: image::Source::File { path: &file, file: &*f }, elf: &elf };
     let iimg = interp.as_ref().map(|(ip, ifile, ie, _)| image::Image { src: image::Source::File { path: ip, file: &**ifile }, elf: ie });
-    // AB-13: the ids the new image gets (`cap_bprm_creds_from_file`); auxv shows them.
-    let cred = Arc::new(p.cred().for_exec());
-    let mut l = image::load(&mm, &prog, iimg.as_ref(), stack, &fname, &a, &e, &cred).map_err(|e| match e {
+    // AB-13: the ids the new image gets (`cap_bprm_creds_from_file`); auxv shows them. STB: a set-id program
+    // (the last file, so a script's own bits count for nothing) gives its owner, as `bprm_fill_uid`.
+    // `check_unsafe_exec` is asked only when the file gives ids (its walk over all processes costs).
+    let ids = fill_uid(p, t, &c, &file);
+    // `bprm->per_clear`: the file gave ids (also when LSM_UNSAFE_SHARE takes them back below).
+    let per_clear = ids != crate::cred::FileIds::default();
+    let unsafe_share = per_clear && crate::fs_shared(&t.fs(p), p.pid);
+    let crate::cred::ExecCred { cred, secure } = p.cred().for_exec(ids, unsafe_share);
+    let cred = Arc::new(cred);
+    // `begin_new_exec` (:1267) decides dumpable by the new effective and real ids, not by `secureexec`.
+    let setid = cred.euid != cred.uid || cred.egid != cred.gid;
+    // `begin_new_exec` (:1252): a secure exec lays out its memory with RLIMIT_STACK at most _STK_LIM, so the
+    // caller's `ulimit -s unlimited` does not move a set-uid program's mmap area. The stack itself (`stack` above,
+    // and the argument space) was sized before, as Linux sizes it before the clamp.
+    let rlim_stack = if secure { rlim_stack.min(uapi::ab::exec::STACK_RLIMIT) } else { rlim_stack };
+    // W53 AS: the layout is decided with the personality a set-id exec has already cleared (`begin_new_exec`
+    // comes before binfmt_elf's PF_RANDOMIZE); the thread's own is cleared below, past the point of no return.
+    let ex = crate::aslr::Exec::new(crate::aslr::exec_personality(t.prctl().personality(), per_clear), rlim_stack);
+    let mut l = image::load(&mm, &prog, iimg.as_ref(), stack, &image::Strings { execfn: &fname, argv: &a, envp: &e }, &cred, secure, &ex).map_err(|e| match e {
         SpawnError::NotExecutable(why) => {
             klog::event!(Info, "proc", "exec.not_loadable", pid = p.pid, path = String::from_utf8_lossy(&fname).as_ref(), why = why);
             ENOEXEC
@@ -462,6 +527,8 @@ pub fn execve(p: &Arc<Process>, t: &Arc<Thread>, ctx: &mut UserContext, r: &Exec
     drop(f);
     let exe = String::from_utf8_lossy(&c.ns.path_of(&c.root, &file).unwrap_or_else(|| fname.clone())).into_owned();
     let exe_path = file.clone();
+    let program = crate::program_id::at_exec(&exe, p.program, &named);
+    drop(named);
     drop(c);
     // Everything that can fail is done before the caller changes: the argv copy for /proc and an own fd table
     // when another process shares this one (taken now; checked again after de_thread below).
@@ -521,7 +588,8 @@ pub fn execve(p: &Arc<Process>, t: &Arc<Thread>, ctx: &mut UserContext, r: &Exec
     // image's, which its only thread now shares.
     let fs = t.fs(p);
     // AB-10a: the new address space has no LDT (`destroy_context_ldt` with the old mm).
-    let new = crate::make_image(p.pid, name, exe, args, p.program, &cred, Arc::new(mm), fds, fs, p.ns.clone(), g.clone(), hal::entry::segs::LdtSlot::new(), exec_user_ns);
+    let r = crate::Resources { mm: Arc::new(mm), ldt: hal::entry::segs::LdtSlot::new(), fds, fs, ns: p.ns.clone(), exec_user_ns };
+    let new = crate::make_image(p.pid, crate::Exe { name, path: exe, argv: args, program, mcp: p.mcp }, &cred, r, g.clone());
     t.set_own_fs(None);
     // `unshare_files` gave the image a table of its own: this thread is its one user.
     if !Arc::ptr_eq(&new.fds, &p.fds) {
@@ -532,8 +600,14 @@ pub fn execve(p: &Arc<Process>, t: &Arc<Thread>, ctx: &mut UserContext, r: &Exec
     new.mm.set_thp_disabled(new.mm_flags.thp_disabled());
     // `begin_new_exec` (:1267): dumpable again only when the program was readable and the effective ids are the
     // real ones (else `suid_dumpable`, 0).
-    if cred.euid != cred.uid || cred.egid != cred.gid {
+    if per_clear {
         t.prctl().clear_personality_on_setid();
+    }
+    if secure {
+        // "Make sure parent cannot signal privileged process" (`begin_new_exec` :1246).
+        t.prctl().set_pdeath_signal(0);
+    }
+    if setid {
         new.mm_flags.set_dumpable(0);
     }
     if nondump {
@@ -568,7 +642,7 @@ pub fn execve(p: &Arc<Process>, t: &Arc<Thread>, ctx: &mut UserContext, r: &Exec
     crate::perf_hook::image(&new, t.tid());
     EXECS.inc();
     vfs::preload::exec_started(new.pid, &new.ns, &preload.0, &preload.1, preload.2.as_ref());
-    // DB2: a set-id file is noted though V2 runs it with the caller's ids (no set-id exec yet).
+    // DB2: a set-id file is noted (STB: it ran with the ids `fill_uid` gave).
     vfs::access::exec(new.pid, new.uid, &preload.1, preload.1.dentry.inode.meta.mode() & 0o6000 != 0);
     crate::tree::on_exec(&new);
     klog::event!(Info, "proc", "exec", pid = new.pid, path = new.path.as_str(), entry = klog::Hex(l.entry), pie = elf.is_pie, bias = klog::Hex(l.bias), interp_base = klog::Hex(l.interp_base), argc = argv.len());

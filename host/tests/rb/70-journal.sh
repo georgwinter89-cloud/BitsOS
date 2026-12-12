@@ -10,9 +10,15 @@
 # Needs init to start /bin/bitsjournal (RB-8's change request 1): without it SKIP, or RED with
 # RB8_REQUIRE=1 (the desk's merge gate: a missing CR 1/CR 2 must not pass silently).
 # Ports: RB's range (BITSOS_PORT_LO, default 23000): MCP LO+140, HTTP LO+150.
+# proves: the journal finds a program's connections by time and field, keeps them across a Reload and boots, and drops what is past its retention
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 for t in python3 mcopy mkfs.fat; do command -v $t >/dev/null || { echo "SKIP: $t missing"; exit 0; }; done
 if ! grep -q "bitsjournal" user/init/src/main.rs; then
     if [ "${RB8_REQUIRE:-0}" = 1 ]; then echo "RED: init does not start bitsjournal (RB-8's CR 1 missing, plan/spec/robustness.md §8)"; exit 1; fi
@@ -33,7 +39,7 @@ TOKEN="rb8-scenario-token-3d1f"
 NAME=rb-journal
 IMG="target/xtask/$NAME.img"
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64" > "$RUN_DIR/image.out" 2>&1 \
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64" > "$RUN_DIR/image.out" 2>&1 \
     || { tail -20 "$RUN_DIR/image.out"; exit 1; }
 kib=$(( $(stat -c %s "$IMG") / 1024 + 700 * 1024 ))
 rm -f "$IMG"

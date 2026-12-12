@@ -65,7 +65,10 @@ impl WorkspaceStore {
                 file = "workspaces/journal.jsonl",
                 dropped_bytes = b.len() - good
             );
-            let _ = crate::util::write_atomic(&p, &b[..good], true);
+            // Not cut: the next line appended after the torn one is cut with it at the next start.
+            if let Err(e) = crate::util::write_atomic(&p, &b[..good], true) {
+                crate::event!("warn", "recover.torn_tail_kept", file = "workspaces/journal.jsonl", error = e.to_string());
+            }
         }
     }
 
@@ -75,18 +78,16 @@ impl WorkspaceStore {
             .then(|| self.dir.join(format!("{id}.json")))
     }
 
+    /// The workspace `id`; None when there is none. One whose file cannot be read or parsed is None too, said.
     pub fn get(&self, id: &str) -> Option<Workspace> {
-        let b = fs::read(self.path(id)?).ok()?;
-        serde_json::from_slice(&b).ok()
+        read_workspace(&self.path(id)?)
     }
 
     pub fn list(&self) -> Vec<Workspace> {
-        let mut v: Vec<Workspace> = fs::read_dir(&self.dir)
+        let mut v: Vec<Workspace> = crate::util::entries(&self.dir)
             .into_iter()
-            .flatten()
-            .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
-            .filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
+            .filter_map(|e| read_workspace(&e.path()))
             .collect();
         v.sort_by(|a: &Workspace, b: &Workspace| b.pinned.cmp(&a.pinned).then(b.last_used.cmp(&a.last_used)));
         v
@@ -113,7 +114,15 @@ impl WorkspaceStore {
 
     fn save_locked(&self, ws: &Workspace, op: &str) -> std::io::Result<()> {
         let path = self.path(&ws.id).ok_or_else(|| std::io::Error::other("bad id"))?;
-        let before = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        // A new workspace has no before; one that cannot be read has none either, said (undo cannot restore it).
+        let before = match fs::read(&path) {
+            Ok(b) => serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| crate::event!("warn", "workspace.corrupt", workspace = ws.id, error = e.to_string())).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                crate::event!("warn", "workspace.unreadable", workspace = ws.id, error = e.to_string());
+                None
+            }
+        };
         self.journal(
             serde_json::json!({ "ts": crate::util::now_secs(), "op": op, "workspace": ws.id, "before": before }),
         )?;
@@ -148,26 +157,35 @@ impl WorkspaceStore {
                 w.dismissed.retain(|d| d != doc);
                 if w.items.len() + w.dismissed.len() != before {
                     n += 1;
-                    let _ = t.save(&w, "forget_document");
+                    // decision for Georg, cleanup-survey.md: a forget that is not saved brings the document
+                    // back into this workspace at the next start, and the caller is not told.
+                    if let Err(e) = t.save(&w, "forget_document") {
+                        crate::event!("warn", "forget.unsaved", workspace = w.id, error = e.to_string());
+                    }
                 }
             }
             n
         })
+        // Poisoned only by a panic, which its message reported.
         .unwrap_or(0)
     }
 
     pub fn wipe(&self) -> usize {
         let _g = self.lock.lock();
-        let mut n = 0;
-        for e in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            if fs::remove_file(e.path()).is_ok() {
-                n += 1;
+        let (mut n, mut failed) = (0, 0);
+        for e in crate::util::entries(&self.dir) {
+            match fs::remove_file(e.path()) {
+                Ok(()) => n += 1,
+                Err(_) => failed += 1,
             }
+        }
+        if failed > 0 {
+            crate::event!("warn", "forget.left_behind", count = failed);
         }
         n
     }
 
-    /// Entries in the journal (the identity tests check that every change appends exactly one).
+    /// Entries in the journal (the identity tests check that every change appends exactly one); none yet is 0.
     pub fn journal_lines(&self) -> usize {
         fs::File::open(self.dir.join("journal.jsonl")).map(|f| std::io::BufReader::new(f).lines().count()).unwrap_or(0)
     }
@@ -194,6 +212,19 @@ impl Txn<'_> {
     pub fn save(&self, ws: &Workspace, op: &str) -> std::io::Result<()> {
         self.st.save_locked(ws, op)
     }
+}
+
+/// A workspace file: None when it is not there; one that cannot be read or parsed is None too, said.
+fn read_workspace(p: &std::path::Path) -> Option<Workspace> {
+    let b = match fs::read(p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            crate::event!("warn", "workspace.unreadable", file = p.display().to_string(), error = e.to_string());
+            return None;
+        }
+    };
+    serde_json::from_slice(&b).map_err(|e| crate::event!("warn", "workspace.corrupt", file = p.display().to_string(), error = e.to_string())).ok()
 }
 
 #[cfg(test)]

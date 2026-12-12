@@ -91,7 +91,17 @@ pub fn gc(st: &Store) -> Result<Collected, String> {
             fsx::rename(&st.pkg(&name), &t)?;
             fsx::remove_tree(&t)?;
             let d = st.data_dir(&name);
-            if std::fs::read_dir(&d).map(|mut r| r.next().is_none()).unwrap_or(false) {
+            // Only an empty folder goes; one that cannot be looked into stays (said).
+            let empty = match std::fs::read_dir(&d) {
+                Ok(mut r) => r.next().is_none(),
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        fsx::io_event("gc.data_unreadable", &d, &e);
+                    }
+                    false
+                }
+            };
+            if empty {
                 fsx::remove_tree(&d)?;
             }
             c.empty_packages.push(name);

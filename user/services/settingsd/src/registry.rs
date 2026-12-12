@@ -1,4 +1,4 @@
-//! The registry: key definitions, current values, the journal, namespace owners and watchers. One instance
+//! The registry: key definitions, current values, the journal, owners (`owners.rs`) and watchers. One instance
 //! behind a mutex serves every client. Changes are in `change.rs`, files and the fallback in `sync.rs`.
 
 use crate::builtin;
@@ -48,15 +48,13 @@ pub struct Registry {
     /// Values found in files for keys nobody registered (yet): kept and written back unchanged.
     pub(crate) orphans: BTreeMap<String, Value>,
     pub(crate) journal: Journal,
-    /// Namespace (first segment) -> the owner that defines keys in it (shared namespaces are not listed).
-    pub(crate) owners: BTreeMap<String, String>,
-    /// Secret key -> the program it belongs to (`owners.rs`); kept in `owners.list`, also for keys whose owner
-    /// has not registered again since the start.
-    pub(crate) secrets: Records,
+    /// Owner name -> its program, namespace -> its owner, and secret key -> its owner (`owners.rs`); kept in
+    /// `owners.list`, also for owners that have not registered again since the start.
+    pub(crate) records: Records,
     /// The providers whose keys settingsd made from the list `ai.providers` (`providers.rs`).
     pub(crate) made: BTreeSet<String>,
-    /// Where the system's own programs live (settingsd's directory): `builtin::HOLDERS` are looked for
-    /// here.
+    /// Where the system's own programs live (settingsd's directory): the provider keys' program `assist` and
+    /// the compositor of a host are looked for here.
     pub(crate) sysdir: Option<PathBuf>,
     /// The kernel's word on who holds the screen (`vouch.rs`: whose `confirmed` is Georg's own yes).
     pub(crate) holder: crate::vouch::Holder,
@@ -78,8 +76,15 @@ pub struct Registry {
     /// busy; the plain line at the resync says how long it waited.
     pub(crate) busy_since: Option<Instant>,
     pub(crate) busy_seen: Option<Instant>,
-    /// How long that wait lasts at most (`sync::BUSY_MAX`; tests shorten it).
+    /// How long that wait lasts at most (`sync::BUSY_MAX`; tests shorten it), and the wait for the kernel's write
+    /// decision too.
     pub(crate) busy_max: Duration,
+    /// Since when the fallback waits for the kernel to decide whether the stick may be written (boot: settingsd
+    /// starts before that decision).
+    pub(crate) deciding_since: Option<Instant>,
+    /// AS-3: the animation sets bitscomp refused, with their reasons (`animset.rs`; in memory only: bitscomp says
+    /// it again at every start).
+    pub(crate) animset_refused: Vec<crate::animset::Refused>,
 }
 
 pub fn now_ms() -> u64 {
@@ -105,10 +110,9 @@ impl Registry {
             values: BTreeMap::new(),
             orphans: BTreeMap::new(),
             journal: Journal::default(),
-            owners: BTreeMap::new(),
-            secrets: Records::new(),
+            records: Records::default(),
             made: BTreeSet::new(),
-            sysdir: std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)),
+            sysdir: sysdir(&ev),
             holder: Arc::new(crate::vouch::holder_file),
             pending: BTreeSet::new(),
             watches: Arc::new(Mutex::new(Vec::new())),
@@ -122,6 +126,8 @@ impl Registry {
             busy_since: None,
             busy_seen: None,
             busy_max: crate::sync::BUSY_MAX,
+            deciding_since: None,
+            animset_refused: Vec::new(),
         };
         for d in builtin::all() {
             match d.validate() {
@@ -130,6 +136,9 @@ impl Registry {
                 }
                 Err(e) => r.ev.emit(Level::Error, "builtin.bad", &format!("key={} reason={}", d.name, q(&e))),
             }
+        }
+        if let Some(Err(e)) = builtin::cpuinfo() {
+            r.ev.emit(Level::Warn, "builtin.cpuinfo_unreadable", &format!("error={}; kernel.cpu_policy left out", q(&e)));
         }
         r.load();
         r.settle_load();
@@ -154,8 +163,7 @@ impl Registry {
             values: self.values.clone(),
             orphans: self.orphans.clone(),
             journal: self.journal.clone(),
-            owners: self.owners.clone(),
-            secrets: self.secrets.clone(),
+            records: self.records.clone(),
             made: self.made.clone(),
             sysdir: self.sysdir.clone(),
             holder: self.holder.clone(),
@@ -171,6 +179,8 @@ impl Registry {
             busy_since: self.busy_since,
             busy_seen: self.busy_seen,
             busy_max: self.busy_max,
+            deciding_since: self.deciding_since,
+            animset_refused: self.animset_refused.clone(),
         }
     }
 
@@ -234,7 +244,7 @@ impl Registry {
     pub fn describe(&self, key: &str) -> Result<Json, Error> {
         let d = self.def(key)?;
         let mut j = d.describe(self.values.get(key));
-        if let Some(b) = self.secrets.get(key) {
+        if let Some(b) = self.records.of_secret(key) {
             j = j.with("owner_program", b.exe.as_str());
         }
         Ok(Json::obj().with("ok", true).with("key", j))
@@ -299,13 +309,13 @@ impl Registry {
             .with("changed", self.values.len())
             .with("journal", self.journal.entries.len())
             .with("pending", self.pending.len())
-            .with("watchers", self.watches.lock().unwrap_or_else(|p| p.into_inner()).len())
+            .with("watchers", crate::lock(&self.watches).len())
     }
 
     pub fn watch(&self, prefix: &str) -> (Receiver<String>, Arc<AtomicBool>) {
         let (tx, rx) = sync_channel(WATCH_QUEUE);
         let lagged = Arc::new(AtomicBool::new(false));
-        self.watches.lock().unwrap_or_else(|p| p.into_inner()).push(Watch {
+        crate::lock(&self.watches).push(Watch {
             prefix: prefix.to_string(),
             tx,
             lagged: lagged.clone(),
@@ -316,7 +326,7 @@ impl Registry {
     /// Tells every watcher of `key`; drops watchers that went away. Returns how many were told.
     pub(crate) fn notify(&self, key: &str, line: &str) -> usize {
         let mut told = 0;
-        self.watches.lock().unwrap_or_else(|p| p.into_inner()).retain(|w| {
+        crate::lock(&self.watches).retain(|w| {
             if !under(key, &w.prefix) {
                 return true;
             }
@@ -343,7 +353,7 @@ impl Registry {
             .with("owner", owner)
             .with("keys", keys.iter().map(|k| Json::from(k.as_str())).collect::<Vec<_>>())
             .to_text();
-        self.watches.lock().unwrap_or_else(|p| p.into_inner()).retain(|w| {
+        crate::lock(&self.watches).retain(|w| {
             if !keys.iter().any(|k| under(k, &w.prefix)) {
                 return true;
             }
@@ -361,9 +371,7 @@ impl Registry {
     /// Registers keys of `owner` (a service at its start). All or nothing. `peer` is who asks: a secret
     /// becomes that program's (`owners.rs`).
     pub fn register(&mut self, owner: &str, defs: Vec<KeyDef>, peer: &Peer) -> Result<Json, Error> {
-        if owner.is_empty()
-            || !owner.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-        {
+        if !key::valid_owner(owner) {
             return Err(err("bad_request", "owner: want a lower-case service name"));
         }
         let names: BTreeSet<&str> = defs.iter().map(|d| d.name.as_str()).collect();
@@ -381,12 +389,6 @@ impl Registry {
             let ns = key::group(&d.name);
             if owner != "settingsd" && builtin::RESERVED.contains(&ns) {
                 return Err(err("not_owner", format!("{}: namespace {ns} belongs to settingsd", d.name)));
-            }
-            if !builtin::SHARED.contains(&ns)
-                && let Some(o) = self.owners.get(ns)
-                && o != owner
-            {
-                return Err(err("not_owner", format!("{}: namespace {ns} belongs to {o}", d.name)));
             }
             if let Some(old) = self.defs.get(&d.name)
                 && old.owner != owner
@@ -407,10 +409,6 @@ impl Registry {
         let all: BTreeSet<String> = defs.iter().map(|d| d.name.clone()).collect();
         let mut touched = BTreeSet::new();
         for d in defs {
-            let ns = key::group(&d.name).to_string();
-            if !builtin::SHARED.contains(&ns.as_str()) {
-                self.owners.insert(ns, owner.to_string());
-            }
             let raw = self.orphans.remove(&d.name).or_else(|| self.values.remove(&d.name));
             if let Some(raw) = raw {
                 match self.coerce(&d, &raw) {
@@ -439,10 +437,20 @@ impl Registry {
             return Err(err("not_owner", "built-in keys stay"));
         }
         self.check_owner("unregister", owner, peer)?;
+        if self.bound(owner).is_none() && self.defs.values().any(|d| d.owner == owner) {
+            return Err(self.refuse("unregister", "-", owner, peer, format!("{owner}: no program registered under this name")));
+        }
         let keys: BTreeSet<String> =
             self.defs.values().filter(|d| d.owner == owner && under(&d.name, prefix)).map(|d| d.name.clone()).collect();
         if keys.is_empty() {
             return Err(err("unknown_key", format!("{owner} has no keys below {prefix:?}")));
+        }
+        // The rules of `rules.rs` hold for taking keys away as for bringing them: the AI's keys are nobody's
+        // to remove, a system setting is root's (a record root made admits every user of its program).
+        for k in &keys {
+            if let Err(why) = crate::rules::may_own(k, peer) {
+                return Err(self.refuse("unregister", k, owner, peer, format!("{k}: {why}")));
+            }
         }
         for k in &keys {
             self.defs.remove(k);
@@ -454,14 +462,13 @@ impl Registry {
                 self.orphans.insert(k.clone(), v);
             }
         }
-        self.release_namespaces();
         if forget {
             let hs = keys.iter().cloned().collect();
             if self.journal.forget(&hs) {
                 self.rewrite_journal();
             }
             self.rewrite_groups(&keys);
-            self.forget_records(&keys);
+            self.forget_records(owner, &keys);
         }
         self.ev.emit(
             Level::Info,
@@ -472,15 +479,22 @@ impl Registry {
         Ok(Json::obj().with("ok", true).with("removed", keys.len()))
     }
 
-    /// A namespace is its owner's while the owner has a key in it.
-    pub(crate) fn release_namespaces(&mut self) {
-        let defs = &self.defs;
-        self.owners.retain(|ns, o| defs.values().any(|d| d.owner == *o && key::group(&d.name) == ns));
-    }
-
     /// A value from a file in the key's normal form; None = the default (not stored).
     pub(crate) fn coerce(&self, d: &KeyDef, raw: &Value) -> Result<Option<Value>, String> {
-        let v = d.ty.check(raw.clone()).or_else(|_| d.ty.parse_text(&raw.show()))?;
+        let v = d.ty.check(raw.clone()).or_else(|_| d.ty.parse_text(&raw.show()));
+        let v = v.or_else(|e| crate::animset::kept(d, raw).ok_or(e))?;
         Ok(if v == d.default { None } else { Some(v) })
+    }
+}
+
+/// settingsd's own directory, where `assist` and a host's compositor are looked for; None (no holder found, said) when the
+/// running program cannot be named.
+fn sysdir(ev: &Events) -> Option<PathBuf> {
+    match std::env::current_exe() {
+        Ok(p) => p.parent().map(PathBuf::from),
+        Err(e) => {
+            ev.emit(Level::Warn, "sysdir.unknown", &format!("error={}; the holders' programs are not found", q(&e.to_string())));
+            None
+        }
     }
 }

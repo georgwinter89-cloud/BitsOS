@@ -167,7 +167,7 @@ pub mod sample {
     use alloc::vec::Vec;
 
     /// An 18-byte descriptor from the raw timing numbers (the encoding `drm_mode_detailed` reverses).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one argument per timing field of the descriptor; the graphics drivers' tests call it this way and stay as they are until the cleanup after the RX 9070 XT round")]
     pub fn dtd(clock_10khz: u16, ha: u32, hb: u32, va: u32, vb: u32, hso: u32, hsw: u32, vso: u32, vsw: u32, misc: u8) -> [u8; 18] {
         let c = clock_10khz.to_le_bytes();
         [

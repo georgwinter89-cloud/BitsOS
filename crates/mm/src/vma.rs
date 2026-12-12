@@ -82,6 +82,9 @@ impl FileRef {
 pub struct VmaFlags {
     /// VM_ACCOUNT: the VMA's pages are charged to the commit (`commit`).
     pub account: bool,
+    /// VM_NORESERVE (MAP_NORESERVE outside overcommit mode 2): never charged, not even when mprotect makes it
+    /// writable later (`smaps` VmFlags `nr`). Kept when the mode changes later, as Linux keeps it.
+    pub noreserve: bool,
     /// VM_DONTCOPY (MADV_DONTFORK): a fork's child does not get it.
     pub dontfork: bool,
     /// VM_WIPEONFORK (MADV_WIPEONFORK): the child gets it empty.
@@ -101,6 +104,10 @@ pub struct VmaFlags {
     pub locked: bool,
     /// VM_LOCKONFAULT (mlock2, MCL_ONFAULT): locked, but filled at the first use.
     pub lock_onfault: bool,
+    /// Linux's `vma->anon_vma` of an anonymous VMA: a private page came in once (`VmaTree::mark_anon`). Kept by
+    /// splits, a fork and mremap, OR-ed by a merge and never compared for one (Linux merges a VMA without an
+    /// anon_vma into one with it). Until then an `mprotect` that takes write away gives the charge back.
+    pub anon_vma: bool,
 }
 
 impl FileRef {
@@ -142,7 +149,8 @@ impl Vma {
             (Some(a), Some(b)) => a.same_object(b) && a.backing.mergeable() && b.pgoff == a.pgoff + (self.end - self.start) / 4096,
             _ => false,
         };
-        self.end == next.start && self.prot == next.prot && self.kind == next.kind && self.flags == next.flags && files
+        let flags = |f: VmaFlags| VmaFlags { anon_vma: false, ..f };
+        self.end == next.start && self.prot == next.prot && self.kind == next.kind && flags(self.flags) == flags(next.flags) && files
     }
     /// An anonymous VMA (no file, no device).
     pub fn anon(start: u64, end: u64, prot: Prot, kind: VmaKind) -> Vma {
@@ -150,6 +158,18 @@ impl Vma {
     }
     pub fn pages(&self) -> u64 {
         (self.end - self.start) / 4096
+    }
+    /// Linux's `is_stack_mapping` (VM_STACK is VM_GROWSDOWN; the main stack is one).
+    pub fn is_stack(&self) -> bool {
+        self.kind == VmaKind::Stack || self.flags.growsdown
+    }
+    /// Linux's `is_data_mapping`: writable, not shared, not a stack (what RLIMIT_DATA and VmData count).
+    pub fn is_data(&self) -> bool {
+        self.data_with(self.prot)
+    }
+    /// Whether the VMA would be a data mapping with `prot` (mprotect's RLIMIT_DATA check).
+    pub fn data_with(&self, prot: Prot) -> bool {
+        is_data_mapping(prot.write, self.file.as_ref().is_some_and(|f| f.shared), self.is_stack())
     }
     /// Private memory (anonymous or a file's private copies): its frames are the program's own and shared
     /// copy-on-write after a fork. Shared file mappings and device mappings are not.
@@ -160,6 +180,12 @@ impl Vma {
     pub fn pgoff_at(&self, addr: u64) -> Option<u64> {
         self.file.as_ref().map(|f| f.pgoff + (addr - self.start) / 4096)
     }
+}
+
+/// Linux's `is_data_mapping` rule, for a VMA (`Vma::data_with`) and for a planned mmap alike: writable, not
+/// shared, not a stack. RLIMIT_DATA and VmData both count by it.
+pub fn is_data_mapping(write: bool, shared: bool, stack: bool) -> bool {
+    write && !shared && !stack
 }
 
 /// The heap had no room for the new entries; nothing changed.
@@ -173,11 +199,17 @@ pub struct VmaTree {
     pages: u64,
     /// The most `pages` ever was (Linux `hiwater_vm`, VmPeak).
     peak: u64,
+    /// Pages of data VMAs (Linux `data_vm`, VmData; `Vma::is_data`), kept by `insert`, `remove` and `update`.
+    data: u64,
 }
 
 impl VmaTree {
     pub const fn new() -> Self {
-        VmaTree { v: Vec::new(), pages: 0, peak: 0 }
+        VmaTree { v: Vec::new(), pages: 0, peak: 0, data: 0 }
+    }
+    /// Pages of data VMAs (VmData / 4 KiB, RLIMIT_DATA's count), without a walk.
+    pub fn data_pages(&self) -> u64 {
+        self.data
     }
     /// Pages of all VMAs (VmSize / 4 KiB), without a walk.
     pub fn pages(&self) -> u64 {
@@ -266,12 +298,27 @@ impl VmaTree {
         let i = self.first_ending_above(vma.start);
         self.pages += vma.pages();
         self.peak = self.peak.max(self.pages);
+        if vma.is_data() {
+            self.data += vma.pages();
+        }
         if let Some(f) = &vma.file {
             f.backing.vma_open();
         }
         self.v.insert(i, vma);
         self.merge_around(i, i);
         Ok(())
+    }
+
+    /// Marks the anonymous VMA containing `addr` as having had a private page (`VmaFlags::anon_vma`, Linux's
+    /// `anon_vma_prepare`): in place, so it cannot fail. File and device VMAs are left alone.
+    pub fn mark_anon(&mut self, addr: u64) {
+        let i = self.first_ending_above(addr);
+        if let Some(x) = self.v.get_mut(i)
+            && x.start <= addr
+            && x.file.is_none()
+        {
+            x.flags.anon_vma = true;
+        }
     }
 
     /// Splits the VMA containing `at` (if `at` lies strictly inside one) into two. Needs room for one entry.
@@ -304,6 +351,9 @@ impl VmaTree {
         let j = self.v.partition_point(|x| x.start < end);
         for x in self.v.drain(i..j) {
             self.pages -= x.pages();
+            if x.is_data() {
+                self.data -= x.pages();
+            }
             if let Some(f) = &x.file {
                 f.backing.vma_close();
             }
@@ -329,9 +379,14 @@ impl VmaTree {
         let i = self.first_ending_above(start);
         let j = self.v.partition_point(|x| x.start < end);
         for x in &mut self.v[i..j] {
-            let (s, e) = (x.start, x.end);
+            let (s, e, was) = (x.start, x.end, x.is_data());
             f(x);
             debug_assert!(x.start == s && x.end == e, "update must not move a VMA's ends (pages would be wrong)");
+            match (was, x.is_data()) {
+                (false, true) => self.data += x.pages(),
+                (true, false) => self.data -= x.pages(),
+                _ => {}
+            }
         }
         self.merge_around(i, j.saturating_sub(1));
         Ok(())
@@ -344,6 +399,7 @@ impl VmaTree {
         while k > lo {
             if self.v[k - 1].joins(&self.v[k]) {
                 self.v[k - 1].end = self.v[k].end;
+                self.v[k - 1].flags.anon_vma |= self.v[k].flags.anon_vma;
                 self.v.remove(k);
             }
             k -= 1;

@@ -74,12 +74,14 @@ pub const RENAME_NOREPLACE: u64 = 1;
 pub const RENAME_EXCHANGE: u64 = 2;
 pub const RENAME_WHITEOUT: u64 = 4;
 
+// access(2)'s mode bits, all three (F_OK, the plain existence check, is 0).
 pub const R_OK: u32 = 4;
 pub const W_OK: u32 = 2;
 pub const X_OK: u32 = 1;
 
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
+pub const S_IXGRP: u32 = 0o010;
 pub const S_ISVTX: u32 = 0o1000;
 pub const S_IFBLK: u32 = 0o060000;
 pub const S_IFSOCK: u32 = 0o140000;

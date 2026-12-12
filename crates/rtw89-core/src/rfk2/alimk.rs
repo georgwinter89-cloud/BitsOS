@@ -27,14 +27,16 @@ const TSSI_PATH_NR: usize = 2;
 /// `_tssi_get_cw_report`'s tries for a report
 const CW_RETRY: u32 = 100;
 
-// Linux: _tssi_hw_tx (rtw8852b_rfk.c:3414); `path` an enum rtw89_rf_path
-#[allow(clippy::too_many_arguments)]
+/// `_tssi_get_cw_report`'s packet count and period for `_tssi_hw_tx`, the only values Linux passes
+const HW_TX_CNT: u32 = 100;
+const HW_TX_PERIOD: u32 = 5000;
+
+// Linux: _tssi_hw_tx (rtw8852b_rfk.c:3414); `path` an enum rtw89_rf_path. Linux's `cnt` and `period`
+// are always HW_TX_CNT and HW_TX_PERIOD here.
 fn tssi_hw_tx<B: Bus + ?Sized>(
     bus: &mut B,
     phy: &Phy,
     path: u32,
-    cnt: u32,
-    period: u32,
     pwr_dbm: u32,
     enable: bool,
     c: &RfkChan,
@@ -59,7 +61,7 @@ fn tssi_hw_tx<B: Bus + ?Sized>(
         )?;
         bb_set_power(bus, pwr_dbm as i32)?;
     }
-    bb_set_pmac_pkt_tx(bus, enable, cnt, period, band_of(c))
+    bb_set_pmac_pkt_tx(bus, enable, HW_TX_CNT, HW_TX_PERIOD, band_of(c))
 }
 
 // Linux: _tssi_backup_bb_registers (rtw8852b_rfk.c:3439)
@@ -114,7 +116,7 @@ fn tssi_get_cw_report<B: Bus + ?Sized>(
         phy_r32(bus, R_TX_COUNTER)?; // tx_counter, then the trigger register only for the log
         phy_r32(bus, TSSI_TRIGGER[p])?;
         let hw_path = if j == 0 { path } else { RF_PATH_ABCD };
-        tssi_hw_tx(bus, phy, hw_path, 100, 5000, pw, true, c)?;
+        tssi_hw_tx(bus, phy, hw_path, pw, true, c)?;
         phy_r32_mask(bus, R_TX_COUNTER, MASKLWORD)?; // only logged
         let mut k = 0;
         while k < CW_RETRY {
@@ -127,11 +129,11 @@ fn tssi_get_cw_report<B: Bus + ?Sized>(
         }
         if k >= CW_RETRY {
             st.push(Rfk2Event::TssiNoReport { path, power: pw });
-            tssi_hw_tx(bus, phy, path, 100, 5000, pw, false, c)?;
+            tssi_hw_tx(bus, phy, path, pw, false, c)?;
             return Ok(None);
         }
         *r = phy_r32_mask(bus, TSSI_CW_RPT_ADDR[p], B_TSSI_CWRPT)?;
-        tssi_hw_tx(bus, phy, path, 100, 5000, pw, false, c)?;
+        tssi_hw_tx(bus, phy, path, pw, false, c)?;
         phy_r32_mask(bus, R_TX_COUNTER, MASKLWORD)?; // only logged
     }
     Ok(Some(rpt))

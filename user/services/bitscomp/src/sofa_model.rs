@@ -13,22 +13,20 @@ use crate::sofa_music::Music;
 pub enum Coll {
     Spiele,
     Windows,
-    YouTube,
     Brave,
     Musik,
     BigPicture,
 }
 
 impl Coll {
-    pub const LIBRARY: [Coll; 6] = [Coll::Spiele, Coll::Windows, Coll::YouTube, Coll::Brave, Coll::Musik, Coll::BigPicture];
-    /// Medien (2.3): the library on these alone, opened on YouTube.
-    pub const MEDIEN: [Coll; 3] = [Coll::YouTube, Coll::Brave, Coll::Musik];
+    pub const LIBRARY: [Coll; 5] = [Coll::Spiele, Coll::Windows, Coll::Brave, Coll::Musik, Coll::BigPicture];
+    /// Medien (2.3): the library on these alone, opened on Brave (YouTube is a web page in it, W67-3).
+    pub const MEDIEN: [Coll; 2] = [Coll::Brave, Coll::Musik];
 
     pub fn title(self) -> &'static str {
         match self {
             Coll::Spiele => "Spiele",
             Coll::Windows => "Windows-Spiele",
-            Coll::YouTube => "YouTube",
             Coll::Brave => "Brave",
             Coll::Musik => "Musik",
             Coll::BigPicture => "Steam Big Picture",
@@ -39,7 +37,6 @@ impl Coll {
         match self {
             Coll::Spiele => "spiele",
             Coll::Windows => "windows",
-            Coll::YouTube => "youtube",
             Coll::Brave => "brave",
             Coll::Musik => "musik",
             Coll::BigPicture => "bigpicture",
@@ -57,7 +54,7 @@ pub enum Act {
     Argv(Vec<String>),
     /// A request to the music player.
     Music { kind: &'static str, name: String },
-    /// Nothing; the German reason (the YouTube tile while other windows exist, decision S1).
+    /// Nothing; the German reason (Brave not installed).
     Refused(&'static str),
 }
 
@@ -86,8 +83,6 @@ pub struct Input<'a> {
     pub play: &'a Book,
     pub favourites: &'a [String],
     pub music: Option<&'a Music>,
-    /// Windows exist (anywhere): the YouTube tile is greyed until Cobalt runs in a window (S1).
-    pub windows: bool,
     pub sort: &'a str,
     pub now: i64,
     /// The local broken-down time of a Unix time (status.rs `tm_of`).
@@ -240,7 +235,6 @@ pub fn tiles(c: Coll, i: &Input) -> Vec<Tile> {
     let mut v: Vec<Tile> = match c {
         Coll::Spiele => ix.entries.iter().filter(|e| is_game(e)).map(|e| game_tile(e, i)).collect(),
         Coll::Windows => ix.entries.iter().filter(|e| matches!(&e.source, Source::Steam(s) if s.proton)).map(|e| game_tile(e, i)).collect(),
-        Coll::YouTube => vec![youtube(i)],
         Coll::Brave => brave(i),
         Coll::Musik => music(i.music),
         Coll::BigPicture => vec![plain("bigpicture", "Steam Big Picture", "Steam auf dem Fernseher", Act::Argv(steam_argv(ix, steamlib::BIG_PICTURE_URL)))],
@@ -249,19 +243,6 @@ pub fn tiles(c: Coll, i: &Input) -> Vec<Tile> {
         sort(&mut v, i.sort);
     }
     v
-}
-
-/// YouTube (Cobalt): greyed "kommt bald" while other windows exist (S1: today's Cobalt ends the desktop).
-pub fn youtube(i: &Input) -> Tile {
-    let there = i.index.entries.iter().any(|e| e.id == "cobalt");
-    let (meta, act) = if !there {
-        ("nicht installiert", Act::Refused("YouTube (Cobalt) ist nicht installiert."))
-    } else if i.windows {
-        ("kommt bald", Act::Refused("YouTube startet erst im Fenster richtig; bis dahin nur, wenn sonst nichts offen ist."))
-    } else {
-        ("Cobalt", Act::Start { id: "cobalt".into(), extra: Vec::new(), restore: true })
-    };
-    Tile { greyed: !matches!(act, Act::Start { .. }), ..plain("cobalt", "YouTube", meta, act) }
 }
 
 /// Brave fullscreen and the favourites that are web addresses (3.2).
@@ -292,7 +273,7 @@ pub struct Hit {
 }
 
 /// The program matches of `text`, best first (library.rs's ranked search). Each starts as its tile does in the
-/// sofa mode: a game by the launcher rule, Brave fullscreen, YouTube only as decision S1 allows.
+/// sofa mode: a game by the launcher rule, Brave fullscreen.
 pub fn search_hits(i: &Input, text: &str) -> Vec<Hit> {
     if text.trim().is_empty() {
         return Vec::new();
@@ -301,17 +282,23 @@ pub fn search_hits(i: &Input, text: &str) -> Vec<Hit> {
     i.index
         .matches(text)
         .into_iter()
+        .filter(|e| in_sofa(e))
         .map(|e| {
             let game = is_game(e);
             let tile = match e.id.as_str() {
                 _ if game => game_tile(e, i),
-                "cobalt" => youtube(i),
                 "brave" => plain("brave", &e.name, "Browser", Act::Start { id: "brave".into(), extra: full(), restore: true }),
                 id => plain(id, &e.name, &e.generic, Act::Start { id: id.into(), extra: Vec::new(), restore: true }),
             };
             Hit { tile, game }
         })
         .collect()
+}
+
+/// Wave 60: what the sofa mode offers of the library: all but the file view, which belongs to the rooms'
+/// desktop (its search and its count say the same).
+fn in_sofa(e: &Entry) -> bool {
+    e.id != crate::library::EXPLORER_ID
 }
 
 /// GM-6d: the search's web hit: Brave fullscreen on Brave's search for `text` (3.2), refused without Brave.
@@ -379,7 +366,7 @@ pub fn hero(i: &Input) -> Hero {
     let games = tiles(Coll::Spiele, i);
     let best = games.iter().filter(|t| t.last > 0).max_by(|a, b| a.last.cmp(&b.last).then_with(|| order(&b.name, &a.name)));
     let Some(t) = best else {
-        let n = i.index.entries.len();
+        let n = i.index.entries.iter().filter(|e| in_sofa(e)).count();
         return Hero {
             key: None,
             label: "BIBLIOTHEK".into(),

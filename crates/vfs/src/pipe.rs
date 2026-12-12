@@ -24,8 +24,8 @@
 //! openers, woken by writes with the key IN|RDNORM, `wr` for writers, woken by reads of a full pipe with
 //! OUT|WRNORM; the last close of a side wakes both without a key. Conditions read the lock-free mirrors
 //! `used`/`max`/`readers`/`writers`. Waits
-//! run in 50 ms slices and end with EINTR once the program was killed or a signal waits for its handler (B4:
-//! no unbounded wait).
+//! end with EINTR once the program was killed or a signal waits for its handler (`poll::wait_event_interruptible`:
+//! the signal's sender wakes the sleeper at once, as Linux).
 
 use crate::abi::{self, Attr};
 use crate::inode::{Cred, Inode, Meta};
@@ -41,8 +41,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use ksync::{Mutex, SpinLock, WaitQueue};
 use uapi::errno::*;
 
-/// `PIPE_BUF`: writes up to this size are atomic.
-pub const PIPE_BUF: usize = 4096;
 const PAGE: usize = 4096;
 /// `PIPE_DEF_BUFFERS`: a new pipe holds 16 pages (64 KiB).
 pub const DEF_BUFFERS: usize = 16;
@@ -104,9 +102,6 @@ fn round_pipe_size(v: u32) -> Option<u64> {
 pub(crate) fn initial_slots(max_size: u64, privileged: bool) -> usize {
     if (DEF_BUFFERS * PAGE) as u64 > max_size && !privileged { (max_size / PAGE as u64).max(1) as usize } else { DEF_BUFFERS }
 }
-
-/// One wait slice: a killed program leaves a blocked read, write or FIFO open within this time.
-const SLICE_NS: u64 = 50_000_000;
 
 pub const F_SETPIPE_SZ: u64 = 1031;
 pub const F_GETPIPE_SZ: u64 = 1032;
@@ -257,17 +252,9 @@ impl Pipe {
         self.max.store(r.max, Ordering::SeqCst);
     }
 
-    /// Sleeps on `q` (in slices) until `cond`; EINTR when the program was killed meanwhile.
+    /// Sleeps on `q` until `cond`; EINTR when the program was killed or a signal waits for its handler meanwhile.
     fn wait(q: &PollQueue, cond: impl Fn() -> bool) -> Result<(), Errno> {
-        loop {
-            if cond() {
-                return Ok(());
-            }
-            if crate::dentry::interrupted() {
-                return Err(EINTR);
-            }
-            q.wait_until_timeout(&cond, SLICE_NS);
-        }
+        crate::poll::wait_event_interruptible(q, cond)
     }
 
     /// Bytes buffered now (FIONREAD).

@@ -8,8 +8,9 @@
 //! with echo, Ctrl+C/Ctrl+\/Ctrl+Z raising SIGINT/SIGQUIT/SIGTSTP for the foreground process group, Ctrl+D as end
 //! of file, Ctrl+S/Ctrl+Q stopping output; and raw mode, VMIN/VTIME and the rest after `tcsetattr`.
 //!
-//! Reads (`n_tty_read`, linux-7.3.1/drivers/tty/n_tty.c:2184) wait in slices of at most 50 ms that ask `abort`
-//! (the reader's program was ended; B4: no wait without an end), and do the background check of job control
+//! Reads (`n_tty_read`, linux-7.3.1/drivers/tty/n_tty.c:2184) sleep until data, their deadline or `abort` (the
+//! reader's program was ended or a signal waits: its sender wakes the sleeper, as Linux's `signal_wake_up`), and
+//! do the background check of job control
 //! except on `/dev/console` (`job_control` :2090, `redirected_tty_write`). Writes run through OPOST and wait
 //! while output is stopped.
 //!
@@ -61,9 +62,6 @@ pub trait Port: core::marker::Send + Sync {
     /// TIOCGDEV's `new_encode_dev` of this terminal.
     fn dev(&self) -> u32;
 }
-
-/// How long a blocked read or write sleeps before it asks whether its program is being ended.
-const SLICE_NS: u64 = 50_000_000;
 
 /// What `read_line_or_interrupt` saw.
 #[derive(Debug, PartialEq, Eq)]
@@ -173,7 +171,7 @@ impl Tty {
     }
 
     /// `cfmakeraw` (true) or the VT's start settings (false); tests and the kernel's own users.
-    pub fn set_raw(&self, raw: bool) {
+    pub(crate) fn set_raw(&self, raw: bool) {
         let mut t = self.termios();
         if raw {
             t.iflag &= !(flag::IGNBRK | flag::BRKINT | flag::PARMRK | flag::ISTRIP | flag::INLCR | flag::IGNCR | flag::ICRNL | flag::IXON);
@@ -189,7 +187,7 @@ impl Tty {
     }
 
     /// Not canonical (a program switched ICANON off).
-    pub fn is_raw(&self) -> bool {
+    pub(crate) fn is_raw(&self) -> bool {
         !self.st.lock().ld.canonical()
     }
 
@@ -383,6 +381,12 @@ impl Tty {
             s.ld.canonical() && s.ld.available(false)
         };
         self.rq.wait_until_timeout(ready, timeout_ns);
+        // STB: a session that took the terminal while the monitor waited owns what is typed now (the line sudo's
+        // password prompt waits for, after init switched the console's shell); the monitor leaves it there.
+        // The stored state, no refresh: a session whose leader just ended is dropped by the monitor's next `owned`.
+        if self.st.lock().ctl.session.is_some() {
+            return LineWait::Timeout;
+        }
         if let Some(l) = self.st.lock().ld.take_line() {
             return LineWait::Line(l);
         }
@@ -447,8 +451,8 @@ impl Tty {
             if abort() {
                 return if n > 0 { Ok(n) } else { Err(EINTR) };
             }
-            let slice = deadline.map(|d| d.saturating_sub(now)).unwrap_or(SLICE_NS).clamp(1, SLICE_NS);
-            self.rq.wait_until_timeout(|| self.st.lock().ld.available(false), slice);
+            // `abort` is in the look: a kill or signal wakes the sleeper (`sched::kick_thread`), no slice.
+            self.rq.wait_until_for(|| self.st.lock().ld.available(false) || abort(), deadline.map(|d| d.saturating_sub(now).max(1)));
         }
         Ok(n)
     }
@@ -489,7 +493,7 @@ impl Tty {
             if abort() {
                 return Err(EINTR);
             }
-            self.wq.wait_until_timeout(|| !self.st.lock().ld.stopped(), SLICE_NS);
+            self.wq.wait_until(|| !self.st.lock().ld.stopped() || abort());
         }
     }
 }

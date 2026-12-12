@@ -53,15 +53,8 @@ impl DiskFile {
         PageCache::for_block_device(f, size)
     }
 
-    /// `page_cache` whose write-back answers ETIMEDOUT for a request that timed out (EIO for other failures).
-    pub fn page_cache_telling_timeouts(disk: Arc<Disk>) -> PageCache {
-        let f = Arc::new(DiskFile { disk, background: AtomicU32::new(0), durable: AtomicU32::new(0), timeout_errno: uapi::errno::ETIMEDOUT, owner_flushes: false });
-        let size = f.size();
-        PageCache::for_block_device(f, size)
-    }
-
-    /// `page_cache_telling_timeouts` whose durable write-back does not flush the device: the owner does, once per
-    /// barrier. FS-W2: ext4 writes file data to the disk beside this cache, so "no dirty page here" no longer
+    /// `page_cache` whose write-back answers ETIMEDOUT for a request that timed out (EIO for other failures) and
+    /// whose durable write-back does not flush the device: the owner does, once per barrier. FS-W2: ext4 writes file data to the disk beside this cache, so "no dirty page here" no longer
     /// means "nothing in the device's cache to make durable"; a flush tied to the pages would be skipped exactly
     /// then, or sent twice.
     pub fn page_cache_owner_flushes(disk: Arc<Disk>) -> PageCache {

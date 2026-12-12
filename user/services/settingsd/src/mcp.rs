@@ -96,19 +96,19 @@ fn session(b: &Bridge, st: &mut State) -> bool {
         match svc.next() {
             Ok(Some(Event::Call(c))) if mcp_tools::is_change(&c.name) => {
                 let deadline = (c.timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(c.timeout_ms));
-                lock(&pending).insert(c.id);
+                crate::lock(&pending).insert(c.id);
                 if tx.send((c, deadline)).is_err() {
                     break "the change thread ended".to_string();
                 }
             }
             Ok(Some(Event::Call(c))) => {
-                let r = mcp_tools::call(&b.shared, &c.name, &c.arguments, c.caller.is_some());
+                let r = mcp_tools::call(&b.shared, &c.name, &c.arguments, c.caller.is_some(), c.full_access);
                 if let Err(e) = replier.reply(c.id, r) {
                     break format!("reply: {e}");
                 }
             }
             Ok(Some(Event::Cancelled { id, reason })) => {
-                if lock(&pending).remove(&id) {
+                if crate::lock(&pending).remove(&id) {
                     b.events.emit(Level::Warn, "mcp.cancelled", &format!("call={id} reason={}", q(&reason)));
                 }
             }
@@ -117,7 +117,7 @@ fn session(b: &Bridge, st: &mut State) -> bool {
         }
     };
     // The kernel ended every open call with the connection; queued changes must not run after that.
-    let orphans: Vec<u64> = lock(&pending).drain().collect();
+    let orphans: Vec<u64> = crate::lock(&pending).drain().collect();
     for id in orphans {
         b.events.emit(Level::Warn, "mcp.skipped", &format!("call={id} reason=connection_lost"));
     }
@@ -125,28 +125,24 @@ fn session(b: &Bridge, st: &mut State) -> bool {
     true
 }
 
-fn lock(p: &Mutex<HashSet<u64>>) -> std::sync::MutexGuard<'_, HashSet<u64>> {
-    p.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn changes(rx: Receiver<(Call, Option<Instant>)>, shared: &Shared, ev: &Events, pending: &Mutex<HashSet<u64>>, out: &Replier) {
     for (c, deadline) in rx {
         let key = c.arguments.get("key").and_then(|k| k.as_str()).unwrap_or("-").to_string();
-        if !lock(pending).remove(&c.id) {
+        if !crate::lock(pending).remove(&c.id) {
             continue;
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             ev.emit(Level::Warn, "mcp.skipped", &format!("tool={} key={} reason=deadline", c.name, q(&key)));
             continue;
         }
-        let r = mcp_tools::call(shared, &c.name, &c.arguments, c.caller.is_some());
+        let r = mcp_tools::call(shared, &c.name, &c.arguments, c.caller.is_some(), c.full_access);
         let result = match &r {
             mcpreg::Reply::Ok(_) => "ok".to_string(),
             mcpreg::Reply::Error(t) => t.split(':').next().unwrap_or("error").to_string(),
             mcpreg::Reply::BadArgument(_) => "bad_argument".to_string(),
         };
         ev.emit(Level::Info, "mcp.call", &format!("tool={} key={} result={}", c.name, q(&key), q(&result)));
-        // A failed write means the connection is gone; the reader sees that and reconnects.
+        // A failed write means the connection is gone; the reader sees that, says `mcp.lost` and reconnects.
         let _ = out.reply(c.id, r);
     }
 }

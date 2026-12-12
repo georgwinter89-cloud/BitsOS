@@ -1,9 +1,11 @@
 # Packaging: every applet busybox lists has a link next to sh that leads to busybox, and each one starts as its own
 # process (`<applet> --help` prints the usage through busybox's common path; a signal end means a crash).
+# passwd is BitsOS's own program from user/tools/sudo (wave 64), as Arch puts shadow's passwd beside busybox.
 dir=$(dirname "$(command -v ls)")
+own="passwd"
 n=0; for a in $(busybox --list); do
   n=$((n + 1))
-  case $(readlink -f "$dir/$a") in */busybox) ;; *) echo "not linked: $a" ;; esac
+  case " $own " in *" $a "*) ;; *) case $(readlink -f "$dir/$a") in */busybox) ;; *) echo "not linked: $a" ;; esac ;; esac
   "$dir/$a" --help > /dev/null 2>&1 < /dev/null; rc=$?
   [ $rc -ge 128 ] && echo "crashed: $a ($rc)"
 done

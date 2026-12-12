@@ -12,38 +12,10 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-struct Daemon {
-    child: Child,
-    err: PathBuf,
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Daemon {
-    fn events(&self) -> String {
-        std::fs::read_to_string(&self.err).unwrap_or_default()
-    }
-}
-
 fn start(env: &Env, mcp: &Path, deadline_ms: u64) -> Daemon {
-    let p = &env.paths;
-    let err = env.root.join("daemon.err");
-    let child = Command::new(env!("CARGO_BIN_EXE_settingsd"))
-        .args(["serve", "--deadline-ms", &deadline_ms.to_string()])
-        .args([&"--stick".into(), &p.stick, &"--fallback".into(), &p.fallback, &"--sys".into(), &p.sys])
-        .args([&"--socket".into(), &p.socket, &"--mcp-socket".into(), &mcp.to_path_buf()])
-        .stderr(std::fs::File::create(&err).unwrap())
-        .spawn()
-        .unwrap();
-    Daemon { child, err }
+    spawn(env, &["--deadline-ms", &deadline_ms.to_string(), "--mcp-socket", mcp.to_str().unwrap()])
 }
 
 fn listen(env: &Env) -> (UnixListener, PathBuf) {
@@ -60,6 +32,8 @@ struct Svc {
     next: u64,
     tools: Vec<Json>,
     early: HashMap<u64, Answer>,
+    /// The kernel's mark of the desk's full access (MC-10) on the calls sent now.
+    full: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -120,15 +94,16 @@ fn session(l: &UnixListener, refuse: Option<&str>) -> Option<Svc> {
         }
     };
     w.write_all(format!("{reply}\n").as_bytes()).unwrap();
-    refuse.is_none().then(|| Svc { w, r, next: 100, tools: tools.clone(), early: HashMap::new() })
+    refuse.is_none().then(|| Svc { w, r, next: 100, tools: tools.clone(), early: HashMap::new(), full: false })
 }
 
 impl Svc {
     fn send(&mut self, tool: &str, args: &str, timeout_ms: u64) -> u64 {
         self.next += 1;
         let id = self.next;
+        let access = if self.full { r#","access":"full""# } else { "" };
         let line = format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{args},"_meta":{{"progressToken":{id},"timeout_ms":{timeout_ms}}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{args},"_meta":{{"progressToken":{id},"timeout_ms":{timeout_ms}{access}}}}}}}"#
         );
         self.w.write_all(format!("{line}\n").as_bytes()).unwrap();
         id
@@ -231,9 +206,18 @@ fn tools_set_apply_undo_every_key() {
     assert!(cut.get("more").and_then(Json::as_i64).unwrap() > 0);
     let desc = k.call("settings_describe", r#"{"key":"theme.mode"}"#).ok("describe");
     assert!(desc.get("key").and_then(|k| k.get("text")).is_some(), "{desc:?}");
-    // An assistant's levels are loosened by Georg alone (leash.rs): checked after this loop.
-    for def in all.iter().filter(|d| !settingsd::leash::leashed(&d.name)) {
+    // An assistant's levels are loosened by Georg alone (leash.rs), and the AI's settings are changed on the
+    // desktop's page alone (RV-4): both checked after this loop. A system setting needs the desk's full access.
+    let (desk, root) = (settingsd::rules::desk_only, settingsd::rules::root_only);
+    for def in all.iter().filter(|d| !settingsd::leash::leashed(&d.name) && !desk(&d.name)) {
         let before = k.get(&def.name);
+        if root(&def.name) {
+            let v = sample(def).to_json();
+            let a = k.call("settings_set", &format!(r#"{{"key":"{}","value":{},"confirmed":true}}"#, def.name, v.to_text()));
+            assert_eq!(a.code(), "needs_root", "{}: {a:?}", def.name);
+            assert_eq!(k.get(&def.name), before, "{}", def.name);
+            k.full = true;
+        }
         let journal = k.call("settings_history", r#"{"n":1}"#).text;
         for bad in wrong(def) {
             let a = k.call("settings_set", &format!(r#"{{"key":"{}","value":{bad}}}"#, def.name));
@@ -252,9 +236,16 @@ fn tools_set_apply_undo_every_key() {
         let h = k.call("settings_history", r#"{"n":1}"#).ok("history");
         let Some(Json::Arr(e)) = h.get("entries") else { panic!("{h:?}") };
         assert_eq!((e[0].str("key"), e[0].str("source")), (Some(def.name.as_str()), Some("mcp")), "{h:?}");
+        if root(&def.name) {
+            k.full = false;
+            assert_eq!(k.call("settings_undo", "{}").code(), "needs_root", "{}: the undo is a change like any other", def.name);
+            assert_eq!(k.get(&def.name), v, "{}", def.name);
+            k.full = true;
+        }
         let u = k.call("settings_undo", "{}").ok("undo");
         assert!(matches!(u.get("undone"), Some(Json::Arr(a)) if a.len() == 1), "{u:?}");
         assert_eq!(k.get(&def.name), before, "{} after undo", def.name);
+        k.full = false;
     }
     assert!(!env.stick_file("CONFIG.TXT").contains("loglevel="), "kernel lines gone after undo");
     // Three changes, one undo of n=3: newest first, then nothing is left.
@@ -271,17 +262,24 @@ fn tools_set_apply_undo_every_key() {
         assert_eq!(&k.get(key), old, "{key} after undo 3");
     }
     assert_eq!(k.call("settings_undo", "{}").code(), "nothing_to_undo");
-    // Tightening the assistant's level is anyone's; loosening it, also by an undo, is not this program's to do.
-    k.call("settings_set", r#"{"key":"ai.level","value":"answer"}"#).ok("tighten");
-    assert_eq!(k.call("settings_set", r#"{"key":"ai.level","value":"auto"}"#).code(), "not_confirmer");
-    assert_eq!(k.call("settings_set", r#"{"key":"ai.level","value":"ask"}"#).code(), "not_confirmer");
-    assert_eq!(k.call("settings_undo", "{}").code(), "not_confirmer");
-    assert_eq!(k.get("ai.level"), Json::Str("answer".into()));
-    // The same for letting `assist --mcp` ask nobody: on by default, turning it off is anyone's, back on is not.
+    // RV-4: no AI setting changes over MCP, tightening or loosening, with the desk's full access or without.
+    for full in [false, true] {
+        k.full = full;
+        for def in all.iter().filter(|d| desk(&d.name)) {
+            let before = k.get(&def.name);
+            let v = sample(def).to_json();
+            let a = k.call("settings_set", &format!(r#"{{"key":"{}","value":{},"confirmed":true}}"#, def.name, v.to_text()));
+            assert_eq!(a.code(), "not_desktop", "{} full={full}: {a:?}", def.name);
+            assert!(a.text.contains("Das kannst nur du auf der Seite KI ändern"), "{a:?}");
+            assert_eq!(k.get(&def.name), before, "{}", def.name);
+        }
+        for (key, v) in [("ai.level", r#""answer""#), ("ai.mcp.ask_tools", "false")] {
+            assert_eq!(k.call("settings_set", &format!(r#"{{"key":"{key}","value":{v}}}"#)).code(), "not_desktop", "{key}: tightening too");
+        }
+    }
+    k.full = false;
+    assert_eq!(k.get("ai.level"), Json::Str("auto".into()));
     assert_eq!(k.get("ai.mcp.ask_tools"), Json::Bool(true));
-    k.call("settings_set", r#"{"key":"ai.mcp.ask_tools","value":false}"#).ok("ask_tools off");
-    assert_eq!(k.call("settings_set", r#"{"key":"ai.mcp.ask_tools","value":true}"#).code(), "not_confirmer");
-    assert_eq!(k.get("ai.mcp.ask_tools"), Json::Bool(false));
     // The kernel checks `value` against this union (crates/mcp/src/schema.rs); the QEMU scenario proves it.
     let set = k.tools.iter().find(|t| t.str("name") == Some("settings_set")).unwrap();
     let ty = set.get("inputSchema").and_then(|s| s.get("properties")).and_then(|p| p.get("value")).and_then(|v| v.get("type"));

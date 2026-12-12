@@ -1,37 +1,16 @@
-//! Standard base64 (RFC 4648 with padding) for data that comes from programs as text (DevTools screenshots).
+//! Standard base64 (RFC 4648 with padding) for data that comes from programs as text (DevTools screenshots) and,
+//! FP-1, for a program window's picture bytes (progwin), both ways.
 
+/// The encoder is mcpreg's, the one assist sends pictures with (wave 68 had built a second one here).
+pub fn encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    mcpreg::base64_into(data, &mut out);
+    out
+}
+
+/// The decoder is mcpreg's too, the one assist reads a program's pictures with.
 pub fn decode(s: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    let (mut acc, mut bits, mut pad) = (0u32, 0u32, 0usize);
-    for (i, c) in s.bytes().enumerate() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                pad += 1;
-                continue;
-            }
-            b'\n' | b'\r' => continue,
-            _ => return Err(format!("not base64 at byte {i}")),
-        };
-        if pad > 0 {
-            return Err("data after the padding".into());
-        }
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    if pad > 2 || bits >= 6 {
-        return Err("truncated base64".into());
-    }
-    Ok(out)
+    mcpreg::base64_decode(s)
 }
 
 #[cfg(test)]
@@ -46,5 +25,19 @@ mod tests {
         assert!(super::decode("Zm9v!").is_err());
         assert!(super::decode("Z").is_err());
         assert!(super::decode("Zg==Zg").is_err());
+    }
+
+    /// Encode writes RFC 4648's padded form, and decode reads every length back unchanged.
+    #[test]
+    fn encode_is_decodes_inverse() {
+        assert_eq!(super::encode(b""), "");
+        assert_eq!(super::encode(b"f"), "Zg==");
+        assert_eq!(super::encode(b"fo"), "Zm8=");
+        assert_eq!(super::encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(super::encode(b"\x89PNG\r\n\x1a\n"), "iVBORw0KGgo=");
+        let all: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        for n in 0..all.len() {
+            assert_eq!(super::decode(&super::encode(&all[..n])).unwrap(), &all[..n], "{n}");
+        }
     }
 }

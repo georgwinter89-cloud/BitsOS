@@ -8,8 +8,14 @@
 # Without the tarballs in the download cache (V2_OFFLINE=1, no download here) it prints "SKIPPED, NOTHING CHECKED",
 # which every run xtask starts counts red (a skip is red, ledger.rs skip_line); SX_REQUIRE_BWRAP=1 also exits 1.
 # SX3B_KEEP=1 leaves QEMU running for the next try (development).
+# proves: the real bubblewrap's own test suite on V2 as uid 1000 answers each TAP line as on CachyOS, apart from the known listed lines
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/sx-30-bwrap-suite}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -34,7 +40,7 @@ fi
 tar -C "$PORT_DIR/out" -cf "$RUN_DIR/bw.tar" bwrap bash getpcaps findmnt df bwrap-lockf bwrap-pdeath-probe tests
 
 if [ -z "${SX3B_REUSE:-}" ]; then
-    cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image.out" 2>&1 || {
+    mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image.out" 2>&1 || {
         tail -20 "$RUN_DIR/image.out"; exit 1; }
     stop_qemu "$NAME"
     rm -f "$LOG"

@@ -5,6 +5,10 @@
 #     timer (auto picks it), all 16 go live, and cp.time, contract.hrtimer_sleep and the sched tests pass on it.
 #  2. the test key ktest_timer=poll -smp 4: no LAPIC timer, every hrtimer on the polled queue (the path of a CPU
 #     whose timer cannot start); the contract and sched tests still pass.
+# proves: without TSC-deadline every CPU calibrates its one-shot LAPIC timer, and with the polled timer queue the contract and scheduler ktests still pass
+# run: fullrun
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

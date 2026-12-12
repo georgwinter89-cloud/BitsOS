@@ -21,11 +21,15 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use rdna4_core::ih7::{Iv, Ring};
-use rdna4_core::metrics14::{self, Temps};
+use rdna4_core::metrics14::{self, Metrics, Temps};
 use rdna4_core::thm14;
 
 /// How many reads of the answer register showed 0 to Linux after its metrics transfer (init.txt line 9954).
 pub const METRICS_READS: u32 = 237;
+
+/// Wave 46: the card idle under Linux on 18.11. (plan/hw/gaming-pc-gpu-2026-11-18/amdgpu_pm_info.txt: MCLK 456,
+/// SCLK 69, VDDGFX 497 mV, 26 W, load 5 %); the clock before deep sleep is the stable pstate's, invented.
+pub const IDLE: Metrics = Metrics { temps: Temps { edge: 0, hotspot: 0, mem: 0, all: [0; metrics14::TEMP_COUNT], counter: 0 }, uclk_now: 456, gfxclk_pre_ds: 1660, gfxclk_post_ds: 69, gfx_activity: 5, uclk_activity: 3, socket_power: 26, vddgfx: 497, gfxclk_now: 69, socclk_now: 0, fclk_now: 0, dcfclk_now: 0, gfxclk_target: 0, fclk_post_ds: 0, memclk_pre_ds: 1258, memclk_post_ds: 456, vcn_activity: 0, board_power: 0, pcie_rate: 0, pcie_width: 0, fan_pwm: 0, fan_rpm: 0, throttle: 0 };
 
 /// What a test makes the card report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +44,8 @@ pub enum Alert {
 pub struct FakeThermal {
     /// What the next metrics table holds (degrees; a cold card's idle temperatures by default, invented).
     pub temps: Temps,
+    /// Wave 46: the table's other fields INFO's sensors read (`temps` above stands for its temperatures).
+    pub sensors: Metrics,
     /// MP1 interrupts raised and not acknowledged, their context ids in order.
     pub raised: VecDeque<u32>,
     /// The upper threshold the acknowledge of a fan case asks for: the next write of THM_THERMAL_INT_CTRL.
@@ -53,12 +59,12 @@ pub struct FakeThermal {
 
 impl FakeThermal {
     pub fn new() -> FakeThermal {
-        FakeThermal { temps: Temps { edge: 34, hotspot: 38, mem: 40, ..Temps::default() }, ..FakeThermal::default() }
+        FakeThermal { temps: Temps { edge: 34, hotspot: 38, mem: 40, ..Temps::default() }, sensors: IDLE, ..FakeThermal::default() }
     }
 
     /// A new PMFW: what the old one raised is gone; the card's temperatures stay.
     pub(super) fn after_reload(&self) -> FakeThermal {
-        FakeThermal { temps: self.temps, ..FakeThermal::default() }
+        FakeThermal { temps: self.temps, sensors: self.sensors, ..FakeThermal::default() }
     }
 }
 
@@ -115,7 +121,7 @@ impl Model {
         thm.transfers += 1;
         thm.temps.counter = thm.temps.counter.wrapping_add(1);
         let mut bytes = alloc::vec![0u8; metrics14::METRICS_BYTES];
-        metrics14::synthetic(&thm.temps, &mut bytes);
+        metrics14::synthetic_metrics(&Metrics { temps: thm.temps, ..thm.sensors }, &mut bytes);
         self.poke(at - MC_BASE, &bytes);
         Ok(())
     }

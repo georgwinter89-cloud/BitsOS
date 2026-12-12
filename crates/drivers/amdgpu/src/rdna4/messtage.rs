@@ -62,6 +62,10 @@ pub struct Up {
     pub sched_version: u32,
     pub kiq_version: u32,
     pub cleaner_shader: bool,
+    /// The gfx kernel queue's work area (`gart12::Gart::work_area`), its MC address.
+    pub work_area: u64,
+    /// Round 7: the probe pages' MC addresses (`gart12::Gart::probes`).
+    pub probes: Vec<u64>,
 }
 
 /// MES in this boot.
@@ -250,7 +254,7 @@ fn select(io: &mut Io, v: u32) -> Result<(), Stop> {
 
 fn mes_prop(p: &Place, port: &Port, pipe: Pipe) -> Prop {
     let i = pipe.index();
-    Prop { mqd: p.mc + lay::mqd(i), ring: p.mc + lay::ring(i), ring_bytes: mes12::RING_BYTES, rptr: p.slot_mc(port.slots.rptr), wptr: p.slot_mc(port.slots.wptr), eop: p.mc + lay::eop(i), doorbell: pipe.doorbell(), high_priority: false }
+    Prop { mqd: p.mc + lay::mqd(i), ring: p.mc + lay::ring(i), ring_bytes: mes12::RING_BYTES, rptr: p.slot_mc(port.slots.rptr), wptr: p.slot_mc(port.slots.wptr), eop: p.mc + lay::eop(i), doorbell: pipe.doorbell(), high_priority: false, shadow: 0, csa: 0, fence: 0 }
 }
 
 fn put_mqd(io: &mut Io, at: u64, m: &[u32]) -> Result<(), Stop> {
@@ -311,7 +315,7 @@ fn start(s: &mut Session, c: &Ctx, io: &mut Io, files: &mut dyn FwSource, out: &
     for sl in ports.iter().map(|p| p.slots).chain(kq_slots) {
         sl.init(io.card, &cpu).map_err(q_stop)?;
     }
-    out.push(format!("mes: system memory at {sys:#x} ({} bytes: both pipes' MQD, EOP and ring of {} bytes, the write-back page, the kernel queues' MQDs, EOP buffers and rings); resource_1 in vram {:#x}..{:#x}; the pipes start at {:#x} (high {:#x}) from the file's header", lay::PIECE, mes12::RING_BYTES, r1.start, r1.end, f.start.0, f.start.1));
+    out.push(format!("mes: system memory at {sys:#x} ({} bytes: both pipes' MQD, EOP and ring of {} bytes, the write-back page, the kernel queues' MQDs, EOP buffers and rings, the gfx queue's shadow and fence); resource_1 in vram {:#x}..{:#x}; the pipes start at {:#x} (high {:#x}) from the file's header", lay::PIECE, mes12::RING_BYTES, r1.start, r1.end, f.start.0, f.start.1));
     s.mes.tried = true;
     if let Some(hook) = &s.mes.reload {
         hook.set();
@@ -323,6 +327,8 @@ fn start(s: &mut Session, c: &Ctx, io: &mut Io, files: &mut dyn FwSource, out: &
     let mut lines = Vec::new();
     let mc = gart.map(io.card.hw(), &flush, "MES rings, MQDs and the kernel queues", &super::nb::pages_of(sys, lay::PIECE), &mut lines).map_err(|e| stop("der Speicher für den Planer lässt sich nicht einbinden", format!("{e:?}")))?;
     out.extend(lines);
+    let work_area = gart.work_area().map(|w| w.0).ok_or_else(|| stop("Reihenfolge stimmt nicht", "the GART holds no work area for the gfx queue"))?;
+    let probes = gart.probes();
     let p = Place { sys, mc };
     s.mes.kiq = Some(super::messeq::Kiq::of(&p, &ports[1]));
     // mes_v12_0_enable(adev, true): one pipe after the other under its selection, then the settle.
@@ -393,6 +399,6 @@ fn start(s: &mut Session, c: &Ctx, io: &mut Io, files: &mut dyn FwSource, out: &
         f.gfx[2],
         mes12::fw_version(sched_version)
     ));
-    s.mes.up = Some(Up { place: p, ports, pool, kq_slots, sched_version, kiq_version, cleaner_shader: cleaner });
+    s.mes.up = Some(Up { place: p, ports, pool, kq_slots, sched_version, kiq_version, cleaner_shader: cleaner, work_area, probes });
     Ok(())
 }

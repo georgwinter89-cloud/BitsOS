@@ -245,11 +245,6 @@ impl PciTx {
         &self.events
     }
 
-    /// The reports collected and not handed out yet (a `reclaim` hands them out)
-    pub fn pending_reports(&self) -> &[TxReport] {
-        &self.done
-    }
-
     // The WD ring of `ring` (JS `wdRing`): built when missing or when the ring's
     // buffers changed (a new pci_alloc)
     fn wd_index(&mut self, ring: &TxRing) -> usize {

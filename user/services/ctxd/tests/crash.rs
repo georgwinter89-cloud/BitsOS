@@ -56,6 +56,29 @@ fn top10(data: &Path, root: &Path, q: &str) -> Vec<(String, String)> {
     r.into_iter().map(|(s, p)| if s == cut { (s, String::new()) } else { (s, p) }).collect()
 }
 
+/// The text and vector cache files of a data folder (finished ones: a file being written has a dot name).
+fn cached(data: &Path) -> usize {
+    fn files(d: &Path) -> usize {
+        let rd = match std::fs::read_dir(d) {
+            Ok(rd) => rd,
+            // Not made yet (the run has written nothing there), or a temporary folder that just went.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+            Err(e) => panic!("{}: {e}", d.display()),
+        };
+        let mut n = 0;
+        for e in rd {
+            let e = e.unwrap_or_else(|e| panic!("{}: {e}", d.display()));
+            if e.file_type().unwrap_or_else(|err| panic!("{}: {err}", e.path().display())).is_dir() {
+                n += files(&e.path());
+            } else if !e.file_name().to_string_lossy().starts_with('.') {
+                n += 1;
+            }
+        }
+        n
+    }
+    files(&data.join("text")) + files(&data.join("cache"))
+}
+
 #[test]
 fn kill9_during_indexing_and_commit() {
     let d = tmp("crash");
@@ -68,22 +91,36 @@ fn kill9_during_indexing_and_commit() {
     let t = Instant::now();
     let st = ctxd(&reference, &root).arg("index").stdout(Stdio::null()).status().unwrap();
     assert!(st.success());
-    let full = t.elapsed();
-    eprintln!("clean index of {n} docs: {full:?}");
+    let full = cached(&reference);
+    eprintln!("clean index of {n} docs: {:?}, {full} cache files", t.elapsed());
 
-    // Crash runs: kill -9 at spread-out moments of a running index.
+    // Crash runs: kill -9 at spread-out points of the index's work. The points are counted in the cache files it
+    // wrote (its texts, then its vectors), not in time: every run after a kill takes the finished documents from
+    // the caches and ends sooner than the clean run. Each point lies the fraction into the work its own run still
+    // has (the clean run's files minus those cached when it starts): a run overshoots its point by what its workers
+    // write between two looks, more on a loaded host, and a point counted from the clean run alone could then lie
+    // behind the next run's start (W62 KR: 3 hits once in a gate). A kill counts as a hit only where the run had
+    // its point still ahead when it started and was still running when its caches reached it.
     let data = d.join("crashed");
     let mut hits = 0;
     for frac in [0.05, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9] {
+        let start = cached(&data);
+        let point = start + (full.saturating_sub(start) as f64 * frac).ceil() as usize;
+        let ahead = start < point;
         let mut c = ctxd(&data, &root).arg("index").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        std::thread::sleep(full.mul_f64(frac));
-        if c.try_wait().unwrap().is_none() {
+        while c.try_wait().unwrap().is_none() && cached(&data) < point {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let running = c.try_wait().unwrap().is_none();
+        if ahead && running {
             hits += 1;
         }
         c.kill().unwrap(); // SIGKILL
         c.wait().unwrap();
+        eprintln!("kill at {frac}: {start} cached at the start, point {point}, {} cached after the kill, ahead {ahead}, running {running}", cached(&data));
         verify(&data, &root);
     }
+    eprintln!("{hits} of 7 kills hit a running index");
     assert!(hits >= 4, "only {hits} kills hit a running index");
 
     // A kill exactly between the fsync of a new generation and the CURRENT switch.
@@ -168,4 +205,16 @@ fn llama_child_dies_with_ctxd() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(mine().is_empty(), "llama-server outlived ctxd");
+}
+
+#[test]
+fn a_test_knob_that_is_not_a_number_ends_the_run_with_the_reason() {
+    let base = tmp("knob");
+    let (data, root) = (base.join("data"), base.join("root"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "Ein Satz.").unwrap();
+    let out = ctxd(&data, &root).env("CTXD_TEST_EMBED_DELAY_MS", "viel").arg("index").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a mistyped knob must not run a test that checks something else: {err}");
+    assert!(err.contains(r#"CTXD_TEST_EMBED_DELAY_MS="viel": not a number"#), "{err}");
 }

@@ -9,6 +9,7 @@
 //! Only what lies on /data is in a snapshot: packages live there once `/apps` is on the data volume (FS-8,
 //! PACKAGES.md section 1); while `/apps` is the initramfs's, only the data folder comes back (the answer says so).
 
+use super::problems::{self, Problem};
 use super::{BEFORE_LABEL, DATA, Report, below_data, in_place, in_snapshot, with_snapshot};
 use crate::dev::Dev;
 use bitspkg::install::Outcome;
@@ -33,11 +34,19 @@ pub struct ProgramReport {
 }
 
 impl ProgramReport {
+    /// The data folder's folders restored but not made safe (way A: the restore finished with problems).
+    pub fn problems(&self) -> &[Problem] {
+        self.data.as_ref().map_or(&[], |d| d.problems.as_slice())
+    }
+
     /// The answer in words (the CLI prints it; MCP sends it as `text`).
     pub fn text(&self) -> String {
         let mut t = format!("{}: package: {}", self.name, self.package);
         if let Some(d) = &self.data {
             t.push_str(&format!("; data folder {} restored ({} files, {} folders)", d.path, d.files, d.dirs));
+            if let Some(s) = problems::summary(&d.problems) {
+                t.push_str(&format!(", {s}"));
+            }
         }
         for n in &self.notes {
             t.push_str(&format!("; {n}"));
@@ -116,7 +125,7 @@ pub fn restore_program(dev: &mut Dev, id: u64, name: &str, root: &Path) -> Resul
             (Some(src), Some(rel)) => {
                 let mut r = Report { from: id, before: before.id, path: format!("{DATA}/{rel}"), ..Report::default() };
                 // The package is switched already (its hooks ran): say so, and where the state before is.
-                in_place(DATA, &src, &rel, snap, &mut r)
+                in_place(DATA, &src, &rel, snap, problems::SYSTEM, &mut r)
                     .map_err(|e| format!("{name}: package: {}; the data folder was not restored: {e}; the state before both is snapshot {} (undo: restore program {name} from snapshot {})", rep.package, before.id, before.id))?;
                 rep.data = Some(r);
             }

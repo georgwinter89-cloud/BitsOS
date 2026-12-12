@@ -22,6 +22,8 @@ pub struct Inputs {
     pub min_labels: Vec<String>,
     /// The shown workspace has an Absicht headline (`desktop.absicht.<slug>`).
     pub absicht: bool,
+    /// Wave 70 (TB): the TV item's label while it is shown.
+    pub tv: Option<String>,
 }
 
 /// The parts of the Bühne that WY's `chrome::Part` does not name.
@@ -59,6 +61,8 @@ pub struct Buehne {
     pub programs: Rect,
     /// The read-only context address.
     pub address: Rect,
+    /// Wave 70 (TB): the TV item, between the address and the status blocks.
+    pub tv: Option<Rect>,
     /// Where the address suggestions hang (Super+L): under the address, at least SUGGEST_MIN wide, no height.
     pub suggest: Rect,
     pub blocks: Rect,
@@ -145,6 +149,69 @@ fn more_w(t: &Theme, n: usize) -> i32 {
 
 pub fn layout(t: &Theme, i: &Inputs) -> Buehne {
     let (w, h) = (i.size.0.max(1), i.size.1.max(1));
+    let top = header(t, w);
+    let ch = chips(t, i, h, &top);
+    let (programs, address, suggest) = address_rects(t, w, top.header, ch.ws_new, top.blocks);
+    let (address, tv) = tv_rect(t, address, i.tv.as_deref());
+    let (strip, bottom) = bottom_bands(t, w, h);
+    let st = stage(t, i, w, h, strip, bottom);
+    let row = bottom_row(t, i, w, h, top.header, bottom);
+    let close = t.bl(22.0);
+    let chip_close = if ch.chips.len() < 2 {
+        Vec::new()
+    } else {
+        ch.chips.iter().map(|c| Rect { x: c.x + t.bl(18.0) - close / 2, y: c.y + (c.h - close) / 2, w: close, h: close }).collect()
+    };
+    Buehne {
+        size: (w, h),
+        header: top.header,
+        mark: top.mark,
+        chips: ch.chips,
+        chip_close,
+        shown: ch.shown,
+        more: ch.more,
+        ws_new: ch.ws_new,
+        programs,
+        address,
+        tv,
+        suggest,
+        blocks: top.blocks,
+        ring: top.ring,
+        sun: top.sun,
+        bell: top.bell,
+        clock: top.clock,
+        stage: st.stage,
+        headline: st.headline,
+        work: st.work,
+        column: st.column,
+        strip,
+        rewind: strip.and_then(|s| crate::chrome_draw::strip::rewind_rect(s, t)),
+        bottom,
+        hint: row.hint,
+        feld: row.feld,
+        home: row.home,
+        min_items: row.min_items,
+        min_close: row.min_close,
+        min_more: row.min_more,
+        min_list: row.min_list,
+        min_list_close: row.min_list_close,
+    }
+}
+
+/// The header's fixed parts: the mark at the left, from the right the clock, bell, sun, Claude's ring and the
+/// status blocks, and where the chips begin.
+struct Header {
+    header: Rect,
+    mark: Rect,
+    clock: Rect,
+    bell: Rect,
+    sun: Rect,
+    ring: Rect,
+    blocks: Rect,
+    chips_x: i32,
+}
+
+fn header(t: &Theme, w: i32) -> Header {
     let b = |px: f32| t.bl(px);
     let header = Rect { x: 0, y: 0, w, h: b(HEADER) };
     let mid = |hh: i32| (header.h - hh) / 2;
@@ -164,9 +231,24 @@ pub fn layout(t: &Theme, i: &Inputs) -> Buehne {
     let chips_x = mark.x + mark.w + b(49.0);
     let bw = b(BLOCKS).min((ring.x - b(22.0) - chips_x - b(400.0)).max(0));
     let blocks = Rect { x: ring.x - b(22.0) - bw, y: mid(b(36.0)), w: bw, h: b(36.0) };
+    Header { header, mark, clock, bell, sun, ring, blocks, chips_x }
+}
+
+/// The workspace chips that fit, "+N" for the rest, and the new-workspace chip after them.
+struct Chips {
+    chips: Vec<Rect>,
+    shown: usize,
+    more: Option<Rect>,
+    ws_new: Rect,
+}
+
+fn chips(t: &Theme, i: &Inputs, h: i32, top: &Header) -> Chips {
+    let b = |px: f32| t.bl(px);
+    let mid = |hh: i32| (top.header.h - hh) / 2;
+    let chips_x = top.chips_x;
     // Chips from the left; what does not fit goes into "+N" (lit when the shown workspace is among them; those are
     // reached by Ctrl+Alt+digit and `ctl ws`).
-    let limit = blocks.x - b(24.0) - b(ADDRESS_MIN);
+    let limit = top.blocks.x - b(24.0) - b(ADDRESS_MIN);
     let widths: Vec<i32> = i.names.iter().map(|n| chip_w(t, n)).collect();
     let new_w = b(CHIP_H);
     let fits = |n: usize| {
@@ -194,22 +276,53 @@ pub fn layout(t: &Theme, i: &Inputs) -> Buehne {
         r
     });
     let ws_new = Rect { x, y: cy, w: new_w, h: b(CHIP_H) };
+    Chips { chips, shown, more, ws_new }
+}
+
+/// The programs button, the context address up to the status blocks, and where its suggestions hang.
+fn address_rects(t: &Theme, w: i32, header: Rect, ws_new: Rect, blocks: Rect) -> (Rect, Rect, Rect) {
+    let b = |px: f32| t.bl(px);
+    let mid = |hh: i32| (header.h - hh) / 2;
     let programs = Rect { x: ws_new.x + ws_new.w + b(24.0), y: mid(b(36.0)), w: b(36.0), h: b(36.0) };
     let ax = programs.x + programs.w + b(12.0);
     let address = Rect { x: ax, y: mid(b(36.0)), w: (blocks.x - b(24.0) - ax).max(1), h: b(36.0) };
     let sw = address.w.max(b(SUGGEST_MIN)).min(w);
     let suggest = Rect { x: address.x.min(w - sw).max(0), y: header.h, w: sw, h: 0 };
-    // The bottom: the time strip and the row under it (theme.layout.statusbar off: neither).
-    let (strip, bottom) = if t.layout.statusbar {
-        // Measured from the board's bottom edge as sums, so 2560x1440 lands on the board's own pixels.
-        let row = Rect { x: b(MARGIN), y: h - b(100.0), w: (w - 2 * b(MARGIN)).max(1), h: b(ROW_H) };
-        let strip = Rect { x: b(MARGIN), y: h - b(100.0 + 28.0 + STRIP_H), w: row.w, h: b(STRIP_H) };
-        // A low output keeps the stage's room for the tiles: the empty strip goes first.
-        let room = strip.y - b(24.0) - b(HEADER + 24.0);
-        (if room >= b(STAGE_MIN_H) { Some(strip) } else { None }, Some(row))
-    } else {
-        (None, None)
-    };
+    (programs, address, suggest)
+}
+
+/// Wave 70 (TB): the TV item at the address's right end (the address gives it the room).
+fn tv_rect(t: &Theme, address: Rect, label: Option<&str>) -> (Rect, Option<Rect>) {
+    let Some(l) = label else { return (address, None) };
+    let w = crate::tv_draw::item_w(t, l);
+    let tv = Rect { x: address.x + address.w - w, y: address.y, w, h: address.h };
+    (Rect { w: (address.w - w - t.bl(12.0)).max(1), ..address }, Some(tv))
+}
+
+/// The bottom: the time strip and the row under it (theme.layout.statusbar off: neither).
+fn bottom_bands(t: &Theme, w: i32, h: i32) -> (Option<Rect>, Option<Rect>) {
+    let b = |px: f32| t.bl(px);
+    if !t.layout.statusbar {
+        return (None, None);
+    }
+    // Measured from the board's bottom edge as sums, so 2560x1440 lands on the board's own pixels.
+    let row = Rect { x: b(MARGIN), y: h - b(100.0), w: (w - 2 * b(MARGIN)).max(1), h: b(ROW_H) };
+    let strip = Rect { x: b(MARGIN), y: h - b(100.0 + 28.0 + STRIP_H), w: row.w, h: b(STRIP_H) };
+    // A low output keeps the stage's room for the tiles: the empty strip goes first.
+    let room = strip.y - b(24.0) - b(HEADER + 24.0);
+    (if room >= b(STAGE_MIN_H) { Some(strip) } else { None }, Some(row))
+}
+
+/// The stage, the right column beside it (when it fits), the headline on it and the tiles' area below that.
+struct Stage {
+    stage: Rect,
+    column: Option<(Rect, Rect)>,
+    headline: Option<Rect>,
+    work: Rect,
+}
+
+fn stage(t: &Theme, i: &Inputs, w: i32, h: i32, strip: Option<Rect>, bottom: Option<Rect>) -> Stage {
+    let b = |px: f32| t.bl(px);
     let stage_y = b(HEADER + 24.0);
     let stage_bottom = match (strip, bottom) {
         (Some(_), _) => h - b(100.0 + 28.0 + STRIP_H + 24.0),
@@ -232,6 +345,24 @@ pub fn layout(t: &Theme, i: &Inputs) -> Buehne {
         Some(hl) => Rect { y: hl.y + hl.h, h: stage.y + stage.h - hl.y - hl.h, ..stage },
         None => stage,
     };
+    Stage { stage, column, headline, work }
+}
+
+/// The bottom row's parts: the hint, the Feld bar, Startseite, the minimised windows' chips with their x, "+N"
+/// and its list with each line's x.
+struct BottomRow {
+    hint: Rect,
+    feld: Rect,
+    home: Option<Rect>,
+    min_items: Vec<Rect>,
+    min_close: Vec<Rect>,
+    min_more: Option<Rect>,
+    min_list: Vec<Rect>,
+    min_list_close: Vec<Rect>,
+}
+
+fn bottom_row(t: &Theme, i: &Inputs, w: i32, h: i32, header: Rect, bottom: Option<Rect>) -> BottomRow {
+    let b = |px: f32| t.bl(px);
     // The bottom row: hint at the left, the Feld bar in the middle, minimised windows and Startseite at the right.
     let row = bottom.unwrap_or(gone(h));
     let side_w = b(HINT_W).min((row.w - b(200.0)) / 2 - b(32.0)).max(0);
@@ -244,81 +375,52 @@ pub fn layout(t: &Theme, i: &Inputs) -> Buehne {
         logical_width(&f, "Startseite", t.scale) + b(28.0)
     };
     let home = (bottom.is_some() && home_w <= zone.w).then(|| Rect { x: zone.x + zone.w - home_w, w: home_w, ..zone });
-    let mut min_items = Vec::new();
-    let mut min_more = None;
-    let mut min_list = Vec::new();
-    if let Some(hr) = home {
-        let mut x = hr.x - b(10.0);
-        let f = t.bfont(Family::Mono, 12.0, Weight::Medium);
-        let n = i.min_labels.len();
-        // The "+N" chip's room is kept while chips are left over (its count is at most two digits wide here).
-        let more_w = more_w(t, n.max(10));
-        for (k, l) in i.min_labels.iter().enumerate() {
-            // C: the program's letter square left of the title.
-            let iw = (logical_width(&f, l, t.scale) + b(24.0) + b(MIN_LETTER)).min(b(200.0));
-            let reserve = if k + 1 < n { more_w + b(CHIP_GAP) } else { 0 };
-            if x - iw - reserve < zone.x {
-                break;
-            }
-            x -= iw;
-            min_items.push(Rect { x, y: zone.y + b(4.0), w: iw, h: b(CHIP_H) });
-            x -= b(CHIP_GAP);
-        }
-        if min_items.len() < n {
-            let mw = more_w.min((x - zone.x).max(0));
-            min_more = (mw > 0).then(|| Rect { x: x - mw, y: zone.y + b(4.0), w: mw, h: b(CHIP_H) });
-        }
-        // The list: right-aligned with Startseite, upwards from above the row, the oldest at the top.
-        let (lw, lh) = (b(320.0), b(40.0));
-        let bottom_y = zone.y - b(12.0);
-        for k in 0..n {
-            let y = bottom_y - (n - k) as i32 * (lh + b(4.0));
-            // The oldest that would reach into the header are left out (Alt+Tab reaches them).
-            min_list.push(if y < header.h + b(8.0) { gone(h) } else { Rect { x: hr.x + hr.w - lw, y, w: lw, h: lh } });
-        }
-    }
+    let (min_items, min_more, min_list) = match home {
+        Some(hr) => minimised(t, i, h, header, zone, hr),
+        None => (Vec::new(), None, Vec::new()),
+    };
     let xs = b(24.0);
     let min_close = min_items.iter().map(|c| Rect { x: c.x + b(6.0), y: c.y + (c.h - xs) / 2, w: xs, h: xs }).collect();
     let min_list_close = min_list.iter().map(|r| if r.w > 0 { Rect { x: r.x + r.w - b(10.0) - xs, y: r.y + (r.h - xs) / 2, w: xs, h: xs } } else { *r }).collect();
-    let close = b(22.0);
-    let chip_close = if chips.len() < 2 {
-        Vec::new()
-    } else {
-        chips.iter().map(|c| Rect { x: c.x + b(18.0) - close / 2, y: c.y + (c.h - close) / 2, w: close, h: close }).collect()
-    };
-    Buehne {
-        size: (w, h),
-        header,
-        mark,
-        chips,
-        chip_close,
-        shown,
-        more,
-        ws_new,
-        programs,
-        address,
-        suggest,
-        blocks,
-        ring,
-        sun,
-        bell,
-        clock,
-        stage,
-        headline,
-        work,
-        column,
-        strip,
-        rewind: strip.and_then(|s| crate::chrome_draw::strip::rewind_rect(s, t)),
-        bottom,
-        hint,
-        feld,
-        home,
-        min_items,
-        min_close,
-        min_more,
-        min_list,
-        min_list_close,
+    BottomRow { hint, feld, home, min_items, min_close, min_more, min_list, min_list_close }
+}
+
+/// The minimised windows left of Startseite (`hr`) in the row's right `zone`: the chips that fit, "+N" for the
+/// rest, and the list "+N" opens.
+fn minimised(t: &Theme, i: &Inputs, h: i32, header: Rect, zone: Rect, hr: Rect) -> (Vec<Rect>, Option<Rect>, Vec<Rect>) {
+    let b = |px: f32| t.bl(px);
+    let mut min_items = Vec::new();
+    let mut min_more = None;
+    let mut min_list = Vec::new();
+    let mut x = hr.x - b(10.0);
+    let f = t.bfont(Family::Mono, 12.0, Weight::Medium);
+    let n = i.min_labels.len();
+    // The "+N" chip's room is kept while chips are left over (its count is at most two digits wide here).
+    let more_w = more_w(t, n.max(10));
+    for (k, l) in i.min_labels.iter().enumerate() {
+        // C: the program's letter square left of the title.
+        let iw = (logical_width(&f, l, t.scale) + b(24.0) + b(MIN_LETTER)).min(b(200.0));
+        let reserve = if k + 1 < n { more_w + b(CHIP_GAP) } else { 0 };
+        if x - iw - reserve < zone.x {
+            break;
+        }
+        x -= iw;
+        min_items.push(Rect { x, y: zone.y + b(4.0), w: iw, h: b(CHIP_H) });
+        x -= b(CHIP_GAP);
     }
+    if min_items.len() < n {
+        let mw = more_w.min((x - zone.x).max(0));
+        min_more = (mw > 0).then(|| Rect { x: x - mw, y: zone.y + b(4.0), w: mw, h: b(CHIP_H) });
+    }
+    // The list: right-aligned with Startseite, upwards from above the row, the oldest at the top.
+    let (lw, lh) = (b(320.0), b(40.0));
+    let bottom_y = zone.y - b(12.0);
+    for k in 0..n {
+        let y = bottom_y - (n - k) as i32 * (lh + b(4.0));
+        // The oldest that would reach into the header are left out (Alt+Tab reaches them).
+        min_list.push(if y < header.h + b(8.0) { gone(h) } else { Rect { x: hr.x + hr.w - lw, y, w: lw, h: lh } });
+    }
+    (min_items, min_more, min_list)
 }
 
 impl Buehne {
@@ -344,6 +446,7 @@ impl Buehne {
             forward: gone(h),
             programs: self.programs,
             address: self.suggest,
+            tv: self.tv,
             ring: self.ring,
             favs: None,
             fav_items: Vec::new(),

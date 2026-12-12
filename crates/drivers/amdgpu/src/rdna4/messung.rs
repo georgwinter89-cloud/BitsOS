@@ -31,8 +31,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The stages of the run: the chain, then the copy engines' and the rings' rungs.
-pub const RUN: [Stage; 21] = [
+/// The stages of the run: the chain, then the copy engines' and the rings' rungs, then Linux's late init (wave 50).
+pub const RUN: [Stage; 23] = [
     Stage::Nbif,
     Stage::Gmc,
     Stage::Ih,
@@ -45,6 +45,7 @@ pub const RUN: [Stage; 21] = [
     Stage::FwRest,
     Stage::Ta,
     Stage::Pmfw,
+    Stage::Dmub,
     Stage::GcBoot,
     Stage::GcHub,
     Stage::GcCp,
@@ -54,6 +55,7 @@ pub const RUN: [Stage; 21] = [
     Stage::Sdma,
     Stage::SdmaTest,
     Stage::RingTest,
+    Stage::Late,
 ];
 
 /// The whole run's bound, checked before each stage (a stage cannot be interrupted; its own waits are Linux's).
@@ -202,7 +204,7 @@ pub fn go(card: &mut dyn Card, disk: &mut dyn Disk, env: &mut dyn Env) -> Outcom
     for (i, st) in RUN.into_iter().enumerate() {
         if r.since_ms() * 1000 > LIMIT_US {
             let why = format!("die Zeitgrenze von {} s ist vor der Stufe {} überschritten", LIMIT_US / 1_000_000, st.name());
-            let _ = r.put(&format!("STOPP {} {why} | limit\n", st.name()));
+            let _ = r.put(&proto::stop_line(st.name(), &why, "limit"));
             stopped(&mut out, st.name(), &why, "limit");
             break;
         }
@@ -224,9 +226,9 @@ pub fn go(card: &mut dyn Card, disk: &mut dyn Disk, env: &mut dyn Env) -> Outcom
             }
         }
         match &decision {
-            Next::Go => text.push_str(&format!("WEITER {} gleich wie Linux\n", st.name())),
-            Next::GoWithAnswers(n) => text.push_str(&format!("WEITER {} {n} Antworten der Karte sind nicht die der Mitschrift; die Stufe selbst ist gleich wie Linux\n", st.name())),
-            Next::Stop(plain, detail) => text.push_str(&format!("STOPP {} {plain} | {detail}\n", st.name())),
+            Next::Go => text.push_str(&proto::go_line(st.name(), 0)),
+            Next::GoWithAnswers(n) => text.push_str(&proto::go_line(st.name(), *n)),
+            Next::Stop(plain, detail) => text.push_str(&proto::stop_line(st.name(), plain, detail)),
         }
         if let Next::Stop(plain, detail) = decision {
             let _ = r.put(&text);

@@ -1,18 +1,24 @@
 //! MCP over HTTP on 127.0.0.1 (DESIGN §2, `spec/net.md` §5.1 as V1/V2): `POST /mcp`, JSON-RPC 2.0, answers
 //! `application/json`; `initialize`, `notifications/*` (202), `ping`, `tools/list`, `tools/call`. No SSE, no
-//! sessions, no batches. An `Origin` header is refused (no browser access); an optional bearer token.
+//! sessions, no batches. An `Origin` header is refused (no browser access); an optional bearer token. The HTTP
+//! side (head, limits, refusals) is `httpd`'s.
 //! Every tool call is `Caller::Mcp`: Claude never sees private roots and gets short snippets.
 
 use crate::api;
 use crate::engine::{Caller, Engine};
+use httpd::{Answer, Limits, Request, Server, same_token};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::Arc;
-use std::time::Duration;
 
-const MAX_HEAD: usize = 16 << 10;
 const MAX_BODY: usize = 256 << 10;
+
+/// Connections at once, from what the process can hold rather than a number of ours: each takes one descriptor (its
+/// socket, not cloned), and half of the soft RLIMIT_NOFILE stays ctxd's own (its index, the folders it watches, the
+/// files it reads, the extractors' pipes). Idle connections give way, so this bounds only tool calls running at once.
+fn conns(nofile_soft: u64) -> usize {
+    usize::try_from(nofile_soft / 2).expect("BitsOS runs on x86_64, where usize holds every u64")
+}
 
 fn tool(name: &str, desc: &str, schema: Value, read_only: bool, destructive: bool) -> Value {
     json!({
@@ -21,6 +27,7 @@ fn tool(name: &str, desc: &str, schema: Value, read_only: bool, destructive: boo
     })
 }
 
+/// One flat table of the tools' schemas (long by its rows, not by its steps).
 pub fn tools() -> Vec<Value> {
     let s = |props: Value, req: &[&str]| json!({"type": "object", "properties": props, "required": req});
     vec![
@@ -165,7 +172,7 @@ pub fn handle_rpc(e: &Engine, req: &Value) -> Option<Value> {
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             match api::call(e, name, &args, Caller::Mcp) {
                 Ok(v) => json!({
-                    "content": [{"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}],
+                    "content": [{"type": "text", "text": crate::util::pretty(&v)}],
                     "structuredContent": v, "isError": false,
                 }),
                 Err(x) => json!({
@@ -179,141 +186,19 @@ pub fn handle_rpc(e: &Engine, req: &Value) -> Option<Value> {
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-fn respond(w: &mut TcpStream, code: u16, reason: &str, body: &[u8], close: bool) -> std::io::Result<()> {
-    let ct = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" };
-    let conn = if close { "Connection: close\r\n" } else { "" };
-    write!(w, "HTTP/1.1 {code} {reason}\r\n{ct}Content-Length: {}\r\n{conn}\r\n", body.len())?;
-    w.write_all(body)?;
-    w.flush()
-}
-
-struct Head {
-    method: String,
-    path: String,
-    len: Option<usize>,
-    origin: bool,
-    host: Option<String>,
-    auth: Option<String>,
-    close: bool,
-}
-
-fn read_head(r: &mut BufReader<TcpStream>) -> Result<Option<Head>, u16> {
-    let mut total = 0;
-    let mut line = String::new();
-    let mut lines = Vec::new();
-    loop {
-        line.clear();
-        let n = r.by_ref().take((MAX_HEAD - total + 1) as u64).read_line(&mut line).map_err(|_| 408u16)?;
-        if n == 0 {
-            return if lines.is_empty() { Ok(None) } else { Err(400) };
-        }
-        total += n;
-        if total > MAX_HEAD {
-            return Err(431);
-        }
-        let l = line.trim_end_matches(['\r', '\n']).to_string();
-        if l.is_empty() {
-            if lines.is_empty() {
-                continue;
-            }
-            break;
-        }
-        lines.push(l);
-    }
-    let mut first = lines[0].split(' ');
-    let (method, path) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("").to_string());
-    let mut h = Head { method, path, len: None, origin: false, host: None, auth: None, close: false };
-    for l in &lines[1..] {
-        let Some((k, v)) = l.split_once(':') else { continue };
-        let v = v.trim();
-        match k.trim().to_ascii_lowercase().as_str() {
-            "content-length" => h.len = Some(v.parse().map_err(|_| 400u16)?),
-            "origin" => h.origin = true,
-            "host" => h.host = Some(v.to_ascii_lowercase()),
-            "authorization" => h.auth = Some(v.to_string()),
-            "connection" => h.close = v.eq_ignore_ascii_case("close"),
-            _ => {}
-        }
-    }
-    Ok(Some(h))
-}
-
-/// `Host` must name the loopback listener: 127.0.0.1, localhost or [::1], with our port or none.
-fn host_ok(host: Option<&str>, port: u16) -> bool {
-    let Some(h) = host else { return false };
-    let (name, p) = match h.rsplit_once(':') {
-        Some((n, p)) if !n.ends_with(':') && !p.contains(']') => (n, Some(p)),
-        _ => (h, None),
+/// One `POST /mcp`: a JSON-RPC message in, its answer out (202 for a notification).
+fn answer(e: &Engine, r: &Request) -> Answer {
+    let req: Value = match serde_json::from_slice(r.body) {
+        Ok(v) => v,
+        // The JSON-RPC error to the client is the report.
+        Err(_) => return Answer::json(400, rpc_error(Value::Null, -32700, "parse error").to_string()).closing(),
     };
-    matches!(name, "127.0.0.1" | "localhost" | "[::1]") && p.is_none_or(|p| p == port.to_string())
-}
-
-fn serve_conn(e: Arc<Engine>, s: TcpStream) {
-    let port = s.local_addr().map(|a| a.port()).unwrap_or(0);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
-    let Ok(mut w) = s.try_clone() else { return };
-    let mut r = BufReader::new(s);
-    loop {
-        let head = match read_head(&mut r) {
-            Ok(Some(h)) => h,
-            Ok(None) => return,
-            Err(code) => {
-                let _ = respond(&mut w, code, "Bad Request", b"", true);
-                return;
-            }
-        };
-        let fail = |w: &mut TcpStream, code: u16, reason: &str| {
-            let _ = respond(w, code, reason, b"", true);
-        };
-        // A browser page (Origin) and a DNS-rebound name (Host other than the loopback address we listen on)
-        // are refused before anything else is read.
-        if head.origin || !host_ok(head.host.as_deref(), port) {
-            return fail(&mut w, 403, "Forbidden");
-        }
-        if let Some(tok) = &e.cfg.mcp.token
-            && head.auth.as_deref() != Some(&format!("Bearer {tok}"))
-        {
-            return fail(&mut w, 401, "Unauthorized");
-        }
-        if head.path != "/mcp" {
-            return fail(&mut w, 404, "Not Found");
-        }
-        if head.method != "POST" {
-            return fail(&mut w, 405, "Method Not Allowed");
-        }
-        let Some(len) = head.len else { return fail(&mut w, 411, "Length Required") };
-        if len > MAX_BODY {
-            // Read (and drop) what the client is still sending, bounded: closing with unread data makes the
-            // kernel send a reset that can swallow the 413 before the client reads it.
-            let _ = r.get_ref().set_read_timeout(Some(Duration::from_secs(1)));
-            let _ = std::io::copy(&mut r.by_ref().take(len.min(16 * MAX_BODY) as u64), &mut std::io::sink());
-            return fail(&mut w, 413, "Payload Too Large");
-        }
-        let mut body = vec![0u8; len];
-        if r.read_exact(&mut body).is_err() {
-            return fail(&mut w, 408, "Request Timeout");
-        }
-        let req: Value = match serde_json::from_slice(&body) {
-            Ok(v) => v,
-            Err(_) => {
-                let b = rpc_error(Value::Null, -32700, "parse error").to_string();
-                let _ = respond(&mut w, 400, "Bad Request", b.as_bytes(), true);
-                return;
-            }
-        };
-        if !req.is_object() {
-            let b = rpc_error(Value::Null, -32600, "batches are not supported").to_string();
-            let _ = respond(&mut w, 400, "Bad Request", b.as_bytes(), true);
-            return;
-        }
-        let ok = match handle_rpc(&e, &req) {
-            Some(v) => respond(&mut w, 200, "OK", v.to_string().as_bytes(), head.close),
-            None => respond(&mut w, 202, "Accepted", b"", head.close),
-        };
-        if ok.is_err() || head.close {
-            return;
-        }
+    if !req.is_object() {
+        return Answer::json(400, rpc_error(Value::Null, -32600, "batches are not supported").to_string()).closing();
+    }
+    match handle_rpc(e, &req) {
+        Some(v) => Answer::json(200, v.to_string()),
+        None => Answer::new(202),
     }
 }
 
@@ -321,30 +206,31 @@ pub fn bind(port: u16) -> Result<TcpListener, String> {
     TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("mcp 127.0.0.1:{port}: {e}"))
 }
 
-pub fn serve(e: Arc<Engine>, l: TcpListener) {
-    for s in l.incoming() {
-        let Ok(s) = s else { continue };
-        // The listener is on 127.0.0.1; anything else is refused anyway.
-        if !s.peer_addr().is_ok_and(|a| a.ip().is_loopback()) {
-            continue;
-        }
-        let e = Arc::clone(&e);
-        let _ = std::thread::Builder::new().name("ctxd-mcp".into()).spawn(move || serve_conn(e, s));
+/// The listener: only the loopback names as `Host` (a DNS-rebound page sends its own), no `Origin` (no browser
+/// page), the token when one is set.
+fn server(e: Arc<Engine>) -> Server {
+    let notes = |name: &'static str, text: &str| crate::event::emit("warn", &format!("mcp.{name}"), json!({"text": text}));
+    // getrlimit of the process's own NOFILE fails only for a bad pointer or resource, neither of which rlimit passes.
+    let (soft, _) = rlimit::getrlimit(rlimit::Resource::NOFILE).expect("getrlimit(RLIMIT_NOFILE) of this process");
+    let mut s = Server::new(Limits::new(conns(soft), MAX_BODY), &["127.0.0.1", "localhost", "[::1]"], notes);
+    if let Some(tok) = e.cfg.mcp.token.clone() {
+        s = s.bearer(move |t| same_token(t, tok.as_bytes()));
     }
+    s.route("POST", "/mcp", move |r| answer(&e, r))
+}
+
+pub fn serve(e: Arc<Engine>, l: TcpListener) {
+    Arc::new(server(e)).serve(l)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::host_ok;
-
+    /// The connection count follows the descriptors the process may hold; without it a 17th tool call at once got
+    /// 503 from a number of ours (16) while the process had descriptors for hundreds.
     #[test]
-    fn only_loopback_hosts() {
-        for h in ["localhost", "127.0.0.1:29510", "localhost:29510", "[::1]:29510", "[::1]"] {
-            assert!(host_ok(Some(h), 29510), "{h}");
-        }
-        for h in ["evil.example", "evil.example:29510", "127.0.0.1:80", "localhost.evil.example", "192.168.1.5:29510"] {
-            assert!(!host_ok(Some(h), 29510), "{h}");
-        }
-        assert!(!host_ok(None, 29510));
+    fn connections_follow_the_descriptor_limit() {
+        assert_eq!(super::conns(1024), 512);
+        assert_eq!(super::conns(524_288), 262_144);
+        assert_eq!(super::conns(u64::MAX), usize::MAX / 2, "RLIM_INFINITY: no bound of the process's own");
     }
 }

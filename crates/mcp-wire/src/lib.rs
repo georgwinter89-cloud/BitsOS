@@ -2,7 +2,8 @@
 //! `bitsmcp` (MC-8a, user/services/bitsmcp), so both answer byte for byte alike: the HTTP/1.1 head (`http`),
 //! JSON (`json`), base64 (`b64`), the argument check (`schema`), JSON-RPC with the MCP methods over any tool set
 //! (`rpc`), and the gate protocol of `/dev/bitsos/mcp` with the table of what the service offers (`gate`); MC-10:
-//! the full-access grants and their clock rule (`access`).
+//! the full-access grants and their clock rule (`access`); a connection's place in the server (`slot`); the DER of
+//! the pinned certificates (`der`).
 //! Pure code over byte slices and `alloc`: no kernel crate, no `std` outside tests.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -11,12 +12,14 @@ extern crate alloc;
 
 pub mod access;
 pub mod b64;
+pub mod der;
 pub mod gate;
 pub mod http;
 pub mod installer;
 pub mod json;
 pub mod rpc;
 pub mod schema;
+pub mod slot;
 
 use alloc::string::String;
 use alloc::vec::Vec;

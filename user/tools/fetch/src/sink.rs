@@ -49,10 +49,24 @@ fn resolve(p: &Path) -> PathBuf {
         match fs::read_link(&p) {
             Ok(t) if t.is_absolute() => p = t,
             Ok(t) => p = p.parent().map_or(t.clone(), |d| d.join(&t)),
-            Err(_) => break,
+            // Not a link (EINVAL) or not there: the end of the chain.
+            Err(e) if matches!(e.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::NotFound) => break,
+            Err(e) => {
+                crate::report("readlink.failed", &svcevents::io_fields(&p, &e));
+                break;
+            }
         }
     }
     p
+}
+
+/// The partial file after a failure (the failure itself is the answer); one that cannot go is reported.
+fn remove_part(part: &Path) {
+    if let Err(e) = fs::remove_file(part)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        crate::report("part.remove_failed", &svcevents::io_fields(part, &e));
+    }
 }
 
 impl Sink {
@@ -73,7 +87,7 @@ impl Sink {
     pub fn discard(self) {
         if let Sink::Part { f, part, .. } = self {
             drop(f);
-            let _ = fs::remove_file(part);
+            remove_part(&part);
         }
     }
 
@@ -84,12 +98,12 @@ impl Sink {
             Sink::Part { f, part, dest } => {
                 if let Err(e) = f.sync_all() {
                     drop(f);
-                    let _ = fs::remove_file(&part);
+                    remove_part(&part);
                     return Err(Fail(Code::Write, format!("syncing {}: {e}", part.display())));
                 }
                 drop(f);
                 fs::rename(&part, &dest).map_err(|e| {
-                    let _ = fs::remove_file(&part);
+                    remove_part(&part);
                     Fail(Code::Write, format!("renaming {} to {dest}: {e}", part.display()))
                 })
             }
@@ -108,6 +122,8 @@ mod tests {
         d
     }
 
+    /// Two fetches to one file each write their own staging file, the last commit wins whole and a discard leaves
+    /// nothing behind; a shared staging name would mix two downloads into one file.
     #[test]
     fn parallel_runs_get_their_own_staging_file() {
         let d = dir("excl");
@@ -125,6 +141,8 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A target that is a symlink (also a dangling one) is written through and stays a link, as curl -o does; a
+    /// rename onto the link would replace the link with a file.
     #[test]
     fn symlink_is_written_through() {
         let d = dir("link");

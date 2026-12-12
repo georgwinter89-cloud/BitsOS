@@ -24,7 +24,13 @@
 #   G  a loader older than the profiles (test hook old_loader: no profile, the stick's file as it is, STICK.ID
 #      handed over) with profile=normal and every switch asked for: the kernel recognises the board by its DMI
 #      names itself and imposes the profile without any tier.
+# proves: the Gaming-PC profile leaves the NVMe, AHCI and network card untouched without a tier, each tier opens only what it names, and a kernel without the disk guard's mark is not started
+# run: gate
+# vcpus: 20
+# mem: 2G
 . "$(dirname "$0")/lib.bash"
+# shellcheck source=host/tests/lib/mcp.bash
+. "$ROOT/host/tests/lib/mcp.bash"
 export BITSOS_KTEST_RUN="bt/65-gp-tiers"
 HERE="$ROOT/host/tests/bt"
 LO="${BITSOS_PORT_LO:-20500}"
@@ -116,7 +122,7 @@ want_ktests() {
 
 # A normal (not ktest) image. $1 = name, $2 = config lines.
 make_plain_image() {
-    cargo xtask image --name "$1" --config-extra "$2" >"$RUN_DIR/image-$1.txt" 2>&1 \
+    mcp_image --name "$1" --config-extra "$2" >"$RUN_DIR/image-$1.txt" 2>&1 \
         || { cat "$RUN_DIR/image-$1.txt"; echo "RED: cannot build image $1"; exit 1; }
 }
 

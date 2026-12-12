@@ -165,7 +165,7 @@ pub struct Look {
     pub last_n: Option<u32>,
 }
 
-pub fn look_this_cpu() -> Option<Look> {
+pub(crate) fn look_this_cpu() -> Option<Look> {
     let r = RINGS.find_for(this_cpu())?;
     let g = r.lock();
     let last_n = (g.len > 0).then(|| g.slots[(g.head + g.len - 1) % g.cap()].as_ref().map_or(0, |r| r.n));

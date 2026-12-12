@@ -17,12 +17,14 @@
 //! | fwrest | the rest of `psp_load_non_psp_fw`'s walk: VCN, DMCUB | 67, HDP flush; the window |
 //! | ta | `psp_asd_initialize` :1681, `psp_rl_load` :1177, RAS :2368, HDCP :2550, DTM :2624 | 67, HDP flush; the window |
 //! | pmfw | wave 43: `smu_hw_init` ../pm/swsmu/amdgpu_smu.c:1955-2021, the power controller's start (`stage_pmfw`) | the index pair's address, the SMU's mailbox through its gate, the thermal alert's four registers |
+//! | dmub | wave 46, `dmubstage`, `dmubrun`: `dm_dmub_hw_init` amdgpu_dm_dmub.c:138-325, the display's microcontroller on the firmware the secure processor loaded in `fwrest` | the DMUB's 44 registers of Linux's section, its memory (`dmubstage::allow`) |
 //! | gcboot, gchub | wave 43, `gcstage`: the graphics block's start and its memory hub (`gfx_v12_0_hw_init` gfx_v12_0.c:3767-3818) | `gcstage`'s table |
 //! | gccp | wave 44, `cpstage`: the command processor's resume (`gfx_v12_0_hw_init` :3835-3850) | `cpstage`'s table |
 //! | mes, mesq | wave 44, `messtage`, `meskq`: `mes_v12_0_kiq_hw_init` mes_v12_0.c:1956 with `mes_v12_0_hw_init` :2036, then the kernel queues mapped through MES (gfx_v12_0.c:3566-3575) | `messtage::allow` |
 //! | gcring | wave 44, `ringstage`: `gfx_v12_0_cp_gfx_start` :2699, the five ring tests (:3571-3583), the fault interrupts (:3852-3862) | `ringstage::allow` |
 //! | sdma | wave 43, `sdmastage`: `sdma_v7_0_hw_init` sdma_v7_0.c:1409, both engines with their ring tests | `sdmastage::allow` |
 //! | destroy | `psp_v14_0_ring_destroy` psp_v14_0.c:340-356 | C2PMSG_64 |
+//! | late | wave 50, `latestage`: Linux's late init after ringtest (`amdgpu_device_ip_late_init` amdgpu_device.c:2742-2815): the copy engines' traps, the self-ring aperture, the VM contexts' fault interrupts, clock gating of HDP, MMHUB, ATHUB and GC, LSDMA's power gating | `latestage::allow` |
 //!
 //! A stage of the chain runs only when the one before it passed in this boot. That is checked in one place for
 //! all of them (`in_order`, asked by `run` before any access, with `Session::passed`), so a stage added to
@@ -42,7 +44,7 @@
 //!
 //! The stages' names, the chain and its order check are `stages`. The stages' bodies: `nbifstage`, `gmcstage`,
 //! `ihstage` (over `nb`), `stage_sos`, `stage_ring` (ring, toc, tmr, destroy), `stage_fw` (fw, autoload, fwrest,
-//! ta), `stage_pmfw` (pmfw), `gcstage` (gcboot, gchub), `cpstage` (gccp), `sdmastage` and `sdmarungs` (sdma, sdmatest), `stage_ro`
+//! ta), `stage_pmfw` (pmfw), `dmubstage` and `dmubrun` (dmub), `gcstage` (gcboot, gchub), `cpstage` (gccp), `sdmastage` and `sdmarungs` (sdma, sdmatest), `stage_ro`
 //! (the looks).
 
 use super::attach::{Attached, PciFacts};
@@ -118,7 +120,7 @@ pub fn allow(stage: Stage, r: &Regs14, l: Option<&Layout>) -> Allow {
     let (regs, mem) = match stage {
         // `nb::allow` lists the three stages of wave 42, `gcstage::allow` the graphics block's, `sdmastage::allow`
         // the engines' two.
-        Stage::Nbif | Stage::Gmc | Stage::Ih | Stage::GcBoot | Stage::GcHub | Stage::GcCp | Stage::Mes | Stage::MesQ | Stage::GcRing | Stage::Sdma | Stage::SdmaTest | Stage::RingTest | Stage::Alive | Stage::Bootloader | Stage::Tmr | Stage::State => (Vec::new(), Vec::new()),
+        Stage::Nbif | Stage::Gmc | Stage::Ih | Stage::Dmub | Stage::GcBoot | Stage::GcHub | Stage::GcCp | Stage::Mes | Stage::MesQ | Stage::GcRing | Stage::Sdma | Stage::SdmaTest | Stage::RingTest | Stage::Late | Stage::Alive | Stage::Bootloader | Stage::Tmr | Stage::State => (Vec::new(), Vec::new()),
         Stage::Smu => (alloc::vec![r.rsmu_index, r.smu_answer, r.smu_argument, r.smu_message], Vec::new()),
         // The address, the command, and the flush that carries the firmware buffer's bytes to the card.
         Stage::Sos => (alloc::vec![r.c2pmsg_36, p.c2pmsg_35, r.hdp_flush], window()),
@@ -187,6 +189,10 @@ pub fn run<H: Hw + Host>(s: &mut Session, o: Opts, c: &Ctx, hw: H, files: &mut d
     if super::cpstage::is_mine(o.stage) && c.display {
         super::cpstage::prepare(s, &c.att.discovery);
     }
+    // The DMUB's file, the VBIOS and its memory before the guard exists, so the guard can list that memory.
+    if super::dmubstage::is_mine(o.stage) && c.display {
+        super::dmubstage::prepare(s, c, files);
+    }
     let list = if nb::is_nb(o.stage) {
         nb::allow(o.stage, &s.nb, &nbregs, |r| base + r.start..base + r.end)
     } else if gcstage::is_gc(o.stage) {
@@ -199,6 +205,10 @@ pub fn run<H: Hw + Host>(s: &mut Session, o: Opts, c: &Ctx, hw: H, files: &mut d
         messtage::allow(o.stage, s, &nbregs)
     } else if super::ringstage::is_mine(o.stage) && c.display {
         super::ringstage::allow(o.stage, s, &nbregs)
+    } else if super::dmubstage::is_mine(o.stage) && c.display {
+        super::dmubstage::allow(s)
+    } else if super::latestage::is_mine(o.stage) && c.display {
+        super::latestage::allow(&nbregs)
     } else {
         let mut list = allow(o.stage, &regs, s.layout.as_ref());
         list.regs.extend(gcstage::off_regs(o.stage, &s.gc, &nbregs));
@@ -238,6 +248,9 @@ pub fn run<H: Hw + Host>(s: &mut Session, o: Opts, c: &Ctx, hw: H, files: &mut d
         // rungs bind their IB page with the flush through MES.
         let mut io = nb::Io { card: &mut owner, n: &nbregs, flush: s.flush_regs(&nbregs), driven: c.display };
         if o.stage == Stage::GcRing { super::ringstage::run(s, &mut io, &mut lines) } else { super::ringrungs::run(s, c, &mut io, &mut lines) }.map(|_| None)
+    } else if super::latestage::is_mine(o.stage) && c.display {
+        let mut io = nb::Io { card: &mut owner, n: &nbregs, flush: s.flush_regs(&nbregs), driven: c.display };
+        super::latestage::run(s, c, &mut io, &mut lines).map(|_| None)
     } else {
         // Every stage of the secure processor flushes at Linux's remapped place: none of them runs before `ih`.
         step(s, o, c, &regs, &mut HdpFlush { hw: &mut owner, flush: regs.hdp_flush, memsize: regs.memsize }, files, &mut lines)
@@ -285,7 +298,7 @@ pub fn run<H: Hw + Host>(s: &mut Session, o: Opts, c: &Ctx, hw: H, files: &mut d
     // card as on the fake (plan/spec/gpu-rdna4.md section 6).
     let told = s.nb.gart.as_ref().map(gcstage::Told::of);
     let irq = sdmastage::irq_regs(&nbregs);
-    let chosen = Chosen { l: s.layout.as_ref(), taken: s.bump.as_ref(), told: told.as_ref(), irq: &irq, mes: s.mes.kiq, sdma: s.sdma.bound };
+    let chosen = Chosen { l: s.layout.as_ref(), taken: s.bump.as_ref(), told: told.as_ref(), irq: &irq, mes: s.mes.kiq, sdma: s.sdma.bound, doorbells: c.facts.bar2.map(|b| (b.phys, b.bytes)) };
     let seq = super::chainseq::judge(&mut s.seq, o.stage, r.is_ok(), &trail[..compared.min(trail.len())], lost, &regs, c.att.vram_bytes, chosen);
     lines.extend(seq.as_ref().map(|v| v.line.clone()));
     if trail.len() > compared {
@@ -323,10 +336,13 @@ fn step(s: &mut Session, o: Opts, c: &Ctx, r: &Regs14, hw: &mut dyn Hw, files: &
         // plan/spec/gpu-rdna4.md section 5: the second card stays read-only until Georg asks.
         return Err(stop("die zweite Karte bleibt unberührt, bis Georg es anders sagt", "not the display card: read-only (R1)"));
     }
+    // Every stage called here is `#[inline(never)]`: inlined, their frames add up in this one (the wave 66
+    // integration saw it grow from 1.3 to 11.9 KiB in the host tests by a change in another crate, past
+    // `STAGE_STACK`), so a stage's frame lives only while that stage runs.
     match o.stage {
         // Wave 42's three, the graphics block's and the engines' run from `run` itself (they take the card with
         // its host side).
-        Stage::Nbif | Stage::Gmc | Stage::Ih | Stage::GcBoot | Stage::GcHub | Stage::GcCp | Stage::Mes | Stage::MesQ | Stage::GcRing | Stage::Sdma | Stage::SdmaTest | Stage::RingTest => Err(stop("Reihenfolge stimmt nicht", "a stage of rdna4::nb, rdna4::gcstage, rdna4::cpstage, rdna4::messtage, rdna4::ringstage or rdna4::sdmastage does not run here")),
+        Stage::Nbif | Stage::Gmc | Stage::Ih | Stage::GcBoot | Stage::GcHub | Stage::GcCp | Stage::Mes | Stage::MesQ | Stage::GcRing | Stage::Sdma | Stage::SdmaTest | Stage::RingTest | Stage::Late => Err(stop("Reihenfolge stimmt nicht", "a stage of rdna4::nb, rdna4::gcstage, rdna4::cpstage, rdna4::messtage, rdna4::ringstage, rdna4::sdmastage or rdna4::latestage does not run here")),
         Stage::State => ro::state(s, hw, r, out).map(|_| None),
         Stage::Alive => ro::alive(s, hw, r, c, out).map(|_| None),
         Stage::Bootloader => ro::bootloader(hw, r, out).map(|_| None),
@@ -340,6 +356,7 @@ fn step(s: &mut Session, o: Opts, c: &Ctx, r: &Regs14, hw: &mut dyn Hw, files: &
         Stage::FwRest => fw::fwrest(s, hw, out).map(|_| None),
         Stage::Ta => fw::ta(s, c, hw, files, out).map(|_| None),
         Stage::Pmfw => super::stage_pmfw::pmfw(s, c, hw, r, out).map(|_| None),
+        Stage::Dmub => super::dmubrun::run(s, hw, out).map(|_| None),
         Stage::Destroy => ring::destroy(s, hw, r, out).map(Some),
     }
 }

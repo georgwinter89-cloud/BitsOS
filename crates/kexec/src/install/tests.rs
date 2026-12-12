@@ -14,7 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use bootinfo::gen_reason;
 use bootinfo::layout::KERNEL_BASE;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use fs_fat::sysapi::Marker;
 use std::format;
 use uapi::errno::*;
@@ -106,7 +106,7 @@ fn a_kernel_older_than_the_disk_guard_is_refused_where_disks_are_off_limits() {
     assert!(check::disk_guard(&tail, true).is_err());
     assert!(check::disk_guard(&tail[..40], true).is_err(), "not an ELF: refused, never a panic");
     // Reload's rule over what its stream found.
-    use crate::stage::reload_guard;
+    use crate::fetch::reload_guard;
     assert_eq!(reload_guard(false, false), Ok(()));
     assert_eq!(reload_guard(true, false), Ok(()));
     assert_eq!(reload_guard(true, true), Ok(()));
@@ -438,7 +438,7 @@ fn two_answers_two_minutes_apart_prove_nothing() {
 #[test]
 fn a_replaced_generation_ends_the_watch_and_a_waiting_write() {
     use super::confirm::{Status, after_replace};
-    let p = Status::Pending { generation: 4, covered_s: 30, need_s: 120, counter: "mcp.requests" };
+    let p = Status::Pending { generation: 4, covered_s: 30, need_s: 120 };
     assert_eq!(after_replace(&p, 4), Some(Status::Replaced { generation: 4 }));
     assert_eq!(after_replace(&p, 3), None);
     assert_eq!(after_replace(&Status::Writing { generation: 4 }, 4), Some(Status::Replaced { generation: 4 }));
@@ -509,11 +509,14 @@ pub(super) struct Model {
     flip_read: bool,
     cluster: u64,
     free: u64,
+    /// `sync` calls, and the error a sync answers (None: it works).
+    syncs: Cell<u32>,
+    sync_err: Option<i64>,
 }
 
 impl Model {
     pub(super) fn new(s: State) -> Model {
-        Model { st: RefCell::new(s), changes: RefCell::new(0), cut: None, flip_read: false, cluster: 4096, free: 1 << 30 }
+        Model { st: RefCell::new(s), changes: RefCell::new(0), cut: None, flip_read: false, cluster: 4096, free: 1 << 30, syncs: Cell::new(0), sync_err: None }
     }
     /// Ok(true) = do it, Ok(false) = do half of it and fail, Err = the stick is gone.
     fn change(&self) -> Result<bool, i64> {
@@ -647,6 +650,10 @@ impl Stick for Model {
         } else {
             Err(EIO) // the rename never happened: the old file stays
         }
+    }
+    fn sync(&self) -> Result<(), i64> {
+        self.syncs.set(self.syncs.get() + 1);
+        self.sync_err.map_or(Ok(()), Err)
     }
 }
 
@@ -874,6 +881,25 @@ fn a_cut_in_the_confirmation_is_safe() {
             assert_eq!((b.0, b.1), (1, "FALLBACK_AFTER_TRY"), "cut {cut}");
         }
     }
+}
+
+/// The prune's space is made durable before the confirmation answers (nv/43: a power-off two seconds after it left
+/// the removed INITRD's clusters lost); a confirmation that removed nothing writes nothing more.
+#[test]
+fn a_confirmation_that_pruned_syncs_and_one_that_did_not_does_not() {
+    let mut s = stick_with(&[(1, "O", 1), (2, "NT", 2)]);
+    s.config = Some(b"token=t\nsys_keep=1\n".to_vec());
+    let m = Model::new(s.clone());
+    assert_eq!(confirm_on(&m, 2), Ok(Confirmed::Now { pruned: vec![1] }));
+    assert_eq!(m.syncs.get(), 1);
+    assert_eq!(confirm_on(&m, 2), Ok(Confirmed::Already { pruned: vec![] }));
+    assert_eq!(m.syncs.get(), 1, "nothing pruned, nothing synced");
+    // The marker is durable before the sync: a failed sync is said in the log, the confirmation stands.
+    let mut bad = Model::new(s);
+    bad.sync_err = Some(EIO);
+    assert_eq!(confirm_on(&bad, 2), Ok(Confirmed::Now { pruned: vec![1] }));
+    assert_eq!(bad.syncs.get(), 1);
+    assert_eq!(boot(&bad.st.borrow()).map(|b| (b.0, b.1)), Some((2, "NEWEST_OK")));
 }
 
 #[test]

@@ -88,7 +88,8 @@ pub fn clear(seen: u64) -> bool {
 }
 
 /// Tests: the boost back to 0.
-pub fn reset_for_test() {
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
     BOOST.store(0, Relaxed);
     BOOSTED.store(false, Relaxed);
 }

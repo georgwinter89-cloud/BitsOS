@@ -9,6 +9,10 @@
 //! RTW89_SKIP_FAKE=1 skips (with a line on stderr), but never with BITSOS_GATE or CI set.
 
 mod common;
+#[path = "common/fmt.rs"]
+mod fmt;
+#[path = "common/lines.rs"]
+mod lines;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -23,6 +27,7 @@ use rtw89_core::rfk1::util::{chan_get, rfk_parser};
 use rtw89_core::rfk1::{self, LckStep, RfkHooks, RfkState};
 use rtw89_core::tables::regs::*;
 use rtw89_core::tables::{Rfk, rfk1 as t};
+use fmt::{b01, h, l, lb, ll};
 
 fn skip(test: &str) -> bool {
     use std::io::Write;
@@ -43,27 +48,6 @@ fn skip(test: &str) -> bool {
     false
 }
 
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"))
-}
-
-fn h(v: u32) -> String {
-    format!("{v:#x}")
-}
-fn b01(v: bool) -> &'static str {
-    if v { "1" } else { "0" }
-}
-fn l(a: &[u32]) -> String {
-    a.iter().map(|&v| h(v)).collect::<Vec<_>>().join(",")
-}
-fn lb(a: &[bool]) -> String {
-    a.iter().map(|&v| b01(v)).collect::<Vec<_>>().join(",")
-}
-fn ll<const N: usize>(a: &[[u32; N]]) -> String {
-    a.iter().map(|x| l(x)).collect::<Vec<_>>().join(";")
-}
 fn llb<const N: usize>(a: &[[bool; N]]) -> String {
     a.iter().map(|x| lb(x)).collect::<Vec<_>>().join(";")
 }
@@ -838,7 +822,7 @@ fn rfk1_equals_the_js_module() {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake/rfk1-js.mjs");
     let res = Command::new("node")
         .arg(&script)
-        .env("WLAN_TOOLS", wlan_dir())
+        .env("WLAN_TOOLS", common::wlan_dir())
         .output()
         .expect("node (RTW89_SKIP_FAKE=1 skips this test)");
     assert!(
@@ -855,20 +839,7 @@ fn rfk1_equals_the_js_module() {
     let ours = rust_side();
     let scenarios = js.iter().filter(|l| l.starts_with("## ")).count();
     assert_eq!(scenarios, 48, "the JS side's scenarios");
-    let mut scen = String::new();
-    for (i, (a, j)) in ours.iter().zip(&js).enumerate() {
-        if j.starts_with("## ") {
-            scen = j.clone();
-        }
-        assert_eq!(
-            a,
-            j,
-            "line {} ({scen}) differs: Rust {a:?}, JS {j:?}\n  Rust before: {:?}",
-            i + 1,
-            &ours[i.saturating_sub(4)..i]
-        );
-    }
-    assert_eq!(ours.len(), js.len(), "line count (Rust vs JS)");
+    lines::compare(&ours, &js);
     // the oracle really ran the calibrations
     assert!(js.len() > 100_000, "{} lines", js.len());
 }

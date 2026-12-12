@@ -21,7 +21,6 @@ pub enum Ring {
 }
 
 impl Ring {
-    #[cfg(test)]
     pub const ALL: [Ring; 5] = [Ring::Idle, Ring::Listening, Ring::Thinking, Ring::Working, Ring::Waiting];
 
     /// The state line under the name (the mock-up's "BEREIT").
@@ -51,10 +50,24 @@ pub enum Spot {
     /// A (12.11.): the question before a workspace with windows closes: Some(true) its "Schließen", Some(false)
     /// "Abbrechen", None the rest of the screen (the question is modal: nothing happens there).
     WsAsk(Option<bool>),
+    /// A program's notification in the notice line (pwin/note.rs): its window to the front.
+    Notice,
+}
+
+/// The notice line's words, until when they show (`pacer` time), and whose they are: a program's notification
+/// (pwin/note.rs; a click goes to it) or, without one, the desktop's own. One value, so whatever drops or replaces
+/// the words drops their sender with them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub until: Duration,
+    pub from: Option<crate::pwin::note::To>,
 }
 
 pub struct Desk {
     pub names: Vec<String>,
+    /// Wave 53: each workspace's kind, beside its name (`room::room_push`, `room_take` keep the lists together).
+    pub kinds: Vec<crate::room::RoomKind>,
     /// One per workspace; the active one's entry is empty (its windows are in `App::ws`).
     pub parked: Vec<Workspace<Window>>,
     pub active: usize,
@@ -73,8 +86,10 @@ pub struct Desk {
     pub press: Option<Spot>,
     /// CL-3b: who pressed (the release alone does not say whose click it is).
     pub press_origin: crate::input::Origin,
-    /// Shown below the address bar until the deadline (`pacer` time).
-    pub notice: Option<(String, Duration)>,
+    /// Shown below the address bar until its deadline.
+    pub notice: Option<Notice>,
+    /// A program's notification that came while the desktop's own notice showed: it follows, never covers it.
+    pub notice_next: Option<(String, crate::pwin::note::To)>,
     /// "Startseite" was asked for while the workspace has windows.
     pub start_forced: bool,
     /// B (12.11.): "Startseite" pressed where the start page is shown already: the Bühne's hint line says so on
@@ -105,6 +120,7 @@ impl Default for Desk {
     fn default() -> Self {
         Desk {
             names: vec![name(1)],
+            kinds: vec![Default::default()],
             parked: vec![Workspace::default()],
             active: 0,
             next_no: 2,
@@ -117,6 +133,7 @@ impl Default for Desk {
             press: None,
             press_origin: crate::input::Origin::Injected,
             notice: None,
+            notice_next: None,
             start_forced: false,
             home_note: None,
             ws_ask: None,
@@ -157,12 +174,14 @@ impl App {
         if i == self.desk.active { counts(&self.ws) } else { self.desk.parked.get(i).map_or((0, 0), counts) }
     }
 
-    /// A new empty workspace after the others; it becomes the shown one.
+    /// A new empty BitsOS room after the others; it becomes the shown one.
     pub fn ws_new(&mut self) -> usize {
-        self.desk.names.push(name(self.desk.next_no));
-        self.desk.next_no += 1;
-        self.desk.parked.push(Workspace::default());
-        let i = self.desk.names.len() - 1;
+        self.ws_new_kind(crate::room::RoomKind::BitsOs)
+    }
+
+    /// A new empty workspace of `kind` after the others ("Neuer Windows-Raum"); it becomes the shown one.
+    pub fn ws_new_kind(&mut self, kind: crate::room::RoomKind) -> usize {
+        let i = self.room_push_new(kind);
         self.ws_switch(i);
         self.absicht_register();
         i
@@ -180,6 +199,7 @@ impl App {
         std::mem::swap(&mut self.ws, &mut self.desk.parked[i]);
         self.desk.active = i;
         self.desk.start_forced = false;
+        self.switcher_end("another workspace");
         self.menu = None;
         self.grab = None;
         self.hover = None;
@@ -208,7 +228,7 @@ impl App {
         let i = (self.desk.active as i64 + i64::from(dir)).rem_euclid(n) as usize;
         if self.ws_switch(i) {
             eprintln!("bitscomp: Win+Tab: workspace {} of {n}", i + 1);
-            self.fx_play(crate::fx::plan::WIPE);
+            self.anim_switch();
         }
     }
 
@@ -223,11 +243,9 @@ impl App {
         if i == self.desk.active {
             self.ws_switch(if i == 0 { 1 } else { i - 1 });
         }
-        self.desk.names.remove(i);
-        self.desk.parked.remove(i);
-        if self.desk.active > i {
-            self.desk.active -= 1;
-        }
+        // A start made from the empty workspace (its window not there yet) opens in the one shown now.
+        let shown = self.desk.active;
+        self.room_take(i, shown);
         self.chrome_dirty();
         self.session_dirty();
         true
@@ -264,21 +282,39 @@ impl App {
     /// A notice that stays `dur` (CRASHDISK: the crash note; SELFOPT-1: the morning line).
     pub fn notice_for(&mut self, text: impl Into<String>, dur: Duration) {
         let until = crate::pacer::now() + dur;
-        self.desk.notice = Some((text.into(), until));
+        self.desk.notice = Some(Notice { text: text.into(), until, from: None });
         self.needs_frame = true;
+    }
+
+    /// A program's notification in the notice line (pwin/note.rs), as long as the desktop's own; while the
+    /// desktop's own notice shows, it waits for that one's end (a program never covers what the desktop says).
+    pub fn notice_from(&mut self, text: String, to: crate::pwin::note::To) {
+        if self.desk.notice.as_ref().is_some_and(|n| n.from.is_none()) {
+            self.desk.notice_next = Some((text, to));
+            return;
+        }
+        self.notice(text);
+        if let Some(n) = self.desk.notice.as_mut() {
+            n.from = Some(to);
+        }
     }
 
     /// Drops an expired notice; when the next one expires.
     pub fn notice_tick(&mut self, now: Duration) -> Option<Duration> {
-        if self.desk.notice.as_ref().is_some_and(|(_, t)| now >= *t) {
+        if self.desk.notice.as_ref().is_some_and(|n| now >= n.until) {
             self.desk.notice = None;
             self.needs_frame = true;
+        }
+        if self.desk.notice.is_none()
+            && let Some((text, to)) = self.desk.notice_next.take()
+        {
+            self.notice_from(text, to);
         }
         if self.desk.home_note.is_some_and(|(_, t)| now >= t) {
             self.desk.home_note = None;
             self.chrome_dirty();
         }
-        let next = [self.desk.notice.as_ref().map(|(_, t)| *t), self.desk.home_note.map(|(_, t)| t)];
+        let next = [self.desk.notice.as_ref().map(|n| n.until), self.desk.home_note.map(|(_, t)| t)];
         next.into_iter().flatten().min()
     }
 

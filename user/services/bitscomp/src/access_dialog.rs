@@ -1,5 +1,5 @@
 //! MC-10: the full-access dialog in the installer overlay (same layer, same frame and the same input rules as
-//! MC-9b's question): "Vollzugriff für den Gaming-PC (<name>, <fingerprint short>) bis <time>" with the choices
+//! MC-9b's question): "Vollzugriff für diesen Rechner (<name>, <fingerprint short>) bis <time>" with the choices
 //! 1 h, 8 h, 24 h (preselected) and 7 Tage, the box "auch interne Platte (NVMe) beschreiben" (off), Ablehnen and
 //! Erlauben, and "Fernzugriff beenden" while a grant runs. It opens for a client's `request_access` (the installer's
 //! `ask` of kind `access`) and with Strg+Alt+V at the real keyboard (Georg's own). Only real input changes or
@@ -18,7 +18,7 @@ use crate::input::Origin;
 /// before that: Enter typed into another window as the dialog comes up (a request the client timed for it) never
 /// grants; Georg walking up and pressing Enter does.
 pub const ACCESS_ARM: Duration = Duration::from_millis(2000);
-use crate::install_draw::{BTN, LINE_H, NOTE_H, PAD, ROW_H, TITLE_H, button, centred, frame_canvas};
+use crate::install_draw::{BTN, LINE_H, NOTE_H, PAD, Press, ROW_H, TITLE_H, button, centred, frame_canvas};
 use crate::layout::Rect;
 use crate::text::Weight;
 use crate::theme::Theme;
@@ -27,11 +27,11 @@ use crate::theme::Theme;
 pub const CHOICES: [(i64, &str); 4] = [(1, "1 h"), (8, "8 h"), (24, "24 h"), (168, "7 Tage")];
 pub const DEFAULT: usize = 2;
 pub const NVME_TEXT: &str = "auch interne Platte (NVMe) beschreiben";
-pub const OWN_TEXT: &str = "Du öffnest den Vollzugriff selbst. Bis zur gewählten Zeit darf der Gaming-PC ohne Rückfrage alles, was der Kernel kann (Programme als root, Dateien, Bildschirm, Tasten, Installieren, Neustart). Beenden: Strg+Alt+V.";
+pub const OWN_TEXT: &str = "Du öffnest den Vollzugriff selbst. Bis zur gewählten Zeit darf der gekoppelte Rechner ohne Rückfrage alles, was der Kernel kann (Programme als root, Dateien, Bildschirm, Tasten, Installieren, Neustart). Beenden: Strg+Alt+V.";
 const NOTE: &str = "Nur die echte Tastatur und Maus zählen. Esc heißt Ablehnen.";
 /// The fixed texts (the glyph test checks every character).
 #[cfg(test)]
-pub const TEXTS: [&str; 9] = [NVME_TEXT, OWN_TEXT, NOTE, "Vollzugriff für den Gaming-PC", "Fernzugriff beenden", "Fernzugriff offen bis", "7 Tage", "Ablehnen", "Erlauben"];
+pub const TEXTS: [&str; 9] = [NVME_TEXT, OWN_TEXT, NOTE, "Vollzugriff für diesen Rechner", "Fernzugriff beenden", "Fernzugriff offen bis", "7 Tage", "Ablehnen", "Erlauben"];
 /// Text lines the dialog shows at most (the installer's text is a few sentences).
 const TEXT_LINES: usize = 9;
 
@@ -189,7 +189,7 @@ impl AccessDialog {
 
 /// The dialog's title for the chosen end ("bis 14:00", "bis 03.11. 14:00").
 pub fn title(name: &str, fp_short: &str, until: &str) -> String {
-    format!("Vollzugriff für den Gaming-PC ({name}, {fp_short}) bis {until}")
+    format!("Vollzugriff für diesen Rechner ({name}, {fp_short}) bis {until}")
 }
 
 /// The status bar's chip while a grant runs.
@@ -276,7 +276,7 @@ pub fn draw(l: &AccessLook, t: &Theme) -> Canvas {
             AStop::Choice(i) => {
                 let chosen = *i == l.choice;
                 let label = if chosen { format!("· {} ·", CHOICES[*i].1) } else { CHOICES[*i].1.to_string() };
-                button(&mut c, &p, t, *r, &label, focus, hover || chosen, true);
+                button(&mut c, &p, t, *r, &label, Press { focus, hover: hover || chosen, live: true });
             }
             AStop::Nvme => {
                 let bx = Rect { x: r.x + 4, y: r.y + (r.h - 22) / 2, w: 22, h: 22 };
@@ -287,9 +287,9 @@ pub fn draw(l: &AccessLook, t: &Theme) -> Canvas {
                 let tr = Rect { x: bx.x + 34, w: r.w - 38, ..*r };
                 c.text_mid(&font(t, 15.0, Weight::Medium), p.r(tr), NVME_TEXT, if focus || hover { t.text } else { t.muted });
             }
-            AStop::Revoke => button(&mut c, &p, t, *r, "Fernzugriff beenden", focus, hover, true),
-            AStop::No => button(&mut c, &p, t, *r, "Ablehnen", focus, hover, true),
-            AStop::Yes => button(&mut c, &p, t, *r, "Erlauben", focus, hover, l.armed),
+            AStop::Revoke => button(&mut c, &p, t, *r, "Fernzugriff beenden", Press { focus, hover, live: true }),
+            AStop::No => button(&mut c, &p, t, *r, "Ablehnen", Press { focus, hover, live: true }),
+            AStop::Yes => button(&mut c, &p, t, *r, "Erlauben", Press { focus, hover, live: l.armed }),
         }
     }
     let ny = l.parts.iter().find(|(s, _)| *s == AStop::Nvme).map_or(f.y, |(_, r)| r.y + r.h + 10);
@@ -382,7 +382,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(title("bitsos-desk", "ab12 cd34 ef56 7890", "14:00"), "Vollzugriff für den Gaming-PC (bitsos-desk, ab12 cd34 ef56 7890) bis 14:00");
+        assert_eq!(title("bitsos-desk", "ab12 cd34 ef56 7890", "14:00"), "Vollzugriff für diesen Rechner (bitsos-desk, ab12 cd34 ef56 7890) bis 14:00");
         assert_eq!(chip("14:00"), "Fernzugriff offen bis 14:00");
     }
 }

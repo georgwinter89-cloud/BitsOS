@@ -82,98 +82,118 @@ pub fn layout(c: Rect, items: &[Item], tabs: &[String], scroll: i32) -> Layout {
     let mut head_parts: Vec<(Part, Rect)> = (0..tabs.len()).map(|i| (Part::Prog(ProgPart::Tab(i)), Rect { x: x + i as i32 * (tab_w + 8), y: top + 100, w: tab_w, h: CTL_H })).collect();
     head_parts.push((Part::Prog(ProgPart::Sources), sources));
     let head = Rect { x: c.x, y: c.y, w: c.w, h: HEAD_AREA };
-    let mut parts: Vec<(Part, Rect)> = Vec::new();
-    let mut rects = Vec::with_capacity(items.len());
-    let mut cards = Vec::new();
-    let mut tiles = Vec::new();
-    let mut y = c.y + HEAD_AREA + 16 - scroll;
-    let mut card: Option<i32> = None;
-    let close = |card: &mut Option<i32>, y: &mut i32, cards: &mut Vec<Rect>| {
-        if let Some(t) = card.take() {
-            *y += 8;
-            cards.push(Rect { x, y: t, w, h: *y - t });
-            *y += 28;
-        }
-    };
-    let ix = x + 20;
-    let iw = (w - 40).max(1);
+    let mut f = Flow { x, w, ix: x + 20, iw: (w - 40).max(1), y: c.y + HEAD_AREA + 16 - scroll, card: None, parts: Vec::new(), rects: Vec::with_capacity(items.len()), cards: Vec::new(), tiles: Vec::new() };
     for it in items {
         match it {
             Item::Head(_) => {
-                close(&mut card, &mut y, &mut cards);
-                rects.push(Rect { x, y, w, h: 18 });
-                y += 28;
+                f.close();
+                f.rects.push(Rect { x, y: f.y, w, h: 18 });
+                f.y += 28;
             }
             Item::Search => {
-                close(&mut card, &mut y, &mut cards);
-                let r = Rect { x, y, w, h: SEARCH_H };
-                parts.push((Part::Prog(ProgPart::Search), r));
-                rects.push(r);
-                y += SEARCH_H + 28;
+                f.close();
+                let r = Rect { x, y: f.y, w, h: SEARCH_H };
+                f.parts.push((Part::Prog(ProgPart::Search), r));
+                f.rects.push(r);
+                f.y += SEARCH_H + 28;
             }
-            Item::Tiles(_, list, first) => {
-                close(&mut card, &mut y, &mut cards);
-                rects.push(Rect { x, y, w, h: 18 });
-                y += 28;
-                let cols = tile_cols(w);
-                for (i, t) in list.iter().enumerate() {
-                    let (row, col) = ((i / cols) as i32, (i % cols) as i32);
-                    let r = Rect { x: x + col * (TILE_W + TILE_GAP), y: y + row * (TILE_H + TILE_GAP), w: TILE_W, h: TILE_H };
-                    if t.package.is_some() {
-                        parts.push((Part::Prog(ProgPart::More(first + i)), Rect { x: r.x + r.w - MORE - 4, y: r.y + 4, w: MORE, h: MORE }));
-                    }
-                    parts.push((Part::Prog(ProgPart::Tile(first + i)), r));
-                    tiles.push(r);
-                }
-                let lines = list.len().div_ceil(cols) as i32;
-                y += lines * (TILE_H + TILE_GAP) + 16;
-            }
-            _ => {
-                if card.is_none() {
-                    card = Some(y);
-                    y += 8;
-                }
-                let h = match it {
-                    Item::Line(..) => LINE_H,
-                    Item::Row { .. } => ROW_H,
-                    Item::Buttons(list) => BUTTONS_H * button_lines(list.iter().map(|b| b.1.as_str()), iw).len().max(1) as i32,
-                    Item::Check(..) => CHECK_H,
-                    Item::Progress(..) => PROGRESS_H,
-                    _ => 0,
-                };
-                let r = Rect { x: ix, y, w: iw, h };
-                match it {
-                    Item::Row { buttons, .. } => {
-                        let mut bx = ix + iw;
-                        for (p, label) in buttons.iter().rev() {
-                            let bw = button_w(label);
-                            bx -= bw;
-                            parts.push((Part::Prog(*p), Rect { x: bx, y: y + (ROW_H - CTL_H) / 2, w: bw, h: CTL_H }));
-                            bx -= 8;
-                        }
-                    }
-                    Item::Buttons(list) => {
-                        for (line, at) in button_lines(list.iter().map(|b| b.1.as_str()), iw).iter().enumerate() {
-                            for &(k, bx, bw) in at {
-                                let by = y + line as i32 * BUTTONS_H + (BUTTONS_H - CTL_H) / 2;
-                                parts.push((Part::Prog(list[k].0), Rect { x: ix + bx, y: by, w: bw.min(iw), h: CTL_H }));
-                            }
-                        }
-                    }
-                    Item::Check(p, ..) => parts.push((Part::Prog(*p), r)),
-                    _ => {}
-                }
-                rects.push(r);
-                y += h;
-            }
+            Item::Tiles(_, list, first) => f.tiles(list, *first),
+            _ => f.in_card(it),
         }
     }
-    close(&mut card, &mut y, &mut cards);
+    f.close();
+    let Flow { mut parts, rects, cards, tiles, y, .. } = f;
     let below = c.y + HEAD_AREA;
     parts.retain(|(_, b)| b.y >= below && b.y + b.h <= c.y + c.h);
     head_parts.retain(|(_, b)| b.y + b.h <= c.y + c.h);
     head_parts.extend(parts);
     Layout { content: c, head, scrolled: scroll > 0, title, sub, msg, items: rects, cards, tiles, parts: head_parts, total: y + scroll - c.y }
+}
+
+/// The page's items laid out top down: `y` where the next one goes, the card being filled since its top.
+struct Flow {
+    x: i32,
+    w: i32,
+    /// The inside of a card.
+    ix: i32,
+    iw: i32,
+    y: i32,
+    card: Option<i32>,
+    parts: Vec<(Part, Rect)>,
+    rects: Vec<Rect>,
+    cards: Vec<Rect>,
+    tiles: Vec<Rect>,
+}
+
+impl Flow {
+    /// Ends the card being filled.
+    fn close(&mut self) {
+        if let Some(t) = self.card.take() {
+            self.y += 8;
+            self.cards.push(Rect { x: self.x, y: t, w: self.w, h: self.y - t });
+            self.y += 28;
+        }
+    }
+
+    /// A tile group: its heading, then the tiles in rows.
+    fn tiles(&mut self, list: &[crate::programme_view::TileItem], first: usize) {
+        self.close();
+        self.rects.push(Rect { x: self.x, y: self.y, w: self.w, h: 18 });
+        self.y += 28;
+        let cols = tile_cols(self.w);
+        for (i, t) in list.iter().enumerate() {
+            let (row, col) = ((i / cols) as i32, (i % cols) as i32);
+            let r = Rect { x: self.x + col * (TILE_W + TILE_GAP), y: self.y + row * (TILE_H + TILE_GAP), w: TILE_W, h: TILE_H };
+            if t.package.is_some() {
+                self.parts.push((Part::Prog(ProgPart::More(first + i)), Rect { x: r.x + r.w - MORE - 4, y: r.y + 4, w: MORE, h: MORE }));
+            }
+            self.parts.push((Part::Prog(ProgPart::Tile(first + i)), r));
+            self.tiles.push(r);
+        }
+        let lines = list.len().div_ceil(cols) as i32;
+        self.y += lines * (TILE_H + TILE_GAP) + 16;
+    }
+
+    /// An item inside a card (one is opened when none is), with its buttons and check box as parts.
+    fn in_card(&mut self, it: &Item) {
+        if self.card.is_none() {
+            self.card = Some(self.y);
+            self.y += 8;
+        }
+        let (ix, iw, y) = (self.ix, self.iw, self.y);
+        let h = match it {
+            Item::Line(..) => LINE_H,
+            Item::Row { .. } => ROW_H,
+            Item::Buttons(list) => BUTTONS_H * button_lines(list.iter().map(|b| b.1.as_str()), iw).len().max(1) as i32,
+            Item::Check(..) => CHECK_H,
+            Item::Progress(..) => PROGRESS_H,
+            _ => 0,
+        };
+        let r = Rect { x: ix, y, w: iw, h };
+        match it {
+            Item::Row { buttons, .. } => {
+                let mut bx = ix + iw;
+                for (p, label) in buttons.iter().rev() {
+                    let bw = button_w(label);
+                    bx -= bw;
+                    self.parts.push((Part::Prog(*p), Rect { x: bx, y: y + (ROW_H - CTL_H) / 2, w: bw, h: CTL_H }));
+                    bx -= 8;
+                }
+            }
+            Item::Buttons(list) => {
+                for (line, at) in button_lines(list.iter().map(|b| b.1.as_str()), iw).iter().enumerate() {
+                    for &(k, bx, bw) in at {
+                        let by = y + line as i32 * BUTTONS_H + (BUTTONS_H - CTL_H) / 2;
+                        self.parts.push((Part::Prog(list[k].0), Rect { x: ix + bx, y: by, w: bw.min(iw), h: CTL_H }));
+                    }
+                }
+            }
+            Item::Check(p, ..) => self.parts.push((Part::Prog(*p), r)),
+            _ => {}
+        }
+        self.rects.push(r);
+        self.y += h;
+    }
 }
 
 impl Layout {

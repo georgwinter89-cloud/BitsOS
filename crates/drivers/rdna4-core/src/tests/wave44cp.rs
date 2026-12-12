@@ -184,7 +184,7 @@ fn the_clear_state_buffer_is_linuxs_75_dwords() {
 /// 12's own defaults (gfx_v12_0.c:55-70): the gfx queue's CP_GFX_HQD_CNTL starts from 0x00f00000, not GFX 11's.
 #[test]
 fn the_queue_descriptors_are_filled_as_linux_fills_them() {
-    let p = mqd12::Prop { mqd: 0x1234_5003, ring: 0x0040_0000, ring_bytes: 8192, rptr: 0x0001_0000_1004, wptr: 0x0001_0000_1008, eop: 0x0050_0000, doorbell: db::GFX_RING0_DW, high_priority: false };
+    let p = mqd12::Prop { mqd: 0x1234_5003, ring: 0x0040_0000, ring_bytes: 8192, rptr: 0x0001_0000_1004, wptr: 0x0001_0000_1008, eop: 0x0050_0000, doorbell: db::GFX_RING0_DW, high_priority: false, shadow: 0, csa: 0, fence: 0 };
     let g = mqd12::gfx(&p);
     assert_eq!(g.len(), 512);
     use mqd12::g as G;

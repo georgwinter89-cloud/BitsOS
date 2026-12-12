@@ -211,10 +211,6 @@ impl<M: Machine> Card<M> {
             v => Stage::from_u8(v),
         }
     }
-    /// (failed restarts in a row, next restart time).
-    pub fn retry_info(&self) -> (u32, u64) {
-        (self.retries.load(Ordering::Relaxed), self.next_restart.load(Ordering::Relaxed))
-    }
     /// (frames the card holds, frames it finished).
     pub fn tx_info(&self) -> (u32, u64) {
         let tx = self.tx.lock();

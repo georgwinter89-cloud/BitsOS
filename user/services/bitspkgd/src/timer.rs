@@ -49,6 +49,14 @@ pub fn next(up: Duration, now: i64, hour: u32, u: Updates, last: Option<(i64, us
     if u.install == Install::Night && !night_done && last.is_some_and(|l| l.1 > 0) && (1..5).contains(&hour) { Next::InstallNight } else { Next::Wait }
 }
 
+/// R9: whether somebody ever had a source refreshed (a database accepted, its `.fresh` says when). An image
+/// ships no database and no `.fresh`, so a new machine waits for the first "Aktualisieren"; a `.fresh` that
+/// cannot be read counts as none (the timer waits: the safe side).
+pub fn refreshed(root: &std::path::Path, cfg: &bitspkg::repo::sources::Config) -> bool {
+    let sync = refresh::sync_dir(root);
+    cfg.sources.iter().any(|src| refresh::read_fresh(&sync, &src.name).accepted > 0)
+}
+
 fn check(cx: &Ctx, install: bool) -> (usize, usize) {
     let st = cx.store();
     let cfg = match cx.config(&st) {
@@ -87,8 +95,7 @@ pub fn spawn(cx: Arc<Ctx>) {
             let Ok(cfg) = cx.config(&st) else { continue };
             let now = crate::now();
             let hour = (now.rem_euclid(86_400) / 3600) as u32;
-            let sync = refresh::sync_dir(&st.root);
-            let loaded = cfg.sources.iter().any(|src| refresh::read_fresh(&sync, &src.name).accepted > 0);
+            let loaded = refreshed(&st.root, &cfg);
             let what = next(cx.started.elapsed(), now, hour, cfg.updates, update::last_check(&cx.root), tried, loaded);
             if what == Next::Wait {
                 continue;
@@ -101,7 +108,7 @@ pub fn spawn(cx: Arc<Ctx>) {
             let (label, deadline) = if night { ("night update", NIGHT_DEADLINE) } else { ("update check", CHECK_DEADLINE) };
             match work::run(&cx, label, deadline, work::BUSY_WAIT, move |cx| check(cx, night), &mut |_| {}) {
                 Ok((found, failed)) => crate::event("pkg.updates.available", &[("n", &found.to_string()), ("failed", &failed.to_string()), ("run", label)]),
-                Err(e) => crate::event("pkg.updates.check_failed", &[("reason", &e)]),
+                Err(e) => crate::event("pkg.updates.check_failed", &[("error", e.code), ("reason", &e.text)]),
             }
         }
     });
@@ -117,6 +124,29 @@ mod tests {
 
     const DAY: i64 = 86_400;
     const T: Tried = Tried { check: None, night: None };
+
+    /// desk-offen (Programs): the timer must not reach a mirror 2 h after a start nobody refreshed on. A root
+    /// with no sync folder, or one with databases but no accepted refresh, is not refreshed; only an accepted
+    /// refresh (as `refresh` writes it) lets the daily look start.
+    #[test]
+    fn the_timer_waits_for_a_refresh_somebody_asked_for() {
+        let d = std::env::temp_dir().join(format!("bitspkgd-timer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let cfg = bitspkg::repo::sources::defaults("test");
+        assert!(!cfg.sources.is_empty());
+        assert!(!refreshed(&d, &cfg), "a new machine: no sync folder");
+        let sync = refresh::sync_dir(&d);
+        std::fs::create_dir_all(&sync).unwrap();
+        let first = &cfg.sources[0].name;
+        std::fs::write(sync.join(format!("{first}.db")), b"shipped").unwrap();
+        std::fs::write(sync.join(format!("{first}.fresh")), "builddate = 5\naccepted = 0\n").unwrap();
+        assert!(!refreshed(&d, &cfg), "a database without an accepted refresh");
+        assert_eq!(next(FIRST_DELAY, 10 * DAY, 3, Updates::default(), None, T, refreshed(&d, &cfg)), Next::Wait);
+        std::fs::write(sync.join(format!("{first}.fresh")), "builddate = 5\naccepted = 1795000000\n").unwrap();
+        assert!(refreshed(&d, &cfg));
+        assert_eq!(next(FIRST_DELAY, 10 * DAY, 3, Updates::default(), None, T, refreshed(&d, &cfg)), Next::Check);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn daily_never_installs_and_waits_after_start() {

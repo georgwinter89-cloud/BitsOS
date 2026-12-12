@@ -1,0 +1,8 @@
+[package]
+name = "seccompbpf"
+version = "0.1.0"
+edition = "2024"
+description = "The classic-BPF seccomp programs of the services bitsmcp and bitsinstall: the instruction, the start both share, and an interpreter for their tests (owner: MC)"
+publish = false
+
+[dependencies]

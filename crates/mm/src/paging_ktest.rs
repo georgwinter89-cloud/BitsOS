@@ -3,6 +3,7 @@
 //! pages, unmapping that gives page-table frames back, and the framebuffer's WC write speed (judged on the
 //! Mini-PC only).
 
+use crate::fault::{PF_FETCH, PF_PRESENT, PF_WRITE};
 use crate::kernel_tables;
 use crate::mtrr::Mtrrs;
 use crate::vmap;
@@ -11,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use bootinfo::layout::{DIRECT_MAP_BASE, VMAP_BASE};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use hal::paging::probe::{self, Probe, PF_FETCH, PF_PRESENT, PF_WRITE};
+use hal::paging::probe::{self, Probe};
 use hal::paging::{self, CacheType, PageFlags, PageSize, VmapError};
 use ktest::{kassert, ktest, TestResult};
 

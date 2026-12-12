@@ -1,7 +1,9 @@
-//! The FAT code on a block-layer disk (`DiskDev`) and FS-7's write gate on the boot stick (`StickGate`): the
-//! block layer's last word on that disk. It allows exactly the sectors the FAT code announces while it writes
-//! them, and only inside the FATs, the data area and the FSInfo sector; never the partition table, the boot
-//! sector or its backup, never a discard, and nothing at all unless armed (the identity confirmed, `stick`).
+//! The FAT code on a block-layer disk (`DiskDev`) and FS-7's write gate on the boot stick and on every stick
+//! mounted below /media (`StickGate`): the block layer's last word on that disk. It allows exactly the sectors the
+//! FAT code announces while it writes them, and only inside an armed volume's FATs, data area and FSInfo sector
+//! (one area per FAT partition of the disk); never the partition table, a boot sector or its backup, never a
+//! discard, and nothing at all unless armed (the boot stick's identity confirmed, `stick`; a stick's volume
+//! mounted for writing, `media`).
 
 use crate::dev::Dev;
 use crate::lift::Lift;
@@ -60,8 +62,8 @@ impl Dev for DiskDev {
 /// FS-7's gate on the boot stick (see the module text).
 pub struct StickGate {
     armed: AtomicBool,
-    /// Sectors writes may touch: [first FAT sector, end of the volume), plus the FSInfo sector.
-    area: SpinLock<Option<(u64, u64, Option<u64>)>>,
+    /// Per armed volume, the sectors writes may touch: [first FAT sector, end of the volume), plus the FSInfo sector.
+    areas: SpinLock<Vec<(u64, u64, Option<u64>)>>,
     inflight: SpinLock<Vec<(u64, u64)>>,
 }
 
@@ -79,14 +81,28 @@ impl Drop for Announced<'_> {
 
 impl StickGate {
     pub fn new() -> Arc<StickGate> {
-        Arc::new(StickGate { armed: AtomicBool::new(false), area: SpinLock::named("fat.gate.area", None), inflight: SpinLock::named("fat.gate", Vec::new()) })
+        Arc::new(StickGate { armed: AtomicBool::new(false), areas: SpinLock::named("fat.gate.area", Vec::new()), inflight: SpinLock::named("fat.gate", Vec::new()) })
     }
+    /// Opens one volume's area (a second FAT partition of the same disk adds its own).
     pub fn arm(&self, fat_start: u64, end: u64, fsinfo: Option<u64>) {
-        *self.area.lock() = Some((fat_start, end, fsinfo));
+        let mut a = self.areas.lock();
+        a.retain(|x| x.0 != fat_start);
+        a.push((fat_start, end, fsinfo));
         self.armed.store(true, Ordering::Release);
     }
+    /// No more writes to the volume whose FATs start at `fat_start` (a stick's volume ejected or refused); the
+    /// gate stays armed only while another volume of the disk is.
+    pub fn close(&self, fat_start: u64) {
+        let mut a = self.areas.lock();
+        a.retain(|x| x.0 != fat_start);
+        if a.is_empty() {
+            self.armed.store(false, Ordering::Release);
+        }
+    }
+    /// No more writes to any volume of the disk (the boot stick's doubt, a stick ejected or gone).
     pub fn disarm(&self) {
         self.armed.store(false, Ordering::Release);
+        self.areas.lock().clear();
     }
     pub fn armed(&self) -> bool {
         self.armed.load(Ordering::Acquire)
@@ -104,8 +120,7 @@ impl StickGate {
         if !matches!(w.op, block::Kind::Write { .. }) {
             return false;
         }
-        let Some((fat_start, end, fsinfo)) = *self.area.lock() else { return false };
-        let inside = (lba >= fat_start && lba.saturating_add(n) <= end) || (Some(lba) == fsinfo && n == 1);
+        let inside = self.areas.lock().iter().any(|&(fat_start, end, fsinfo)| (lba >= fat_start && lba.saturating_add(n) <= end) || (Some(lba) == fsinfo && n == 1));
         inside && self.inflight.lock().iter().any(|&(a, k)| lba >= a && lba + n <= a + k)
     }
 }
@@ -153,5 +168,32 @@ mod tests {
         assert!(!g.decide(&w(Some((9_999, 4)), wr)), "past the volume");
         g.disarm();
         assert!(!g.decide(&w(Some((1, 1)), wr)));
+    }
+
+    /// A stick with two FAT partitions: each volume's area opens on its own, nothing between them, and one
+    /// disarm closes both (an ejected stick takes no write at all).
+    #[test]
+    fn two_volumes_of_one_disk_each_open_their_own_area() {
+        use block::Kind;
+        let g = StickGate::new();
+        let wr = Kind::Write { fua: false, preflush: false };
+        let w = |lba| WriteCheck { disk: "msd1", kind: DiskKind::Usb, op: wr, range: Some((lba, 1)) };
+        let _a = g.announce(0, 100_000);
+        g.arm(2_100, 50_000, Some(2_049));
+        assert!(g.decide(&w(3_000)) && g.decide(&w(2_049)));
+        assert!(!g.decide(&w(60_100)), "the second volume is not armed yet");
+        g.arm(60_100, 99_000, Some(60_001));
+        assert!(g.decide(&w(3_000)) && g.decide(&w(60_100)) && g.decide(&w(60_001)), "both areas");
+        assert!(!g.decide(&w(55_000)) && !g.decide(&w(60_000)), "between the volumes: their boot sectors and the gap");
+        g.close(2_100);
+        assert!(!g.decide(&w(3_000)) && g.decide(&w(60_100)), "closing one volume leaves the other open");
+        g.arm(2_100, 50_000, Some(2_049));
+        g.disarm();
+        assert!(!g.decide(&w(3_000)) && !g.decide(&w(60_100)));
+        g.arm(2_100, 50_000, None);
+        g.close(2_100);
+        assert!(!g.armed(), "the last area closed: nothing passes, not even the disk-wide question");
+        g.arm(60_100, 99_000, None);
+        assert!(!g.decide(&w(3_000)), "a closed area stays closed when another opens");
     }
 }

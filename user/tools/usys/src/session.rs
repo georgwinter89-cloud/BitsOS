@@ -8,14 +8,31 @@ use std::process::Command;
 
 const SETSID: usize = 112;
 const GETPID: usize = 39;
+const SETGROUPS: usize = 116;
+const SETRESUID: usize = 117;
+const SETRESGID: usize = 119;
 const TIOCSCTTY: usize = 0x540E;
 const TIOCSPGRP: usize = 0x5410;
+
+/// Who the program runs as (STB: the console shell is the user's, uid 1000): its uid, gid and supplementary groups
+/// (at most `GROUPS_MAX`, fixed so the hook needs no allocation).
+#[derive(Clone, Copy, Debug)]
+pub struct Ids {
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: [u32; GROUPS_MAX],
+    pub ngroups: usize,
+}
+
+pub const GROUPS_MAX: usize = 8;
 
 /// Makes `cmd`'s child a session leader with fd 0 as its controlling terminal and its own group in the
 /// foreground. `steal` = 1 takes the terminal from another session (Linux allows it to CAP_SYS_ADMIN, here
 /// root). setsid failing fails the spawn; a terminal that refuses (fd 0 is not a terminal, or it belongs to
-/// another session) leaves a working program without job control and a line on fd 2.
-pub fn console_session(cmd: &mut Command, steal: bool) {
+/// another session) leaves a working program without job control and a line on fd 2. `ids`: after the terminal is
+/// its own, the child drops to these ids (setgroups, setresgid, setresuid, as login does), so the root-only steal
+/// happens first; std's `Command::uid` would drop before this hook runs. A drop that fails fails the spawn.
+pub fn console_session(cmd: &mut Command, steal: bool, ids: Option<Ids>) {
     let arg = steal as usize;
     let hook = move || -> std::io::Result<()> {
         // Only raw syscalls between fork and exec: async-signal-safe, no allocation, no locks.
@@ -36,6 +53,20 @@ pub fn console_session(cmd: &mut Command, steal: bool) {
         let r = unsafe { super::raw(super::nr::IOCTL, [0, TIOCSPGRP, &pgrp as *const i32 as usize, 0, 0, 0]) };
         if r < 0 {
             note(b"init: console shell not in the foreground (TIOCSPGRP failed, errno ", -r);
+        }
+        if let Some(i) = ids {
+            let n = i.ngroups.min(GROUPS_MAX);
+            // SAFETY: setgroups reads `n` u32 values from `i.groups`, a copy on this stack; the others take integers.
+            let steps = unsafe {
+                [
+                    super::raw(SETGROUPS, [n, i.groups.as_ptr() as usize, 0, 0, 0, 0]),
+                    super::raw(SETRESGID, [i.gid as usize, i.gid as usize, i.gid as usize, 0, 0, 0]),
+                    super::raw(SETRESUID, [i.uid as usize, i.uid as usize, i.uid as usize, 0, 0, 0]),
+                ]
+            };
+            if let Some(r) = steps.into_iter().find(|r| *r < 0) {
+                return Err(std::io::Error::from_raw_os_error(-r as i32));
+            }
         }
         Ok(())
     };

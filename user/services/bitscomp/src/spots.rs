@@ -28,6 +28,9 @@ impl App {
         if let Some(s) = self.min_list_spot(x, y) {
             return Some(s);
         }
+        if let Some(s) = self.tv_list_spot(x, y) {
+            return Some(s);
+        }
         if let Some(p) = self.buehne_spot(x, y) {
             return Some(Spot::Buehne(p));
         }
@@ -82,6 +85,8 @@ impl App {
             }
             Spot::Chrome(Part::Ring) => self.act(Action::Sidebar),
             Spot::Chrome(Part::Programs) => self.library_toggle("Programme button"),
+            Spot::Chrome(Part::Tv) => self.tv_press(),
+            Spot::Chrome(Part::TvPick(i)) => self.tv_pick(i),
             // WY-5c: the fold button folds a docked list and pins a revealed one; the top bar's button docks it.
             Spot::Chrome(Part::WsFold | Part::WsButton) => self.act(Action::Workspaces),
             // No tab has a history yet (the address layer comes later): the buttons are shown as not available.
@@ -105,6 +110,7 @@ impl App {
             Spot::Chrome(Part::WsClose(i)) => self.ws_close_press(i),
             Spot::WsAsk(Some(yes)) => self.ws_ask_answer(yes),
             Spot::WsAsk(None) => {}
+            Spot::Notice => self.pwin_note_click(),
             Spot::Chrome(Part::WsNew) => self.act(Action::NewWorkspace),
             Spot::Chrome(Part::Home) => self.home_press(),
             Spot::Suggest(i) => {

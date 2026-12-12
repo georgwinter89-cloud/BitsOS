@@ -74,6 +74,7 @@ struct Run<'a> {
     warm: Option<u32>,
 }
 
+#[inline(never)]
 pub(super) fn sos(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, r: &Regs14, files: &mut dyn FwSource, out: &mut Vec<String>) -> Result<(), Stop> {
     match s.sos {
         Some(Sos::Failed { part, c35 }) => {

@@ -18,16 +18,19 @@ mod attr;
 mod buddyinfo;
 mod cpuinfo;
 mod fd;
+mod locks;
 mod maps;
 mod mem;
 mod mounts;
 mod ns;
+mod overcommit;
 mod pagemap;
 mod pagemap_ktests;
 mod pagetypeinfo;
 mod power_supply;
 mod stat;
 mod sys_block;
+mod sys_class_block;
 mod sys_cache;
 mod sys_cpu;
 mod sys_cpufreq;
@@ -192,6 +195,12 @@ pub(super) fn owned(e: SynthEntry, p: &Process, dir: bool) -> SynthEntry {
 /// readers (ktests, MCP) may.
 pub(super) fn may_read_mm(p: &Process) -> bool {
     proc::current().is_none_or(|me| me.may_ptrace(p, true))
+}
+
+/// `mm_access(task, PTRACE_MODE_ATTACH_FSCREDS)` for `/proc/<pid>/mem` (linux-7.3.1/fs/proc/base.c:855): its own
+/// memory, else ptrace access with Yama (`Process::may_attach`, RV-2). Kernel readers (ktests, MCP) may.
+pub(super) fn may_attach_mm(p: &Process) -> bool {
+    proc::current().is_none_or(|me| Arc::ptr_eq(&me.mm, &p.mm) || me.may_attach(p, true))
 }
 
 /// The reader's mount view (paths in links and maps are shown relative to the reader's root, as `d_path`).
@@ -486,48 +495,110 @@ struct PidFile {
     what: What,
 }
 
+impl PidFile {
+    /// The files whose open binds the memory it saw (`proc_mem_open` in environ_open, auxv_open, proc_maps_open).
+    fn binds_mm(&self) -> bool {
+        matches!(self.what, What::Environ | What::Auxv | What::Maps | What::Smaps | What::SmapsRollup)
+    }
+
+    /// The file's text from the image `p` of group `g`, looked up once by the caller.
+    fn render_of(&self, g: &Arc<Group>, p: &Arc<Process>) -> Result<Vec<u8>, Errno> {
+        let th = self.t.thread(g);
+        let t = &self.t;
+        Ok(match self.what {
+            What::Stat => stat::render_stat(t, g, p, th.as_deref(), may_read_mm(p)).into_bytes(),
+            What::Status => stat::render_status(t, g, p, th.as_deref()).into_bytes(),
+            What::Statm => stat::render_statm(g, p).into_bytes(),
+            What::Maps => maps::render_maps(g, p).into_bytes(),
+            What::Smaps => maps::render_smaps(g, p)?.into_bytes(),
+            What::SmapsRollup => maps::render_smaps_rollup(g, p).into_bytes(),
+            What::Comm => {
+                let mut c = stat::comm_of(p, th.as_deref()).into_bytes();
+                c.push(b'\n');
+                c
+            }
+            What::Cmdline => text::cmdline(g, p)?,
+            What::Environ => text::environ(g, p)?,
+            What::Auxv => text::auxv(g, p),
+            What::Limits => text::render_limits(g).into_bytes(),
+            What::OomScore => format!("{}\n", text::oom_score(g, p)).into_bytes(),
+            What::OomScoreAdj => format!("{}\n", g.oom_score_adj()).into_bytes(),
+            What::Mounts => mounts::render(p, false).into_bytes(),
+            What::MountInfo => mounts::render(p, true).into_bytes(),
+            // `proc_pid_personality` of the thread (kernel/exec_domain.c).
+            What::Personality => {
+                // `lock_trace` (linux-7.3.1/fs/proc/base.c:445): an attach-mode check with Yama, at the read.
+                if !proc::current().is_none_or(|me| me.may_attach(p, true)) {
+                    return Err(EPERM);
+                }
+                format!("{:08x}\n", th.as_ref().map_or(0, |t| t.prctl().personality())).into_bytes()
+            }
+            // `proc_cgroup_show` with only the unified hierarchy and no cgroups made: the root cgroup.
+            What::Cgroup => b"0::/\n".to_vec(),
+            // `ptrace_may_access` again at the read, as Linux checks there (the opener may have lost it).
+            What::Io if !may_read_mm(p) => return Err(EACCES),
+            What::Tree => tree::render(g),
+            What::Io => io_text(if t.whole { g.io_counts() } else { th.as_ref().and_then(|t| sched::ioac::of_thread(t.kthread())).unwrap_or_default() }).into_bytes(),
+        })
+    }
+}
+
+/// One open of a file that binds the memory (`PidFile::binds_mm`): after the target's execve it shows nothing, so a
+/// descriptor opened before a set-uid exec never shows the set-uid image's environment or layout (STB). The image's
+/// own data (saved auxv, environment range) is read from the one image looked up for the read, and only while that
+/// image still owns the bound memory.
+///
+/// V2's own rule, unlike Linux: Linux reads the mm bound at open for as long as that mm lives (`mmget_not_zero` in
+/// `m_start`, `environ_read`; `auxv_read` even reads a dead mm's saved auxv), so a vfork parent that keeps the old
+/// mm still shows through a child's handle after the child's exec, and auxv shows the old image's. V2 keeps the
+/// saved auxv and the environment range on the image (`Process`), not on its memory, and the old image is gone
+/// after the exec: these files show nothing then, while `/proc/<pid>/mem` (which needs only the memory) still reads
+/// a memory that lives on in a vfork parent, as Linux does.
+struct BoundFile {
+    f: PidFile,
+    mm: Weak<mm::AddressSpace>,
+}
+
+impl FileSource for BoundFile {
+    fn render(&self, _who: Cred) -> Result<Vec<u8>, Errno> {
+        let (g, p) = self.f.t.live()?;
+        if !core::ptr::eq(self.mm.as_ptr(), Arc::as_ptr(&p.mm)) {
+            return Ok(Vec::new());
+        }
+        self.f.render_of(&g, &p)
+    }
+    fn write(&self, who: Cred, data: &[u8]) -> Result<usize, Errno> {
+        self.f.write(who, data)
+    }
+    fn positional_write(&self, opened_for_write: bool) -> bool {
+        self.f.positional_write(opened_for_write)
+    }
+}
+
 impl FileSource for PidFile {
+    /// io binds nothing: its open checks here (and its read again, `render_of`).
     fn may_open(&self, _who: Cred, _write: bool) -> Result<(), Errno> {
         let (_, p) = self.t.live()?;
-        // `proc_mem_open(PTRACE_MODE_READ)` for the files that show the memory.
-        if matches!(self.what, What::Environ | What::Auxv | What::Maps | What::Smaps | What::SmapsRollup | What::Personality | What::Io) && !may_read_mm(&p) {
+        if matches!(self.what, What::Io) && !may_read_mm(&p) {
             return Err(EACCES);
         }
         Ok(())
     }
+    /// `proc_mem_open(PTRACE_MODE_READ)` for the files that show the memory: the open's one check, on the image it
+    /// binds (why: `/proc/<pid>/mem`'s bind, mem.rs).
+    fn bind(&self, _who: Cred) -> Result<Option<Arc<dyn FileSource>>, Errno> {
+        if !self.binds_mm() {
+            return Ok(None);
+        }
+        let (_, p) = self.t.live()?;
+        if !may_read_mm(&p) {
+            return Err(EACCES);
+        }
+        Ok(Some(Arc::new(BoundFile { f: PidFile { t: self.t.clone(), what: self.what }, mm: Arc::downgrade(&p.mm) })))
+    }
     fn render(&self, _who: Cred) -> Result<Vec<u8>, Errno> {
         let (g, p) = self.t.live()?;
-        let th = self.t.thread(&g);
-        let t = &self.t;
-        Ok(match self.what {
-            What::Stat => stat::render_stat(t, &g, &p, th.as_deref(), may_read_mm(&p)).into_bytes(),
-            What::Status => stat::render_status(t, &g, &p, th.as_deref()).into_bytes(),
-            What::Statm => stat::render_statm(&g, &p).into_bytes(),
-            What::Maps => maps::render_maps(&g, &p).into_bytes(),
-            What::Smaps => maps::render_smaps(&g, &p)?.into_bytes(),
-            What::SmapsRollup => maps::render_smaps_rollup(&g, &p).into_bytes(),
-            What::Comm => {
-                let mut c = stat::comm_of(&p, th.as_deref()).into_bytes();
-                c.push(b'\n');
-                c
-            }
-            What::Cmdline => text::cmdline(&g, &p)?,
-            What::Environ => text::environ(&g, &p)?,
-            What::Auxv => text::auxv(&g, &p),
-            What::Limits => text::render_limits(&g).into_bytes(),
-            What::OomScore => format!("{}\n", text::oom_score(&g, &p)).into_bytes(),
-            What::OomScoreAdj => format!("{}\n", g.oom_score_adj()).into_bytes(),
-            What::Mounts => mounts::render(&p, false).into_bytes(),
-            What::MountInfo => mounts::render(&p, true).into_bytes(),
-            // `proc_pid_personality` of the thread (kernel/exec_domain.c).
-            What::Personality => format!("{:08x}\n", th.as_ref().map_or(0, |t| t.prctl().personality())).into_bytes(),
-            // `proc_cgroup_show` with only the unified hierarchy and no cgroups made: the root cgroup.
-            What::Cgroup => b"0::/\n".to_vec(),
-            // `ptrace_may_access` again at the read, as Linux checks there (the opener may have lost it).
-            What::Io if !may_read_mm(&p) => return Err(EACCES),
-            What::Tree => tree::render(&g),
-            What::Io => io_text(if t.whole { g.io_counts() } else { th.as_ref().and_then(|t| sched::ioac::of_thread(t.kthread())).unwrap_or_default() }).into_bytes(),
-        })
+        self.render_of(&g, &p)
     }
     fn write(&self, _who: Cred, data: &[u8]) -> Result<usize, Errno> {
         let (g, _) = self.t.live()?;

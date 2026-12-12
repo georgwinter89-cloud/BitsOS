@@ -25,6 +25,10 @@ mm-core = { path = "../mm-core" }
 net = { path = "../net" }
 # GP-ROUND: the Gaming-PC report page's colour rule (which rows must be seen whole).
 gp-report = { path = "../gp-report" }
+# AS-4: the boot screen's still picture of the chosen animation set (the rule the build writes it with).
+bitspng = { path = "../bitspng" }
+# AS-4: the default set, the sets' folder and the set-id rule, as bitscomp and settingsd have them (no_std).
+animsetid = { path = "../../user/lib/animsetid" }
 # IN-3: the console font (named in plan/spec/rust-ecosystem.md §2.5). Only the sizes and ranges the console uses.
 noto-sans-mono-bitmap = { version = "=0.3.2", default-features = false, features = ["regular", "size_16", "size_24", "size_32", "unicode-basic-latin", "unicode-latin-1-supplement"] }
 

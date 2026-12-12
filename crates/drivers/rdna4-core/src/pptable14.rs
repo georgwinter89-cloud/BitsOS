@@ -46,8 +46,9 @@ pub const FEATURES_TO_RUN: usize = 4;
 pub const PCIE_GEN_SPEED: usize = 1108;
 pub const PCIE_LANE_COUNT: usize = 1111;
 pub const LCLK_FREQ: usize = 1114;
-/// D:1003-1013 `DriverReportedClocks_t` in `SkuTable_t`, and `GameClockAc` in it.
+/// D:1003-1013 `DriverReportedClocks_t` in `SkuTable_t`, and `BaseClockAc` and `GameClockAc` in it.
 pub const DRIVER_REPORTED_CLOCKS: usize = 2576;
+pub const BASE_CLOCK_AC: usize = 0;
 pub const GAME_CLOCK_AC: usize = 2;
 /// D:975, `MsgLimits_t.Power[PPT_THROTTLER_COUNT][POWER_SOURCE_COUNT]` at the start of `SkuTable_t.MsgLimits`.
 pub const MSG_LIMITS: usize = 2604;
@@ -103,6 +104,8 @@ pub struct Pptable {
     pub pcie: PcieLevels,
     /// MHz.
     pub game_clock_ac: u16,
+    /// MHz (wave 46: the stable pstate's GFXCLK, `smu_v14_0_2_populate_umd_state_clk`).
+    pub base_clock_ac: u16,
     /// Edge, hotspot, memory; degrees Celsius.
     pub temperature_limit: [u16; 3],
     pub fan_abnormal_temp_limit_offset: i16,
@@ -175,6 +178,7 @@ pub fn parse(bytes: &[u8]) -> Result<Pptable, Bad> {
         features_to_run: [u32_at(bytes, SMC_PPTABLE + FEATURES_TO_RUN), u32_at(bytes, SMC_PPTABLE + FEATURES_TO_RUN + 4)],
         pcie,
         game_clock_ac: u16_at(bytes, sku + DRIVER_REPORTED_CLOCKS + GAME_CLOCK_AC),
+        base_clock_ac: u16_at(bytes, sku + DRIVER_REPORTED_CLOCKS + BASE_CLOCK_AC),
         temperature_limit: [limit(TEMP_EDGE), limit(TEMP_HOTSPOT), limit(TEMP_MEM)],
         fan_abnormal_temp_limit_offset: u16_at(bytes, custom + FAN_ABNORMAL_TEMP_LIMIT_OFFSET) as i16,
         socket_power_limit_ac: u16_at(bytes, custom + SOCKET_POWER_LIMIT_AC),
@@ -227,6 +231,7 @@ pub fn synthetic(t: &Pptable, out: &mut [u8]) {
         put16(out, sku + LCLK_FREQ + 2 * level, t.pcie.lclk_freq[level]);
     }
     put16(out, sku + DRIVER_REPORTED_CLOCKS + GAME_CLOCK_AC, t.game_clock_ac);
+    put16(out, sku + DRIVER_REPORTED_CLOCKS + BASE_CLOCK_AC, t.base_clock_ac);
     for (i, at) in [TEMP_EDGE, TEMP_HOTSPOT, TEMP_MEM].into_iter().enumerate() {
         put16(out, custom + TEMPERATURE_LIMIT + 2 * at, t.temperature_limit[i]);
     }

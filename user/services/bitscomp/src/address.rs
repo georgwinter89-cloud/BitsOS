@@ -62,6 +62,10 @@ pub enum Open {
     Web(String),
     /// CRASHDISK: the newest crash record in a terminal.
     Crash,
+    /// Wave 53: a Windows program or installer (`/data/setup.exe`, `.msi`), started through Wine; the path as typed.
+    Windows(String),
+    /// Wave 60: the file view (`dateien`), or a place for it as typed (a drive path `D:\Bilder`, its case kept).
+    Files(Option<String>),
     Unknown(String),
 }
 
@@ -135,6 +139,8 @@ pub fn normalise(addr: &str) -> String {
         "werhatwas" | "wer-hat-was" | "werhatwas/" => crate::werhatwas::ADDRESS.into(),
         // UPDATE: the page "Aktualisieren" lives in the settings window.
         "aktualisieren" | "aktualisieren/" | "update" => crate::update_page::ADDRESS.into(),
+        // Wave 70 (TB): the page "Fernseher-Sperre" lives in the settings window.
+        "fernseher-sperre" | "fernseher-sperre/" => crate::tv_page::ADDRESS.into(),
         // DB5b: the page "Durchblick" is its group of the settings page.
         "durchblick" | "durchblick/" => format!("einstellungen/{}", crate::db_settings::GROUP),
         _ => a,
@@ -142,9 +148,16 @@ pub fn normalise(addr: &str) -> String {
 }
 
 pub fn resolve(addr: &str) -> Open {
+    if crate::room::windows_file(addr) {
+        return Open::Windows(addr.trim().into());
+    }
+    if crate::room::drive_path(addr) {
+        return Open::Files(Some(addr.trim().into()));
+    }
     let a = normalise(addr);
     match a.as_str() {
         "terminal" | "foot" | "programm/terminal" | "programm/foot" => return Open::Terminal,
+        crate::page_kind::FILES | "datei-explorer" | "explorer" => return Open::Files(None),
         "einstellungen" => return Open::Settings(String::new()),
         "programme" => return Open::Programme(String::new()),
         "sofa" | SOFA | "sofa-modus" | "programm/sofa-modus" => return Open::Sofa,
@@ -241,13 +254,13 @@ impl Edit {
 impl App {
     /// The address the top bar shows: the selected tab's (the focused window's).
     pub fn shown_address(&self) -> Option<String> {
-        self.ws.focused().map(|w| self.address_of(w))
+        self.ws.focused().map(|w| self.shown_address_of(w))
     }
 
     /// The address of tile `t`'s shown page.
     pub fn tile_address(&self, t: usize) -> Option<String> {
         let tile = self.ws.tiles.get(t)?;
-        Some(self.address_of(tile.stack.get(tile.top)?))
+        Some(self.shown_address_of(tile.stack.get(tile.top)?))
     }
 
     pub fn address_begin(&mut self, tile: Option<usize>) {
@@ -354,7 +367,8 @@ impl App {
         self.chrome_dirty();
     }
 
-    /// Opens `addr` (see the module comment); `tile` is the tile whose own bar it came from.
+    /// Opens `addr` (see the module comment); `tile` is the tile whose own bar it came from. A program that does not
+    /// start is a journal line of `spawn_as` and nothing on screen (decision for Georg, cleanup-survey.md).
     pub fn open_address(&mut self, addr: &str, w: Where, tile: Option<usize>) {
         let addr = addr.trim();
         if addr.is_empty() {
@@ -363,13 +377,27 @@ impl App {
         // PK-L1a: a program of the library starts with its own Exec (stick launchers, packages, Terminal).
         if let Some(e) = self.library.by_address(addr).filter(|e| !e.exec.is_empty()) {
             let (exec, a) = (e.argv(), e.address.clone());
-            let _ = self.open_program(exec, w, tile);
+            self.open_program(exec, w, tile);
             self.recent_add(&a);
             return;
         }
-        match resolve(addr) {
+        let open = resolve(addr);
+        // Georg 28.11.: a place moves the file view shown in the tab it would open in; Strg+Enter (a new tile) and
+        // another window shown there open a new file view as before.
+        let place = match &open {
+            Open::Files(Some(at)) => Some(at.as_str()),
+            Open::Unknown(a) if crate::room::files_place(a) => Some(a.as_str()),
+            _ => None,
+        };
+        if w == Where::Tab
+            && let Some(p) = place
+            && self.files_go(p, tile)
+        {
+            return;
+        }
+        match open {
             Open::Terminal => {
-                let _ = self.open_program(crate::terminal::TERMINAL.iter().map(|s| s.to_string()).collect(), w, tile);
+                self.open_program(crate::terminal::TERMINAL.iter().map(|s| s.to_string()).collect(), w, tile);
             }
             Open::Sofa => {
                 self.recent_add(SOFA);
@@ -379,7 +407,7 @@ impl App {
                 return self.notice("LibreOffice ist nicht auf dem Stick (\\BITSOS2\\libreoffice\\ und \\BITSOS2\\bin\\libreoffice fehlen)");
             }
             Open::Office(o) => {
-                let _ = self.open_program(o.argv(), w, tile);
+                self.open_program(o.argv(), w, tile);
             }
             // WY-5b: bitscomp's own settings page (its prefix comes from the address again).
             Open::Settings(_) => self.open_page(&normalise(addr), w, tile),
@@ -388,8 +416,15 @@ impl App {
             // SYS-A: the program "System", a page window too.
             Open::System(_) => self.open_page(&normalise(addr), w, tile),
             Open::Crash => {
-                let _ = self.open_program(crate::crash_note::argv(), w, tile);
+                self.open_program(crate::crash_note::argv(), w, tile);
             }
+            // The path keeps its case (Linux names are case-sensitive): it is the recent entry as typed.
+            Open::Windows(path) => {
+                self.open_program(crate::room::windows_argv(&path), w, tile);
+                return self.recent_add(&path);
+            }
+            Open::Files(at) => return self.files_open(at.as_deref(), w, tile),
+            Open::Unknown(a) if crate::room::files_place(&a) => return self.files_open(Some(&a), w, tile),
             Open::Web(a) => self.notice(format!("Webseiten kann BitsOS noch nicht öffnen: {a}")),
             Open::Unknown(a) => self.notice(format!("Unbekannte Adresse: {a}")),
         }
@@ -398,18 +433,25 @@ impl App {
         }
     }
 
+    /// The window a new tab opens beside: the one shown in tile `tile`, else the focused one.
+    pub(crate) fn shown_in(&self, tile: Option<usize>) -> Option<crate::win::Window> {
+        match tile {
+            Some(t) => self.ws.tiles.get(t).map(|t| t.stack[t.top].clone()),
+            None => self.ws.focused().cloned(),
+        }
+    }
+
     /// Starts a program whose first window goes into a new tab of the focused (or given) tile, or a new tile; its
     /// pid, or None when it could not be started (PK-L1b: the library says so).
     pub fn open_program(&mut self, argv: Vec<String>, w: Where, tile: Option<usize>) -> Option<u32> {
-        let target = match (w, tile) {
-            (Where::Tile, _) => None,
-            (Where::Tab, Some(t)) => self.ws.tiles.get(t).map(|t| t.stack[t.top].clone()),
-            (Where::Tab, None) => self.ws.focused().cloned(),
+        let target = match w {
+            Where::Tile => None,
+            Where::Tab => self.shown_in(tile),
         };
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let pid = self.spawn_desktop(&refs);
         if let Some(pid) = pid {
-            self.pending_open.push((pid, target, argv));
+            self.pending_open.push(crate::room_place::PendingOpen { pid, target, room: self.desk.active });
         }
         self.desk.start_forced = false;
         pid
@@ -454,6 +496,11 @@ mod tests {
             assert_eq!(resolve(a), Open::Web(a.into()), "{a}");
         }
         assert_eq!(resolve("dokumente/rechnung-oktober"), Open::Unknown("dokumente/rechnung-oktober".into()));
+        // Wave 53: a Windows file by its Linux path, its case kept; a bare name stays what it was.
+        assert_eq!(resolve(" /data/Downloads/Setup.EXE "), Open::Windows("/data/Downloads/Setup.EXE".into()));
+        assert_eq!(resolve("/data/office.msi"), Open::Windows("/data/office.msi".into()));
+        assert_eq!(resolve("setup.exe"), Open::Web("setup.exe".into()));
+        assert_eq!(resolve("/data/notes.txt"), Open::Unknown("/data/notes.txt".into()));
         assert_eq!(of_window("foot"), "programm/terminal");
         assert_eq!(of_window("Brave-Browser"), "programm/brave-browser");
     }

@@ -45,8 +45,6 @@ pub const CMD_KEXEC: u32 = 0x4558_4543;
 
 /// `CAP_SYS_BOOT` (include/uapi/linux/capability.h; `proc::cred::Cap` does not name it).
 const CAP_SYS_BOOT: u32 = 22;
-// The program id MCP's `run` gives what it starts (UL-7 CR, exported by proc since INT-W27).
-use proc::MCP_PROGRAM;
 /// RESTART2's argument: `char buffer[256]`, at most 255 bytes copied.
 const RESTART2_MAX: usize = 255;
 /// How old the confirming Enter or click may be (R8f): long enough for init to end the programs and write
@@ -191,9 +189,9 @@ pub fn input_verdict() -> Result<u64, Refusal> {
     judge(&events, complete, time::now_ns())
 }
 
-/// Whether `p` may power the machine off now (R8f).
-pub fn power_off_verdict(program: policy::ProgramId) -> Result<u64, Refusal> {
-    if program == MCP_PROGRAM {
+/// Whether a process may power the machine off now (R8f); `mcp`: MCP's `run` started its line (`Process::mcp`).
+pub fn power_off_verdict(mcp: bool) -> Result<u64, Refusal> {
+    if mcp {
         return Err(Refusal::McpRun);
     }
     input_verdict()
@@ -211,9 +209,9 @@ pub fn render(v: Result<u64, Refusal>, cad: bool, mcp_run: &[u32]) -> String {
     }
 }
 
-/// The processes of MCP's `run` (the program id is kept over fork and exec), ascending.
+/// The processes of MCP's `run` (`Process::mcp`, kept over fork and exec), ascending.
 pub fn mcp_run_pids() -> Vec<u32> {
-    let mut v: Vec<u32> = proc::processes().iter().filter(|p| p.program == MCP_PROGRAM).map(|p| p.pid).collect();
+    let mut v: Vec<u32> = proc::processes().iter().filter(|p| p.mcp).map(|p| p.pid).collect();
     v.sort_unstable();
     v
 }
@@ -305,13 +303,13 @@ fn sys_reboot(c: &mut SysCtx<'_>) -> i64 {
             platform::power::reboot()
         }
         Cmd::PowerOff | Cmd::Halt => {
-            if let Err(r) = power_off_verdict(c.proc.program) {
+            if let Err(r) = power_off_verdict(c.proc.mcp) {
                 klog::event!(Warn, "ul", "reboot.refused", pid = pid, cmd = raw, reason = r.word(); "power-off refused (R8f): only real input switches off");
                 return -EPERM;
             }
             begin();
             // Judged again: a wait for another transition may have outlived the first judgement.
-            if let Err(r) = power_off_verdict(c.proc.program) {
+            if let Err(r) = power_off_verdict(c.proc.mcp) {
                 TRANSITION.store(false, Ordering::Release);
                 klog::event!(Warn, "ul", "reboot.refused", pid = pid, cmd = raw, reason = r.word(); "power-off refused (R8f): only real input switches off");
                 return -EPERM;
@@ -393,6 +391,6 @@ mod tests {
         let t = render(Err(Refusal::InjectedConfirm), false, &[7, 12]);
         assert!(t.starts_with("poweroff=refused why=injected-confirm cad=0\n") && t.contains("injected input"), "{t}");
         assert!(t.ends_with("\nmcp_run=7,12\n"), "{t}");
-        assert_eq!(power_off_verdict(MCP_PROGRAM), Err(Refusal::McpRun));
+        assert_eq!(power_off_verdict(true), Err(Refusal::McpRun));
     }
 }

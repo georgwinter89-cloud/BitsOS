@@ -96,7 +96,7 @@ pub fn controllers() -> Vec<Arc<Nvme>> {
 }
 
 /// The block disks a controller registered (namespaces and partitions).
-pub fn disks_of(name: &str) -> Vec<String> {
+pub(crate) fn disks_of(name: &str) -> Vec<String> {
     DEVICES.lock().iter().find(|e| e.ctrl.name == name).map(|e| e.disks.clone()).unwrap_or_default()
 }
 

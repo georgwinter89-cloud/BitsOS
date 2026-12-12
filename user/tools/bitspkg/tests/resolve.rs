@@ -2,12 +2,14 @@
 //! installed) and on small hand-made indexes.
 mod common;
 
+use bitspkg::kind::Kind;
 use bitspkg::repo::index::Index;
 use bitspkg::repo::resolve::policy::{self, Prefs};
 use bitspkg::repo::resolve::{dep, Closure, Plan, Rule, Universe};
 use bitspkg::repo::sources::{self, Level};
 use bitspkg::repo::syncdb::{self, Pkg};
 use common::tmp;
+use common::universe::{idx, names, pkg};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,7 +28,12 @@ fn host() -> &'static Host {
         assert_ne!(usys::getuid().unwrap(), 0, "runs as uid 1000 (pacman on a scratch copy, never as root)");
         let names: Vec<String> = sources::defaults("test").sources.iter().map(|s| s.name.clone()).collect();
         assert_eq!(names, REPOS, "the scratch pacman.conf must name the default sources in their order");
-        let dir = tmp("resolve-host");
+        // Not `tmp`: the host lives in a static and is never dropped, and its copy of the build host's sync
+        // databases (15 MB) should not stay in memory on tmpfs; pacman reads them, nothing here fsyncs.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bitspkg-resolve-host");
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
         for d in ["db/sync", "db/local", "cache", "gpg"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
@@ -37,7 +44,7 @@ fn host() -> &'static Host {
             std::fs::copy(format!("/var/lib/pacman/sync/{r}.db"), &to).unwrap_or_else(|e| panic!("{r}.db from the build host: {e}"));
             conf.push_str(&format!("[{r}]\nServer = http://127.0.0.1:1/$repo\n"));
             let db = syncdb::parse(std::fs::File::open(&to).unwrap(), r).unwrap_or_else(|e| panic!("{r}: {e}"));
-            idx.push((r.to_string(), Index { db_sha256: String::new(), newest: db.newest(), pkgs: db.pkgs }));
+            idx.push((r.to_string(), Index { db_sha256: String::new(), newest: db.newest(), pkgs: db.pkgs, files: Err("keine Dateilisten".into()) }));
         }
         std::fs::write(dir.join("pacman.conf"), conf).unwrap();
         // One pacman run before the parallel ones: it sets up the empty local database (ALPM_DB_VERSION), and
@@ -161,20 +168,74 @@ fn closures_of_50_programs_equal_pacman() {
     println!("50 programs, {total} packages equal to pacman -Sp; {differ} differ by the provider table");
 }
 
+/// The host's six databases with file lists for every package installed on the build host in the version its
+/// source has now (/var/lib/pacman/local/<name>-<version>/files, what that package's `.files` entry holds); the
+/// build host keeps no `.files`. Other packages have no list: unknown, so they stay as before.
+fn host_with_lists() -> (Vec<(String, Index)>, usize) {
+    let mut out = Vec::new();
+    let mut listed = 0;
+    for (r, i) in &host().idx {
+        let mut owned: Vec<(String, String, Vec<String>)> = Vec::new();
+        for p in i.pkgs.values() {
+            let Ok(t) = std::fs::read_to_string(format!("/var/lib/pacman/local/{}-{}/files", p.name, p.version)) else { continue };
+            let paths: Vec<String> = t.split("\n\n").find_map(|b| b.strip_prefix("%FILES%\n")).unwrap_or("").lines().map(str::to_string).collect();
+            owned.push((p.name.clone(), p.sha256.clone(), paths));
+        }
+        let refs: Vec<Vec<&str>> = owned.iter().map(|o| o.2.iter().map(String::as_str).collect()).collect();
+        let rows: Vec<(&str, &str, &str, &[&str])> = owned.iter().zip(&refs).map(|(o, r)| (o.0.as_str(), i.pkgs[&o.0].version.as_str(), o.1.as_str(), r.as_slice())).collect();
+        let (lists, _) = bitspkg::repo::files::read(std::io::Cursor::new(common::mirror::files_db(&rows)), r, &i.pkgs, "", "").unwrap();
+        listed += lists.count();
+        out.push((r.clone(), Index { db_sha256: String::new(), newest: i.newest, pkgs: i.pkgs.clone(), files: Ok(lists) }));
+    }
+    (out, listed)
+}
+
+/// Georg 27.11.2026: discord-screenaudio was refused on the Mini-PC after the download because systemd's
+/// dbus-units pulls in dbus-broker-units, a package of system services only. With the file lists the plan keeps
+/// every library (dbus, systemd-libs, systemd as their carrier) and leaves dbus-broker-units out, with dbus-broker,
+/// which only it needed; dbus-units has no files at all and needs only dbus-broker-units, so it stays out too
+/// (Georg 27.11.2026, "Auch weglassen").
+#[test]
+fn discord_screenaudio_keeps_its_libraries_and_leaves_the_bus_services_out() {
+    let (i, listed) = host_with_lists();
+    let u = Universe::new(&i, Level::V3);
+    let p = Closure::resolve("discord-screenaudio", &u, &Prefs::builtin(), &[]);
+    print!("{}", p.render());
+    println!("{listed} packages of the host databases had a file list from /var/lib/pacman/local");
+    assert!(p.ok(), "{:?}", p.refused);
+    let n: HashSet<String> = names(&p).into_iter().collect();
+    for keep in ["dbus", "systemd-libs", "systemd"] {
+        assert!(n.contains(keep), "{keep} must stay");
+    }
+    for out in ["dbus-units", "dbus-broker-units", "dbus-broker"] {
+        assert!(!n.contains(out), "{out} must stay out");
+        assert!(p.left_out.iter().any(|l| l.name == out), "{out} must be named as left out");
+    }
+    for need in ["dbus", "systemd", "systemd-libs"] {
+        assert!(p.packages.iter().any(|x| x.name == need && x.listed), "{need}: the build host must have its list (installed in the database's version)");
+    }
+    let left: Vec<(&str, Vec<String>)> = p.left_out.iter().map(|l| (l.name.as_str(), l.needed_by.clone())).collect();
+    assert_eq!(left[0], ("dbus-broker-units", vec!["dbus-units".to_string()]), "{left:?}");
+    assert!(left.iter().any(|(n, by)| *n == "dbus-broker" && by == &["dbus-broker-units".to_string()]), "{left:?}");
+    assert!(left.iter().any(|(n, by)| *n == "dbus-units" && by.contains(&"systemd".to_string())), "{left:?}");
+    let pacman: HashSet<String> = names(&Closure::pacman("discord-screenaudio", &u)).into_iter().collect();
+    assert!(pacman.contains("dbus-broker-units") && pacman.contains("dbus-broker"), "pacman's own closure has them");
+}
+
 #[test]
 fn system_parts_and_non_programs_are_refused() {
     let u = uni();
     for n in ["linux", "linux-firmware", "systemd", "grub", "mkinitcpio", "pacman", "nvidia-dkms", "sddm", "linux-cachyos"] {
         let p = Closure::resolve(n, u, &Prefs::builtin(), &[]);
         assert!(!p.ok() && p.packages.is_empty(), "{n} must be refused");
-        assert!(p.refused[0].1.starts_with("Das ist ein Systemteil"), "{n}: {:?}", p.refused);
+        assert!(p.refused[0].1.text.starts_with("Das ist ein Systemteil"), "{n}: {:?}", p.refused);
         println!("{n}: {}", p.refused[0].1);
     }
     // multilib-only: steam itself, and a real package whose dependency only multilib has.
     let p = Closure::resolve("steam", u, &Prefs::builtin(), &[]);
-    assert!(p.refused[0].1.contains("keiner eingeschalteten Quelle"), "{:?}", p.refused);
+    assert!(p.refused[0].1.text.contains("keiner eingeschalteten Quelle"), "{:?}", p.refused);
     let p = Closure::resolve("umu-launcher", u, &Prefs::builtin(), &[]);
-    assert!(p.refused.iter().any(|(n, r)| n.starts_with("lib32-") && r.contains("multilib")), "umu-launcher: {:?}", p.refused);
+    assert!(p.refused.iter().any(|(n, r)| n.starts_with("lib32-") && r.text.contains("multilib")), "umu-launcher: {:?}", p.refused);
     println!("umu-launcher: {:?}", p.refused);
     for n in ["libx11", "libxcb", "ttf-dejavu", "noto-fonts", "glib2-docs", "linux-api-headers"] {
         let p = Closure::resolve(n, u, &Prefs::builtin(), &[]);
@@ -184,11 +245,11 @@ fn system_parts_and_non_programs_are_refused() {
     let p = Closure::resolve("archlinux-keyring", u, &Prefs::builtin(), &[]);
     assert!(p.ok(), "the keyring is allowed: {:?}", p.refused);
     let p = Closure::resolve("systemd-libs", u, &Prefs::builtin(), &[]);
-    assert!(p.refused.iter().all(|(_, r)| !r.contains("Systemteil")), "systemd-libs is no system part: {:?}", p.refused);
+    assert!(p.refused.iter().all(|(_, r)| !r.text.contains("Systemteil")), "systemd-libs is no system part: {:?}", p.refused);
     let p = Closure::resolve("nosuchprogram", u, &Prefs::builtin(), &[]);
-    assert!(p.refused[0].1.contains("keiner eingeschalteten Quelle"));
+    assert!(p.refused[0].1.text.contains("keiner eingeschalteten Quelle"));
     let p = Closure::resolve("multilib/steam", u, &Prefs::builtin(), &[]);
-    assert!(p.refused[0].1.contains("nicht eingeschaltet"));
+    assert!(p.refused[0].1.text.contains("nicht eingeschaltet"));
 }
 
 #[test]
@@ -211,34 +272,6 @@ fn every_dependency_string_of_the_host_databases_parses() {
 }
 
 // ---- hand-made indexes ----
-
-fn pkg(name: &str, ver: &str, f: &[(&str, &[&str])]) -> Pkg {
-    let mut p = Pkg { name: name.into(), version: ver.into(), arch: "x86_64".into(), csize: 1000, isize: 3000, ..Default::default() };
-    for (k, v) in f {
-        let v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
-        match *k {
-            "depends" => p.depends = v,
-            "provides" => p.provides = v,
-            "conflicts" => p.conflicts = v,
-            "replaces" => p.replaces = v,
-            "optdepends" => p.optdepends = v,
-            "makedepends" => p.makedepends = v,
-            "arch" => p.arch = v[0].clone(),
-            "desc" => p.desc = v[0].clone(),
-            "groups" => p.groups = v,
-            _ => panic!("{k}"),
-        }
-    }
-    p
-}
-
-fn idx(repos: Vec<(&str, Vec<Pkg>)>) -> Vec<(String, Index)> {
-    repos.into_iter().map(|(r, ps)| (r.to_string(), Index { db_sha256: String::new(), newest: 0, pkgs: ps.into_iter().map(|p| (p.name.clone(), p)).collect() })).collect()
-}
-
-fn names(p: &Plan) -> Vec<String> {
-    p.packages.iter().map(|x| x.name.clone()).collect()
-}
 
 #[test]
 fn provides_versions_sonames_and_virtual_packages() {
@@ -286,7 +319,7 @@ fn conflicts_and_replaces_inside_one_closure() {
     let i = idx(vec![("one", vec![pkg("app", "1-1", &[("depends", &["b", "c"])]), pkg("b", "1-1", &[("conflicts", &["c"])]), pkg("c", "1-1", &[])])]);
     let u = Universe::new(&i, Level::V3);
     let p = Closure::resolve("app", &u, &Prefs::builtin(), &[]);
-    assert!(!p.ok() && p.refused[0].1.contains("verträgt sich nicht mit c"), "{:?}", p.refused);
+    assert!(!p.ok() && p.refused[0].1.text.contains("verträgt sich nicht mit c"), "{:?}", p.refused);
     // c conflicts with b and provides it: b leaves, app's need for b is met by c (sync.c:543).
     let i = idx(vec![("one", vec![pkg("app", "1-1", &[("depends", &["b", "c"])]), pkg("b", "1-1", &[]), pkg("c", "1-1", &[("conflicts", &["b"]), ("provides", &["b"]), ("replaces", &["b"])])])]);
     let u = Universe::new(&i, Level::V3);
@@ -313,12 +346,50 @@ fn conflicts_and_replaces_inside_one_closure() {
     assert_eq!((b.packages[0].repo.as_str(), b.packages[0].version.as_str()), ("two", "1-1"));
 }
 
+/// CR-PK-7a-2: a Zusatz asked for joins the closure with what it needs; one the program does not list (also a
+/// mere name for a text with a constraint) is refused, never matched loosely; one already inside counts as taken;
+/// an extra whose need is in no source, or that conflicts inside, refuses the whole plan.
+#[test]
+fn zusaetze_join_the_closure_or_refuse_it() {
+    let i = idx(vec![(
+        "one",
+        vec![
+            pkg("app", "1-1", &[("depends", &["lib"]), ("optdepends", &["terminfo: for ssh", "lib: already there", "plugin>=2: more", "lost: gone", "rival: clashes"])]),
+            pkg("lib", "1-1", &[]),
+            pkg("terminfo", "1-1", &[("depends", &["ncurses"])]),
+            pkg("ncurses", "6-1", &[]),
+            pkg("plugin", "2-1", &[]),
+            pkg("rival", "1-1", &[("conflicts", &["lib"])]),
+        ],
+    )]);
+    let u = Universe::new(&i, Level::V3);
+    let w = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let p = Closure::resolve_with("app", &w(&["terminfo", "lib", "plugin>=2"]), &u, &Prefs::builtin(), &[]);
+    assert!(p.ok(), "{:?}", p.refused);
+    assert_eq!(p.with, w(&["terminfo", "lib", "plugin>=2"]), "taken in the order asked, the present one too");
+    for n in ["terminfo", "ncurses", "plugin"] {
+        assert!(names(&p).contains(&n.to_string()), "{n} joins: {:?}", names(&p));
+    }
+    let why = |n: &str| p.packages.iter().find(|x| x.name == n).map(|x| x.why.clone()).unwrap();
+    assert_eq!((why("terminfo").as_str(), why("ncurses").as_str()), ("Zusatz (für app)", "gebraucht von terminfo"));
+    assert!(p.optional.iter().all(|o| o.present || o.dep == "lost" || o.dep == "rival"), "the taken ones are present: {:?}", p.optional);
+    assert!(p.render().contains("Zusätze dabei: terminfo, lib, plugin>=2"));
+    let plain = Closure::resolve("app", &u, &Prefs::builtin(), &[]);
+    assert!(plain.with.is_empty() && !names(&plain).contains(&"terminfo".to_string()), "without with: never pulled");
+    for (asked, kind, says) in [("nothing-like-it", Kind::Policy, "ist kein Zusatz von app"), ("plugin", Kind::Policy, "ist kein Zusatz von app"), ("lost", Kind::NotFound, "Zusatz für app"), ("rival", Kind::Conflict, "verträgt sich nicht")] {
+        let p = Closure::resolve_with("app", &w(&[asked]), &u, &Prefs::builtin(), &[]);
+        assert!(!p.ok() && p.packages.is_empty(), "{asked}: refused as a whole");
+        let r = p.refused.iter().find(|(_, r)| r.text.contains(says)).unwrap_or_else(|| panic!("{asked}: {:?}", p.refused));
+        assert_eq!(r.1.kind, kind, "{asked}: {:?}", p.refused);
+    }
+}
+
 #[test]
 fn arch_level_optdepends_cycles_and_a_deep_chain() {
     let i = idx(vec![("one", vec![pkg("fast", "1-1", &[("arch", &["x86_64_v4"])]), pkg("app", "1-1", &[("depends", &["fast"])]), pkg("any", "1-1", &[("arch", &["any"])]), pkg("tool", "1-1", &[("depends", &["any", "a"]), ("optdepends", &["any: schon dabei", "extra-thing: for more"])]), pkg("a", "1-1", &[("depends", &["b"])]), pkg("b", "1-1", &[("depends", &["a"])])])]);
     let u = Universe::new(&i, Level::V3);
     let p = Closure::resolve("app", &u, &Prefs::builtin(), &[]);
-    assert!(p.refused.iter().any(|(_, r)| r.contains("nur für x86_64_v4")), "D2: {:?}", p.refused);
+    assert!(p.refused.iter().any(|(_, r)| r.text.contains("nur für x86_64_v4")), "D2: {:?}", p.refused);
     assert!(Closure::resolve("app", &Universe::new(&i, Level::V4), &Prefs::builtin(), &[]).ok());
     let p = Closure::resolve("tool", &u, &Prefs::builtin(), &[]);
     assert!(p.ok(), "{:?}", p.refused);
@@ -352,14 +423,14 @@ fn hostile_dependency_strings_are_refused_with_a_reason() {
     let i = idx(vec![("one", vec![pkg("bad", "1-1", &[("depends", &[">="])]), pkg("app", "1-1", &[("depends", &["bad"])]), pkg("ok", "1-1", &[])])]);
     let u = Universe::new(&i, Level::V3);
     let p = Closure::resolve("app", &u, &Prefs::builtin(), &[]);
-    assert!(p.refused.iter().any(|(n, r)| n == "bad" && r.contains("unlesbar")), "{:?}", p.refused);
+    assert!(p.refused.iter().any(|(n, r)| n == "bad" && r.text.contains("unlesbar")), "{:?}", p.refused);
     assert!(Closure::resolve("ok", &u, &Prefs::builtin(), &[]).ok());
     // The program's own unreadable field refuses it too (it is not dropped silently).
     let i = idx(vec![("one", vec![pkg("top", "1-1", &[("depends", &["ok", ">="])]), pkg("ctl", "1-1", &[("depends", &["o\u{1}k"])]), pkg("ok", "1-1", &[])])]);
     let u = Universe::new(&i, Level::V3);
     for n in ["top", "ctl"] {
         for p in [Closure::resolve(n, &u, &Prefs::builtin(), &[]), Closure::pacman(n, &u)] {
-            assert!(!p.ok() && p.refused.iter().any(|(m, r)| m == n && r.contains("unlesbares Feld")), "{n}: {:?}", p.refused);
+            assert!(!p.ok() && p.refused.iter().any(|(m, r)| m == n && r.text.contains("unlesbares Feld")), "{n}: {:?}", p.refused);
         }
     }
     // Sizes near 2^64 from a lying database: refused, no overflow panic, no wrapped sum.
@@ -371,7 +442,7 @@ fn hostile_dependency_strings_are_refused_with_a_reason() {
     let i = idx(vec![("one", vec![big, big2])]);
     let u = Universe::new(&i, Level::V3);
     let p = Closure::resolve("big", &u, &Prefs::builtin(), &[]);
-    assert!(!p.ok() && p.refused.iter().any(|(_, r)| r.contains("unplausible Größenangabe")), "{:?}", p.refused);
+    assert!(!p.ok() && p.refused.iter().any(|(_, r)| r.text.contains("unplausible Größenangabe")), "{:?}", p.refused);
     // Huge counts: 100000 dependencies, all met by one package with 100000 provides.
     let n = 100_000;
     let ds: Vec<String> = (0..n).map(|k| format!("so{k}.so=1-64")).collect();
@@ -385,7 +456,7 @@ fn hostile_dependency_strings_are_refused_with_a_reason() {
     let i = idx(vec![("one", vec![pkg("g1", "1-1", &[("groups", &["desk"])]), pkg("g2", "1-1", &[("groups", &["desk"])])])]);
     let u = Universe::new(&i, Level::V3);
     let p = Closure::resolve("desk", &u, &Prefs::builtin(), &[]);
-    assert!(!p.ok() && p.refused[0].1.contains("Paketgruppe") && p.refused[0].1.contains("g1, g2"), "{:?}", p.refused);
+    assert!(!p.ok() && p.refused[0].1.text.contains("Paketgruppe") && p.refused[0].1.text.contains("g1, g2"), "{:?}", p.refused);
     for w in ["", "../x", "a b", "a/b/c", &"x".repeat(5000)] {
         let p = Closure::resolve(w, &u, &Prefs::builtin(), &[]);
         assert!(!p.ok() && !p.refused.is_empty(), "{w:?}");

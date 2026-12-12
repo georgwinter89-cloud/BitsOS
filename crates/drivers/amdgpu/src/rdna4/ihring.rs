@@ -29,6 +29,10 @@ use rdna4_core::hub41;
 use rdna4_core::thm14;
 use rdna4_core::ih7::{self, Iv, Ring, f};
 
+/// What the IH thread hands each entry the reader took: the entry and, for a page fault, the reader's decode of it
+/// (`ihhooks`).
+pub type Hook<'a> = dyn FnMut(&Iv, Option<&rdna4_core::fault12::Fault>) + 'a;
+
 /// Where the rings lie: one piece of system memory, ring 0, ring 1, then the write-back page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IhPlace {
@@ -82,6 +86,18 @@ pub trait IhIo {
     /// A hub's L2_PROTECTION_FAULT_CNTL read and written back with its clear bit (`hub41::fault_clear`:
     /// Linux's `WREG32_P(hub->vm_l2_pro_fault_cntl, 1, ~1)`, gmc_v12_0.c:130).
     fn fault_clear(&mut self, hub: hub41::Kind) -> bool;
+    /// Round 3's debug line: the registers `gc12ring::CP_LOOK` names, each read (`None`: not placed or not read);
+    /// `None` for a reader that does not reach the CP (the fakes, a stage's own).
+    fn cp_look(&mut self) -> Option<alloc::vec::Vec<Option<u32>>> {
+        None
+    }
+    /// Wave 50: GFXOFF held off for a fault's GC reads (`gfxih::Held`); true: the graphics block is awake, false:
+    /// it may be asleep and its registers stay unread. A reader with no GFXOFF (the fakes, a stage's own, which
+    /// its stage call holds) is always awake. Each hold is given back with `gc_release`.
+    fn gc_hold(&mut self) -> bool {
+        true
+    }
+    fn gc_release(&mut self) {}
     /// The clock, for the rate limit of a fault's lines and the thermal check's delay.
     fn now_us(&mut self) -> u64;
     /// The card for the thermal taker's register part (`thermalhw`, each access through its gate): `None` for a
@@ -176,14 +192,16 @@ impl Reader {
         Some(Iv::decode(&dw))
     }
 
-    /// `amdgpu_irq_dispatch` for one entry; true when ring 1 has entries to read.
-    fn dispatch(&mut self, io: &mut dyn IhIo, iv: &Iv) -> bool {
+    /// `amdgpu_irq_dispatch` for one entry; true when ring 1 has entries to read. `hook` gets each entry the reader
+    /// took for a block (a page fault, a registered source), after the reader's own handling (wave 45, `ihhooks`).
+    fn dispatch(&mut self, io: &mut dyn IhIo, iv: &Iv, hook: &mut Hook<'_>) -> bool {
         if iv.client_id == ih7::CLIENT_IH && iv.src_id == 0 {
             self.self_irqs += 1;
             return iv.ring_id == 1 && io.set_mem32(IhPlace::wptr_at(Ring::Ring1), iv.src_data[0]);
         }
         if let Some(hub) = rdna4_core::fault12::taker(iv.client_id, iv.src_id) {
-            self.faults.take(io, iv, hub);
+            let f = self.faults.take(io, iv, hub);
+            hook(iv, Some(&f));
             return false;
         }
         if let Some(src) = thm14::Source::of(iv.client_id, iv.src_id) {
@@ -207,6 +225,7 @@ impl Reader {
                 return false;
             }
             *self.taken.entry(key).or_insert(0) += 1;
+            hook(iv, None);
             return false;
         }
         let n = self.unclaimed.entry((iv.client_id, iv.src_id)).or_insert(0);
@@ -218,7 +237,7 @@ impl Reader {
         false
     }
 
-    fn pass(&mut self, io: &mut dyn IhIo, ring: Ring) -> (Pass, bool) {
+    fn pass(&mut self, io: &mut dyn IhIo, ring: Ring, hook: &mut Hook<'_>) -> (Pass, bool) {
         let i = IhPlace::index(ring);
         let (mut pass, mut ring1) = (Pass::default(), false);
         let bound = 2 * ih7::RING_BYTES / ih7::ENTRY_BYTES;
@@ -235,7 +254,7 @@ impl Reader {
                     self.bad_reads += 1;
                     return (pass, ring1);
                 };
-                ring1 |= self.dispatch(io, &iv);
+                ring1 |= self.dispatch(io, &iv, hook);
                 self.rptr[i] = (self.rptr[i] + ih7::ENTRY_BYTES) & ih7::PTR_MASK;
                 self.entries[i] += 1;
                 pass.entries += 1;
@@ -266,13 +285,18 @@ impl Reader {
     /// One look at the rings: ring 0, then ring 1 when a self-interrupt said it has entries (Linux's `ih1_work`).
     /// Acknowledges that waited for a reader reaching the card go first, a thermal check that came due last.
     pub fn process(&mut self, io: &mut dyn IhIo) -> [Pass; 2] {
+        self.process_with(io, &mut |_, _| {})
+    }
+
+    /// `process`, with each entry the reader took handed to `hook` too (the IH thread's hooks, `ihhooks`).
+    pub fn process_with(&mut self, io: &mut dyn IhIo, hook: &mut Hook<'_>) -> [Pass; 2] {
         if !self.thermal.queue.is_empty()
             && let Some(hw) = io.thermal_hw()
         {
             self.thermal.replay(hw);
         }
-        let (p0, ring1) = self.pass(io, Ring::Ring0);
-        let p1 = if ring1 { self.pass(io, Ring::Ring1).0 } else { Pass::default() };
+        let (p0, ring1) = self.pass(io, Ring::Ring0, hook);
+        let p1 = if ring1 { self.pass(io, Ring::Ring1, hook).0 } else { Pass::default() };
         if self.thermal.due_us.is_some() {
             let now = io.now_us();
             self.thermal.check(io.thermal_hw(), now);

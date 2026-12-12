@@ -1,0 +1,12 @@
+# WZ (wave 61): the big foreign programs as uid 1000 on the Mini-PC (host/tests/minipc/user-start.sh); the format is
+# host/tests/ab/user_start.py's. Each line is its guide's `--check` and the lines the guide names for it:
+# plan/guides/brave.md, libreoffice.md, wine.md, minipc-steam.md, user/ports/vkquake/README.md.
+brave_check        0 any 60 /bin/sh /boot/BITSOS2/bin/brave --check | brave: tree /boot/BITSOS2/brave: ok | none missing | brave: user: runs as uid 1000
+libreoffice_check  0 any 60 /bin/sh /boot/BITSOS2/bin/libreoffice --check | none missing | home: /data/home/1000
+wine_check         0 any 60 /bin/sh /boot/BITSOS2/bin/wine --check | wine: windows folder: /data/windows | wine: ntsync: /dev/ntsync
+steam_check        0 any 60 /boot/BITSOS2/bin/steam --check | user: runs as uid 1000, groups 1000 | data: /data/home/1000
+vkquake_check      0 any 60 /bin/sh /boot/BITSOS2/bin/vkquake --check | user: runs as uid 1000
+# Wave 62 (plan/guides/dateidialog.md): init's portald runs as uid 1000 with its bus 0600 in the person's runtime
+# folder, and Brave's launcher hands the bus over.
+portald_bus        0 empty 30 /bin/sh -c "stat -c '%a %u' /run/user/1000/session/bus; for p in $(pidof portald); do sed -n '/^Uid:/{s/[[:space:]][[:space:]]*/ /g;p}' /proc/$p/status; done" | 600 1000 | Uid: 1000 1000 1000 1000
+brave_session_bus  0 any 60 /bin/sh /boot/BITSOS2/bin/brave --check | brave: session bus: /run/user/1000/session/bus (file dialogs through the portal)

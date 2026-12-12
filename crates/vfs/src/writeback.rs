@@ -6,10 +6,11 @@
 //! The list holds weak references, so a registered file ends normally; dead entries are pruned on each pass.
 
 use crate::pagecache::SyncKind;
-use crate::Errno;
+use crate::dentry::FREEZE_DRAIN_NS;
+use crate::{Errno, FsFreeze, SuperBlock};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
 use ksync::{Spare, SpinLock, WaitQueue};
 use uapi::errno::*;
 
@@ -35,6 +36,8 @@ static LIST: SpinLock<Vec<Weak<dyn Flush>>> = SpinLock::named("vfs.writeback.lis
 /// Whole file systems (FS-7's FAT volume): their metadata and the device's cache, after the files.
 static FS_LIST: SpinLock<Vec<Weak<dyn Flush>>> = SpinLock::named("vfs.writeback.fs", Vec::new());
 
+// The flusher's passes, each counted once it has let go of its files (`pass_done`); sync(2), snapshots and a
+// stop's write-back call `flush_all` without counting. Writers over the dirty limit wait for it to rise.
 klog::counter!(FLUSH_PASSES, "vfs.writeback.passes");
 klog::counter!(FLUSH_ERRORS, "vfs.writeback.errors");
 
@@ -87,6 +90,75 @@ pub fn sync_all() -> Pass {
     p
 }
 
+/// What `freeze_for_stop` froze; the file systems stay frozen when this is dropped (the jump leaves them so).
+pub struct Held {
+    sbs: Vec<Arc<SuperBlock>>,
+    /// Kept frozen by another holder (a FIFREEZE program past `FREEZE_DRAIN_NS`, or one that froze it again right
+    /// after its thaw): clean by that freeze, left to it; if it thaws before the storage stop, a change then makes
+    /// the next mount replay.
+    pub already: usize,
+    /// Could not freeze (writers did not end, the file system's freeze failed): its next mount may replay.
+    pub failed: usize,
+}
+
+impl Held {
+    pub fn frozen(&self) -> usize {
+        self.sbs.len()
+    }
+    /// The stop was called off: the file systems this froze take changes again.
+    pub fn thaw(self) {
+        for sb in self.sbs {
+            sb.thaw();
+        }
+    }
+}
+
+/// After `sync_all`, before a Reload stops the disks: every mounted file system with a freeze of its own (ext4) is
+/// frozen. Programs run on until the CPUs stop, and a change between `sync_all`'s stop pass and the disks' stop
+/// marked /data as needing recovery again, so the next kernel replayed an empty journal (fs/51-data-reload). The
+/// freeze holds every further change in the VFS (`write_begin`) and in the file system (its background commit
+/// too), writes back what came in that gap and marks the volume clean once more. A program that writes then
+/// sleeps in its call until the jump (it never returns in this kernel), or until `Held::thaw` if the Reload is
+/// called off. A freeze waits at most `FREEZE_DRAIN_NS` for changes under way (`SuperBlock::freeze`).
+///
+/// A file system someone else froze is waited for, as long (a snapshot's pause, about a second): left to that
+/// holder, it would thaw before the storage stop and the next change marks it dirty again. Linux freezes it once
+/// more as a second holder (`filesystems_freeze`, FREEZE_HOLDER_KERNEL); V2's super block has one freeze flag,
+/// and a second holder would change what FITHAW and a snapshot's thaw do.
+pub fn freeze_for_stop() -> Held {
+    let mut h = Held { sbs: Vec::new(), already: 0, failed: 0 };
+    for sb in freezable_mounted() {
+        if sb.is_frozen() && !sb.wait_thawed_for(FREEZE_DRAIN_NS) {
+            h.already += 1;
+            continue;
+        }
+        match sb.freeze() {
+            Ok(()) => h.sbs.push(sb),
+            // Another holder froze it between its thaw and this freeze.
+            Err(EBUSY) if sb.is_frozen() => h.already += 1,
+            Err(e) => {
+                h.failed += 1;
+                klog::event!(Warn, "vfs", "writeback.freeze_failed", fs = sb.fstype, dev = sb.dev, errno = e;
+                    "not frozen for the stop: a change after it makes the next mount replay its journal");
+            }
+        }
+    }
+    h
+}
+
+/// Each super block with a freeze of its own that is mounted in any view, once (the mount table is the one list
+/// of what is mounted; binds and views share the super block).
+fn freezable_mounted() -> Vec<Arc<SuperBlock>> {
+    let t = crate::mount_ns::TOPO.lock();
+    let mut v: Vec<Arc<SuperBlock>> = Vec::new();
+    for m in t.hash.values() {
+        if m.sb.ops.as_ref().is_some_and(|o| o.can_freeze()) && !v.iter().any(|s| Arc::ptr_eq(s, &m.sb)) {
+            v.push(m.sb.clone());
+        }
+    }
+    v
+}
+
 /// `sync(2)`/`syncfs(2)`: everything durable (`ksys_sync`), journals committed but not emptied (Linux's
 /// `ext4_sync_fs` commits; only an unmount or a freeze checkpoints).
 pub fn sync_durable() -> Pass {
@@ -135,9 +207,11 @@ pub fn wait_for_work(period_ns: u64) {
     KICKED.store(false, Ordering::Release);
 }
 
-/// After a pass of the flusher: writers waiting for one go on.
+/// After a pass of the flusher, which has let go of the files it held: writers waiting for one go on. The fence
+/// orders those drops before the count (the counter itself is relaxed); a reader pairs it with an acquire fence.
 pub fn pass_done() {
-    PASSES.fetch_add(1, Ordering::AcqRel);
+    fence(Ordering::Release);
+    FLUSH_PASSES.inc();
     DONE.wake_all();
 }
 
@@ -149,7 +223,6 @@ pub fn kick() {
 }
 
 static KICKED: AtomicBool = AtomicBool::new(false);
-static PASSES: AtomicU64 = AtomicU64::new(0);
 static WORK: WaitQueue = WaitQueue::new();
 static DONE: WaitQueue = WaitQueue::new();
 
@@ -181,10 +254,10 @@ pub fn balance_dirty(own: u64, dirtied: u64) -> Balance {
     if own.saturating_mul(4) >= total {
         return Balance::WriteOwn;
     }
-    let seen = PASSES.load(Ordering::Acquire);
+    let seen = FLUSH_PASSES.get();
     kick();
     let pause = dirtied.max(1).saturating_mul(PAUSE_PER_PAGE_NS).min(MAX_PAUSE_NS);
-    DONE.wait_until_timeout(|| PASSES.load(Ordering::Acquire) != seen || !crate::pagecache::dirty_over_limit(), pause);
+    DONE.wait_until_timeout(|| FLUSH_PASSES.get() != seen || !crate::pagecache::dirty_over_limit(), pause);
     BALANCE_WAITS.inc();
     Balance::Waited
 }
@@ -209,6 +282,5 @@ pub fn flush_all(why: SyncKind) -> Pass {
             }
         }
     }
-    FLUSH_PASSES.inc();
     p
 }

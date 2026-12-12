@@ -1,6 +1,7 @@
 //! Checks a model's tool arguments against the tool's JSON Schema before anything runs. The part of JSON
 //! Schema that tool definitions use: `type` (one or a list), `properties`, `required`, `additionalProperties`
-//! (false or a schema), `items`, `enum`, `minimum`, `maximum`. A keyword it does not know is not checked.
+//! (false or a schema), `items`, `enum`, `minimum`, `maximum`. A keyword it does not know is not checked. The answer
+//! a program asks for in a form (`crate::form`) is checked by the same code, with its own words.
 
 use crate::json::Json;
 
@@ -30,13 +31,27 @@ fn number(v: &Json) -> Option<f64> {
     }
 }
 
-/// Ok, or what is wrong and where (`value: want boolean, integer or string, got array`).
-pub fn check(schema: &Json, value: &Json) -> Result<(), String> {
-    check_at(schema, value, "")
+/// What a fault is called: the whole value, and a key the schema does not name.
+pub struct Words {
+    pub root: &'static str,
+    pub extra: &'static str,
 }
 
-fn check_at(schema: &Json, v: &Json, at: &str) -> Result<(), String> {
-    let here = if at.is_empty() { "arguments" } else { at };
+pub const TOOL: Words = Words { root: "arguments", extra: "not an argument of this tool" };
+pub const ANSWER: Words = Words { root: "answer", extra: "not in the schema" };
+
+/// Ok, or what is wrong and where (`value: want boolean, integer or string, got array`).
+pub fn check(schema: &Json, value: &Json) -> Result<(), String> {
+    check_with(schema, value, &TOOL)
+}
+
+/// The same with the words of another kind of value.
+pub fn check_with(schema: &Json, value: &Json, words: &Words) -> Result<(), String> {
+    check_at(schema, value, "", words)
+}
+
+fn check_at(schema: &Json, v: &Json, at: &str, words: &Words) -> Result<(), String> {
+    let here = if at.is_empty() { words.root } else { at };
     match schema.get("type") {
         Some(Json::Str(t)) if !is_type(v, t) => return Err(format!("{here}: want {t}, got {}", type_name(v))),
         Some(Json::Arr(ts)) => {
@@ -77,9 +92,9 @@ fn check_at(schema: &Json, v: &Json, at: &str) -> Result<(), String> {
             for (k, child) in fields {
                 let path = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
                 match (props.and_then(|p| p.get(k)), schema.get("additionalProperties")) {
-                    (Some(s), _) => check_at(s, child, &path)?,
-                    (None, Some(Json::Bool(false))) => return Err(format!("{path}: not an argument of this tool")),
-                    (None, Some(s @ Json::Obj(_))) => check_at(s, child, &path)?,
+                    (Some(s), _) => check_at(s, child, &path, words)?,
+                    (None, Some(Json::Bool(false))) => return Err(format!("{path}: {}", words.extra)),
+                    (None, Some(s @ Json::Obj(_))) => check_at(s, child, &path, words)?,
                     (None, _) => {}
                 }
             }
@@ -87,7 +102,7 @@ fn check_at(schema: &Json, v: &Json, at: &str) -> Result<(), String> {
         Json::Arr(items) => {
             if let Some(s) = schema.get("items") {
                 for (i, child) in items.iter().enumerate() {
-                    check_at(s, child, &format!("{here}[{i}]"))?;
+                    check_at(s, child, &format!("{here}[{i}]"), words)?;
                 }
             }
         }

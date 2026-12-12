@@ -1,5 +1,5 @@
-//! In-kernel tests of MC-4b: `install_kernel` (RB-6's tool) the way the desk uses it, over MCP (a loopback server
-//! of the test's own with the kernel's real tool list, JSON-RPC over TCP), with the bundle served by a small HTTP
+//! In-kernel tests of MC-4b: `install_kernel` (RB-6's tool) the way the desk uses it, over MCP (JSON-RPC through
+//! the kernel's call machinery with its real tool list, `testclient`), with the bundle served by a small HTTP
 //! server thread on 127.0.0.1 (as `host/mcp/install.mjs` serves it on the Gaming-PC). A synthetic bundle: a small
 //! ELF that passes every install check and a one-file newc archive.
 //!
@@ -21,7 +21,7 @@
 
 use super::files::Fnv;
 use crate::kernel::SEC;
-use crate::testclient::{Client, with_server};
+use crate::testclient::{Client, with_tools};
 use crate::{Json, Safety, TOOLS, b64};
 use alloc::format;
 use alloc::string::String;
@@ -34,8 +34,7 @@ use fs_fat::sysapi::Generation;
 use ktest::{TestResult, kassert, ktest};
 use net::{Ipv4, SockAddr};
 
-/// The test's MCP server and its HTTP server (the next ones of 16 when taken); MC range 25000-25499.
-const PORT: u16 = 25110;
+/// The test's HTTP server (the next one of 16 when taken); MC range 25000-25499.
 const HTTP_PORT: u16 = 25130;
 
 fn fnv(d: &[u8]) -> String {
@@ -251,7 +250,7 @@ fn install_dry_run() -> TestResult {
     let top = before.0.iter().map(|g| g.n).max().unwrap_or(0);
     let (k, i) = (kernel(7), initrd(7));
     let http = Http::start(vec![(String::from("/b/KERNEL"), k.clone()), (String::from("/b/INITRD"), i.clone())])?;
-    let r = with_server(PORT, TOOLS.entries(), |c| {
+    let r = with_tools(TOOLS.entries(), |c| {
         // The dry run: planned as max+1, both hashes named, nothing written.
         let a = format!(r#"{{"url":"{}","dry_run":true,"allow_no_fallback":true,"timeout_ms":60000}}"#, http.url("/b/"));
         let t = c.ok("install_kernel", &a)?;
@@ -306,7 +305,7 @@ fn install_paths_dry_run() -> TestResult {
     let top = before.0.iter().map(|g| g.n).max().unwrap_or(0);
     let (k, i) = (kernel(8), initrd(8));
     let d = scratch("paths");
-    let r = with_server(PORT, TOOLS.entries(), |c| {
+    let r = with_tools(TOOLS.entries(), |c| {
         upload(c, &format!("{d}/KERNEL"), &k)?;
         upload(c, &format!("{d}/INITRD"), &i)?;
         let a = format!(r#"{{"kernel_path":"{d}/KERNEL","initrd_path":"{d}/INITRD","dry_run":true,"allow_no_fallback":true}}"#);
@@ -389,7 +388,7 @@ fn install_over_mcp() -> TestResult {
     let (k1, i1) = (kernel(1), initrd(1));
     let http = Http::start(vec![(String::from("/a/KERNEL"), k1.clone()), (String::from("/a/INITRD"), i1.clone())])?;
     let mut restore = Restore::fallback(&before, top)?;
-    let r = with_server(PORT, TOOLS.entries(), |c| {
+    let r = with_tools(TOOLS.entries(), |c| {
         let n = top + 1;
         restore.made.push(n);
         let t = c.ok("install_kernel", &format!(r#"{{"url":"{}","timeout_ms":60000}}"#, http.url("/a/")))?;
@@ -429,7 +428,7 @@ fn install_paths_over_mcp() -> TestResult {
     let (k, i) = (kernel(2), initrd(2));
     let mut restore = Restore::fallback(&before, top)?;
     let d = scratch("over-paths");
-    let r = with_server(PORT, TOOLS.entries(), |c| {
+    let r = with_tools(TOOLS.entries(), |c| {
         let n = top + 1;
         upload(c, &format!("{d}/KERNEL"), &k)?;
         upload(c, &format!("{d}/INITRD"), &i)?;

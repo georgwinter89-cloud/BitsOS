@@ -16,6 +16,10 @@
 //! - `ul.reboot.pid_ns` (Safe): `reboot_pid_ns` on a child pid namespace of the test's own: its init (which
 //!   no signal from inside reaches) ends with SIGHUP as its status, seen by its parent's wait4, and the other
 //!   member goes with it. Only that namespace ends.
+//! - `ul.reboot.verdict_without_heap` (Safe): reading a full look-back window (`recent_since` on a sink of the
+//!   test's own) and the judgement behind `/proc/bitsos/power` ask the heap for no large block where it may not
+//!   reclaim (the detector `mm.heap.atomic_large`, as the ATOMIC-3 ktests judge; the journals of both PCs showed
+//!   32 KiB under `evdev.recent`). The detector's table is global: run alone.
 
 use crate::reboot;
 use alloc::format;
@@ -254,5 +258,34 @@ fn pid_ns() -> TestResult {
     let st = u32::from_le_bytes(b);
     kassert!(st & 0x7f == 1, "the init ended by SIGHUP (WTERMSIG), status {st:#x}");
     kassert!(until(10, || proc::find(second as u32).is_none_or(|p| p.has_exited())), "the other member outlived its namespace");
+    Ok(())
+}
+
+/// Requests the detector `mm.heap.atomic_large` noted so far (all chains, and those the full table could not list).
+fn atomic_large_noted() -> u64 {
+    let mut n = mm_core::callers::HEAP_ATOMIC_LARGE.dropped();
+    mm_core::callers::HEAP_ATOMIC_LARGE.each(&mut |s| n += s.count);
+    n
+}
+
+ktest!("ul.reboot.verdict_without_heap", Safe, verdict_without_heap);
+fn verdict_without_heap() -> TestResult {
+    static S: console::evdev::EvdevSink = console::evdev::EvdevSink::new();
+    S.make_room();
+    for value in 0..2000 {
+        S.push(InputEvent { time_ns: time::now_ns(), kind: 2, code: 0, value, device: 0, injected: false });
+    }
+    let before = atomic_large_noted();
+    let all = S.recent_since(0);
+    let window = atomic_large_noted() - before;
+    kassert!(all.len() >= 512, "the window kept only {} events: too few to have needed a large block", all.len());
+    kassert!(all.windows(2).all(|w| w[1].0 == w[0].0 + 1) && all.last().is_some_and(|l| l.1.value == 1999), "the copy is the newest events in order");
+    kassert!(window == 0, "{window} heap request(s) of two pages or more while the window was copied under its lock");
+    let before = atomic_large_noted();
+    let verdict = reboot::input_verdict();
+    let text = proc_power();
+    let judged = atomic_large_noted() - before;
+    klog::event!(Info, "ul", "ktest.verdict_without_heap", window = all.len(), verdict = format!("{verdict:?}"), proc_bytes = text.len());
+    kassert!(judged == 0, "{judged} heap request(s) of two pages or more from the judgement and /proc/bitsos/power");
     Ok(())
 }

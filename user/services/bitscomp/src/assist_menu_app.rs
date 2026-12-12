@@ -236,7 +236,7 @@ impl App {
         };
         let key = crate::ki::key_of(&shown.id, "model");
         let from = if origin == Origin::Physical { "" } else { " (injected input)" };
-        let sent = self.settings_live && self.settings_writer.as_ref().is_some_and(|w| w.send(PID, Req::set(&key, Json::str(&value))));
+        let sent = self.settings_live && self.settings_writer.as_ref().is_some_and(|w| w.send_by_hand(PID, Req::set(&key, Json::str(&value)), origin == Origin::Physical));
         if sent {
             eprintln!("bitscomp: assist: model of {} set to {value:?}{from}", shown.id);
             self.assist_menu.sent = Some(label);

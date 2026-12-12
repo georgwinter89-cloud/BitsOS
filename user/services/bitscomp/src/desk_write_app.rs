@@ -24,6 +24,30 @@ const KEY_ENTER: u32 = 28;
 /// A field of the window before a write: its id, name and text (B: where a text that went astray landed).
 pub type FieldBefore = (String, String, Option<String>);
 
+/// An act on a field, from its start: whom it answers, the window (its elements cleared) and the element, the act's
+/// word and text, when it began and the window's fields before (B).
+pub struct Act {
+    pub to: To,
+    pub window: Box<UiWindow>,
+    pub element: Box<Element>,
+    pub kind: String,
+    pub text: Option<String>,
+    pub since: Instant,
+    pub fields: Vec<FieldBefore>,
+}
+
+/// An agent's write waiting for its window to be read again: whom it answers, where it wrote what, the window's
+/// fields before, and whether the field is secret (its text stays out of the history).
+pub struct Verify {
+    pub to: To,
+    pub window: String,
+    pub element: String,
+    pub name: String,
+    pub text: String,
+    pub fields: Vec<FieldBefore>,
+    pub secret: bool,
+}
+
 pub struct Writing {
     w: Write,
     seq: u64,
@@ -74,10 +98,11 @@ impl App {
         vec![on_surface, [on_surface[0] - g.x, on_surface[1] - g.y, on_surface[2], on_surface[3]]]
     }
 
-    /// atspid gave the field the keyboard: write `text` into window `window` (its elements cleared) through the
-    /// desktop, or press Enter there (`kind`), then answer `to`. `fields`: the window's fields before (B).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn desk_write(&mut self, to: To, window: Box<UiWindow>, element: Box<Element>, text: Option<String>, since: Instant, kind: Kind, fields: Vec<FieldBefore>) {
+    /// atspid gave the field the keyboard: write the act's text into its window through the desktop, or press
+    /// Enter there (the act `submit`), then answer.
+    pub(crate) fn desk_write(&mut self, act: Act) {
+        let Act { to, window, element, kind, text, since, fields } = act;
+        let kind = if kind == "submit" { Kind::Enter } else { Kind::Text };
         let fail = |app: &mut App, to: To, why: &str| {
             if app.writing.now.is_none() {
                 app.text_in.unwatch();
@@ -281,15 +306,16 @@ impl App {
         let (win, el, name) = (window.window.clone(), element.id.clone(), element.name.clone());
         let secret = element.has(uilist::State::Secret);
         let full = crate::ui_reg::Full::One(win.clone());
-        let then = crate::ui_fetch::Then::Verify { to, window: win, element: el, name, text, fields, secret };
-        if let Err(crate::ui_fetch::Then::Verify { to, window, element, name, text, fields, secret }) = self.ui_fetch_give(&full, then) {
-            self.desk_write_verified(to, &window, &element, &name, &text, &fields, secret);
+        let then = crate::ui_fetch::Then::Verify(Verify { to, window: win, element: el, name, text, fields, secret });
+        if let Err(crate::ui_fetch::Then::Verify(v)) = self.ui_fetch_give(&full, then) {
+            self.desk_write_verified(v);
         }
     }
 
     /// The window was read again after an agent's write: the answer says whether the field holds the text.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn desk_write_verified(&mut self, to: To, window: &str, element: &str, name: &str, text: &str, fields: &[FieldBefore], secret: bool) {
+    pub(crate) fn desk_write_verified(&mut self, v: Verify) {
+        let Verify { to, window, element, name, text, fields, secret } = v;
+        let (window, element, name, text) = (window.as_str(), element.as_str(), name.as_str(), text.as_str());
         let w = self.ui_windows(&crate::ui_reg::Full::One(window.to_string())).into_iter().find(|w| w.window == window);
         let now = |id: &str| w.as_ref().and_then(|w| w.find(id)).and_then(|e| e.value.clone());
         let others: Vec<(String, Option<String>, Option<String>)> = fields.iter().filter(|(id, ..)| id != element).map(|(id, n, v)| (n.clone(), v.clone(), now(id))).collect();

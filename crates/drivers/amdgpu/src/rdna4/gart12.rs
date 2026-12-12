@@ -156,6 +156,16 @@ impl TlbFlush for FlushRegs {
     }
 }
 
+/// The gfx kernel queue's firmware work area (`mqd12::Prop::csa`): one page at GART page `WORK_AREA_PAGE`, below
+/// the 64 KiB no program maps (`vm12::RESERVED_BOTTOM`), so every program's VM holds a page of its own at the same
+/// address (`cardvm`): the CP writes the area in the VMID of the job it runs (round 5, 11.12.2026).
+pub const WORK_AREA: &str = "the gfx queue's work area";
+pub const WORK_AREA_PAGE: u64 = 1;
+
+/// Round 7 (11.12.2026, a debug build): the GART's last pages stay unbound and are never handed out, one for each
+/// gfx MQD address field `probe7` names.
+pub const PROBE_PAGES: u64 = super::probe7::FIELDS.len() as u64;
+
 /// The GART of one card in this boot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Gart {
@@ -189,9 +199,11 @@ impl Gart {
         self.bound.iter().find_map(|(_, first, pages)| pages.get(usize::try_from(page.checked_sub(*first)?).ok()?)).map(|p| p + mc % PAGE)
     }
 
-    /// The lowest run of `n` free pages. Page 0 stays unbound: no buffer of the card gets MC address 0.
+    /// The lowest run of `n` free pages. Page 0 is never given to anything: an access of the card at MC address 0
+    /// is a fault the IH names, never a write into something (11.12.2026); page 1 is the gfx queue's work area
+    /// (`bind_work_area`).
     fn room(&self, n: u64) -> Option<u64> {
-        let mut at = 1;
+        let mut at = WORK_AREA_PAGE + 1;
         let mut busy: Vec<(u64, u64)> = self.bound.iter().map(|(_, first, p)| (*first, *first + p.len() as u64)).collect();
         busy.sort_unstable();
         for (start, end) in busy {
@@ -200,7 +212,13 @@ impl Gart {
             }
             at = at.max(end);
         }
-        (at + n <= self.pages()).then_some(at)
+        (at + n <= self.pages().saturating_sub(PROBE_PAGES)).then_some(at)
+    }
+
+    /// Round 7: the MC addresses of the probe pages, in `probe7::FIELDS`' order.
+    pub fn probes(&self) -> Vec<u64> {
+        let first = self.pages().saturating_sub(PROBE_PAGES);
+        (0..PROBE_PAGES).map(|i| self.l.gart_start + (first + i) * PAGE).collect()
     }
 
     fn write(&self, hw: &mut dyn Hw, first: u64, entries: &[u64]) -> Result<(), GartStop> {
@@ -219,6 +237,28 @@ impl Gart {
         hw.store_barrier();
         self.bound.push((what, first, pages.to_vec()));
         Ok(self.l.gart_start + first * PAGE)
+    }
+
+    /// The gfx queue's work area: the zeroed system page `page` at GART page `WORK_AREA_PAGE`. No flush: the stage
+    /// `gmc` binds it before either hub is on.
+    pub fn bind_work_area(&mut self, hw: &mut dyn Hw, page: u64) -> Result<(), GartStop> {
+        self.bind_fixed(hw, WORK_AREA, WORK_AREA_PAGE, page)
+    }
+
+    /// The work area's MC address and system page, when bound.
+    pub fn work_area(&self) -> Option<(u64, u64)> {
+        self.bound.iter().find(|(what, first, _)| *what == WORK_AREA && *first == WORK_AREA_PAGE).and_then(|(_, _, p)| p.first().map(|s| (self.l.gart_start + WORK_AREA_PAGE * PAGE, *s)))
+    }
+
+    fn bind_fixed(&mut self, hw: &mut dyn Hw, what: &'static str, at: u64, page: u64) -> Result<(), GartStop> {
+        let e = pte12::bound(page).map_err(GartStop::Page)?;
+        if self.bound.iter().any(|(_, first, p)| (*first..*first + p.len() as u64).contains(&at)) {
+            return Err(GartStop::Full { pages: 1 });
+        }
+        self.write(hw, at, &[e])?;
+        hw.store_barrier();
+        self.bound.push((what, at, alloc::vec![page]));
+        Ok(())
     }
 
     /// `amdgpu_gart_unbind`'s entries for what `bind` returned `mc` for: the dummy page with no flag.

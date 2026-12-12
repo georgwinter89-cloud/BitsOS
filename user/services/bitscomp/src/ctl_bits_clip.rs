@@ -40,20 +40,21 @@ pub fn hidden_from_tree(app: &App) -> bool {
     app.all_windows().iter().any(|w| never_seen(app, &crate::ctl::names(w).0))
 }
 
-pub const CLIP_NEVER_SEE: &str = "Ein Programm von der Liste „bei diesen Programmen nie“ ist offen; solange liest der Assistent die Zwischenablage nicht.";
+const CLIP_NEVER_SEE: &str = "Ein Programm von der Liste „bei diesen Programmen nie“ ist offen; solange liest der Assistent die Zwischenablage nicht.";
 
 pub fn get(app: &mut App, stream: UnixStream, tree: bool) {
     if tree && hidden_from_tree(app) {
         reply(stream, &format!("refused: {CLIP_NEVER_SEE}"));
         return;
     }
-    match app.clip_source() {
+    // The assistant's tree reads the clipboard in no room: its text stays as it was copied.
+    match app.clip_source(None) {
         Source::Own(t) => reply(stream, &json_text(&t)),
         Source::None => reply(stream, &format!("error: {}", why(Why::Empty))),
         Source::Pipe(r) => {
-            let lim = Limits { cap: MAX, idle: clip_read::IDLE, total: clip_read::TOTAL, line: false };
+            let lim = Limits { cap: MAX, idle: clip_read::IDLE, total: Some(clip_read::TOTAL), line: false };
             let spawned = std::thread::Builder::new().name("bitscomp-bits-clip".into()).spawn(move || {
-                let a = match clip_read::read(r, lim) {
+                let a = match r.read(lim) {
                     Ok(t) => json_text(&t),
                     Err(w) => format!("error: {}", why(w)),
                 };

@@ -79,15 +79,23 @@ pub fn of_self() -> Tree {
 
 /// `dir` is a process's folder in /proc (tests give another one).
 pub fn of_proc(dir: &Path) -> Tree {
-    if let Some(t @ Tree::In { .. }) = std::fs::read_to_string(dir.join(EINS_C_FILE)).ok().and_then(|t| parse(&t)) {
-        return t;
+    // No file (NotFound) is a kernel without the tag. A file that is there but cannot be read or understood
+    // belongs to a kernel that keeps the tag, and it may say "inside": it counts as inside, the safe side.
+    match std::fs::read_to_string(dir.join(EINS_C_FILE)) {
+        Ok(text) => match parse(&text) {
+            Some(Tree::Out) => {}
+            Some(t) => return t,
+            None => return Tree::In { chat: None, root: None },
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Tree::In { chat: None, root: None },
     }
     let fake = std::fs::read(dir.join("environ")).is_ok_and(|env| env.split(|b| *b == 0).any(|kv| kv == format!("{FAKE_ENV}=1").as_bytes()));
     if fake { Tree::In { chat: None, root: None } } else { Tree::Out }
 }
 
 /// The kernel file's text (`none`, or `tree=<n> root=<pid> since=<ns> chat=<label|->`). Anything else is not
-/// understood (None). Outside or not understood, the marker may still add the tag.
+/// understood (None), which `of_proc` counts as inside.
 pub fn parse(text: &str) -> Option<Tree> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let field = |k: &str| words.iter().find_map(|w| w.strip_prefix(k));
@@ -170,6 +178,26 @@ mod tests {
         std::fs::write(d.join("environ"), b"BITSOS_FAKE_TREE=0\0").unwrap();
         std::fs::write(d.join(EINS_C_FILE), "tree=2 root=5 since=1 chat=-\n").unwrap();
         assert!(of_proc(&d).inside(), "no marker takes a process out");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_read_or_understood_is_inside() {
+        let d = dir("unreadable");
+        let no_one = Tree::In { chat: None, root: None };
+        // A folder in its place cannot be read, by root neither.
+        std::fs::create_dir(d.join(EINS_C_FILE)).unwrap();
+        assert_eq!(of_proc(&d), no_one, "unreadable");
+        std::fs::remove_dir(d.join(EINS_C_FILE)).unwrap();
+        for bad in [&b"tree=2 root=5 \xff chat=-\n"[..], b"", b"ja\n", b"tree=0 root=9\n"] {
+            std::fs::write(d.join(EINS_C_FILE), bad).unwrap();
+            assert_eq!(of_proc(&d), no_one, "{:?}", String::from_utf8_lossy(bad));
+        }
+        assert!(!is_root(std::process::id()), "an unreadable mark names no root");
+        std::fs::write(d.join(EINS_C_FILE), "none\n").unwrap();
+        assert_eq!(of_proc(&d), Tree::Out, "the kernel says outside");
+        std::fs::remove_file(d.join(EINS_C_FILE)).unwrap();
+        assert_eq!(of_proc(&d), Tree::Out, "no file: a kernel without the tag");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

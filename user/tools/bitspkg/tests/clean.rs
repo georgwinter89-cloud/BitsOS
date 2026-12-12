@@ -98,7 +98,7 @@ fn a_hook_failing_after_the_commit_is_finished_later() {
         down: down.clone(),
         inner: Ledger { what: "rules", table: table.clone(), of: |m| m.permissions.iter().map(|p| p.describe()).collect() },
     }));
-    let s = Settings { socket: sock.clone() };
+    let s = Settings::new(sock.clone());
     let p = package(&d, "1.0");
     st.lock().unwrap();
     let seed = Json::obj().with("op", "set").with("key", "theme.accent").with("value", "#123456").with("source", "test");
@@ -136,7 +136,7 @@ fn keep_data_keeps_the_values_for_a_reinstall() {
     start_settingsd(&sd, &sock).unwrap();
     let mut st = Store::new(&d.join("root"));
     st.hooks = Hooks::standard(Some(sock.clone()));
-    let s = Settings { socket: sock };
+    let s = Settings::new(sock);
     let p = package(&d, "1.0");
     install::install(&st, &p).unwrap();
     let set = Json::obj().with("op", "set").with("key", "app.demo.homepage").with("value", "https://example.org").with("source", "test");
@@ -179,7 +179,7 @@ fn cuts_during_install_and_removal_leave_no_settings_behind() {
             let at = d.join(format!("{what}-{n}"));
             let (root, sock) = (at.join("root"), run.join(&format!("{what}-{n}.sock")));
             start_settingsd(&at.join("settings"), &sock).unwrap();
-            let s = Settings { socket: sock.clone() };
+            let s = Settings::new(sock.clone());
             let seed = Json::obj().with("op", "set").with("key", "theme.accent").with("value", "#123456").with("source", "test");
             s.request(&seed).unwrap().unwrap();
             assert_eq!(run_with(&root, &sock, &["gc"], None).0, 0);
@@ -249,7 +249,7 @@ fn switch_and_rollback_follow_the_current_version_keys() {
     start_settingsd(&sd, &sock).unwrap();
     let mut st = Store::new(&d.join("root"));
     st.hooks = Hooks::standard(Some(sock.clone()));
-    let s = Settings { socket: sock };
+    let s = Settings::new(sock);
     let (p1, p2, p3) = (package_with_key(&d, "1.0", "homepage"), package_with_key(&d, "2.0", "start"), package_with_key(&d, "3.0", "third"));
     install::install(&st, &p1).unwrap();
     let set = Json::obj().with("op", "set").with("key", "app.demo.homepage").with("value", "https://h1.example").with("source", "test");
@@ -272,7 +272,7 @@ fn switch_and_rollback_follow_the_current_version_keys() {
     let sock2 = run.join("s2.sock");
     start_settingsd(&sd, &sock2).unwrap();
     st.hooks = Hooks::standard(Some(sock2.clone()));
-    let s2 = Settings { socket: sock2 };
+    let s2 = Settings::new(sock2);
     remove::remove(&st, "demo", false).unwrap();
     install::install(&st, &p1).unwrap();
     assert_eq!(value(&s2, "app.demo.homepage").as_deref(), Some("about:blank"), "forgotten with 1.0");
@@ -332,7 +332,7 @@ fn recover_with_settingsd_hanging_is_bounded() {
 
 #[test]
 fn a_socket_path_too_long_for_sun_path_is_named() {
-    let s = Settings { socket: std::path::PathBuf::from(format!("/tmp/{}/s.sock", "x".repeat(120))) };
+    let s = Settings::new(std::path::PathBuf::from(format!("/tmp/{}/s.sock", "x".repeat(120))));
     let e = s.request(&Json::obj().with("op", "status")).unwrap_err();
     assert!(e.contains("longer than a Unix socket address holds"), "{e}");
 }

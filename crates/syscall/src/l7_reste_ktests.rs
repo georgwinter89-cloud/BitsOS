@@ -1,7 +1,7 @@
 //! L7-RESTE-AB ktests: the abi-tests programs of the L7 leftovers against CachyOS's transcripts (the same cases
 //! `cargo xtask abi-diff` runs), so the merged gate sees them.
 
-use crate::sx2_ktests::{diff, have};
+use crate::ktest_kit::{diff, have};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;

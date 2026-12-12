@@ -3,6 +3,10 @@
 # machine, runs every mode on CachyOS (tmpfs /tmp and /dev/shm, as a normal user) and compares the ends and the
 # output with the file. The same program runs on V2 in ktest fs.map.programs (compared with the same file) and
 # through `cargo xtask abi-diff abi-mmap` (once user/abi-tests carries it, FS-5 change request 5).
+# proves: Linux itself gives exactly the memory-map ends and output of host/tests/fs/mmap-linux.txt, which V2's fs.map.programs is checked against
+# run: gate
+# vcpus: 0
+# mem: 0
 set -eu
 cd "$BITSOS_ROOT"
 RUN="${BITSOS_RUN_DIR:-$(mktemp -d)}"

@@ -6,14 +6,17 @@ members = [
   "crates/amdgpu-fmt",
   "crates/dcn314-regs",
   "crates/rdna4-regs",
+  "crates/dcn401-regs",
   "crates/hdacodec",
   "crates/hidparse",
   "crates/rtw89-core",
   "host/gen/dcn314",
   "host/gen/rdna4",
+  "host/gen/dcn401",
   "crates/drm",
   "host/gen/drm",
   "crates/bitsvol",
+  "crates/bitspng",
   "crates/block",
   "crates/bootinfo",
   "crates/bitsver",
@@ -50,6 +53,9 @@ members = [
   "crates/ksync",
   "crates/ktest",
   "crates/mcp",
+  # W65: listed so the test register's lint sees it; the gate's host step already ran it as an implicit member
+  # (a path dependency of crates/mcp inside this folder).
+  "crates/mcp-wire",
   "crates/mm",
   "crates/mm-core",
   "crates/net",
@@ -76,6 +82,8 @@ members = [
   "boot/bitsboot",
   "host/xtask",
   "host/installer",
+  "host/desk",
+  "host/testdata",
 ]
 # `cargo test` without -p runs the host-testable crates only (the kernel and the loader need their own targets).
 default-members = ["host/xtask"]

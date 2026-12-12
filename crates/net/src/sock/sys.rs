@@ -13,7 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use uapi::errno::*;
-use vfs::sys::{Args, Sys};
+use vfs::sys::{Args, Sys, access_ok};
 use vfs::{Errno, OpenFile, OpenFlags};
 
 fn ret(r: Result<i64, Errno>) -> i64 {
@@ -23,11 +23,6 @@ fn ret(r: Result<i64, Errno>) -> i64 {
 fn fd_of(a: u64) -> Result<usize, Errno> {
     let fd = a as u32 as i32;
     if fd < 0 { Err(EBADF) } else { Ok(fd as usize) }
-}
-
-/// `access_ok` of x86-64: no wrap, ends in the lower half.
-fn access_ok(buf: u64, count: u64) -> bool {
-    buf.checked_add(count).is_some_and(|end| (end as i64) >= 0)
 }
 
 fn caller(s: &Sys<'_>) -> Caller {
@@ -413,32 +408,14 @@ impl UserSink<'_, '_> {
     }
 }
 
-/// `import_iovec`: EFAULT for the array, EINVAL for a negative length, EFAULT for a segment that fails
-/// `access_ok`; the total is clipped to MAX_RW_COUNT.
+/// `import_iovec`: EINVAL above UIO_MAXIOV, EFAULT for the array, then `vfs::sys::iovecs_from`.
 fn iovecs(s: &Sys<'_>, iov: u64, cnt: u64) -> Result<Vec<(u64, u64)>, Errno> {
     if cnt > UIO_MAXIOV {
         return Err(EINVAL);
     }
+    // Unlike vfs's readv, the array is not read for cnt == 0 (`read_bytes`), as Linux's iovec_from_user.
     let raw = read_bytes(s, iov, cnt as usize * 16)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(cnt as usize).map_err(|_| ENOMEM)?;
-    for c in raw.chunks_exact(16) {
-        let base = u64::from_le_bytes(c[0..8].try_into().unwrap_or([0; 8]));
-        let len = u64::from_le_bytes(c[8..16].try_into().unwrap_or([0; 8]));
-        if (len as i64) < 0 {
-            return Err(EINVAL);
-        }
-        out.push((base, len));
-    }
-    let mut total = 0u64;
-    for (base, len) in out.iter_mut() {
-        if !access_ok(*base, *len) {
-            return Err(EFAULT);
-        }
-        *len = (*len).min(MAX_RW_COUNT - total);
-        total += *len;
-    }
-    Ok(out)
+    vfs::sys::iovecs_from(&raw)
 }
 
 fn total(segs: &[(u64, u64)]) -> usize {
@@ -474,7 +451,8 @@ fn send_on(s: &Sys<'_>, f: &OpenFile, k: &SockFile, segs: Vec<(u64, u64)>, flags
             let c = caller(s);
             // `scm_send`: the same checks as AF_UNIX; files passed to netlink are dropped, credentials travel.
             let parsed = if ctl.is_empty() { cmsg::SendCtl::default() } else { cmsg::parse_unix(ctl, &c, |n| s.fds.get(n as usize).ok())? };
-            n.send(&mut src, len, flags, nonblock, to, &c, parsed.creds)
+            let args = SendArgs { flags, nonblock, to, files: parsed.files, creds: parsed.creds, caller: c, nofile: s.fds.limit() };
+            n.send(&mut src, len, args)
         }
     }
 }

@@ -3,7 +3,7 @@
 //! temporary masks of ppoll/pselect/epoll_pwait for FS (linux-7.3.1/kernel/signal.c :3346, :4906, :3819;
 //! fs/signalfd.c :154; `set_user_sigmask`/`restore_saved_sigmask_unless`).
 
-use crate::group::{Group, kick};
+use crate::group::Group;
 use crate::signal::{SigInfo, UNBLOCKABLE};
 use crate::task::Thread;
 use uapi::ab::siginfo::{ERESTARTNOHAND, ERESTARTSYS};
@@ -17,8 +17,9 @@ impl Thread {
     /// `sigprocmask(how, set)`: the old mask.
     pub fn sigprocmask(&self, how: u64, set: Option<u64>) -> Result<u64, Errno> {
         let key = self.sig_key();
-        let (old, w) = self.group().signals.raw(|s| s.sigprocmask_of(key, how, set))?;
-        kick(&w);
+        let g = self.group();
+        let (old, w) = g.signals.raw(|s| s.sigprocmask_of(key, how, set))?;
+        g.kick(&w);
         Ok(old)
     }
 
@@ -53,8 +54,9 @@ impl Thread {
     /// the handler (or at once when none runs). Answers ERESTARTNOHAND (the way out makes it EINTR).
     pub fn sigsuspend(&self, mask: u64) -> i64 {
         let key = self.sig_key();
-        if let Some((_, w)) = self.group().signals.raw(|s| s.set_temporary(key, mask)) {
-            kick(&w);
+        let g = self.group();
+        if let Some((_, w)) = g.signals.raw(|s| s.set_temporary(key, mask)) {
+            g.kick(&w);
         }
         self.sleep_until(None, &|| false);
         -ERESTARTNOHAND
@@ -86,7 +88,7 @@ impl Thread {
             let w = s.end_timedwait(key);
             (s.dequeue(key, want), w)
         });
-        kick(&w);
+        g.kick(&w);
         match got {
             Some((i, _)) => Ok(i),
             None if woke => Err(EINTR),
@@ -145,7 +147,7 @@ impl Group {
             let w = s.set_blocked(key, mask);
             (old, s.blocked_of(key), w)
         });
-        kick(&w);
+        self.kick(&w);
         self.check_signals();
         Some((old, now))
     }
@@ -166,6 +168,6 @@ impl Group {
                 s.set_blocked(key, old)
             }
         });
-        kick(&w);
+        self.kick(&w);
     }
 }

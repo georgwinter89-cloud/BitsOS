@@ -4,6 +4,10 @@
 //! routing refusals. (Waits on the host have no deadline, so every test waits only for things that come.)
 
 extern crate std;
+mod dhcp_names;
+mod hold;
+mod prog_wakes;
+mod reserve;
 mod table;
 
 use super::*;
@@ -760,18 +764,15 @@ fn default_route_moves_with_the_link() {
     eventually("out through c1 again", || !q1.lock().is_empty());
 }
 
-/// Spec §2.4: a private-only listener (MCP) answers a SYN from a public address with RST before any connection
-/// exists; it allocates nothing for it. NW-4: so does every listener `KSocket` makes (B8); only the stack's own
-/// `tcp_listen_public` (tests) accepts the same peer.
+/// Spec §2.4, NW-4: every listener `KSocket` makes is private-only (B8): it answers a SYN from a public address
+/// with RST before any connection exists and allocates nothing for it; only the stack's own `tcp_listen_public`
+/// (tests) accepts the same peer.
 #[test]
 fn private_only_listener_refuses_public_peers() {
     let (pub_a, pub_b) = (Ipv4([198, 51, 100, 1]), Ipv4([198, 51, 100, 2]));
     let n = net_addrs(clock, pub_a, pub_b, true);
-    let l = n.b.tcp_listen_private(at(Ipv4::ANY, 7160), 2).unwrap();
+    let l = n.b.tcp_listen(at(Ipv4::ANY, 7160), 2).unwrap();
     let open = n.b.tcp_listen_public(at(Ipv4::ANY, 7161), 2).unwrap();
-    let plain = n.b.tcp_listen(at(Ipv4::ANY, 7162), 2).unwrap();
-    assert_eq!(n.a.tcp_connect(at(pub_b, 7162), T).err(), Some(NetError::ConnectionRefused), "a plain listener is private too");
-    drop(plain);
     let shared = n.b.listeners.lock().iter().find(|x| x.port == 7160).cloned().unwrap();
     let card = n.b.ifaces.lock()[0].clone();
     let before = card.listen_count(&shared);
@@ -929,7 +930,7 @@ fn ephemeral_picker_is_bounded_and_skips_live_tuples() {
 fn private_only_listener_refuses_link_local() {
     let (ll_a, ll_b) = (Ipv4([169, 254, 7, 1]), Ipv4([169, 254, 7, 2]));
     let n = net_addrs(clock, ll_a, ll_b, true);
-    let l = n.b.tcp_listen_private(at(Ipv4::ANY, 7250), 2).unwrap();
+    let l = n.b.tcp_listen(at(Ipv4::ANY, 7250), 2).unwrap();
     let before = TCP_REFUSED_PUBLIC.get();
     assert_eq!(n.a.tcp_connect(at(ll_b, 7250), T).err(), Some(NetError::ConnectionRefused));
     assert!(TCP_REFUSED_PUBLIC.get() > before, "counted");
@@ -971,60 +972,6 @@ fn short_listener_still_accepts() {
 
 // ---------------------------------------------------------------------------------------------------------
 // NW-4
-
-/// The MCP reserve (V2-PLAN §6): every socket buffer refused on B, on every thread (a program took the memory),
-/// and still the reserved listener accepts 3 connections side by side and serves them, again and again: its
-/// kept sockets come back to the pool after each connection. A plain listener made meanwhile gets nothing. The
-/// pool holds at most what the reserved listener wants per card.
-#[test]
-fn reserve_accepts_three_without_memory() {
-    let n = net();
-    let mcp = n.b.tcp_listen_private(at(Ipv4::ANY, 7300), 3).unwrap();
-    let shared = n.b.listeners.lock().iter().find(|x| x.port == 7300).cloned().unwrap();
-    assert!(shared.reserve && shared.private_only);
-    let card = n.b.ifaces.lock()[0].clone();
-    let want = iface::listen_want(&shared);
-    assert!(want >= iface::RESERVE_MIN);
-    assert_eq!(card.listen_count(&shared), want, "pre-created before tcp_listen_private returned");
-    // (The poll thread may be making one of them when `tcp_listen_private` returns.)
-    eventually("spares made too", || {
-        let k = n.b.kept_info();
-        (k.made, k.idle, k.spare) == (want + iface::RESERVE_MIN, iface::RESERVE_MIN, iface::RESERVE_MIN)
-    });
-    n.b.inject_no_memory(u32::MAX, None);
-    assert_eq!(n.b.tcp_listen(at(Ipv4::ANY, 7301), 2).err(), Some(NetError::NoMemory), "no memory for anyone else");
-    for round in 0..4 {
-        let returned = n.b.kept_info().returned;
-        let cs: Vec<Box<dyn TcpStream>> = (0..3).map(|_| n.a.tcp_connect(at(B, 7300), T).expect("reserve takes it")).collect();
-        let ss: Vec<Box<dyn TcpStream>> = (0..3).map(|_| mcp.accept(T).unwrap()).collect();
-        // Refilled after accept without any heap: the spares listen while the 3 connections are still open.
-        eventually("listening sockets refilled from the spares", || card.listen_count(&shared) == want);
-        for (c, s) in cs.iter().zip(&ss) {
-            c.write_all(b"log", T).unwrap();
-            assert_eq!(read_all(&**s, 3), b"log");
-            s.write_all(b"answer", T).unwrap();
-            assert_eq!(read_all(&**c, 6), b"answer", "round {round}");
-        }
-        drop(ss);
-        drop(cs);
-        eventually("kept sockets back as spares", || {
-            n.b.kept_info().returned >= returned + 3 && card.listen_count(&shared) == want && card.orphan_count() == 0
-        });
-        assert_eq!(n.b.kept_info().idle, iface::RESERVE_MIN, "round {round}: spares whole again");
-    }
-    let k = n.b.kept_info();
-    assert_eq!(k.made, want + iface::RESERVE_MIN, "the pool did not grow past what it serves: {k:?}");
-    assert!(k.idle <= k.cap && k.cap == want + iface::RESERVE_MIN, "{k:?}");
-    // The test helper that takes listening sockets away gives kept ones back (no drift in `made`).
-    // (Memory is still refused: the refill can only take them from the pool again.)
-    card.shrink_listen(n.b, 0);
-    eventually("refilled from the pool", || card.listen_count(&shared) == want);
-    let k2 = n.b.kept_info();
-    assert_eq!((k2.made, k2.idle), (k.made, k.idle), "{k2:?}");
-    n.b.inject_no_memory(0, None);
-    drop(mcp);
-    eventually("listener gone: its kept sockets freed", || { let k = n.b.kept_info(); (k.idle, k.made, k.cap) == (0, 0, 0) });
-}
 
 /// TCP keep-alive probes (spec §2.4, V1 README "MCP Protokoll"): Windows/undici send one already-acknowledged
 /// byte (seq = rcv_nxt - 1), Linux a bare segment at rcv_nxt - 1; both must be answered with an ACK of rcv_nxt,
@@ -1234,121 +1181,3 @@ fn outgoing_connection_acks_quickly_then_delays_then_quickly_after_quiet() {
     eventually("quick again after a quiet spell", || unacked(n.b, 7120) == 0);
 }
 
-static PING_NOW: AtomicU64 = AtomicU64::new(1000 * S);
-/// Its own still clock (the quick-mode test above moves `QUICK_NOW` by quiet spells).
-fn clock_ping() -> u64 {
-    PING_NOW.load(Ordering::Acquire)
-}
-
-/// NW-10 fixer: TCP_QUICKACK 0 (Linux pingpong mode) delays ACKs even within the quick budget; 1 leaves pingpong
-/// and the rest of the budget ACKs at once again. An accepted connection goes between at once and delayed.
-#[test]
-fn tcp_quickack_option_switches_pingpong() {
-    use crate::conn::Conn;
-    const MS: u64 = 1_000_000;
-    let n = net_on(clock_ping, true);
-    let l = n.b.listen_prog(at(Ipv4::ANY, 7121), crate::loopback::Side::V4, 2, policy::Subject::KERNEL, 256 * 1024, 128 * 1024).unwrap();
-    let c = super::tcp::connect(n.a, at(B, 7121), T, 256 * 1024, 128 * 1024, policy::Subject::KERNEL).unwrap();
-    let mut got = None;
-    eventually("accepted", || {
-        got = l.try_accept();
-        got.is_some()
-    });
-    let s = got.unwrap();
-    let send = |b: &[u8]| {
-        let mut done = 0;
-        while done < b.len() {
-            done += s.try_send(&b[done..]).unwrap();
-        }
-    };
-    c.set_quickack(false);
-    send(b"head");
-    assert_eq!(read_all(&c, 4), b"head");
-    n.poll().settle();
-    n.poll().settle();
-    assert_eq!(unacked(n.b, 7121), 4, "pingpong: the ACK waits for the delayed-ACK timer within the quick budget");
-    PING_NOW.fetch_add(11 * MS, Ordering::AcqRel);
-    eventually("the delayed ACK after 10 ms", || unacked(n.b, 7121) == 0);
-    c.set_quickack(true);
-    send(b"x");
-    assert_eq!(read_all(&c, 1), b"x");
-    eventually("quick again: acknowledged without the clock moving", || unacked(n.b, 7121) == 0);
-    // The accepted side ACKs at once (`tune_listen`) and delays with TCP_QUICKACK 0.
-    let lp = c.local().port;
-    c.write_all(b"up", T).unwrap();
-    eventually("an accepted connection ACKs at once", || unacked(n.a, lp) == 0);
-    let mut b = [0u8; 8];
-    eventually("read up", || s.try_recv(&mut b, false).unwrap() == Some(2));
-    s.set_quickack(false);
-    c.write_all(b"up", T).unwrap();
-    eventually("arrived", || s.recv_queue() == 2);
-    n.poll().settle();
-    n.poll().settle();
-    assert_eq!(unacked(n.a, lp), 2, "an accepted connection in pingpong mode delays its ACK");
-    PING_NOW.fetch_add(11 * MS, Ordering::AcqRel);
-    eventually("and ACKs after the timer", || unacked(n.a, lp) == 0);
-}
-
-/// NW-10 fixer: every change of a program's connection over a card moves its change counter, which makes the
-/// round wake `inet::READY` (`prog_woke`): the handshake ending, data, room to send again, the peer's FIN, a reset.
-/// poll and epoll on AF_INET sockets sleep on READY alone (no 10 ms looks), so each must wake it.
-#[test]
-fn program_connections_wake_on_every_change() {
-    use crate::conn::Conn;
-    let n = net();
-    let prog = policy::Subject { program: policy::ProgramId(1), pid: 7, uid: 1000, tree: 0 };
-    let l = n.b.listen_prog(at(Ipv4::ANY, 7122), crate::loopback::Side::V4, 4, prog, 64 * 1024, 64 * 1024).unwrap();
-    let accept = || {
-        let mut got = None;
-        eventually("accepted", || {
-            got = l.try_accept();
-            got.is_some()
-        });
-        got.unwrap()
-    };
-    // Each change after a look (`state` registers the wakers, as the socket layer's poll does).
-    let woke = |c: &dyn Conn, what: &str, change: &mut dyn FnMut()| {
-        let _ = c.state();
-        let seen = c.change_seq().unwrap();
-        change();
-        eventually(what, || c.change_seq().unwrap() != seen);
-    };
-    let c = super::tcp::connect_start(n.a, at(B, 7122), None, 64 * 1024, 64 * 1024, prog, None).unwrap();
-    let _ = c.state();
-    let seen = c.change_seq().unwrap();
-    eventually("the handshake ends", || !c.state().connecting);
-    // (The round fires its wakes after the card's lock is gone: the new state can be seen a moment earlier.)
-    eventually("the handshake's end moved the counter", || c.change_seq().unwrap() != seen);
-    let s = accept();
-    woke(&c, "data arrives", &mut || assert_eq!(s.try_send(b"data").unwrap(), 4));
-    assert!(c.state().readable);
-    // The peer reads nothing: its window, then our send buffer, fill up.
-    let chunk = alloc::vec![1u8; 16 * 1024];
-    let mut idle = 0;
-    while idle < 20 {
-        if c.try_send(&chunk).unwrap() == 0 {
-            idle += 1;
-            thread::sleep(std::time::Duration::from_millis(2));
-        } else {
-            idle = 0;
-        }
-    }
-    assert!(!c.state().writable, "the send buffer is full");
-    let mut buf = alloc::vec![0u8; 64 * 1024];
-    woke(&c, "room to send again", &mut || {
-        while s.try_recv(&mut buf, false).unwrap().is_some_and(|k| k > 0) {}
-    });
-    eventually("writable", || c.state().writable);
-    while c.try_recv(&mut buf, false).unwrap().is_some_and(|k| k > 0) {}
-    woke(&c, "the peer's FIN", &mut || s.finish());
-    eventually("end of stream", || c.state().eof);
-    // A reset: the peer goes with unread data.
-    let c2 = super::tcp::connect_start(n.a, at(B, 7122), None, 64 * 1024, 64 * 1024, prog, None).unwrap();
-    eventually("the second handshake", || !c2.state().connecting);
-    let s2 = accept();
-    assert_eq!(c2.try_send(b"unread").unwrap(), 6);
-    eventually("arrived", || s2.recv_queue() == 6);
-    let mut s2 = Some(s2);
-    woke(&c2, "the peer's reset", &mut || drop(s2.take()));
-    eventually("reset seen", || c2.state().error.is_some());
-}

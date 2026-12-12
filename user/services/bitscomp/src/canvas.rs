@@ -234,6 +234,25 @@ impl Canvas {
         self.text(font, band.x, band.y + (band.h - font.height()) / 2, &shown, c)
     }
 
+    /// Wave 61: `s` as `text_fit` writes it, slanted (`slant` px to the right per px up from the band's middle),
+    /// for a face without an italic file (the BitsOS look's hidden files, Baum.dc.html).
+    pub fn text_oblique(&mut self, font: &Font, band: Rect, s: &str, c: Rgba, slant: f32) -> i32 {
+        let reach = (band.h as f32 * slant / 2.0).ceil() as i32 + 1;
+        let mut tmp = Canvas::new(band.w.max(0) + 2 * reach, band.h.max(0));
+        let w = tmp.text_fit(font, Rect { x: reach, y: 0, w: band.w, h: band.h }, s, c);
+        let mid = band.h as f32 / 2.0;
+        for y in 0..tmp.h {
+            let dx = ((mid - y as f32) * slant).round() as i32 - reach;
+            for x in 0..tmp.w {
+                let p = tmp.px[(y * tmp.w + x) as usize];
+                if p >> 24 != 0 {
+                    self.put(band.x + x + dx, band.y + y, p);
+                }
+            }
+        }
+        w
+    }
+
     /// `s` centred in the band (cut to fit).
     pub fn text_mid(&mut self, font: &Font, band: Rect, s: &str, c: Rgba) {
         let shown = font.fit(s, band.w.max(0));
@@ -251,6 +270,19 @@ impl Canvas {
     #[cfg(test)]
     pub fn pixel(&self, x: i32, y: i32) -> u32 {
         self.px[(y * self.w + x) as usize]
+    }
+
+    /// FP-1: `src` over this canvas with its top left at (x, y) (a program window's scroll area, drawn into a canvas
+    /// of its own size so nothing of it reaches past its edge).
+    pub fn paste(&mut self, src: &Canvas, x: i32, y: i32) {
+        for sy in 0..src.h {
+            for sx in 0..src.w {
+                let p = src.px[(sy * src.w + sx) as usize];
+                if p >> 24 != 0 {
+                    self.put(x + sx, y + sy, p);
+                }
+            }
+        }
     }
 
     /// The picture as premultiplied Argb8888 bytes.
@@ -287,6 +319,8 @@ pub enum Glyph {
     Programs,
     /// C (12.11.): minimise: a short bar low in the square.
     Minimize,
+    /// Wave 53: a Windows room's mark: a window of four panes (BitsOS's own sign, not the vendor's logo).
+    Windows,
 }
 
 /// The glyph alone, over whatever `c` holds, in the square `b`.
@@ -304,6 +338,15 @@ pub fn glyph_into(c: &mut Canvas, glyph: Glyph, b: Box2, fg: Rgba) {
             }
         }
         Glyph::Minimize => c.line(p(0.3, 0.68), p(0.7, 0.68), th, fg),
+        Glyph::Windows => {
+            let (d, gap) = (s * 0.34, s * 0.08);
+            let (cx, cy) = p(0.5, 0.5);
+            for k in 0..4 {
+                let x = cx - d - gap / 2.0 + (k % 2) as f32 * (d + gap);
+                let y = cy - d - gap / 2.0 + (k / 2) as f32 * (d + gap);
+                c.rrect(Box2 { x, y, w: d, h: d }, d * 0.18, fg);
+            }
+        }
         Glyph::Close => {
             c.line(p(0.3, 0.3), p(0.7, 0.7), th, fg);
             c.line(p(0.7, 0.3), p(0.3, 0.7), th, fg);

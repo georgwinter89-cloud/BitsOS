@@ -17,17 +17,17 @@ static SKIP: AtomicU64 = AtomicU64::new(0);
 static NEXT_SKIP: AtomicU64 = AtomicU64::new(1);
 static PASSES: AtomicU64 = AtomicU64::new(0);
 
-/// kswapd's look: a low reserve rings kcompactd (two zone locks; nothing more while it is not low).
+/// kswapd's look: a reserve that wants a pass rings kcompactd (two zone locks; nothing more while none does).
 pub(crate) fn check() {
     if let Some(b) = mm_core::boot_buddy() {
         b.reserve_check();
     }
 }
 
-/// kcompactd's wake: one refill pass when a reserve is low.
+/// kcompactd's wake: one refill pass when a reserve wants one (low, or a refill not yet at its high mark).
 pub(crate) fn refill() {
     let Some(b) = mm_core::boot_buddy() else { return };
-    if !b.reserve_low() {
+    if !b.reserve_due() {
         NEXT_SKIP.store(1, Relaxed);
         SKIP.store(0, Relaxed);
         return;

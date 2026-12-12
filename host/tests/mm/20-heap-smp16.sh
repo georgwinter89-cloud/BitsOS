@@ -5,6 +5,10 @@
 # `magazine_cpus` shows how many CPUs got magazines: change request MM-1 #3 for PerCpu growth).
 # MM-5a adds the address-space ktests and the no-leak check below; MM-6 the shootdown checks (40-tlb-smp.sh
 # repeats the TLB tests with and without PCID).
+# proves: every ktest passes on a 16-CPU machine with the slab heap's per-CPU magazines, and the address space leaks nothing
+# run: fullrun
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mm-20-heap-smp16}"

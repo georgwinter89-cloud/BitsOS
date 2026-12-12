@@ -2,13 +2,13 @@
 //! the device holds a large write (`Slow`) while one thread is inside `Volume::write`, and everything else on the
 //! volume must finish before it lets go. Before FS-W the data write ran under `ext4.vol` and all of them waited.
 
+use super::gate::*;
 use super::util::*;
 use super::write::file;
 use crate::dev::{Dev, MemDev};
 use crate::inode::ROOT;
 use crate::{Kind, Volume};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 use std::vec::Vec;
@@ -64,38 +64,24 @@ impl Dev for Slow {
     }
 }
 
-/// Opens the gate when the test ends, also on a failed assert (the held threads would hang the run).
-pub(super) struct Opener(pub Arc<Slow>);
-
-impl Drop for Opener {
-    fn drop(&mut self) {
-        self.0.shut.store(false, Ordering::Release);
+impl Gated for Slow {
+    fn shut(&self) -> &AtomicBool {
+        &self.shut
     }
+    fn inside(&self) -> &AtomicU32 {
+        &self.inside
+    }
+}
+
+/// A `Slow` device on a new image; `big`: the smallest write it holds (1: every write).
+pub(super) fn slow_dev(s: &Scratch, size: &str, layout: &[&str], big: usize) -> Arc<Slow> {
+    Arc::new(Slow { mem: MemDev::new(mkfs(s, size, layout, None)), shut: AtomicBool::new(false), inside: AtomicU32::new(0), peak: AtomicU32::new(0), big })
 }
 
 pub(super) fn slow(s: &Scratch, size: &str, layout: &[&str]) -> (Arc<Slow>, Arc<Volume>) {
-    let dev = Arc::new(Slow { mem: MemDev::new(mkfs(s, size, layout, None)), shut: AtomicBool::new(false), inside: AtomicU32::new(0), peak: AtomicU32::new(0), big: 64 << 10 });
+    let dev = slow_dev(s, size, layout, 64 << 10);
     let v = Volume::mount(dev.clone(), opts()).expect("mount");
     (dev, v)
-}
-
-pub(super) fn wait_inside(d: &Slow, n: u32) {
-    for _ in 0..10_000 {
-        if d.inside.load(Ordering::Acquire) >= n {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("{n} data writes never reached the device together");
-}
-
-/// Runs `f` on a thread of its own; its answer within 10 s, or the name of what is stuck.
-pub(super) fn bounded<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what} waited for another file's data write at the device"))
 }
 
 pub(super) fn pattern(n: usize, seed: u32) -> Vec<u8> {
@@ -138,18 +124,18 @@ fn a_data_write_at_the_device_holds_up_no_lookup_create_stat_or_read_mapping() {
         wait_inside(&dev, 1);
 
         let w = v.clone();
-        assert_eq!(bounded("a lookup", move || lookup(&w, "/d/name-17")), d + 18);
+        assert_eq!(bounded("a lookup", LIMIT, move || lookup(&w, "/d/name-17")).unwrap(), d + 18);
         let w = v.clone();
-        let made = bounded("a create", move || w.create(d, b"new", 0o100644, 1000, 1000, Kind::Reg).map(|i| i.ino));
+        let made = bounded("a create", LIMIT, move || w.create(d, b"new", 0o100644, 1000, 1000, Kind::Reg).map(|i| i.ino)).unwrap();
         assert!(made.is_ok(), "{made:?}");
         let w = v.clone();
-        assert_eq!(bounded("a stat", move || (w.stat(other).unwrap().size(), w.stat(big).unwrap().size())), (small.len() as u64, 0));
+        assert_eq!(bounded("a stat", LIMIT, move || (w.stat(other).unwrap().size(), w.stat(big).unwrap().size())).unwrap(), (small.len() as u64, 0));
         let w = v.clone();
-        assert_eq!(bounded("a read mapping", move || w.file_plan(other, 0, 8192).map(|p| p.map(|p| p.total()))), Ok(Some(8192)));
+        assert_eq!(bounded("a read mapping", LIMIT, move || w.file_plan(other, 0, 8192).map(|p| p.map(|p| p.total()))).unwrap(), Ok(Some(8192)));
         let (w, sm) = (v.clone(), small.clone());
-        assert_eq!(bounded("a read", move || read_all(&w, other) == sm), true);
+        assert_eq!(bounded("a read", LIMIT, move || read_all(&w, other) == sm).unwrap(), true);
         let w = v.clone();
-        assert_eq!(bounded("a write(2)'s promise", move || w.reserve(other, 10, 12)), Ok(()));
+        assert_eq!(bounded("a write(2)'s promise", LIMIT, move || w.reserve(other, 10, 12)).unwrap(), Ok(()));
         // All of that came back while the data write was still at the device.
         assert_eq!(dev.inside.load(Ordering::Acquire), 1);
         assert!(!writer.is_finished());
@@ -307,11 +293,11 @@ fn a_commit_between_the_claim_and_the_mapping_carries_nothing_of_the_step() {
         let writer = std::thread::spawn(move || step(&w, f, MIB as u64, &wd[MIB..], 2 * MIB as u64));
         wait_inside(&dev, 1);
         let w = v.clone();
-        let synced = bounded("another program's fsync", move || {
+        let synced = bounded("another program's fsync", LIMIT, move || {
             let g = file(&w, ROOT, "g");
             step(&w, g, 0, b"another program's file", 22)?;
             w.flush()
-        });
+        }).unwrap();
         assert_eq!(synced, Ok(()), "{what}");
         assert_eq!(dev.inside.load(Ordering::Acquire), 1);
         // The cut: everything the device has now.

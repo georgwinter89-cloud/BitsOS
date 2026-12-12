@@ -8,3 +8,9 @@ use std::path::PathBuf;
 pub fn desk(rel: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("BitsOS").join(rel)
 }
+
+/// The WLAN tools (the JS driver, its kit and traces): WLAN_TOOLS, else `werkzeuge/plattform/wlan` beside the
+/// checkout.
+pub fn wlan_dir() -> PathBuf {
+    std::env::var_os("WLAN_TOOLS").map(PathBuf::from).unwrap_or_else(|| desk("werkzeuge/plattform/wlan"))
+}

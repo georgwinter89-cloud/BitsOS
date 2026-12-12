@@ -1,8 +1,9 @@
 //! alpm hooks emulated as sandboxed triggers (plan 1.7). A hook of the closure (its `usr/share/libalpm/hooks/`)
 //! that an install would set off (alpmhook.rs) is looked up in two tables: emulated ones run the closure's own
 //! tool once, inside the version's staging view through `bitsrun --root <staging>/root --no-net` (PK-3), as the
-//! program uid, with write access only to a fresh output folder (bitsrun's data folder); the output file is then
-//! put into the tree by the caller and hashed in the manifest. Refused ones are listed with their reason; any
+//! program uid, with write access only to a fresh output folder (bitsrun's data folder), which root hands over as
+//! an open descriptor (RV-6, trigout.rs); the output file is then put into the tree by the caller and hashed in
+//! the manifest. Refused ones are listed with their reason; any
 //! other matching hook is reported "nicht ausgeführt". pacman would run the hook's Exec as root in the real
 //! system (hook.c:507 _alpm_hook_run_hook through _alpm_run_chroot); BitsOS never does.
 //! The seccomp profile of SX-2 is not applied yet: bitsrun has no way to load one (open item in
@@ -11,22 +12,32 @@
 use super::alpmhook::{self, Hook};
 use super::pkgs::List;
 use super::refresh::event;
+use super::trigout::{Held, Output};
 use crate::fsx::{self, err};
 use std::fs::{self, File};
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// bitsrun's `--name` for the trigger runs: its data folder is the output folder (`/data/appdata/trigger`).
+/// bitsrun's `--name` for the trigger runs.
 pub const NAME: &str = "trigger";
-const VIEW_OUT: &str = "/data/appdata/trigger";
+/// The descriptor number bitsrun gives the output folder it is handed (`--data-fd`); the tool inherits it.
+macro_rules! data_fd {
+    () => {
+        3
+    };
+}
+pub const DATA_FD: i32 = data_fd!();
+/// The output folder in the view: the open folder itself, reached through none of its parents (RV-6), whose
+/// parents are root's alone.
+const VIEW_OUT: &str = concat!("/proc/self/fd/", data_fd!());
 /// One tool run: a locale is compiled in seconds, a large icon theme in a minute.
 const RUN_MAX: Duration = Duration::from_secs(300);
 /// What one run may write (its stdout, stderr and output folder together) at least; a closure larger than this
 /// may write as much as the closure holds (a cache is never larger than its input). Checked once a second.
 const OUT_MIN: u64 = 512 << 20;
+const CHARMAPS: &str = "usr/share/i18n/charmaps";
 /// The locales locale-gen makes (plan 1.7): German and English.
 pub const LOCALES: [(&str, &str); 2] = [("de_DE", "de_DE.utf8"), ("en_US", "en_US.utf8")];
 
@@ -110,7 +121,7 @@ fn plain(root: &Path, rel: &str, last_link: bool) -> Option<PathBuf> {
             return None;
         }
         p.push(c);
-        let m = fs::symlink_metadata(&p).ok()?;
+        let m = fsx::look(&p, "pkg.trigger.unreadable")?;
         let last = i + 1 == comps.len();
         if (m.file_type().is_symlink() && !(last && last_link)) || (!last && !m.is_dir()) {
             return None;
@@ -119,21 +130,10 @@ fn plain(root: &Path, rel: &str, last_link: bool) -> Option<PathBuf> {
     Some(p)
 }
 
-/// Bytes of the regular files below `d` (never through a link), for the output cap.
-fn bytes_below(d: &Path) -> u64 {
-    let mut sum = 0u64;
-    let mut todo = vec![d.to_path_buf()];
-    while let Some(p) = todo.pop() {
-        let Ok(rd) = fs::read_dir(&p) else { continue };
-        for e in rd.flatten() {
-            match e.file_type() {
-                Ok(t) if t.is_dir() => todo.push(e.path()),
-                Ok(t) if t.is_file() => sum = sum.saturating_add(e.metadata().map(|m| m.len()).unwrap_or(0)),
-                _ => {}
-            }
-        }
-    }
-    sum
+/// A run's output folder: its path (root's own steps before the run) and the descriptor root holds.
+struct Out {
+    path: PathBuf,
+    held: Held,
 }
 
 pub const EMULATED: [(&str, Emu); 13] = [
@@ -154,8 +154,8 @@ pub const EMULATED: [(&str, Emu); 13] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    /// The tool ran; its outputs (path in the root tree, file in the output folder).
-    Emulated(Vec<(String, PathBuf)>),
+    /// The tool ran; its outputs (path in the root tree, file below the folder root holds).
+    Emulated(Vec<(String, Output)>),
     /// Links the tree makes itself: (link in the root tree, target in the view).
     Links(Vec<(String, String)>),
     Later(String),
@@ -203,22 +203,25 @@ fn refused(name: &str) -> Option<&'static str> {
 pub struct Runner<'a> {
     /// The staging root tree (`apps/<prog>/.new-<v>/root`).
     pub root: &'a Path,
-    /// A work folder beside it (removed before the version is sealed).
+    /// A work folder beside it, root's alone (removed before the version is sealed).
     pub work: &'a Path,
+    work_fd: Held,
     pub bitsrun: PathBuf,
     /// Drop to this uid/gid for the runs (bitsrun never runs as root).
     pub run_as: Option<(u32, u32)>,
     /// What one run may write (OUT_MIN, or the closure's size when larger: run_all sets it).
     pub out_max: u64,
+    /// What the UTF-8 charmap may unpack to: its package's content bound (run_all sets it from the closure).
+    charmap_max: Option<u64>,
     seq: u32,
 }
 
 impl<'a> Runner<'a> {
-    pub fn new(root: &'a Path, work: &'a Path) -> Runner<'a> {
+    pub fn new(root: &'a Path, work: &'a Path) -> Result<Runner<'a>, String> {
         let bitsrun = std::env::var_os("BITSPKG_BITSRUN").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/bin/bitsrun"));
         let uid = crate::clean::PROGRAM_UID;
-        let root_user = usys::geteuid().map(|u| u == 0).unwrap_or(false);
-        Runner { root, work, bitsrun, run_as: root_user.then_some((uid, uid)), out_max: OUT_MIN, seq: 0 }
+        let root_user = usys::geteuid().expect("geteuid cannot fail") == 0;
+        Ok(Runner { root, work, work_fd: Held::open(work)?, bitsrun, run_as: root_user.then_some((uid, uid)), out_max: OUT_MIN, charmap_max: None, seq: 0 })
     }
 
     fn has(&self, rel: &str) -> bool {
@@ -229,23 +232,26 @@ impl<'a> Runner<'a> {
         plain(self.root, rel, false).filter(|p| p.is_dir())
     }
 
-    /// A fresh output folder for one run, owned by the run's uid (bitsrun checks the data folder's owner).
-    fn out_dir(&mut self) -> Result<PathBuf, String> {
+    /// A fresh output folder for one run, held open from its making on. Before the run root fills it by path
+    /// (`mirror`, `charmap`, `give`): it lies in the root-only work folder and the run's uid owns nothing in it yet.
+    fn out_dir(&mut self) -> Result<Out, String> {
         self.seq += 1;
         let d = self.work.join(format!("out-{}", self.seq));
         fsx::remove_tree(&d)?;
         fsx::mkdir(&d, 0o700)?;
-        Ok(d)
+        let held = Held::open(&d)?;
+        Ok(Out { path: d, held })
     }
 
+    /// The output folder's folders to the run's uid (bitsrun checks the data folder's owner).
     fn give(&self, d: &Path) -> Result<(), String> {
         let Some((u, g)) = self.run_as else { return Ok(()) };
         // Folders only: a mirrored file is a hard link to a store inode, which must stay root's (0444).
         let mut todo = vec![d.to_path_buf()];
         while let Some(p) = todo.pop() {
-            if fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+            if fsx::look(&p, "pkg.trigger.unreadable").is_some_and(|m| m.is_dir()) {
                 std::os::unix::fs::lchown(&p, Some(u), Some(g)).map_err(|e| err(&p, e))?;
-                todo.extend(fs::read_dir(&p).map_err(|e| err(&p, e))?.flatten().map(|e| e.path()));
+                todo.extend(fsx::entries(fs::read_dir(&p).map_err(|e| err(&p, e))?, &p, "pkg.trigger.unreadable").map(|e| e.path()));
             }
         }
         Ok(())
@@ -260,7 +266,7 @@ impl<'a> Runner<'a> {
         let mut todo = vec![(src, dst)];
         while let Some((s, d)) = todo.pop() {
             fsx::mkdir(&d, 0o755)?;
-            for e in fs::read_dir(&s).map_err(|x| err(&s, x))?.flatten() {
+            for e in fsx::entries(fs::read_dir(&s).map_err(|x| err(&s, x))?, &s, "pkg.trigger.unreadable") {
                 let ft = e.file_type().map_err(|x| err(&e.path(), x))?;
                 let to = d.join(e.file_name());
                 if ft.is_dir() {
@@ -268,8 +274,10 @@ impl<'a> Runner<'a> {
                         todo.push((e.path(), to));
                     }
                 } else if ft.is_symlink() {
-                    if let Ok(t) = fs::read_link(e.path()) {
-                        std::os::unix::fs::symlink(t, &to).map_err(|x| err(&to, x))?;
+                    match fs::read_link(e.path()) {
+                        Ok(t) => std::os::unix::fs::symlink(t, &to).map_err(|x| err(&to, x))?,
+                        // Left out of the mirror, as before; said.
+                        Err(x) => fsx::io_event("pkg.trigger.unreadable", &e.path(), &x),
                     }
                 } else if ft.is_file() {
                     if only_ext.is_some_and(|x| !e.file_name().to_string_lossy().ends_with(x)) {
@@ -284,41 +292,35 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    /// The UTF-8 charmap for localedef, unpacked into `out` (bounded: the real one is 300 KiB unpacked); its path
-    /// in the view.
+    /// The UTF-8 charmap for localedef, unpacked into `out` (a plain one is taken as it is); its path in the view.
     fn charmap(&self, out: &Path) -> Result<String, String> {
-        let file = |n: &str| plain(self.root, &format!("usr/share/i18n/charmaps/{n}"), false).filter(|p| p.is_file());
-        let (src, gz) = match (file("UTF-8.gz"), file("UTF-8")) {
-            (Some(p), _) => (p, true),
-            (None, Some(p)) => (p, false),
-            (None, None) => return Err("root/usr/share/i18n/charmaps/UTF-8(.gz): keine Datei oder ein Verweis auf dem Weg".into()),
-        };
+        let file = |n: &str| plain(self.root, &format!("{CHARMAPS}/{n}"), false).filter(|p| p.is_file());
+        let src = file("UTF-8.gz").or_else(|| file("UTF-8")).ok_or("root/usr/share/i18n/charmaps/UTF-8(.gz): keine Datei oder ein Verweis auf dem Weg")?;
+        let max = self.charmap_max.ok_or_else(|| err(&src, "gehört keinem Paket der Hülle"))?;
         let f = File::open(&src).map_err(|e| err(&src, e))?;
-        let mut r: Box<dyn std::io::Read> = if gz {
-            super::unpack::open(super::unpack::Bounded::new(f, 16 << 20, "charmap")).map_err(|e| err(&src, e))?
-        } else {
-            Box::new(super::unpack::Bounded::new(f, 16 << 20, "charmap"))
-        };
+        // Root writes it before the tool runs, outside the run's own cap: its package's bound holds for it.
+        let mut r = super::unpack::open(f, max, "charmap").map_err(|e| err(&src, e))?;
         let dst = out.join("UTF-8");
         let mut o = File::create(&dst).map_err(|e| err(&dst, e))?;
         std::io::copy(&mut r, &mut o).map_err(|e| err(&dst, e))?;
         Ok(format!("{VIEW_OUT}/UTF-8"))
     }
 
-    /// One tool run in the staging view; Ok(stdout file) when it ended with a status in `ok`.
-    fn run(&mut self, out: &Path, tool: &str, args: &[&str], ok: &[i32]) -> Result<PathBuf, String> {
-        self.give(out)?;
+    /// One tool run in the staging view; Ok(its stdout) when it ended with a status in `ok`. The output folder
+    /// reaches bitsrun as its stdin, an open descriptor (`--data-fd 0`): no path to it is ever given out.
+    fn run(&mut self, out: &Out, tool: &str, args: &[&str], ok: &[i32]) -> Result<Output, String> {
+        self.give(&out.path)?;
         let n = self.seq;
         let so = self.work.join(format!("stdout-{n}"));
         let se = self.work.join(format!("stderr-{n}"));
         let mut c = Command::new(&self.bitsrun);
-        c.arg("--root").arg(self.root).arg("--name").arg(NAME).arg("--data").arg(out).arg("--no-net").arg("--").arg(tool).args(args);
-        c.env_clear().env("PATH", "/usr/bin:/bin").env("LANG", "C").stdin(Stdio::null());
+        c.arg("--root").arg(self.root).arg("--name").arg(NAME).arg("--data-fd").arg("0").arg("--no-net").arg("--").arg(tool).args(args);
+        c.env_clear().env("PATH", "/usr/bin:/bin").env("LANG", "C").stdin(Stdio::from(out.held.handed()?));
         c.stdout(File::create(&so).map_err(|e| err(&so, e))?).stderr(File::create(&se).map_err(|e| err(&se, e))?);
         if let Some((u, g)) = self.run_as {
             c.uid(u).gid(g);
         }
-        let before = bytes_below(out);
+        let before = out.held.bytes()?;
         let mut child = c.spawn().map_err(|e| format!("{} startet nicht: {e}", self.bitsrun.display()))?;
         let deadline = Instant::now() + RUN_MAX;
         let mut next_size = Instant::now() + Duration::from_secs(1);
@@ -327,19 +329,26 @@ impl<'a> Runner<'a> {
                 Ok(Some(s)) => break s,
                 Ok(None) if Instant::now() >= next_size => {
                     next_size = Instant::now() + Duration::from_secs(1);
-                    let size = |p: &Path| fs::symlink_metadata(p).map(|m| m.len()).unwrap_or(0);
-                    let wrote = (bytes_below(out).saturating_sub(before)).saturating_add(size(&so)).saturating_add(size(&se));
+                    // Not there yet: the tool has written nothing to it.
+                    let size = |p: &Path| fsx::look(p, "pkg.trigger.unreadable").map_or(0, |m| m.len());
+                    let held = match out.held.bytes() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            super::download::end_child(&mut child, tool);
+                            event("pkg.trigger.unmeasured", &[("tool", tool), ("reason", &e)]);
+                            return Err(format!("{tool}: seine Ausgabe lässt sich nicht messen ({e}); beendet"));
+                        }
+                    };
+                    let wrote = (held.saturating_sub(before)).saturating_add(size(&so)).saturating_add(size(&se));
                     if wrote > self.out_max {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        super::download::end_child(&mut child, tool);
                         event("pkg.trigger.too_much", &[("tool", tool), ("bytes", &wrote.to_string())]);
                         return Err(format!("{tool} schrieb mehr als {} MiB und wurde beendet", self.out_max >> 20));
                     }
                 }
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
                 Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    super::download::end_child(&mut child, tool);
                     return Err(format!("{tool} lief länger als {} s und wurde beendet", RUN_MAX.as_secs()));
                 }
                 Err(e) => return Err(format!("{tool}: {e}")),
@@ -347,57 +356,30 @@ impl<'a> Runner<'a> {
         };
         let code = st.code().unwrap_or(-1);
         if !ok.contains(&code) {
-            let tail = super::download::read_small(&se, 1 << 20).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            // The tool's last words only add to the message; a log that cannot be read is said.
+            let tail = super::download::read_small(&se, 1 << 20).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_else(|e| {
+                fsx::io_event("pkg.trigger.unreadable", &se, &e);
+                String::new()
+            });
             let last: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).rev().take(2).collect();
             return Err(format!("{tool} endete mit {code}: {}", last.into_iter().rev().collect::<Vec<_>>().join(" / ")));
         }
-        Ok(so)
+        Ok(self.work_fd.output(&format!("stdout-{n}")))
     }
 
-    /// The regular file `p` the tool made (never a link it left there).
-    fn made(p: &Path) -> Result<PathBuf, String> {
-        match fs::symlink_metadata(p) {
-            Ok(m) if m.is_file() && m.nlink() == 1 => Ok(p.to_path_buf()),
-            Ok(_) => Err(err(p, "keine gewöhnliche Datei")),
-            Err(e) => Err(err(p, format!("nicht erzeugt ({e})"))),
-        }
-    }
-
-    /// Every regular file below `d` (relative names), for tools that write a whole folder.
-    fn files_below(d: &Path, skip: &[&str]) -> Result<Vec<(String, PathBuf)>, String> {
-        let mut out = Vec::new();
-        let mut todo = vec![(d.to_path_buf(), String::new())];
-        while let Some((p, rel)) = todo.pop() {
-            for e in fs::read_dir(&p).map_err(|x| err(&p, x))?.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let r = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-                if skip.contains(&r.as_str()) {
-                    continue;
-                }
-                let ft = e.file_type().map_err(|x| err(&e.path(), x))?;
-                if ft.is_dir() {
-                    todo.push((e.path(), r));
-                } else if ft.is_file() {
-                    out.push((r, e.path()));
-                }
-            }
-        }
-        out.sort();
-        Ok(out)
-    }
-
+    // One match over the emulated tools: a flat table (each arm one tool and its outputs), kept whole.
     fn emulate(&mut self, emu: Emu, targets: &[String]) -> Result<(String, Outcome), String> {
         let o = Outcome::Emulated;
         Ok(match emu {
             Emu::Ldconfig => {
                 let out = self.out_dir()?;
                 self.run(&out, "/usr/bin/ldconfig", &["-X", "-i", "-C", &format!("{VIEW_OUT}/ld.so.cache")], &[0])?;
-                ("ldconfig".into(), o(vec![("etc/ld.so.cache".into(), Self::made(&out.join("ld.so.cache"))?)]))
+                ("ldconfig".into(), o(vec![("etc/ld.so.cache".into(), out.held.made("ld.so.cache")?)]))
             }
             Emu::Iconv => {
                 let out = self.out_dir()?;
                 self.run(&out, "/usr/bin/iconvconfig", &["-o", &format!("{VIEW_OUT}/gconv-modules.cache")], &[0])?;
-                ("iconvconfig".into(), o(vec![("usr/lib/gconv/gconv-modules.cache".into(), Self::made(&out.join("gconv-modules.cache"))?)]))
+                ("iconvconfig".into(), o(vec![("usr/lib/gconv/gconv-modules.cache".into(), out.held.made("gconv-modules.cache")?)]))
             }
             Emu::LocaleGen => {
                 let mut v = Vec::new();
@@ -409,10 +391,10 @@ impl<'a> Runner<'a> {
                     let out = self.out_dir()?;
                     // glibc's charmaps are gzip'd and localedef reads them through `gzip -dc`, which a closure
                     // need not have: the charmap is unpacked here (miniz_oxide) into the output folder.
-                    let cm = self.charmap(&out)?;
+                    let cm = self.charmap(&out.path)?;
                     // localedef: exit 1 = output made with warnings (-c), as locale-gen accepts it.
                     self.run(&out, "/usr/bin/localedef", &["--no-archive", "-c", "-i", src, "-f", &cm, &format!("{VIEW_OUT}/{name}")], &[0, 1])?;
-                    for (r, p) in Self::files_below(&out.join(name), &[])? {
+                    for (r, p) in out.held.files_below(name, &[])? {
                         v.push((format!("usr/lib/locale/{name}/{r}"), p));
                     }
                 }
@@ -424,7 +406,7 @@ impl<'a> Runner<'a> {
             Emu::Schemas => {
                 let out = self.out_dir()?;
                 self.run(&out, "/usr/bin/glib-compile-schemas", &[&format!("--targetdir={VIEW_OUT}"), "/usr/share/glib-2.0/schemas"], &[0])?;
-                ("glib-compile-schemas".into(), o(vec![("usr/share/glib-2.0/schemas/gschemas.compiled".into(), Self::made(&out.join("gschemas.compiled"))?)]))
+                ("glib-compile-schemas".into(), o(vec![("usr/share/glib-2.0/schemas/gschemas.compiled".into(), out.held.made("gschemas.compiled")?)]))
             }
             Emu::GioModules | Emu::Gtk4Modules => {
                 let dirs: Vec<String> = if emu == Emu::GioModules {
@@ -435,9 +417,9 @@ impl<'a> Runner<'a> {
                 let mut v = Vec::new();
                 for d in dirs {
                     let out = self.out_dir()?;
-                    self.mirror(&d, &out, "m", None)?;
+                    self.mirror(&d, &out.path, "m", None)?;
                     self.run(&out, "/usr/bin/gio-querymodules", &[&format!("{VIEW_OUT}/m")], &[0])?;
-                    v.push((format!("{d}/giomodule.cache"), Self::made(&out.join("m/giomodule.cache"))?));
+                    v.push((format!("{d}/giomodule.cache"), out.held.made("m/giomodule.cache")?));
                 }
                 ("gio-querymodules".into(), o(v))
             }
@@ -453,16 +435,16 @@ impl<'a> Runner<'a> {
             }
             Emu::MimeDb => {
                 let out = self.out_dir()?;
-                self.mirror("usr/share/mime/packages", &out, "mime/packages", None)?;
+                self.mirror("usr/share/mime/packages", &out.path, "mime/packages", None)?;
                 self.run(&out, "/usr/bin/update-mime-database", &[&format!("{VIEW_OUT}/mime")], &[0])?;
-                let v = Self::files_below(&out.join("mime"), &["packages"])?.into_iter().map(|(r, p)| (format!("usr/share/mime/{r}"), p)).collect();
+                let v = out.held.files_below("mime", &["packages"])?.into_iter().map(|(r, p)| (format!("usr/share/mime/{r}"), p)).collect();
                 ("update-mime-database".into(), o(v))
             }
             Emu::DesktopDb => {
                 let out = self.out_dir()?;
-                self.mirror("usr/share/applications", &out, "apps", Some(".desktop"))?;
+                self.mirror("usr/share/applications", &out.path, "apps", Some(".desktop"))?;
                 self.run(&out, "/usr/bin/update-desktop-database", &["-q", &format!("{VIEW_OUT}/apps")], &[0])?;
-                ("update-desktop-database".into(), o(vec![("usr/share/applications/mimeinfo.cache".into(), Self::made(&out.join("apps/mimeinfo.cache"))?)]))
+                ("update-desktop-database".into(), o(vec![("usr/share/applications/mimeinfo.cache".into(), out.held.made("apps/mimeinfo.cache")?)]))
             }
             Emu::IconCache => {
                 let mut v = Vec::new();
@@ -473,9 +455,9 @@ impl<'a> Runner<'a> {
                         continue;
                     }
                     let out = self.out_dir()?;
-                    self.mirror(d, &out, theme, None)?;
+                    self.mirror(d, &out.path, theme, None)?;
                     self.run(&out, "/usr/bin/gtk-update-icon-cache", &["-q", &format!("{VIEW_OUT}/{theme}")], &[0])?;
-                    v.push((format!("{d}/icon-theme.cache"), Self::made(&out.join(theme).join("icon-theme.cache"))?));
+                    v.push((format!("{d}/icon-theme.cache"), out.held.made(&format!("{theme}/icon-theme.cache"))?));
                 }
                 ("gtk-update-icon-cache".into(), o(v))
             }
@@ -502,6 +484,12 @@ impl<'a> Runner<'a> {
     pub fn run_all(&mut self, closure: &[(String, &List)]) -> Vec<Result1> {
         let mut out = Vec::new();
         self.out_max = closure.iter().map(|(_, l)| super::pkgs::size_of(l)).fold(0u64, u64::saturating_add).max(OUT_MIN);
+        let charmap = |p: &str| p.strip_prefix(CHARMAPS).is_some_and(|n| n == "/UTF-8.gz" || n == "/UTF-8");
+        self.charmap_max = closure
+            .iter()
+            .filter(|(_, l)| l.files.iter().any(|f| charmap(&f.path)))
+            .map(|(_, l)| super::unpack::bound(super::pkgs::size_of(l)))
+            .max();
         for h in hooks(self.root, closure) {
             let h = match h {
                 Ok(h) => h,
@@ -611,10 +599,47 @@ mod tests {
         assert!(plain(&d, "usr/share/../share", false).is_none());
         let work = d.join("work");
         fs::create_dir_all(&work).unwrap();
-        let r = Runner::new(&d, &work);
+        let r = Runner::new(&d, &work).unwrap();
         let out = d.join("out");
         assert!(r.mirror("usr/share/glib-2.0/schemas", &out, "s", None).is_err_and(|e| e.contains("nicht ausgeführt")));
         assert!(!out.join("s/passwd").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The UTF-8 charmap root unpacks before localedef runs is bounded by its own package's content (the
+    /// database's sizes), not by the run's cap: 70 MiB of zeros in a charmap whose package holds 3 bytes are
+    /// refused before the tool starts; in a package of that size it unpacks and the run is reached.
+    #[test]
+    fn the_charmap_is_bounded_by_its_package() {
+        let d = std::env::temp_dir().join(format!("bitspkg-charmap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let root = d.join("root");
+        let hook = "usr/share/libalpm/hooks/10-glibc-locale-gen.hook";
+        let cm = format!("{CHARMAPS}/UTF-8.gz");
+        let gz = |b: &[u8]| {
+            let mut v = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
+            v.extend(miniz_oxide::deflate::compress_to_vec(b, 1));
+            v.extend(super::super::unpack::crc32(b).to_le_bytes());
+            v.extend((b.len() as u32).to_le_bytes());
+            v
+        };
+        let member = gz(&vec![0u8; 1 << 20]);
+        let text = "[Trigger]\nType = Path\nOperation = Install\nTarget = usr/share/i18n/locales/*\n[Action]\nWhen = PostTransaction\nExec = /usr/bin/locale-gen\n";
+        for (rel, b) in [(hook, text.as_bytes().to_vec()), ("usr/share/i18n/locales/en_US", b"x".to_vec()), ("usr/bin/localedef", b"x".to_vec()), (cm.as_str(), member.repeat(70))] {
+            fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            fs::write(root.join(rel), b).unwrap();
+        }
+        let work = d.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let fe = |path: &str, size: u64| crate::manifest::FileEntry { path: path.into(), sha256: String::new(), size, exec: false };
+        for (size, want) in [(3, "charmap entpackt mehr als"), (70 << 20, "startet nicht")] {
+            let list = List { files: vec![fe(hook, 1), fe("usr/share/i18n/locales/en_US", 1), fe("usr/bin/localedef", 1), fe(&cm, size)], ..List::default() };
+            let mut r = Runner::new(&root, &work).unwrap();
+            r.bitsrun = d.join("no-bitsrun");
+            let res = r.run_all(&[("glibc".to_string(), &list)]);
+            let got = res.iter().find(|x| x.hook == "10-glibc-locale-gen").map(|x| x.outcome.clone());
+            assert!(matches!(&got, Some(Outcome::Failed(e)) if e.contains(want)), "{size}: {got:?}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 }

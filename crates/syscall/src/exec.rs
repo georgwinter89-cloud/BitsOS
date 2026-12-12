@@ -102,6 +102,9 @@ fn exec(c: &mut SysCtx<'_>, dirfd: i32, path: u64, argv: u64, envp: u64, flags: 
     if name.is_empty() && flags & AT_EMPTY_PATH == 0 {
         return -ENOENT;
     }
+    if let Err(e) = c.proc.exec_nproc_check(c.thread) {
+        return -e;
+    }
     let opened = match proc::exec_open(c.proc, c.thread, dirfd, &name, flags) {
         Ok(o) => o,
         Err(e) => {

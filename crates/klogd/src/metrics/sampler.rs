@@ -59,6 +59,8 @@ pub struct Reading {
     pub nets: Vec<NetRaw>,
     pub disks: Vec<DiskRaw>,
     pub counters: Vec<(&'static str, u64)>,
+    /// Wave 50: the drivers' gauges (`klog::gauge!`), shown as they are in their unit.
+    pub gauges: Vec<(&'static str, klog::metrics::GaugeUnit, u64)>,
     /// Name (`tctl`, `ccd0`, ...) and thousandths of a degree.
     pub temps: Vec<(String, u64)>,
     /// Package energy status (32-bit running total) and the energy unit exponent (J = raw / 2^esu).
@@ -123,6 +125,16 @@ impl Sampler {
         self.disks(r, dt, store);
         for (name, v) in &r.counters {
             store.put(name, Unit::Count, *v);
+        }
+        for (name, unit, v) in &r.gauges {
+            let unit = match unit {
+                klog::metrics::GaugeUnit::Milliwatt => Unit::Watt,
+                klog::metrics::GaugeUnit::Millicelsius => Unit::Celsius,
+                klog::metrics::GaugeUnit::KHz => Unit::KHz,
+                klog::metrics::GaugeUnit::Pct => Unit::Pct,
+                klog::metrics::GaugeUnit::Count => Unit::Count,
+            };
+            store.put(name, unit, *v);
         }
         for (name, mc) in &r.temps {
             store.put(&format!("temp.{name}"), Unit::Celsius, *mc);
@@ -246,6 +258,7 @@ mod tests {
             nets: alloc::vec![NetRaw { name: "igc0".into(), totals: [rx, 0, 10, 0, 1, 0] }],
             disks: alloc::vec![DiskRaw { name: "usb0".into(), requests: rx / 1000, dispatches: 0, errors: 2, timeouts: 0, queued: 1, inflight: 0, inflight_max: 1, read_bytes: rx, write_bytes: 0, busy_ns: t / 2 }],
             counters: alloc::vec![("proc.faulted", 3)],
+            gauges: alloc::vec![("gpu.rdna4.power", klog::metrics::GaugeUnit::Milliwatt, 26_000), ("gpu.rdna4.temp.hotspot", klog::metrics::GaugeUnit::Millicelsius, 41_000)],
             temps: alloc::vec![("tctl".into(), 48_125)],
             pkg_energy: Some((energy, 16)),
             cost_ns: 2_000_000,
@@ -261,6 +274,10 @@ mod tests {
         assert_eq!(val(&s, "cpu.0.busy"), None, "no rate from one reading");
         assert_eq!((val(&s, "mem.free"), val(&s, "mem.used.dma"), val(&s, "temp.tctl")), (Some(400), Some(4), Some(48_125)));
         assert_eq!((val(&s, "proc.faulted"), val(&s, "disk.usb0.errors")), (Some(3), Some(2)));
+        // Wave 50: a driver's gauges in their units, from the first round on (they are no rates).
+        assert_eq!((val(&s, "gpu.rdna4.power"), val(&s, "gpu.rdna4.temp.hotspot")), (Some(26_000), Some(41_000)));
+        let units: alloc::vec::Vec<_> = s.series().filter(|x| x.0.starts_with("gpu.")).map(|x| x.1.unit).collect();
+        assert_eq!(units, [Unit::Watt, Unit::Celsius]);
         // 2 s later: 0.5 s busy of 2 s, 0.2 s of it in user mode; the program used 1 s; 4000 bytes, energy +2^17 (2 J).
         m.step(&reading(3_000_000_000, 500_000_000, 200_000_000, 1_500_000_000, 1_000_000_000, 4000, 65536), &mut s);
         assert_eq!((val(&s, "cpu.0.busy"), val(&s, "cpu.0.user"), val(&s, "cpu.0.system")), (Some(2500), Some(1000), Some(1500)));

@@ -2,7 +2,7 @@
 //! hang-up rules of `tty_vhangup` (linux-7.3.1/drivers/tty/tty_io.c:690). See `pty` for the whole picture.
 
 use crate::jobs::{self, Procs};
-use crate::pty::{Pair, PTS_MAJOR, SLICE_NS, hung_mask, ended, sets_termios, session_has_tty, live_pairs};
+use crate::pty::{Pair, PTS_MAJOR, hung_mask, ended, sets_termios, session_has_tty, live_pairs};
 use crate::termios::ioc::*;
 use crate::tty::Tty;
 use crate::ttyioctl;
@@ -145,7 +145,7 @@ impl SlaveFile {
                 if stop() {
                     return Err(if self.hung() { EIO } else { EINTR });
                 }
-                out.room.wait_until_timeout(|| out.room_left() > 0 || self.hung(), SLICE_NS);
+                out.room.wait_until(|| out.room_left() > 0 || stop());
                 continue;
             }
             let n = (room / grow).clamp(1, left.min(crate::WRITE_PIECE));

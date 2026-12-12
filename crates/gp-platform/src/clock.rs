@@ -97,7 +97,8 @@ pub enum Counter {
 
 /// The counters to measure against, in order. An untrusted HPET is not in the list at all: it is neither started
 /// nor read (Linux returns before `hpet_set_mapping`, hpet.c:1001-1002).
-pub fn counter_order(trust: HpetTrust) -> &'static [Counter] {
+#[cfg(test)]
+pub(crate) fn counter_order(trust: HpetTrust) -> &'static [Counter] {
     if trust.untrusted() { &[Counter::PmTimer, Counter::Pit] } else { &[Counter::Hpet, Counter::PmTimer, Counter::Pit] }
 }
 

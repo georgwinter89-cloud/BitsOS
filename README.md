@@ -15,19 +15,23 @@ But it boots.<br>
 ...and logs in to Steam.<br>
 ...and plays Return to Monkey Island.<br>
 ...and plays Windows games through Proton.<br>
+...and runs Windows programs through Wine, with drive letters of their own.<br>
 ...and draws with its own driver on a real GPU.<br>
 ...and has an assistant that reads the screen and opens things for you.<br>
 ...and updates itself with signed versions.<br>
 ...and survives its own kernel panic.<br>
 ...and wakes up an RX 9070 XT with its own driver, step for step as Linux does.<br>
+...and draws its desktop on that card too.<br>
 ...and somehow it still boots.
 
 ---
 
-![The BitsOS desktop on the Mini-PC: YouTube in Brave on the left, Cities: Skylines II on the right, both in one workspace called Multimedia](docs/images/minipc-cities-skylines-2-and-youtube.webp)
+![The BitsOS desktop on the Mini-PC: the workspace Multimedia with this repository in Brave, BitsOS's system page and the Steam store side by side, under the top bar with the workspaces, the TV block and the machine's state](docs/images/minipc-desktop-2026-12-12.webp)
 
-*Cities: Skylines II (through Steam and Proton) beside YouTube in Brave, on the Mini-PC's Radeon 780M, 19 November
-2026.*
+*The desktop in Georg's design (here with an orange accent; the default is green) on the Mini-PC, 12 December 2026: the workspace "Multimedia" with this
+repository in Brave, BitsOS's system page and Steam side by side. The top bar holds the workspaces, the TV block,
+the processor, network and temperature, and the remote-access notice says how long an agent may still work on the
+machine. The Steam account name is blurred.*
 
 [![A one-minute video of BitsOS on the Mini-PC: YouTube in Brave, the system page and Farthest Frontier side by side](docs/images/minipc-video-2026-11-21.jpg)](docs/videos/bitsos-minipc-2026-11-21.mp4)
 
@@ -50,6 +54,11 @@ If you want to try it, read [Trying BitsOS](#trying-bitsos) first. If an AI codi
 [Trying BitsOS](#trying-bitsos) · [Building and testing](#building-and-testing) · [Licence](#licence-and-notices)
 
 ## Pictures
+
+![The BitsOS desktop on the Mini-PC: YouTube in Brave on the left, Cities: Skylines II on the right, both in one workspace called Multimedia](docs/images/minipc-cities-skylines-2-and-youtube.webp)
+
+*Cities: Skylines II (through Steam and Proton) beside YouTube in Brave, on the Mini-PC's Radeon 780M, 19 November
+2026.*
 
 Durchblick is BitsOS's assistant. Win+F1 opens it over whatever is on the screen; it sees which program is in front.
 
@@ -79,7 +88,11 @@ Everything in this section has been seen working on the real machine named, not 
 
 - **Its own desktop** (`bitscomp`, a Wayland compositor), drawn on the GPU by BitsOS's own 780M driver: a boot screen
   that shows each start step, workspaces, windows side by side, a program library (the Windows key or a gamepad
-  opens it), dark and light themes. Labels are German.
+  opens it), dark and light themes, sets of window animations to switch between, a file view with a wastebasket,
+  and one file dialog for every program. Labels are German.
+- **Windows programs** through Wine, as Linux programs on BitsOS's Linux interface (no virtual machine). A workspace
+  can be a **Windows room**: there the file view, the file dialog and Wine show the same drive letters (C: for the
+  programs, D: for your data, E: and on for sticks), and `.exe` files start with a double click.
 - **Brave**, in its own sandbox (Brave's sandbox page is all green, a crashing tab stays contained), with **YouTube**.
 - **LibreOffice**: a Writer document typed and saved.
 - **Steam**, Valve's unmodified 64-bit client: it installs and updates itself, logs in, shows its store and library and
@@ -102,16 +115,18 @@ Everything in this section has been seen working on the real machine named, not 
   generation and tried once; the previous version stays installed to go back to.
 - **Crashes**: after a kernel panic the machine comes back to BitsOS by itself in about two minutes, and the boot
   loader falls back to the last good version when a new one does not come up.
+- **The TV block**: a switch in the top bar takes a TV's internet away through the home router (a FRITZ!Box), for a
+  while or until switched back.
 
 **On the Gaming-PC** (Core Ultra 7 265K, Radeon RX 9070 XT):
 
-- BitsOS boots in a **safe mode** made for this PC from its own partition on an NVMe drive. It never even reads the
-  drives that hold Windows and Linux.
+- BitsOS boots from its own partition on an NVMe drive. It never even reads the drives that hold Windows and Linux.
+- **Its own desktop on the RX 9070 XT** since 25 November, drawn by BitsOS's own driver for the card (see
+  [below](#amd-radeon-rx-9070-xt-the-gaming-pc)), with Mesa on top as on the Mini-PC.
+- **Steam** starts and shows its store. Games do not run yet: the first Windows game through Proton made the card
+  hang, which is what is being worked on now.
 - **Wired network** (Realtek RTL8126A, at 1 Gb/s on this network), **remote control** for the agents, and new
   versions over the network, signed as on the Mini-PC.
-- The screen shows the **firmware's picture** with BitsOS's report page and text console. BitsOS's own driver for the
-  RX 9070 XT brings the card up the way Linux does (see [below](#amd-radeon-rx-9070-xt-the-gaming-pc)); the desktop on
-  that card is the next goal.
 
 *The games are their makers' and are not part of BitsOS or this repository: Cities: Skylines II (Colossal Order,
 Paradox Interactive), Farthest Frontier (Crate Entertainment), Dungeon Keeper 2, KKND2, Return to Monkey Island
@@ -129,7 +144,7 @@ BitsOS runs on two machines. Everything else is untested and will very likely no
 | Network | Intel I226 2.5 GbE, Realtek RTL8852BE Wi-Fi | Realtek RTL8126A 5 GbE |
 | Sound | HDMI/DisplayPort (HD Audio), USB audio | USB audio (devices found; not played yet) |
 | Boot | its own EFI system partition on the internal NVMe, a USB stick as the rescue | its own EFI system partition on an NVMe drive, a USB stick as the rescue |
-| Picture | 2560x1440, the desktop on the GPU | 2560x1440, the firmware's picture and the text console |
+| Picture | 2560x1440, the desktop on the GPU | 2560x1440, the desktop on the GPU |
 
 The automated tests run in QEMU (q35) on the development machine.
 
@@ -147,7 +162,7 @@ The automated tests run in QEMU (q35) on the development machine.
   It never writes UEFI variables.
 - **User space** (`user/`): init, `bitscomp` (Wayland compositor and desktop), `settingsd`, `bitsjournal`, `assist`
   (the assistant), `ctxd` (a local context index), `bitspkgd` (programs and updates), and ports of BusyBox, Brave,
-  Cobalt, ffmpeg, bubblewrap, Xwayland and Mesa.
+  bubblewrap, Xwayland and Mesa.
 - **Remote control** (`crates/mcp`, `user/services/bitsmcp`, `host/mcp`): an MCP service, so an AI agent on another
   computer can read logs, inspect hardware, run programs and install a new generation. It speaks TLS with a key
   pairing confirmed at the machine's keyboard; full access is limited in time and only granted from that keyboard.
@@ -177,11 +192,11 @@ Claude agents do the rest, in a fixed process:
 
 1. **The desk**: one Claude session plans, hands out the work, merges and builds the versions. Georg talks to it.
 2. **Waves** of three to five items. For each item a **scout** reads Linux's source and the existing code and draws a
-   map, a **builder** builds the item in its own git worktree, **three checkers** look for bugs independently, each
-   through its own lens (the Linux comparison, safety, tests), and a **fixer** checks every finding and fixes the
-   real ones.
-3. **Integration**: an integrator merges the wave and runs the **full test run** once, every test in QEMU and on the
-   host. Zero compiler warnings, no skipped tests: a test that cannot do its work fails.
+   map, a **builder** builds the item in its own git worktree, **four checkers** look for bugs independently, each
+   through its own lens (the Linux comparison, safety, tests, upkeep), and a **fixer** checks every finding and fixes
+   the real ones; a second look then checks the fixes.
+3. **Integration**: an integrator merges the wave, checkers look at the merged whole, and the **full test run**
+   runs once, every test in QEMU and on the host. Zero compiler warnings, no skipped tests: a test that cannot do its work fails.
 4. **A version**: the desk builds it and signs it.
 5. **The hardware round** on the real machines.
 
@@ -228,9 +243,18 @@ start, and none of the protocol's checks against Linux's trace failed:
 - a thermal guard was on throughout: it switches the PC off in order, as Linux does, if the card overheats (it did
   not: the hotspot stayed at 61 °C).
 
-What is not there yet: the display side, memory management for the card's VRAM and the path Mesa needs to submit
-work. **The desktop on the RX 9070 XT is the next goal**; until then the Gaming-PC shows the firmware's picture with
-the text console.
+Since then the rest was built the same way, against the recording and then on the real card:
+
+- the card starts at every boot, before the desktop;
+- the **display** (DCN 4.0.1 with its DMUB firmware): the desktop's frames go to the screen by page flips;
+- the card's **memory** (its 16 GB of VRAM and the GTT) and the **job path** Mesa needs, so Mesa's drivers run on it
+  unchanged;
+- **power management** (clock and power gating, GFXOFF) and the card's temperature and power in the journal.
+
+On **25 November** the desktop came up on the RX 9070 XT for the first time. What is still open: a Windows game
+through Proton hangs the card after a few seconds, a few lines under the top bar are drawn wrong, and the card
+still reads from address 0 once after each job (a measurement round is under way to find out which of the queue's
+fields points there).
 
 ## Recent milestones
 
@@ -244,19 +268,28 @@ the text console.
   on the real card: all 16 stages of that day passed, matching Linux.
 - **20 November**: the second run on the real card: all 21 stages, now with the command processor, MES and the ring
   tests.
+- **24 November**: the RX 9070 XT starts at every boot.
+- **25 November**: the first desktop on the RX 9070 XT.
+- **26 November**: Wine on BitsOS, and one map of drive letters for Wine and BitsOS's own windows.
+- **1 December**: Windows rooms, the file view with a Windows look, and one file dialog for every program.
+- **2 December**: memory management that keeps what Linux promises programs, and `sudo`.
+- **3 December**: remote control only through the paired TLS service, full access only from the keyboard.
+- **5 December**: sets of window animations to choose from.
+- **10 December**: the TV block in the top bar.
+- **11 December**: Steam starts on the Gaming-PC; the card's stray writes are gone.
 
 ## Numbers
 
-As of 20 November 2026, for BitsOS V2 (the Rust version, started on 14 October 2026: 37 days). Before it there was a
+As of 12 December 2026, for BitsOS V2 (the Rust version, started on 14 October 2026: 59 days). Before it there was a
 first version in assembly, a dead end because nobody else's programs ran on it.
 
 | | |
 |---|---|
-| Commits | 3,136 in the development repository |
-| Rust code | about 970,000 lines in about 3,500 files, tests included, plus about 142,000 lines of register tables generated from Linux's headers |
-| Tests | 1,695 in-kernel tests, 7,737 host tests, about 200 QEMU scenario scripts |
-| Crates | 68 in `crates/`, 16 of them drivers |
-| Versions | up to version 177, each signed and installable over the network |
+| Commits | 4,319 in the development repository |
+| Rust code | about 1,160,000 lines in about 4,900 files, tests included, plus about 182,000 lines of register tables generated from Linux's headers |
+| Tests | about 1,900 in-kernel tests, about 9,500 host tests, 210 QEMU scenario scripts |
+| Crates | 56 in `crates/`, 16 of them drivers |
+| Versions | up to version 212, each signed and installable over the network |
 | System calls | 278 of 386 (Linux 7.3.1, x86-64) |
 
 ## What does not work (yet)
@@ -266,7 +299,7 @@ So nobody gets the wrong idea:
 - **Two machines.** Other hardware is untested and will very likely not boot or not get far: the desktop needs the
   780M's driver, only a few network cards have a driver, laptops' built-in keyboards and touchpads are not
   supported, and there is no SATA driver.
-- **The RX 9070 XT has no desktop yet**: the card comes up, but nothing is drawn with it.
+- **No games on the RX 9070 XT yet**: the desktop runs on it, but the first game made the card hang.
 - **QEMU shows no desktop.** The desktop draws only on the GPU, and QEMU has no graphics chip BitsOS drives: in a
   window you see the boot screen and then the text console.
 - **No 32-bit Linux programs**, so native 32-bit games do not run (32-bit Windows games through Proton do).
@@ -283,8 +316,8 @@ would miss, and back them up anyway. The easiest way to look at it is the instal
 command, and BitsOS runs in a window without touching any disk. The same installer makes a stick for a real machine
 from a release without building anything (the section after it).
 
-The newest release is **V = `2026-11-20`** (tag `v2026-11-20`); its installers are
-`bitsos-install-2026-11-20-linux-x86_64` and `bitsos-install-2026-11-20-windows-x86_64.exe`. Below, `<V>` stands for
+The newest release is **V = `2026-12-12`** (tag `v2026-12-12`); its installers are
+`bitsos-install-2026-12-12-linux-x86_64` and `bitsos-install-2026-12-12-windows-x86_64.exe`. Below, `<V>` stands for
 the version you downloaded.
 
 What BitsOS does to disks, by design:
@@ -528,7 +561,7 @@ tested on the real machine only and are not in a QEMU image.
 
 ### 2. The full image with the big programs
 
-Brave, LibreOffice, Mesa (RADV and radeonsi), Xwayland, Steam, vkQuake and Cobalt (YouTube TV) are not in this
+Brave, LibreOffice, Mesa (RADV and radeonsi), Xwayland, Steam and vkQuake are not in this
 repository. Each becomes a **stick tree**: a folder `\BITSOS2\<name>\` on the boot volume (`/boot/BITSOS2/<name>`
 when BitsOS runs), made from the build machine's own installed packages or from pinned downloads, with the libraries
 its programs need. The desktop itself (`bitscomp`) runs on the Mesa tree's libraries, so an image without the `mesa`
@@ -547,7 +580,6 @@ lines in `manifest.txt` to the folders your trees are in.
 | `libreoffice` | `user/ports/libreoffice-launcher/scripts/stage-v2.sh` | `stage/libreoffice` | `libreoffice-fresh` installed, its package file still in pacman's cache |
 | `steam` | `user/ports/steam/scripts/stage-v2.sh` | `stage/steam` | Valve's files, downloaded and checked against `user/ports/steam/pins.txt`; the graphics provider from `user/ports/steamrt` |
 | `vkquake` | `user/ports/vkquake/scripts/stage-v2.sh` | `stage/vkquake` | the Mesa stage; vkQuake and SDL2 release tarballs; LibreQuake's free game data |
-| `cobalt` | `user/ports/cobalt-launcher/scripts/stage-v2.sh` | `yt/cobalt/v2-stick/cobalt` | a Cobalt build made beforehand |
 
 Read each script's header before you run it. Downloads are kept in `$V2_DOWNLOADS` (default
 `~/.cache/bitsos-v2/downloads/`) and checked against the SHA-256 the script names; `user/ports/README.md` lists them.
@@ -715,7 +747,7 @@ effect at the next start.
 | `mcp_port` | the remote-control port | `8765` |
 | `boot_confirm_s` | seconds of remote-control answers that confirm a new generation (10 to 86400) | `120` |
 | `sys_keep` | confirmed generations kept on the stick | `5` |
-| `mcp` | guarded. `kernel`: the kernel's plain-HTTP server, the token alone opens everything; `service`: the TLS service with pairing at the keyboard; `both`: both, the service on `mcp_port`+1 | `kernel` |
+| `mcp` | guarded. `service` switches remote control on: the TLS service with pairing at the keyboard. Without the line nothing listens; any other value starts nothing and says so on the boot screen | none (off) |
 | `mcp_confirmer` | guarded. `bitscomp` (a person at the desktop answers the installer's questions) or `test` (a test program answers them; QEMU scenarios only) | `bitscomp` |
 | `nvme_write` | guarded. `on` allows NVMe writes at all, still only through a window (section 6) | off |
 | `nvme_data` | guarded. The data window: `<serial>:<partition GUID>:<first LBA>:<blocks>` | none |
@@ -811,6 +843,11 @@ a driver. Outside the Gaming-PC profile the kernel takes the line away too.
   the musl sysroot's `bwrap`). It is Valve's client, 64-bit only. It unpacks itself to `/data` at the first start,
   and you log in yourself. For Windows games, install Proton from the library's tools. Games need room on `/data`:
   the stick's image holds at most 4 GB.
+- **Programs from the repositories**: the program page (`programme/`) finds, installs and removes them; in a
+  shell `bitspkg install NAME [--with DEP]` (a Zusatz the plan lists comes along and stays on updates),
+  `bitspkg info NAME` (where it came from, who signed it, its size and install dates) and `bitspkg clean [NAME]
+  [--dry-run]` (old versions, unused parts and leftover downloads; with a name also its cache folders, but
+  not while the program runs).
 - **Durchblick**: add an AI provider and its key on the settings page "KI" first (`einstellungen/ki`).
 - **Sound** plays over HDMI or DisplayPort. Start with the volume low; the sound popup on the desktop sets it per
   output.
@@ -851,22 +888,22 @@ The kernel can serve the Model Context Protocol (MCP) over the network, so an ag
 logs, look at the hardware and the screen, run programs and install a new generation. The tools are in `host/mcp/`
 and need Node.js.
 
-**It is off until you set `token=`.** Then, by default (`mcp=kernel`), the kernel serves plain HTTP on port 8765 at
-`/mcp`, with the token as a bearer token. **The token alone opens everything**: programs as root, every file, the
-screen, keys, installs and reboots, and it crosses the network in plain text. Use that only in QEMU or on a network
-you trust completely.
+**It is off until you set `token=` and `mcp=service`** (a guarded key, so you add it by hand). Then the user-space
+service `bitsmcp` serves MCP over mutual TLS on `mcp_port`; plain HTTP carries only the one-time pairing, which you
+confirm at the machine's keyboard. There is no other way in: without `mcp=service` nothing listens.
 
-In QEMU, with a throwaway token in a file `token.txt`:
+In QEMU, with a throwaway token in a file `token.txt`: `--test-pairing` adds `mcp=service` and pairs this build
+tree's test key (`target/xtask/mcp-test`; QEMU images only, every release path refuses such an image):
 
 ```sh
-V2_PKG_OPTIONAL=1 cargo xtask image --name mcp --config-extra "token=$(cat token.txt)"
+V2_PKG_OPTIONAL=1 cargo xtask image --name mcp --test-pairing --config-extra "token=$(cat token.txt)"
 cargo xtask qemu --name mcp --net user --hostfwd 20001:8765 --timeout 1800
-node host/mcp/mcp-call.mjs 127.0.0.1:20001 version --token-file token.txt
-node host/mcp/mcp-call.mjs 127.0.0.1:20001 hw_info '{"section":"cpu"}' --token-file token.txt
+export BITSOS_MCP_STORE="$PWD/target/xtask/mcp-test"
+node host/mcp/mcp-call.mjs 127.0.0.1:20001 version --token-file token.txt --tls auto
+node host/mcp/mcp-call.mjs 127.0.0.1:20001 hw_info '{"section":"cpu"}' --token-file token.txt --tls auto
 ```
 
-**The safer way is `mcp=service`** (a guarded key, so you add it by hand): the user-space service `bitsmcp` serves
-MCP over mutual TLS on `mcp_port`. At every start it prints its key on the console and the mirror:
+On a real machine `bitsmcp` At every start it prints its key on the console and the mirror:
 `bitsmcp: TLS server key sha256 <hex>`.
 
 1. Pair once, from your computer (192.168.100.20 stands for BitsOS's address, which the monitor's `net` shows):

@@ -8,7 +8,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::bus::{Bus, BusError, BusResult, MemWidth, Width};
+use crate::bus::{Bus, BusError, BusResult, Width};
 use crate::membus::MemBus;
 
 type ReadHook<'a> = Box<dyn FnMut(u32) -> Option<u32> + 'a>;
@@ -49,9 +49,6 @@ impl Bus for HookBus<'_> {
         let v = self.mem.read(w, addr)?;
         Ok(self.answer(w, addr, v))
     }
-    fn write(&mut self, w: Width, addr: u32, val: u32) -> BusResult<()> {
-        self.mem.write(w, addr, val)
-    }
     // as FakeDev: the old value is what a read would answer (the hook asked once)
     fn rmw(&mut self, w: Width, addr: u32, clear: u32, set: u32) -> BusResult<()> {
         let old = self.mem.peek(addr, w);
@@ -75,38 +72,9 @@ impl Bus for HookBus<'_> {
             last,
         })
     }
-    fn delay_us(&mut self, us: u32) -> BusResult<()> {
-        self.mem.delay_us(us)
-    }
-    fn cfg_read(&mut self, off: u16) -> BusResult<u32> {
-        self.mem.cfg_read(off)
-    }
-    fn cfg_write(&mut self, off: u16, val: u32) -> BusResult<()> {
-        self.mem.cfg_write(off, val)
-    }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.mem.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.mem.dma_free(addr, size)
-    }
-    fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
-        self.mem.mem_write(w, addr, val)
-    }
-    fn mem_read32(&mut self, addr: u32) -> BusResult<u32> {
-        self.mem.mem_read32(addr)
-    }
     fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> BusResult<()> {
         self.writes.push((addr, data.to_vec()));
         self.mem.mem_write_bytes(addr, data)
     }
-    fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> BusResult<()> {
-        self.mem.mem_read_bytes(addr, out)
-    }
-    fn now_ms(&mut self) -> u64 {
-        self.mem.now_ms()
-    }
-    fn note(&mut self, text: &str) -> BusResult<()> {
-        self.mem.note(text)
-    }
+    crate::forward_bus!(mem: write, delay_us, cfg_read, cfg_write, dma_alloc, dma_free, mem_write, mem_read32, mem_read_bytes, now_ms, note);
 }

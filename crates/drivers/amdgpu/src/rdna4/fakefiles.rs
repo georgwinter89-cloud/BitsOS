@@ -90,26 +90,82 @@ pub fn files() -> Vec<Vec<u8>> {
     // The engines' starts (`ucode_start_addr_lo` @52, `_hi` @56) are chosen so that Linux's arithmetic gives the
     // program counters of its trace (0xc00 and 0x1c000, init.txt lines 9157-9158): synthetic like the rest.
     // Their `ucode_version`s (@16) are the stick's of 18.11. (amdgpu_firmware_info: PFP 0xc94, ME 0xc26, MEC 0xda2),
-    // which turn the cleaner shader on and with it MES's CHANGE_CONFIG (gfx_v12_0.c:1450-1458).
-    let gfx = |seed, version| file(2, 0, 60, 8192 + 2048, seed, None, &[(16, version), (36, 8192), (40, ARRAY), (44, 2048), (48, ARRAY + 8192), (52, 0x3000), (56, 0x7_0000)]);
+    // which turn the cleaner shader on and with it MES's CHANGE_CONFIG (gfx_v12_0.c:1450-1458). Wave 46: every
+    // file's version and the GFX, RLC and SDMA files' feature version (@32) are the stick's too, so INFO's
+    // FW_VERSION answers what Linux answered (amdgpu_firmware_info.txt of 18.11.), SDMA's feature apart.
+    let gfx = |seed, version| file(2, 0, 60, 8192 + 2048, seed, None, &[(16, version), (32, 29), (36, 8192), (40, ARRAY), (44, 2048), (48, ARRAY + 8192), (52, 0x3000), (56, 0x7_0000)]);
     alloc::vec![
-        file(3, 0, 44, 4096, 0x10, None, &[(40, 4096)]),
+        // SDMA's feature version stays 0 (the stick's is 0x40798e96): from 20 on the stage frames a counted NOP,
+        // and the stage's tests and the measurement fixture hold the plain one.
+        file(3, 0, 44, 4096, 0x10, None, &[(16, 0x79_8E96), (40, 4096)]),
         gfx(0x20, 0xC94),
         gfx(0x30, 0xC26),
         gfx(0x40, 0xDA2),
         // MES: both pipes start at `mes_uc_start_addr` (@56, @60), chosen so that Linux's arithmetic gives the
         // trace's program counter 0xfc001400 and high word 0x3fffffff (init.txt lines 9505-9506).
         file(1, 0, 64, 4096 + 1024, 0x60, None, &[(36, 4096), (40, ARRAY), (48, 1024), (52, ARRAY + 4096), (56, 0xF000_5000), (60, 0xFFFF_FFFF)]),
-        file(1, 0, 48, 2048 + 1024, 0x70, None, &[(32, 2048), (40, 1024)]),
+        file(1, 0, 48, 2048 + 1024, 0x70, None, &[(16, 0x0C30_2B00), (32, 2048), (40, 1024)]),
         file(2, 2, 172, 4096 + 2 * 256 + 2 * 1024, 0x80, Some(4096), &[
+            (16, 0xBE_7DA0), (32, 1000),
             (72, 0), (76, ARRAY), (80, 0), (84, ARRAY),
             (116, 0), (120, ARRAY + 4096), (132, 256), (136, ARRAY + 4096), (148, 256), (152, ARRAY + 4352),
             (156, 1024), (160, ARRAY + 4608), (164, 1024), (168, ARRAY + 5632),
         ]),
         file(2, 0, 64, 4096, 0x90, None, &[]),
-        file(1, 0, 32, 12288, 0xB0, None, &[]),
-        file(1, 0, 40, 8192 + 1024, 0xC0, None, &[(32, 8192), (36, 1024)]),
+        file(1, 0, 32, 12288, 0xB0, None, &[(16, 0x0910_D021)]),
+        dmcub(),
     ]
+}
+
+/// The DMUB's file as the real one is laid out (read 20.11. from /lib/firmware, nothing copied): no BSS part, the
+/// meta block in the instruction part 4 bytes before its PSP footer (`dmub_get_fw_meta_info`'s combined place,
+/// `i` = 4), with the real file's sizes and version in it; the instruction part itself 8192 made-up bytes.
+pub fn dmcub() -> Vec<u8> {
+    let mut b = file(1, 0, 40, 8192 + 1024, 0xC0, None, &[(16, 0x0A00_5000), (32, 8192), (36, 0)]);
+    let meta = ARRAY as usize + 8192 - super::dmubfw::PSP_FOOTER as usize - 4 - 64;
+    for (i, w) in [super::dmubfw::META_MAGIC, 107_072, 65_552, 0x0A00_5000, 1, 1280].iter().enumerate() {
+        // magic, fw_region_size, trace_buffer_size, fw_version, dal_fw (a byte, then 3 of padding), shared_state_size
+        b[meta + 4 * i..meta + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    b
+}
+
+/// The card's VBIOS as the ACPI table VFCT hands it to Linux: 0xe600 bytes (the trace's CW3 top, 0x8300e600), an
+/// ATOM BIOS by Linux's check (0x55 0xAA, the header's place at 0x48, "ATOM" 4 bytes into it); the rest made up.
+pub const VBIOS_BYTES: usize = 0xe600;
+
+pub fn vbios() -> Vec<u8> {
+    let mut b: Vec<u8> = (0..VBIOS_BYTES).map(|i| (i as u8).wrapping_mul(13) | 1).collect();
+    b[..2].copy_from_slice(&[0x55, 0xAA]);
+    b[0x48..0x4a].copy_from_slice(&0x0100u16.to_le_bytes());
+    b[0x104..0x108].copy_from_slice(b"ATOM");
+    b
+}
+
+/// The ACPI table VFCT with one image for the card at 04:00.0 (`UEFI_ACPI_VFCT`, `VFCT_IMAGE_HEADER`,
+/// atombios.h:9265-9296), and a last header of no image as the real table of 59012 bytes ends with one.
+pub fn vfct_with(image: &[u8], bus: u8, device: u16) -> Vec<u8> {
+    let mut t = alloc::vec![0u8; 0x4c];
+    t[..4].copy_from_slice(b"VFCT");
+    t[0x34..0x38].copy_from_slice(&0x4cu32.to_le_bytes());
+    for (bus, len) in [(bus, image.len() as u32), (0, 0)] {
+        let mut h = [0u8; 0x1c];
+        h[0] = bus;
+        h[0xc..0xe].copy_from_slice(&0x1002u16.to_le_bytes());
+        h[0xe..0x10].copy_from_slice(&device.to_le_bytes());
+        h[0x18..0x1c].copy_from_slice(&len.to_le_bytes());
+        t.extend_from_slice(&h);
+        if len != 0 {
+            t.extend_from_slice(image);
+        }
+    }
+    let len = t.len() as u32;
+    t[4..8].copy_from_slice(&len.to_le_bytes());
+    t
+}
+
+pub fn vfct() -> Vec<u8> {
+    vfct_with(&vbios(), 4, 0x7550)
 }
 
 /// How many of `linux_images()` Linux loads before AUTOLOAD_RLC: up to RLC_G.
@@ -176,6 +232,8 @@ impl Stick {
         for ((name, _), b) in crate::rdna4::fwlist::FILES.iter().zip(files()) {
             m.insert(stick_path(name), b);
         }
+        // Not a file of the stick: the firmware's ACPI table, which the stages' source hands out under this name.
+        m.insert(String::from(crate::rdna4::vfct::PATH), vfct());
         Stick(m)
     }
 }

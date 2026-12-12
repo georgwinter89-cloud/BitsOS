@@ -77,7 +77,13 @@ impl Opts {
                 let f = f.map(PathBuf::from).unwrap_or_else(|| root.join("stick.id"));
                 match std::fs::read(&f) {
                     Ok(b) => (Some(gate::parse_id(&b).ok_or_else(|| format!("stick: {} holds no stick ID (32 hex digits)", f.display()))?), f.display().to_string()),
-                    Err(_) => (None, format!("{} (missing)", f.display())),
+                    // Not there or not readable: no record, so the identity step refuses; a read error is reported.
+                    Err(e) => {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            warn(&format!("stick: cannot read {}", f.display()), &e);
+                        }
+                        (None, format!("{} (missing)", f.display()))
+                    }
                 }
             }
         };
@@ -140,9 +146,10 @@ pub fn cmd_stick(root: &Path, mut a: Args) -> Result<(), String> {
     let Some(o) = prepare(root, &mut a, &mut build_bundle)? else { return Ok(()) };
     run(&gate::HostProbe, &o, &mut |prompt: &str| {
         print!("{prompt}");
-        let _ = std::io::stdout().flush();
+        report(std::io::stdout().flush(), || "the question".into());
+        // An empty answer (end of input, or input that cannot be read) is no "J": the run is cancelled.
         let mut l = String::new();
-        let _ = std::io::stdin().lock().read_line(&mut l);
+        report(std::io::stdin().lock().read_line(&mut l), || "the answer".into());
         l
     })
 }
@@ -189,7 +196,8 @@ fn tree_dir(root: &Path, dir: &Path) -> Result<PathBuf, String> {
     let mut real = std::fs::canonicalize(base).map_err(|e| format!("{}: {e}", base.display()))?;
     real.extend(tail.iter().rev());
     let repo = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let target = std::fs::canonicalize(repo.join("target")).unwrap_or_else(|_| repo.join("target"));
+    // No target/ yet: its plain path.
+    let target = report_absent(std::fs::canonicalize(repo.join("target")), || "the repository's target folder".into()).unwrap_or_else(|| repo.join("target"));
     if real.starts_with(&repo) && !real.starts_with(&target) {
         return Err(format!("refused: {} lies in the repository; firmware never goes into git (use target/ or a folder outside)", real.display()));
     }
@@ -220,7 +228,7 @@ fn build_bundle(root: &Path, release: bool) -> Result<bundle::Sources, String> {
     let cp = |from: &Path, to: &str| std::fs::copy(from, d.join(to)).map(|_| ()).map_err(|e| format!("{}: {e}", from.display()));
     cp(&art.kernel, "KERNEL")?;
     cp(&art.bitsboot, "BOOTX64.EFI")?;
-    std::fs::write(d.join("INITRD"), crate::image::initrd_bytes_for(root, &art.programs, &art.kernel)?).map_err(|e| e.to_string())?;
+    std::fs::write(d.join("INITRD"), crate::image::initrd_bytes_for(root, &art.programs, &art.stick, &art.kernel)?).map_err(|e| e.to_string())?;
     println!("bundle:   {}", d.display());
     Ok(bundle::Sources::from_dir(&d))
 }
@@ -264,19 +272,7 @@ pub fn run(p: &dyn Probe, o: &Opts, ask: &mut dyn FnMut(&str) -> String) -> Resu
     if !id.same_stick(&first) {
         return Err("refused: the stick changed while the tool waited for its lock. Nothing was written.".into());
     }
-    println!("stick: {}", id.describe());
-    if let Some(b) = &id.forced_bus {
-        println!("stick: WARNING: the stick is on {b}, not USB; accepted because of --force");
-    }
-    let place = if id.id_from_v1 { "\\BITSOS\\STICK.ID (V1's place)" } else { "\\BITSOS2\\STICK.ID" };
-    println!("stick: identity {} in {place} equals the recorded ID ({})", gate::id_hex(&id.id), o.record_src);
-    let loader = match id.loader {
-        Loader::None => "none",
-        Loader::V1 => "V1's loader",
-        Loader::V2 => "V2 bitsboot",
-        Loader::Foreign => "foreign",
-    };
-    println!("stick: \\EFI\\BOOT\\BOOTX64.EFI: {loader}");
+    print_identity(o, &id);
     if o.retire {
         return retire_flow(p, o, id, ask);
     }
@@ -288,7 +284,7 @@ pub fn run(p: &dyn Probe, o: &Opts, ask: &mut dyn FnMut(&str) -> String) -> Resu
         println!("next: --retire-v1 (copies the stick, compares, then removes V1)");
         return Ok(());
     }
-    let st = sys::scan(&id.point)?;
+    let st = sys::scan(&id.point).map_err(gate::refuse)?;
     let (keep, keep_why) = match o.sys_keep {
         Some(k) => (k.max(1), "--sys-keep".to_string()),
         None => sys::sys_keep(&id.point)?,
@@ -309,6 +305,39 @@ pub fn run(p: &dyn Probe, o: &Opts, ask: &mut dyn FnMut(&str) -> String) -> Resu
         return Ok(());
     }
 
+    let pl = plan(o, &id, &st, keep)?;
+    if pl.steps.is_empty() {
+        println!("nothing to write");
+        return Ok(());
+    }
+    print_plan(&pl);
+    if !o.write {
+        println!("DRY RUN: nothing was written. Add --write to write; it asks for J first.");
+        return Ok(());
+    }
+    write_plan(p, o, &id, &st, &pl, ask)
+}
+
+/// Who the stick is and what boots it.
+fn print_identity(o: &Opts, id: &Ident) {
+    println!("stick: {}", id.describe());
+    if let Some(b) = &id.forced_bus {
+        println!("stick: WARNING: the stick is on {b}, not USB; accepted because of --force");
+    }
+    let place = if id.id_from_v1 { "\\BITSOS\\STICK.ID (V1's place)" } else { "\\BITSOS2\\STICK.ID" };
+    println!("stick: identity {} in {place} equals the recorded ID ({})", gate::id_hex(&id.id), o.record_src);
+    let loader = match id.loader {
+        Loader::None => "none",
+        Loader::V1 => "V1's loader",
+        Loader::V2 => "V2 bitsboot",
+        Loader::Foreign => "foreign",
+    };
+    println!("stick: \\EFI\\BOOT\\BOOTX64.EFI: {loader}");
+}
+
+/// The steps the options ask for on the stick as `st` found it, in the order unpin, confirm, bundle, config,
+/// firmware, prune; its notes printed.
+fn plan<'a>(o: &Opts, id: &'a Ident, st: &sys::SysState, keep: u32) -> Result<sys::Planner<'a>, String> {
     let bundle = o.bundle.as_ref().map(bundle::load).transpose()?;
     let config = match &o.config {
         Some(f) => {
@@ -330,34 +359,35 @@ pub fn run(p: &dyn Probe, o: &Opts, ask: &mut dyn FnMut(&str) -> String) -> Resu
         println!("stick: the bundle becomes generation {n} ({})", if o.proven { "OK: Reload-proven" } else { "NEW: one try at the next start" });
     }
     if let Some((t, f)) = &config {
-        pl.config(t, f);
+        pl.config(t, f)?;
     }
     for set in &o.firmware {
         let from = crate::firmware::FwFrom { firmware: &o.fw_from.0, licences: &o.fw_from.1 };
         let files = crate::firmware::set_files(&o.root, set, &from)?;
         println!("firmware set {set} (from {}, decompressed):", from.firmware.display());
-        for l in pl.firmware(&files) {
+        for l in pl.firmware(&files)? {
             println!("  {l}");
         }
     }
-    pl.finish(keep);
+    pl.finish(keep)?;
     for n in &pl.notes {
         println!("note: {n}");
     }
-    if pl.steps.is_empty() {
-        println!("nothing to write");
-        return Ok(());
-    }
+    Ok(pl)
+}
+
+fn print_plan(pl: &sys::Planner<'_>) {
     println!("plan:");
     for (i, s) in pl.steps.iter().enumerate() {
         println!("  {:>2}. {s}", i + 1);
     }
     println!("afterwards: {}", pl.st.summary());
     println!("nothing else on the stick changes");
-    if !o.write {
-        println!("DRY RUN: nothing was written. Add --write to write; it asks for J first.");
-        return Ok(());
-    }
+}
+
+/// After the checks (writable, room) and the person's J: the stick looked at again, the steps written and read
+/// back, and the generations compared with the plan.
+fn write_plan(p: &dyn Probe, o: &Opts, id: &Ident, st: &sys::SysState, pl: &sys::Planner<'_>, ask: &mut dyn FnMut(&str) -> String) -> Result<(), String> {
     if id.read_only {
         return Err(format!("refused: {} is mounted read-only. Nothing was written.", id.point.display()));
     }
@@ -369,12 +399,12 @@ pub fn run(p: &dyn Probe, o: &Opts, ask: &mut dyn FnMut(&str) -> String) -> Resu
     if !yes(&ask("Type J and Enter to write, anything else cancels: ")) {
         return Err("cancelled, nothing was written".into());
     }
-    let again = recheck(p, o, &id)?;
-    if sys::scan(&again.point)? != st {
+    let again = recheck(p, o, id)?;
+    if sys::scan(&again.point).map_err(gate::refuse)? != *st {
         return Err("refused: the generations on the stick changed while the question waited. Nothing was written.".into());
     }
     sys::apply(&again.point, &pl.steps)?;
-    let after = sys::scan(&again.point)?;
+    let after = sys::scan(&again.point).map_err(|e| format!("RED: the stick cannot be read back after writing: {e}"))?;
     let looks = |s: &sys::SysState| s.gens.iter().map(|g| (g.number, g.kernel, g.initrd, g.new, g.tried, g.ok)).collect::<Vec<_>>();
     if looks(&after) != looks(&pl.st) || after.staging.is_some() {
         return Err(format!("RED: the stick does not look as planned: {} (planned: {})", after.summary(), pl.st.summary()));

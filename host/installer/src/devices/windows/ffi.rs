@@ -146,13 +146,13 @@ pub fn mount_paths(volume: &str) -> io::Result<Vec<u16>> {
 }
 
 /// The NT device of a volume (`\Device\HarddiskVolume3`).
-pub fn nt_device(volume: &str) -> Option<String> {
-    let name = volume.strip_prefix("\\\\?\\")?.trim_end_matches('\\');
+pub fn nt_device(volume: &str) -> io::Result<String> {
+    let name = volume.strip_prefix("\\\\?\\").ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("{volume} is no volume name")))?.trim_end_matches('\\');
     let w = wide(name);
     let mut buf = [0u16; 512];
     // SAFETY: `w` is NUL-terminated, the buffer valid for its length.
     let n = unsafe { QueryDosDeviceW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-    (n > 0).then(|| from_wide(&buf))
+    if n == 0 { Err(io::Error::last_os_error()) } else { Ok(from_wide(&buf)) }
 }
 
 /// The volume (`\\?\Volume{...}\`) mounted at a root such as `C:\`.
@@ -178,17 +178,19 @@ pub fn windows_root() -> io::Result<(String, String)> {
     Ok((from_wide(&dir), from_wide(&root)))
 }
 
-/// A string (or multi-string) value under HKEY_LOCAL_MACHINE, as raw UTF-16.
-pub fn registry(key: &str, value: &str, multi: bool) -> Option<Vec<u16>> {
+/// A string (or multi-string) value under HKEY_LOCAL_MACHINE, as raw UTF-16. A key or value that is not there is
+/// an error of kind NotFound (ERROR_FILE_NOT_FOUND), as every other code is the error it names.
+pub fn registry(key: &str, value: &str, multi: bool) -> io::Result<Vec<u16>> {
     let (k, v) = (wide(key), wide(value));
     let flags = if multi { RRF_RT_REG_MULTI_SZ } else { RRF_RT_REG_SZ };
+    // RegGetValueW returns its error code instead of setting the thread's last error.
+    let status = |code: i32| if code == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(code)) };
     let mut bytes = 0u32;
     // SAFETY: a size query (no data buffer); the strings are NUL-terminated.
-    if unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), flags, null_mut(), null_mut(), &mut bytes) } != 0 {
-        return None;
-    }
+    status(unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), flags, null_mut(), null_mut(), &mut bytes) } as i32)?;
     let mut buf = vec![0u16; bytes as usize / 2 + 2];
     let mut bytes = (buf.len() * 2) as u32;
     // SAFETY: the buffer is valid for `bytes` bytes.
-    (unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), flags, null_mut(), buf.as_mut_ptr().cast(), &mut bytes) } == 0).then_some(buf)
+    status(unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), flags, null_mut(), buf.as_mut_ptr().cast(), &mut bytes) } as i32)?;
+    Ok(buf)
 }

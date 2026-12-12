@@ -1,7 +1,8 @@
 //! SYS-A: where the program "System" reads, under a root (`/`; host tests point it at a fixture tree). The K1 paths of the measurement contract (Linux's layout, so Linux tools
 //! read the same): cpufreq, hwmon (k10temp, amdgpu, nvme, the package's power), the drm card's busy share and
 //! memory, DMI, USB, block devices. A missing file is a None, never an error: lane SO's kernel side may come later,
-//! and the page starts showing the value the moment the file appears.
+//! and the page starts showing the value the moment the file appears. Any other failure (and a number file that
+//! holds no number) shows the same and is reported once per path (`report::text`).
 
 use std::path::{Path, PathBuf};
 
@@ -27,10 +28,7 @@ impl Root {
     }
 
     pub fn read(&self, p: &str) -> Option<String> {
-        use std::io::Read;
-        let mut s = String::new();
-        std::fs::File::open(self.path(p)).ok()?.take(MAX_FILE).read_to_string(&mut s).ok()?;
-        Some(s)
+        crate::report::text::read(&self.path(p), MAX_FILE)
     }
 
     pub fn line(&self, p: &str) -> Option<String> {
@@ -40,11 +38,13 @@ impl Root {
     }
 
     pub fn num<T: std::str::FromStr>(&self, p: &str) -> Option<T> {
-        self.line(p)?.parse().ok()
+        crate::report::text::shape(p, self.line(p)?.parse().ok())
     }
 
     pub fn list(&self, dir: &str) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(self.path(dir)).map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect()).unwrap_or_default();
+        let path = self.path(dir);
+        // A failing entry is the directory changing while listed; sysfs and procfs names are ASCII.
+        let mut v: Vec<String> = crate::report::text::found(&path, std::fs::read_dir(&path)).map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect()).unwrap_or_default();
         v.sort_by(|a, b| natural(a, b));
         v
     }

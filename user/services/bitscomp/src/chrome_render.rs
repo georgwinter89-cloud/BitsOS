@@ -10,6 +10,7 @@ mod boot_art;
 mod boot_draw;
 mod boot_model;
 mod boot_ring;
+pub mod boot_still;
 #[cfg(test)]
 mod boot_tests;
 pub mod buehne;
@@ -65,7 +66,7 @@ fn cached<'a, L: PartialEq + Clone>(
 impl App {
     /// The output in logical pixels.
     pub fn area_full(&self) -> Rect {
-        let g = self.space.output_geometry(&self.output).unwrap_or_default();
+        let g = self.space.output_geometry(&self.output).expect("the output is mapped with a mode in App::new and never unmapped");
         Rect { x: g.loc.x, y: g.loc.y, w: g.size.w, h: g.size.h }
     }
 
@@ -75,10 +76,11 @@ impl App {
         }
         let inputs = chrome::Inputs {
             size: (self.area_full().w, self.area_full().h),
-            favourites: self.desk.favourites.clone(),
+            favourites: self.fav_shows().into_iter().map(|f| chrome::FavItem { label: f.label, icon: f.icon.is_some() }).collect(),
             workspaces: self.ws_count(),
             minimized: self.ws.minimized.len(),
             reveal: self.desk.reveal.shown,
+            tv: self.tv_label(),
         };
         chrome::layout(&self.theme, &inputs)
     }
@@ -153,8 +155,18 @@ fn put<R: CompRenderer>(renderer: &mut R, buf: &MemoryRenderBuffer, r: Rect, dy:
     out.extend(image_a(renderer, buf, moved, (p.w, p.h), s, alpha));
 }
 
+/// Where the notice line with `text` lies: under the address bar, as wide as its text, at most as the bar (its
+/// drawing and a click on a program's notification both take it from here).
+pub fn notice_rect(ch: &Chrome, t: &crate::theme::Theme, text: &str) -> Rect {
+    let a = ch.address;
+    let f = draw::font(t, 13.0, crate::text::Weight::Regular);
+    let w = (chrome::logical_width(&f, text, t.scale) + 24).min(a.w);
+    Rect { x: a.x, y: a.y + a.h + 8, w, h: 30 }
+}
+
 /// The notice and the address suggestions, topmost first: they lie over everything, floating windows too (WY-5c).
-pub fn over<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompElement<R>> {
+/// `held` gets the notice card while the animation set draws its way in (`animset::app::holds`).
+pub fn over<R: CompRenderer>(app: &mut App, renderer: &mut R, held: &mut Vec<crate::render::Hidden<R>>) -> Vec<CompElement<R>> {
     let t = app.theme.clone();
     let s = t.scale;
     let now = crate::pacer::now();
@@ -168,6 +180,8 @@ pub fn over<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompElement
     out.extend(app.prog_note_elements(renderer));
     // C (12.11.): the list of minimised windows behind "+N", over the stage.
     out.extend(app.min_list_elements(renderer));
+    // Wave 70 (TB): the TV item's list of free times, or its tooltip.
+    out.extend(app.tv_elements(renderer));
     // DB4: the habit hint with its "Rückgängig".
     out.extend(app.habit_hint_elements(renderer));
     // VB-1: the confirmation card.
@@ -175,13 +189,26 @@ pub fn over<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompElement
     let put = |renderer: &mut R, buf: &MemoryRenderBuffer, r: Rect, dy: f32, out: &mut Vec<CompElement<R>>| {
         put(renderer, buf, r, dy, s, alpha, out)
     };
-    if let Some((text, _)) = app.desk.notice.clone() {
-        let a = ch.address;
-        let f = draw::font(&t, 13.0, crate::text::Weight::Regular);
-        let w = (chrome::logical_width(&f, &text, s) + 24).min(a.w);
-        let r = Rect { x: a.x, y: a.y + a.h + 8, w, h: 30 };
+    if let Some(text) = app.desk.notice.as_ref().map(|n| n.text.clone()) {
+        let r = notice_rect(&ch, &t, &text);
+        // AS-1: the set's notice event over its card (drawing the card itself while it comes in).
+        let card = crate::animset::app::px(app, r);
+        let set = crate::animset::app::notice(app, Some((card, &text)));
         let buf = cached(&mut app.images.notice, &(text.clone(), r, tg), |(tx, r, _)| draw::notice(tx, *r, &t));
-        put(renderer, buf, r, 0.0, &mut out);
+        match set {
+            Some(e) if crate::animset::app::holds(&e) => {
+                let mut card = Vec::new();
+                put(renderer, buf, r, 0.0, &mut card);
+                held.push(crate::render::Hidden { key: e.key, elements: card });
+                out.push(e.into());
+            }
+            set => {
+                out.extend(set.map(CompElement::from));
+                put(renderer, buf, r, 0.0, &mut out);
+            }
+        }
+    } else {
+        out.extend(crate::animset::app::notice(app, None).map(CompElement::from));
     }
     if let Some(e) = app.desk.edit.clone() {
         let items = app.suggestions();
@@ -235,12 +262,13 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
         hover,
         context: None,
         library: app.lib.open,
+        tv: app.tv_shown().map(|s| (s, app.tv.list_open)),
     };
-    // The busy ring's step: the same for both rings; asks for the next step's frame only while it moves.
+    // AS-1: the ring's dash and core are the animation set's where it draws the ring, else the still look's.
     let ring = app.desk.ring;
-    let step = app.status.ring.shown(crate::ring::sprite_moves(ring), now, &t);
-    let rl = RingLook { rect: ch.ring, ring, step, size: draw::TOP_RING, theme: tg };
-    out.extend(fx::ring(app, "ring-top", ch.ring, draw::TOP_RING, ring, -glide).map(CompElement::from));
+    let core = crate::animset::app::drawer(app, crate::animset::Part::RingTop).is_none();
+    let rl = RingLook { rect: ch.ring, ring, core, size: draw::TOP_RING, theme: tg };
+    out.extend(crate::animset::parts::ring(app, crate::animset::Part::RingTop, ch.ring, draw::TOP_RING, -glide).map(CompElement::from));
     let rbuf = cached(&mut app.images.top_ring, &rl, |l| draw::ring_sprite(l, &t));
     put(renderer, rbuf, ch.ring, -glide, &mut out);
     let buf = cached(&mut app.images.top, &look, |l| draw::top(l, &t));
@@ -251,7 +279,7 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
             Some(Part::Fav(i)) => Some(i),
             _ => None,
         };
-        let look = FavLook { chrome: ch.clone(), theme: tg, items: app.desk.favourites.clone(), hover: fh };
+        let look = FavLook { chrome: ch.clone(), theme: tg, items: app.fav_shows(), hover: fh };
         let buf = cached(&mut app.images.favs, &look, |l| draw::favs(l, &t));
         put(renderer, buf, bar, -glide, &mut out);
     }
@@ -263,8 +291,9 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
     // A revealed bar lies over the tiles: it comes before (above) the start page and the tiles.
     if let Some(r) = ch.side {
         let rr = draw::side_ring_rect(r);
-        out.extend(fx::ring(app, "ring-side", rr, draw::SIDE_RING, ring, 0.0).map(CompElement::from));
-        let rl = RingLook { rect: rr, ring, step, size: draw::SIDE_RING, theme: tg };
+        out.extend(crate::animset::parts::ring(app, crate::animset::Part::RingSide, rr, draw::SIDE_RING, 0.0).map(CompElement::from));
+        let core = crate::animset::app::drawer(app, crate::animset::Part::RingSide).is_none();
+        let rl = RingLook { rect: rr, ring, core, size: draw::SIDE_RING, theme: tg };
         let rbuf = cached(&mut app.images.side_ring, &rl, |l| draw::ring_sprite(l, &t));
         put(renderer, rbuf, rr, 0.0, &mut out);
         let conv = app.assist_look();
@@ -290,7 +319,8 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompEle
         let minimized = app.ws.minimized.iter().map(|m| crate::minimize::label(&m.win)).collect();
         let closable = (0..app.ws_count()).map(|i| app.ws_closable(i)).collect();
         let more_open = app.desk.min_list.open;
-        let look = ListLook { chrome: ch.clone(), theme: tg, entries, minimized, active: app.desk.active, hover, closable, more_open, home_lit: app.start_shown() };
+        let kinds = app.desk.kinds.clone();
+        let look = ListLook { chrome: ch.clone(), theme: tg, entries, kinds, minimized, active: app.desk.active, hover, closable, more_open, home_lit: app.start_shown() };
         let buf = cached(&mut app.images.list, &look, |l| draw::list(l, &t));
         put(renderer, buf, ch.list, 0.0, &mut out);
         out.extend(fx::bar(app, "bar-list", ch.list).map(CompElement::from));

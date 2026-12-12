@@ -120,6 +120,7 @@ impl Ctl for Dev {
         // call; an ELEM_LIST's `pids` pointer points at a live buffer of at least `space` ids (checked above).
         // The kernel reads and writes only within those sizes.
         let r = unsafe { libc::ioctl(self.0.as_raw_fd(), cmd as _, arg.as_mut_ptr()) };
+        // last_os_error always carries the errno; EINVAL only satisfies the type.
         if r < 0 { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(EINVAL)) } else { Ok(()) }
     }
 }
@@ -222,15 +223,42 @@ pub fn set_volume(c: &mut dyn Ctl, pct: u8) -> Result<u8, String> {
     Ok(pct_of(v.first().copied().unwrap_or(i.min), &i))
 }
 
-/// Whether headphones are in the jack (the card's "Headphone Jack"); None without that control.
+/// A jack question the card refuses; asked at every look of the sofa, so said once per change.
+static JACK_FAILED: crate::report::Latch = crate::report::Latch::new();
+
+/// Whether headphones are in the jack (the card's "Headphone Jack"); None without that control, and (reported)
+/// when the card refuses the question.
 pub fn jack(c: &mut dyn Ctl) -> Option<bool> {
-    let i = find(c, IFACE_CARD, JACK).ok()?;
-    (i.ty == TYPE_BOOLEAN).then(|| read(c, &i).ok()).flatten().map(|v| v.first().copied().unwrap_or(0) != 0)
+    let asked = list(c).and_then(|l| match l.into_iter().find(|(_, i, n)| *i == IFACE_CARD && n == JACK) {
+        Some((numid, ..)) => info(c, numid).map(Some),
+        None => Ok(None),
+    });
+    let i = match asked {
+        Ok(i) => i?,
+        Err(e) => {
+            JACK_FAILED.fail("", "sound.jack_failed", || format!("err={}", svcevents::q(&e)));
+            return None;
+        }
+    };
+    if i.ty != TYPE_BOOLEAN {
+        return None;
+    }
+    match read(c, &i) {
+        Ok(v) => {
+            JACK_FAILED.works("");
+            Some(v.first().copied().unwrap_or(0) != 0)
+        }
+        Err(e) => {
+            JACK_FAILED.fail("", "sound.jack_failed", || format!("err={}", svcevents::q(&e)));
+            None
+        }
+    }
 }
 
 /// The control devices of `dir` (`controlC<n>`, by n).
 pub fn cards(dir: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
+    // No /dev/snd: no card; other entries there (pcmC0D0p, timer) are no control devices.
+    let mut v: Vec<(u32, PathBuf)> = crate::report::text::found(dir, std::fs::read_dir(dir))
         .map(|d| d.flatten().filter_map(|e| Some((e.file_name().to_str()?.strip_prefix("controlC")?.parse().ok()?, e.path()))).collect())
         .unwrap_or_default();
     v.sort();
@@ -372,7 +400,8 @@ pub struct FileEmu {
 impl FileEmu {
     pub fn open(path: &Path) -> FileEmu {
         let mut emu = Emu::bitsos();
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+        // No file yet: the fake card starts with its defaults.
+        let text = crate::report::text::read(path, u64::MAX).unwrap_or_default();
         for l in text.lines().take(64) {
             let Some((n, v)) = l.split_once('=') else { continue };
             if let Some(e) = emu.elems.iter_mut().find(|e| e.name == n.trim()) {
@@ -395,7 +424,8 @@ impl Ctl for FileEmu {
     fn ioctl(&mut self, cmd: u64, arg: &mut [u8], pids: Option<&mut [u8]>) -> Result<(), i32> {
         self.emu.ioctl(cmd, arg, pids)?;
         if cmd == CTL_ELEM_WRITE {
-            self.save().map_err(|e| e.raw_os_error().unwrap_or(5))?;
+            // An error without an errno is EIO, as the kernel says for a failed write.
+            self.save().map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
         }
         Ok(())
     }
@@ -404,6 +434,24 @@ impl Ctl for FileEmu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A card that answers no ioctl.
+    struct Broken;
+    impl Ctl for Broken {
+        fn ioctl(&mut self, _: u64, _: &mut [u8], _: Option<&mut [u8]>) -> Result<(), i32> {
+            Err(libc::EIO)
+        }
+    }
+
+    #[test]
+    fn a_card_that_refuses_the_jack_question_reads_as_no_jack_and_is_reported() {
+        let c = crate::report::tests::capture();
+        assert_eq!(jack(&mut Broken), None);
+        assert_eq!(jack(&mut Emu::bitsos()).is_some(), true, "a card that answers clears it");
+        assert_eq!(jack(&mut Broken), None);
+        let said = crate::report::tests::lines(&c);
+        assert!(!said.is_empty() && said.iter().all(|l| l.starts_with("bitscomp sound.jack_failed err=")), "{said:?}");
+    }
 
     #[test]
     fn the_ioctl_numbers_are_linuxs() {

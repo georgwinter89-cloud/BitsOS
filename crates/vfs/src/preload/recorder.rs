@@ -9,6 +9,7 @@
 
 use super::ranges::Ranges;
 use super::record::{FileRec, Ident};
+use crate::index::NoRoom;
 use alloc::vec::Vec;
 
 /// What a session keeps of an opened file: in the kernel a weak reference to its inode (the inode's memory, and
@@ -58,8 +59,7 @@ pub struct Taken<K>(Session<K>);
 
 impl<K: Keep> Taken<K> {
     /// Ok(None): the session was cleared. Err: no memory to hand it over (it is dropped).
-    #[allow(clippy::result_unit_err)]
-    pub fn into_finished(self) -> Result<Option<Finished>, ()> {
+    pub fn into_finished(self) -> Result<Option<Finished>, NoRoom> {
         let mut s = self.0;
         if s.discard {
             return Ok(None);
@@ -68,7 +68,7 @@ impl<K: Keep> Taken<K> {
         s.files.sort_unstable_by_key(|f| f.first_fill);
         let mut files = Vec::new();
         if files.try_reserve_exact(s.files.len()).is_err() {
-            return Err(());
+            return Err(NoRoom);
         }
         for f in s.files {
             if !f.ranges.is_empty()

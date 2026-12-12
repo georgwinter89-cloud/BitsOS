@@ -11,9 +11,13 @@ use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// Nothing here panics under these locks (a push, a clone, a write), and the data stays whole either way.
+use crate::report::lock;
+
 /// The kernel's step list with its marks.
 const KERNEL: &str = "/proc/bitsos/boot";
 
+/// Its own handle: the marks are `bitscomp: boot.*` lines at Info on stderr and here, not event lines (`report`).
 static KMSG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 static T0_MS: AtomicU64 = AtomicU64::new(0);
 static MARKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
@@ -28,7 +32,15 @@ pub fn now_ms() -> u64 {
 pub fn begin() {
     let t0 = now_ms();
     T0_MS.store(t0, Ordering::Release);
-    *lock(&KMSG) = std::fs::OpenOptions::new().write(true).open("/dev/kmsg").ok();
+    *lock(&KMSG) = match std::fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+        Ok(f) => Some(f),
+        // Not root (a `--user` or host start), or no kernel log: the marks go to stderr only.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound) => None,
+        Err(e) => {
+            crate::report::error("boot.kmsg_unopened", e);
+            None
+        }
+    };
     lock(&MARKS).push(("start".to_string(), t0));
 }
 
@@ -76,6 +88,17 @@ pub fn kernel_marks(text: &str) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// The kernel's step list as read: no such file off BitsOS (the host) is no kernel marks; another error is said and
+/// also gives none.
+fn kernel_text(read: std::io::Result<String>) -> String {
+    read.unwrap_or_else(|e| {
+        if !crate::report::not_found(&e) {
+            crate::report::error("boot.kernel_marks_unread", e);
+        }
+        String::new()
+    })
+}
+
 /// The summary line: the first picture's time and the renderer, then every mark in time order.
 pub fn summary_line(frame_ms: u64, renderer: &str, kernel: &[(String, u64)], own: &[(String, u64)]) -> String {
     let mut all: Vec<&(String, u64)> = kernel.iter().chain(own.iter()).collect();
@@ -93,7 +116,8 @@ fn summary(renderer: &str) {
         return;
     }
     let frame = get("frame").unwrap_or_else(now_ms);
-    let kernel = kernel_marks(&std::fs::read_to_string(KERNEL).unwrap_or_default());
+    let text = kernel_text(std::fs::read_to_string(KERNEL));
+    let kernel = kernel_marks(&text);
     let own = lock(&MARKS).clone();
     let line = summary_line(frame, renderer, &kernel, &own);
     say(&line);
@@ -114,13 +138,11 @@ pub fn ctl(words: &[&str]) -> Option<Result<String, String>> {
 pub fn say(text: &str) {
     eprintln!("bitscomp: {text}");
     if let Some(f) = lock(&KMSG).as_mut() {
-        // One write, one record (crates/vfs-sys kmsg.rs): `<6>` is Info.
-        let _ = f.write_all(format!("<6>bitscomp: {text}\n").as_bytes());
+        // One write, one record (crates/vfs-sys kmsg.rs): `<6>` is Info. The line is on stderr already, so a refused
+        // write is said once (the marks are few).
+        static WRITE: crate::report::Latch = crate::report::Latch::new();
+        WRITE.check("boot.mark_unlogged", f.write_all(format!("<6>bitscomp: {text}\n").as_bytes()));
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -145,5 +167,17 @@ mod tests {
         let big: Vec<(String, u64)> = k.iter().chain(own.iter()).map(|(n, _)| (n.clone(), 999_999)).collect();
         let long = format!("bitscomp: {}", summary_line(999_999, "gles", &big, &[]));
         assert!(long.len() <= 240, "{} bytes: {long}", long.len());
+    }
+
+    #[test]
+    fn an_unreadable_step_list_gives_no_kernel_marks_and_is_said() {
+        use std::io::{Error, ErrorKind};
+        let c = crate::report::tests::capture();
+        let said = || crate::report::tests::lines(&c).iter().filter(|l| l.starts_with("bitscomp boot.kernel_marks_unread ") && l.contains("wy-test-kernel")).count();
+        assert_eq!(kernel_text(Ok("mark a 1\n".into())), "mark a 1\n");
+        assert_eq!(kernel_text(Err(Error::new(ErrorKind::NotFound, "wy-test-kernel"))), "");
+        assert_eq!(said(), 0, "no step list (the host) is no error");
+        assert_eq!(kernel_text(Err(Error::new(ErrorKind::PermissionDenied, "wy-test-kernel"))), "");
+        assert_eq!(said(), 1);
     }
 }

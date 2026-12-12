@@ -44,6 +44,8 @@ linux = { package = "uapi", path = "../../uapi" }
 # GP-GPU1: the RX 9070 XT's measured facts and its pure rules (blob place and acceptance, the card with the picture,
 # firmware names, the never-send lists).
 rdna4-core = { path = "../rdna4-core" }
+# Wave 45 (DR): the RX 9070 XT's display registers (DCN 4.0.1), for the read-only take-over.
+dcn401-regs = { path = "../../dcn401-regs" }
 # Wave 44: the orderly power-off the RX 9070 XT's software CTF check calls (Linux's `orderly_poweroff(true)`).
 platform = { path = "../../platform" }
 

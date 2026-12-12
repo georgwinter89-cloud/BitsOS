@@ -1,7 +1,7 @@
 //! A tiny OpenPGP signer for the verifier's tests: Ed25519 keys (v4 legacy 22, v4 and v6 algorithm 27) from fixed
 //! seeds, user IDs, certifications, subkey bindings with back signatures, revocations and data signatures. It
 //! writes the packets the way RFC 9580 describes them, independently of the verifier's own writer-free code.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary that includes this module uses a part of it")]
 
 use bitspkg::pgp::key::Key;
 use bitspkg::pgp::keyring::{Source, uid_hashed};
@@ -240,22 +240,6 @@ impl std::io::Read for Gen {
             *b = Gen::byte(self.pos + k as u64);
         }
         self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-/// A reader over any other that records the largest read it was asked for and the bytes it gave.
-pub struct Counting<R> {
-    pub inner: R,
-    pub max_req: usize,
-    pub total: u64,
-}
-
-impl<R: std::io::Read> std::io::Read for Counting<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.max_req = self.max_req.max(buf.len());
-        let n = self.inner.read(buf)?;
-        self.total += n as u64;
         Ok(n)
     }
 }

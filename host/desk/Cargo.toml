@@ -1,0 +1,13 @@
+[package]
+name = "desk"
+version = "0.1.0"
+edition = "2024"
+description = "The desk's scripts (host/desk/*.sh) and their one Rust part: whether fixes after a gate changed product code"
+publish = false
+
+[[bin]]
+name = "desk"
+path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -80,6 +80,8 @@ pub(crate) struct Vol {
     /// Page holding the record (0: not written yet).
     pub rec_page: u64,
     pub dirty: bool,
+    /// A snapshot of it was taken and nothing changed it since: its first change is logged (`note_change`).
+    pub unchanged_since_snap: bool,
 }
 
 pub struct Pool {
@@ -133,6 +135,8 @@ pub struct Pool {
     /// BL-2: grows before chunks or pages freed by a commit can be given out again (`release`); a read that mapped
     /// its chunks under the pool lock and read them without it is still good if this did not move meanwhile.
     reuse: Arc<AtomicU64>,
+    /// Where the open's time goes (prefetch.rs `OpenTime`), counted only while it walks the trees.
+    pub(crate) open_time: crate::prefetch::OpenTime,
 }
 
 /// The device barriers this pool asked for (cache flushes and FUA writes: on a USB stick without DPOFUA and on an
@@ -279,6 +283,7 @@ impl Pool {
             io: Arc::new(Barriers::default()),
             window: None,
             reuse: Arc::new(AtomicU64::new(0)),
+            open_time: crate::prefetch::OpenTime::default(),
         })
     }
 
@@ -449,8 +454,11 @@ impl Pool {
         }
         self.meta_of(p)?;
         let mut data = zeroed(PAGE)?;
+        let t0 = self.open_time.start();
         self.io_read(p * PAGE as u64, &mut data, IoPriority::Normal)?;
+        let t1 = self.open_time.io(t0, 0);
         layout::verify(&data, p)?;
+        self.open_time.check(t1);
         self.evict();
         self.cache.insert(p, CPage { data, dirty: false });
         Ok(())

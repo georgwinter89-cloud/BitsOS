@@ -387,7 +387,11 @@ impl Drop for ToolRun<'_> {
 
 /// The GPU function as libdrm finds it below /sys (PC's PCI view holds its files).
 pub fn pci_identity(g: &crate::gpu::Gpu) -> Option<PciIdentity> {
-    let f = g.regs.pci();
+    pci_identity_of(g.regs.pci())
+}
+
+/// The same for any GPU function the PCI scan found (wave 46: the RX 9070 XT's node too).
+pub fn pci_identity_of(f: &pci::PciFunction) -> Option<PciIdentity> {
     let nodes = pci::tree();
     let i = nodes.iter().position(|n| n.loc == f.loc())?;
     Some(PciIdentity {

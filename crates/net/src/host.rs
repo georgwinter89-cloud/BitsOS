@@ -104,6 +104,10 @@ impl UdpSocket for U {
         self.0.set_read_timeout(dur(t)).map_err(conv)?;
         self.0.recv_from(buf).map(|(n, a)| (n, from_std(a))).map_err(conv)
     }
+    /// The host kernel has taken a datagram when its `send_to` returns.
+    fn queued_bytes(&self) -> usize {
+        0
+    }
 }
 
 impl KSocket for StdSockets {

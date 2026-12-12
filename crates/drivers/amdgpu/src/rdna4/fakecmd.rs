@@ -172,6 +172,11 @@ impl Model {
                 if n == 0 && self.sdma.any_on() {
                     return Err(String::from("LOAD_IP_FW of the SMU's firmware while a copy engine's ring is on: Linux loads it over engines that ran only at a resume, after its fini stopped them (sdma_v7_0_hw_fini, sdma_v7_0.c:1422-1434)"));
                 }
+                // ... and the DMUB's program over a DMUB the driver wrote: Linux stops it first (GPINT STOP_FW,
+                // dmub_dcn401.c:79-97); the trace shows the load holding the DMUB in reset only over the VBIOS's.
+                if *ty == 51 && !self.dmub.written.is_empty() {
+                    return Err(String::from("LOAD_IP_FW of the DMUB's program over a DMUB the driver started: Linux stops it first with GPINT STOP_FW (dmub_dcn401.c:79-97)"));
+                }
                 if a[2] as usize != bytes.len() || !self.psp_may_have(addr, u64::from(a[2])) {
                     return Err(format!("LOAD_IP_FW type {ty}: {} bytes at {addr:#x}", a[2]));
                 }
@@ -185,6 +190,10 @@ impl Model {
                     self.pmfw_reloaded();
                 }
                 self.mes_image_loaded(*ty);
+                // `GFX_FW_TYPE_DMUB`: the DMUB's program is in place and the DMUB held in reset.
+                if *ty == 51 {
+                    self.dmub.psp_load_of(bytes);
+                }
                 Ans { fw_addr: 0x1000 * (n as u64 + 1), ..Ans::default() }
             }
             (Want::Autoload, cmd::AUTOLOAD_RLC) => {

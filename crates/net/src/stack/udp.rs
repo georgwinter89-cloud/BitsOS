@@ -33,16 +33,16 @@ pub struct SmolUdp {
     peers: policy::UdpPeers,
     /// The port is this socket's to give back (a program socket's port belongs to its `PortGuard`).
     owns_port: bool,
-    /// A program's socket (NW-7): smoltcp wakes `inet::READY` through it when a datagram or room arrives.
-    waker: Option<Waker>,
-    /// The same wake object: its change counter lets a waiter skip a look while nothing happened (NW-7 fixer).
-    wake: Option<Arc<SockWake>>,
+    /// A program's socket (NW-7): smoltcp wakes the socket's own queue through it when a datagram or room
+    /// arrives.
+    waker: Option<(Waker, Waker)>,
 }
 
-fn prog_waker(stack: &Stack) -> (Option<Waker>, Option<Arc<SockWake>>) {
+/// The receive and send wakers of a program's socket (`SockWake::wakers`).
+fn prog_waker(stack: &Stack, q: Arc<vfs::poll::PollQueue>) -> Option<(Waker, Waker)> {
     let w = SockWake::new(stack.wakes.clone());
-    w.set_prog(true);
-    (Some(Waker::from(w.clone())), Some(w))
+    w.set_prog(q);
+    Some(w.wakers())
 }
 
 /// A UDP port held in the stack's port table until dropped (NW-5: a program socket bound to 127.0.0.1 holds its
@@ -110,7 +110,7 @@ impl SmolUdp {
             }
             port
         };
-        let u = SmolUdp { stack, port, ip: addr.ip, socks: SpinLock::named("net.udp", Vec::new()), peers: policy::UdpPeers::new(policy::Subject::KERNEL, port), owns_port: true, waker: None, wake: None };
+        let u = SmolUdp { stack, port, ip: addr.ip, socks: SpinLock::named("net.udp", Vec::new()), peers: policy::UdpPeers::new(policy::Subject::KERNEL, port), owns_port: true, waker: None };
         // Dropping `u` gives the port back.
         if u.sync().is_err() && u.socks.lock().is_empty() {
             klog::event!(Warn, "net", "udp.no_memory", port = port; "no memory for the socket buffers");
@@ -119,10 +119,11 @@ impl SmolUdp {
         Ok(u)
     }
 
-    /// A program's UDP socket on the cards (NW-5): `guard`'s port, bound to `ip` (0.0.0.0 or a card's address).
-    pub(crate) fn bind_prog(stack: &'static Stack, ip: Ipv4, guard: &PortGuard, owner: policy::Subject) -> Result<SmolUdp, NetError> {
-        let (waker, wake) = prog_waker(stack);
-        let u = SmolUdp { stack, port: guard.0, ip, socks: SpinLock::named("net.udp", Vec::new()), peers: policy::UdpPeers::new(owner, guard.0), owns_port: false, waker, wake };
+    /// A program's UDP socket on the cards (NW-5): `guard`'s port, bound to `ip` (0.0.0.0 or a card's address);
+    /// `q`: the socket's wait queue.
+    pub(crate) fn bind_prog(stack: &'static Stack, ip: Ipv4, guard: &PortGuard, owner: policy::Subject, q: Arc<vfs::poll::PollQueue>) -> Result<SmolUdp, NetError> {
+        let waker = prog_waker(stack, q);
+        let u = SmolUdp { stack, port: guard.0, ip, socks: SpinLock::named("net.udp", Vec::new()), peers: policy::UdpPeers::new(owner, guard.0), owns_port: false, waker };
         if u.sync().is_err() && u.socks.lock().is_empty() && !stack.iface_list().is_empty() {
             return Err(NetError::NoMemory);
         }
@@ -174,7 +175,7 @@ impl SmolUdp {
                 return Err(NetError::Other);
             }
             if !s.can_send() {
-                if let Some(w) = &self.waker {
+                if let Some((_, w)) = &self.waker {
                     s.register_send_waker(w);
                 }
                 return Ok(false);
@@ -199,16 +200,11 @@ impl SmolUdp {
     }
 
     /// The socket layer's look (its waits and polls): registers the program's waker on every card's socket.
-    /// A program socket's change counter (`Conn::change_seq` for UDP); read before `readable`.
-    pub(crate) fn change_seq(&self) -> Option<u64> {
-        self.wake.as_ref().map(|w| w.seq())
-    }
-
     pub(crate) fn readable(&self) -> bool {
         self.socks.lock().iter().any(|(c, h)| {
             let mut g = c.inner.lock();
             let s = g.sockets.get_mut::<udp::Socket>(*h);
-            if let Some(w) = &self.waker {
+            if let Some((w, _)) = &self.waker {
                 s.register_recv_waker(w);
             }
             s.can_recv()
@@ -340,6 +336,11 @@ impl SmolUdp {
 }
 
 impl UdpSocket for SmolUdp {
+    fn queued_bytes(&self) -> usize {
+        let socks = self.socks.lock().clone();
+        socks.iter().map(|(c, h)| c.inner.lock().sockets.get_mut::<udp::Socket>(*h).send_queue()).sum()
+    }
+
     fn send_to(&self, buf: &[u8], to: SockAddr) -> Result<(), NetError> {
         // A card without its socket (no memory for it yet) answers `NoMemory`, not `Unreachable`.
         let missing = if self.sync().is_err() { NetError::NoMemory } else { NetError::Unreachable };

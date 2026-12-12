@@ -47,7 +47,7 @@ pub fn elf(segs: &[Seg<'_>], entry: u64) -> Vec<u8> {
 }
 
 /// A small kernel-like ELF: text (R X) with a recognisable pattern, rodata (R), data (RW) and bss.
-pub fn small_kernel() -> Vec<u8> {
+pub(crate) fn small_kernel() -> Vec<u8> {
     let text: Vec<u8> = (0..5000u32).map(|i| (i * 7 + 1) as u8).collect();
     let rodata: Vec<u8> = (0..300u32).map(|i| (i * 3) as u8).collect();
     let data: Vec<u8> = (0..100u32).map(|i| 0xA0 ^ i as u8).collect();

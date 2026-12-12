@@ -217,7 +217,8 @@ pub fn bottom(l: &BottomLook, t: &Theme, area: Rect) -> Canvas {
             Some(x) => crate::min_row::close_mark(&mut c, p.b(*x), on_x, t),
             None => {
                 let side = 16.0 * kk;
-                let ch = l.letters.get(i).copied().unwrap_or('?');
+                // One letter per minimised window (`min_items_shown`), and the chips are at most as many.
+                let ch = l.letters[i];
                 crate::min_row::letter(&mut c, Box2 { x: b.x + 10.0 * kk, y: b.y + (b.h - side) / 2.0, w: side, h: side }, ch, t);
             }
         }
@@ -254,7 +255,7 @@ fn feld(c: &mut Canvas, b: Box2, t: &Theme, hover: bool) {
     c.rrect_line(Box2 { x: b.x - kk, y: b.y - kk, w: b.w + 2.0 * kk, h: b.h + 2.0 * kk }, r + kk, kk, alpha(t.accent, if hover { 0.7 } else { 0.45 }));
     let cy = b.y + b.h / 2.0;
     let ix = b.x + 22.0 * kk + 13.0 * kk;
-    // WY-19b: the ring breathes (`fx::plan::feld_ring`).
+    // AS-1: the ring's motion is the animation set's (`animset::parts::feld`).
     c.disc(ix, cy, 3.0 * kk, t.accent);
     let cx = ix + 13.0 * kk + 14.0 * kk;
     c.fill(cx as i32, (cy - 11.0 * kk) as i32, (2.0 * kk).round() as i32, (22.0 * kk) as i32, t.accent);

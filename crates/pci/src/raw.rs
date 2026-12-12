@@ -83,6 +83,8 @@ pub enum Refusal {
     DecodeOff,
     /// The function is not in D0.
     NotD0,
+    /// The SMN index/data pair of AMD's host bridge (config 0x60-0x6F at 00:00.0): every SoC register behind it.
+    SmnWindow,
 }
 
 impl Refusal {
@@ -107,6 +109,7 @@ impl Refusal {
             Refusal::BusMaster => "bus_master",
             Refusal::DecodeOff => "decode_off",
             Refusal::NotD0 => "not_d0",
+            Refusal::SmnWindow => "smn_window",
         }
     }
     /// Whether the refusal is a safety rule (the tool answers `Refused`) rather than a bad argument.
@@ -121,6 +124,7 @@ impl Refusal {
                 | Refusal::BusMaster
                 | Refusal::DecodeOff
                 | Refusal::NotD0
+                | Refusal::SmnWindow
         )
     }
 }
@@ -146,6 +150,7 @@ impl core::fmt::Display for Refusal {
             Refusal::BusMaster => write!(f, "a raw write may switch bus master off but never on (that arms the function's DMA; its driver does it through enable_device)"),
             Refusal::DecodeOff => write!(f, "the function does not decode memory, or a bridge above does not forward this address: the access would reach whatever else decodes it"),
             Refusal::NotD0 => write!(f, "the function is not in D0: it does not answer at its BARs"),
+            Refusal::SmnWindow => write!(f, "config 0x60-0x6F of AMD's host bridge is the SMN index/data pair, the way to every register of the SoC: only BitsOS's own drivers reach it (pci::smn_read, under the configuration lock), never a raw write"),
         }
     }
 }
@@ -227,6 +232,12 @@ pub fn cfg_write_check(nodes: &[Node], idx: usize, space: u16, off: u64, width: 
 }
 
 /// Configuration ranges of `n` no raw write reaches (see the module text), each with its refusal.
+const SMN_HOST: Loc = Loc::new(0, 0, 0, 0);
+/// AMD's vendor id for its CPUs' functions (the Radeon's is `AMD`, 0x1002).
+const AMD_SOC: u16 = 0x1022;
+/// Class 06, subclass 00: a host bridge.
+const HOST_BRIDGE: u32 = 0x0600;
+
 pub fn protected(n: &Node) -> alloc::vec::Vec<(Range<u64>, Refusal)> {
     let a = Refusal::Addresses;
     let mut v = match n.header_type & 0x7F {
@@ -253,6 +264,11 @@ pub fn protected(n: &Node) -> alloc::vec::Vec<(Range<u64>, Refusal)> {
             _ => continue,
         };
         v.push((off..(off + len).min(next_std(off)), Refusal::Interrupts));
+    }
+    // AMD's SMN index (0x60) and data (0x64) with the pair after them that Linux leaves alone too
+    // (arch/x86/kernel/amd_node.c:85-128 `amd_smn_read`/`write` hold `smn_mutex` across both).
+    if n.loc == SMN_HOST && n.vendor == AMD_SOC && n.class >> 8 == HOST_BRIDGE {
+        v.push((0x60..0x70, Refusal::SmnWindow));
     }
     let next_ext = |off: u64| n.ext_caps.iter().map(|c| c.offset as u64).filter(|&o| o > off).min().unwrap_or(0x1000);
     for c in &n.ext_caps {

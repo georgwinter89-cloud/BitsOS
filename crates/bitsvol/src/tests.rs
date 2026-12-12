@@ -11,8 +11,10 @@ use devmodel::block::{BlockDevice, IoPriority::Normal, Snapshots};
 
 mod commit_time;
 mod delete_steps;
+mod first_change;
 mod flush_outside;
 mod lockfree_read;
+mod open_together;
 mod trim;
 mod trim_faults;
 mod window;

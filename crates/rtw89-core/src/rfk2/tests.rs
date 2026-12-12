@@ -287,12 +287,12 @@ fn events_display_and_cap() {
     assert_eq!(text[4], "[TSSI PA K] S0 TSSI report not ready (power 48)");
     assert!(text.iter().all(|t| !t.is_empty()));
     let mut st = Rfk2State::new();
-    st.set_event_cap(2);
+    st.events.set_cap(2);
     for e in all {
         st.push(e);
     }
     assert_eq!(st.events().len(), 2);
-    assert_eq!(st.events_dropped(), 4);
+    assert_eq!(st.events.dropped(), 4);
     assert_eq!(st.take_events()[1], Rfk2Event::TxpwrTrkDefault);
 }
 

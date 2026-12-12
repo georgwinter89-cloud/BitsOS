@@ -10,13 +10,19 @@
 //! - `ul.pkg.libreoffice_sha`: the SHA-256 of the bigger files (90 files, ~370 MB).
 //! - `ul.pkg.libreoffice_convert`: the launcher's headless `--convert-to pdf` of a small text as uid 1000, with a
 //!   scratch HOME (LO_HOME): the new profile's restart (code 81) is handled by the launcher, the PDF is whole.
+//! - `ul.pkg.pdf_pages`: the converter bitscomp starts for a program's PDF (`bitscomp pdf-pages`, Georg 08.12.:
+//!   "BitsOS wandelt um") with the tree's PDFium, as uid 1000 and with the environment bitscomp gives it.
 
-use super::pkg::{Line, Sha256, TEST_STICK_ID, list, program_tree, tree_list};
-use super::{SEC, finish, read, scratch, start_as, text};
+use super::pkg::{Line, TEST_STICK_ID, list, program_tree, tree_file_ok, tree_list};
+use super::{SEC, Started, finish, need, read, scratch, start_as, text};
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
+use proc::SpawnOptions;
+use proc::stdio::{Capture, Input};
 use ktest::{TestResult, kassert, ktest};
 
 const TREE: &str = "/boot/BITSOS2/libreoffice/";
@@ -26,38 +32,12 @@ const LDSO: &str = "/usr/lib/ld-linux-x86-64.so.2";
 /// Files up to this size are hashed in `ul.pkg.libreoffice` (5100 of 5200 files, ~160 MB), bigger ones in
 /// `ul.pkg.libreoffice_sha` (a test cost, not a limit).
 const HASH_IN_MAIN: u64 = 1 << 20;
-const PIECE: usize = 1 << 20;
 /// Links into /etc/libreoffice on CachyOS: real copies of the package's files in the tree, with these lines.
 const WERE_LINKS: &[(&str, &str)] = &[
     ("program/bootstraprc", "UserInstallation=$SYSUSERCONFIG/libreoffice/4"),
     ("program/sofficerc", "URE_BOOTSTRAP="),
     ("share/psprint/psprint.conf", "[__Global_Printer_Defaults__]"),
 ];
-
-/// A regular file of the size of `l`; with `hash` also its SHA-256, read in pieces.
-fn file_ok(l: &Line, hash: bool) -> TestResult {
-    let ns = vfs::root_ns();
-    let a = ns.lookup(l.path).map_err(|e| format!("{}: {e:?}", l.path))?.attr();
-    kassert!(a.mode & uapi::S_IFMT == uapi::S_IFREG, "{}: mode {:o}", l.path, a.mode);
-    kassert!(a.size == l.size, "{}: {} bytes, the list says {}", l.path, a.size, l.size);
-    if !hash {
-        return Ok(());
-    }
-    let f = ns.open(l.path).map_err(|e| format!("open {}: {e:?}", l.path))?;
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve_exact(PIECE).map_err(|_| String::from("no memory for the read buffer"))?;
-    buf.resize(PIECE, 0);
-    let (mut h, mut at) = (Sha256::new(), 0u64);
-    while at < l.size {
-        let n = f.read_at(at, &mut buf).map_err(|e| format!("read {} at {at}: {e:?}", l.path))?;
-        kassert!(n > 0, "{}: end of file at {at} of {}", l.path, l.size);
-        h.update(&buf[..n]);
-        at += n as u64;
-    }
-    let got = h.finish();
-    kassert!(got == l.sha, "{}: SHA-256 {got}, the list says {}", l.path, l.sha);
-    Ok(())
-}
 
 /// Whether `path` starts with the ELF magic.
 fn is_elf(path: &str) -> bool {
@@ -71,7 +51,7 @@ fn tree_lines<'a>(l: &str, own: &'a str) -> Result<(Vec<Line<'a>>, String), Stri
 }
 
 /// A shell command as uid `uid` (None: the spawn default) that must end with 0; its stdout.
-fn sh(cmd: &str, uid: Option<u32>, secs: u64) -> Result<String, String> {
+pub(super) fn sh(cmd: &str, uid: Option<u32>, secs: u64) -> Result<String, String> {
     let s = start_as("/bin/sh", &["sh", "-c", cmd], None, false, uid)?;
     let code = finish(&s, secs * SEC)?;
     kassert!(code == 0, "{cmd}: exit {code}\n{}", s.both());
@@ -103,7 +83,7 @@ fn libreoffice() -> TestResult {
     let (mut hashed, mut sized) = (0u64, 0u64);
     for e in &tree {
         let hash = e.size <= HASH_IN_MAIN;
-        if let Err(err) = file_ok(e, hash) {
+        if let Err(err) = tree_file_ok(e, hash) {
             return Err(if id == TEST_STICK_ID { err } else { format!("{err} (copy \\BITSOS2\\libreoffice\\ to this stick again)") });
         }
         if hash { hashed += e.size } else { sized += e.size }
@@ -212,7 +192,7 @@ fn libreoffice_sha() -> TestResult {
     let t0 = time::now_ns();
     let mut bytes = 0;
     for e in tree.iter().filter(|e| e.size > HASH_IN_MAIN) {
-        file_ok(e, true)?;
+        tree_file_ok(e, true)?;
         bytes += e.size;
     }
     klog::event!(Info, "ul", "pkg.libreoffice_sha", bytes = bytes, read_ms = (time::now_ns() - t0) / 1_000_000);
@@ -270,3 +250,78 @@ fn libreoffice_convert() -> TestResult {
     r.and(cleaned).and(if left { Err(format!("{d} or its passwd marker is still there")) } else { Ok(()) })
 }
 ktest!("ul.pkg.libreoffice_convert", Program, libreoffice_convert);
+
+/// bitscomp on the stick and the converter's only environment, as bitscomp's pwin/pages.rs `converter` gives it
+/// (PDFium's libraries: the tree's lib/, then the system's; bitscomp clears the rest).
+const BITSCOMP: &str = "/boot/BITSOS2/bin/bitscomp";
+const PDF_ENV: &str = "LD_LIBRARY_PATH=/boot/BITSOS2/libreoffice/lib:/usr/lib";
+
+/// A PDF of an A4 page upright and one across, each with a black rectangle over its middle half.
+fn two_pages() -> Vec<u8> {
+    let mut objs = vec![String::from("<< /Type /Catalog /Pages 2 0 R >>"), String::from("<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>")];
+    for (i, (w, h)) in [(595u32, 842u32), (842, 595)].into_iter().enumerate() {
+        objs.push(format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Contents {} 0 R >>", 4 + 2 * i));
+        let c = format!("0 0 0 rg {} {} {} {} re f", w / 4, h / 4, w / 2, h / 2);
+        objs.push(format!("<< /Length {} >>\nstream\n{c}\nendstream", c.len()));
+    }
+    let mut out = Vec::from(&b"%PDF-1.4\n"[..]);
+    let mut at = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        at.push(out.len());
+        out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).bytes());
+    for o in at {
+        out.extend(format!("{o:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).bytes());
+    out
+}
+
+/// The converter's messages (bitscomp's pdf_pages.rs `Out`): a u32 LE length, a tag byte, its data.
+fn frames(mut b: &[u8]) -> Result<Vec<(u8, &[u8])>, String> {
+    let mut v = Vec::new();
+    while !b.is_empty() {
+        kassert!(b.len() >= 5, "a message cut short: {} bytes left", b.len());
+        let n = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        kassert!(n >= 1 && b.len() >= 4 + n, "a message of {n} bytes, {} there", b.len() - 4);
+        v.push((b[4], &b[5..4 + n]));
+        b = &b[4 + n..];
+    }
+    Ok(v)
+}
+
+/// The converter on the stick as a program's PDF reaches it: bitscomp's own binary under its loader and the Mesa
+/// tree's glibc loads LibreOffice's PDFium inside its walls (its limits and seccomp filter), as uid 1000 with only
+/// the environment bitscomp gives it, and makes a two-page PDF into the page count and two PNGs of 400 pixels on
+/// their long side. Fails when PDFium does not load from bitscomp (every program's PDF would then be refused) or the
+/// filter refuses what PDFium needs.
+fn pdf_pages() -> TestResult {
+    need(BITSCOMP)?;
+    need("/boot/BITSOS2/libreoffice/program/libpdfiumlo.so")?;
+    let (out, err) = (Capture::new(1 << 20), Capture::new(1 << 16));
+    let (argv, env) = (["bitscomp", "pdf-pages", "400"], [PDF_ENV]);
+    let mut o = SpawnOptions::new(&argv, &env, policy::ProgramId(1));
+    o.stdin = Some(Input::new(two_pages()) as Arc<dyn vfs::File>);
+    o.stdout = Some(out.clone() as Arc<dyn vfs::File>);
+    o.stderr = Some(err.clone() as Arc<dyn vfs::File>);
+    o.uid = 1000;
+    let p = proc::spawn_with(BITSCOMP, &o).map_err(|e| format!("spawn {BITSCOMP}: {e}"))?;
+    let s = Started { p, out, err };
+    let t0 = time::now_ns();
+    let code = finish(&s, 120 * SEC)?;
+    kassert!(code == 0, "bitscomp pdf-pages: exit {code}\n--- stderr ---\n{}", text(&s.err));
+    let bytes = s.out.contents();
+    let got = frames(&bytes)?;
+    let said: Vec<String> = got.iter().map(|(t, d)| if *t == b'e' { String::from_utf8_lossy(d).into_owned() } else { format!("{} ({} bytes)", *t as char, d.len()) }).collect();
+    kassert!(got.len() == 3 && got[0] == (b'n', &2u32.to_le_bytes()[..]), "want the count 2 and two pages, got {said:?}");
+    for ((t, png), (w, h)) in got[1..].iter().zip([(283u32, 400u32), (400, 283)]) {
+        kassert!(*t == b'p' && png.len() > 24 && png.starts_with(b"\x89PNG\r\n\x1a\n") && &png[12..16] == b"IHDR", "a page is no PNG: {said:?}");
+        let size = (u32::from_be_bytes([png[16], png[17], png[18], png[19]]), u32::from_be_bytes([png[20], png[21], png[22], png[23]]));
+        kassert!(size == (w, h), "a page of {size:?} pixels, want {w}x{h}");
+    }
+    klog::event!(Info, "ul", "pkg.pdf_pages", png_bytes = got[1].1.len() + got[2].1.len(), ms = (time::now_ns() - t0) / 1_000_000);
+    Ok(())
+}
+ktest!("ul.pkg.pdf_pages", Program, pdf_pages);

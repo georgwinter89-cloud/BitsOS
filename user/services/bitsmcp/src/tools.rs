@@ -1,5 +1,5 @@
 //! The service's catalog and runner: the gate's `list` (fetched for each request, so service tools that come
-//! and go are seen as the kernel server sees them), kernel tools the table drops (answered with their reason
+//! and go are seen as the kernel sees them), kernel tools the table drops (answered with their reason
 //! instead of "Unknown tool"), calls through `call`, installer requests through `install`.
 //!
 //! MC-10: the list and every call name the client's key (`client`, the TLS certificate's SHA-256; "" for a plain
@@ -12,19 +12,7 @@ use mcp_wire::gate::{self, Listed, Request};
 use mcp_wire::rpc::{self, Host, Info, ToolMeta, ToolSet};
 use mcp_wire::{Json, Safety, ToolError, ToolResult};
 
-pub const INSTRUCTIONS: &str = "BitsOS V2 is Georg's own operating system: a Rust kernel that runs Linux x86-64 programs. \
-This MCP server is the user-space service bitsmcp: it reaches the kernel only through a narrow interface (hardware \
-facts, metrics, events and the journal, Safe-class ktests); tools that act (install, Reload, pin, reboot) go to the \
-installer, which asks a person first. A paired client (mutual TLS) can ask Georg for full access with request_access: \
-he chooses the time at the Mini-PC's real keyboard, and until then every kernel tool (run, files, screen, send_keys, \
-installs, reboot, every ktest class) is offered to that client; access_status tells the time left. tools/list names \
-each tool with its owner (the lane that built it) and safety class (read, change, delete_overwrite) in its \
-annotations. Calls take an optional timeout_ms (1 to 86400000, default 10000); a call still running then answers \
-'Still running ... (call n)', and output shows its progress and, once it ends, its result; stop asks it to end. \
-Tools whose owner is a lower-case service name come from BitsOS's user-space services (annotation service_pid): \
-they appear and vanish with their service.";
-
-pub const INFO: Info<'static> = Info { version: env!("CARGO_PKG_VERSION"), instructions: INSTRUCTIONS };
+pub const INFO: Info<'static> = Info { version: env!("CARGO_PKG_VERSION"), instructions: gate::INSTRUCTIONS };
 
 /// A tool the service knows of.
 #[derive(Clone, Debug)]
@@ -40,7 +28,7 @@ fn own(name: &'static str, description: &'static str, schema: &'static str, safe
     Listed { name: name.into(), description: description.into(), schema: schema.into(), owner: "MC".into(), safety, verified: true, pid: None, service: false, installer: false }
 }
 
-/// MC-10: the service's own tools, after the kernel's.
+/// MC-10: the service's own tools (listed among the kernel's, by name).
 pub fn own_tools() -> &'static [Listed] {
     static OWN: std::sync::OnceLock<Vec<Listed>> = std::sync::OnceLock::new();
     OWN.get_or_init(|| {
@@ -109,10 +97,10 @@ impl ToolMeta for Entry {
 pub struct Catalog(pub Vec<Listed>);
 
 impl Catalog {
-    /// The gate's list for `client` ("" for a plain connection); None when the kernel did not answer it.
-    pub fn fetch(link: &mut Lease<'_>, client: &str) -> Option<Catalog> {
-        let text = link.command(&gate::encode_list_for(client)).ok()?;
-        gate::decode_list_answer(&text).map(Catalog)
+    /// The gate's list for `client` ("" for a plain connection); Err says why the kernel's answer is missing.
+    pub fn fetch(link: &mut Lease<'_>, client: &str) -> Result<Catalog, String> {
+        let text = link.command(&gate::encode_list_for(client)).map_err(|errno| format!("errno {errno}"))?;
+        gate::decode_list_answer(&text).map(Catalog).ok_or_else(|| format!("the answer {text:?} was not understood"))
     }
 }
 
@@ -128,9 +116,11 @@ impl ToolSet for Catalog {
         gate::known_dropped(name).map(|why| Entry::Dropped(String::from(name), why))
     }
     fn sorted(&self) -> Vec<Entry> {
-        // The kernel sends them sorted by name (its catalog's order); dropped tools are not listed; the
-        // service's own two come last.
-        self.0.iter().cloned().map(Entry::Offered).chain(own_tools().iter().map(Entry::Own)).collect()
+        // One list sorted by name with the service's own two among the kernel's: clients diff and show it.
+        // Dropped tools are not listed.
+        let mut all: Vec<Entry> = self.0.iter().cloned().map(Entry::Offered).chain(own_tools().iter().map(Entry::Own)).collect();
+        all.sort_by(|a, b| a.name().cmp(b.name()));
+        all
     }
 }
 
@@ -175,8 +165,12 @@ fn own_run(link: &mut Lease<'_>, name: &str, args: &Json, peer: &str, client: &s
         return Ok(Err(ToolError::Refused(format!("{name} is only for a paired client over TLS (host/mcp/pair.mjs, then --tls)"))));
     }
     if name == acc::ACCESS_STATUS {
-        return match link.command(&acc::encode_access(client)).ok().and_then(|t| acc::decode_status(&t)) {
-            Some(st) => Ok(Ok(vec![mcp_wire::ToolOutput::Text(acc::status_text(&st)), mcp_wire::ToolOutput::Json(Json::obj(vec![
+        let status = match link.command(&acc::encode_access(client)) {
+            Ok(t) => acc::decode_status(&t).ok_or_else(|| format!("the answer {t:?} was not understood")),
+            Err(errno) => Err(format!("errno {errno}")),
+        };
+        return match status {
+            Ok(st) => Ok(Ok(vec![mcp_wire::ToolOutput::Text(acc::status_text(&st)), mcp_wire::ToolOutput::Json(Json::obj(vec![
                 ("granted", Json::Bool(st.granted)),
                 ("until", Json::Num(st.until as f64)),
                 ("left_s", Json::Num(st.left_s as f64)),
@@ -184,7 +178,10 @@ fn own_run(link: &mut Lease<'_>, name: &str, args: &Json, peer: &str, client: &s
                 ("loaded", Json::Bool(st.loaded)),
                 ("local", Json::str(&st.local)),
             ]))])),
-            None => Ok(Err(ToolError::Failed(String::from("the kernel's gate did not answer access")))),
+            Err(why) => {
+                crate::log::warn(&format!("gate.command_failed: access: {why}"));
+                Ok(Err(ToolError::Failed(String::from("the kernel's gate did not answer access"))))
+            }
         };
     }
     crate::log::info(&format!("request_access from {peer} (client {}): asking the installer", acc::fp_short(client)));

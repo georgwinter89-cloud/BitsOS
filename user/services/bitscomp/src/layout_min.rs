@@ -20,6 +20,25 @@ pub struct Minimized<W> {
     pub back: Back<W>,
 }
 
+/// One place in Alt+Tab's order: a tile, a float, or a minimised entry, by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Tile(usize),
+    Float(usize),
+    Minimized(usize),
+}
+
+impl Slot {
+    /// The focused window's slot; none with nothing focused.
+    fn of(focus: Focus) -> Option<Slot> {
+        match focus {
+            Focus::Tile(t) => Some(Slot::Tile(t)),
+            Focus::Float(i) => Some(Slot::Float(i)),
+            Focus::None => None,
+        }
+    }
+}
+
 impl<W: Clone + PartialEq> Workspace<W> {
     /// Takes `w` out of its tile or float into the minimised list; the focus moves to a neighbour (as when the
     /// window had closed). False if `w` is not shown on this workspace (already minimised, or elsewhere).
@@ -81,30 +100,52 @@ impl<W: Clone + PartialEq> Workspace<W> {
         }
     }
 
-    /// Alt+Tab: the next window in the order tiles, floats, then the minimised ones newest first (`dir` -1 goes
-    /// back). Landing on a minimised one returns it, for the caller to restore (`restore`).
+    /// Alt+Tab's order, the one place it is written: each tile, the floats, then the minimised ones newest first.
+    fn switch_slots(&self) -> impl Iterator<Item = Slot> + '_ {
+        let tiles = (0..self.tiles.len()).map(Slot::Tile);
+        tiles.chain((0..self.floating.len()).map(Slot::Float)).chain((0..self.minimized.len()).rev().map(Slot::Minimized))
+    }
+
+    /// Alt+Tab: the next window in `switch_slots`' order (`dir` -1 goes back). Landing on a minimised one returns
+    /// it, for the caller to restore (`restore`).
     pub fn switch_step(&mut self, dir: i32) -> Option<W> {
-        let n = self.tiles.len() + self.floating.len();
-        let total = (n + self.minimized.len()) as i32;
+        let slots: Vec<Slot> = self.switch_slots().collect();
+        let total = slots.len() as i32;
         if total == 0 {
             return None;
         }
-        let cur = match self.focus {
-            Focus::Tile(t) => t as i32,
-            Focus::Float(i) => (self.tiles.len() + i) as i32,
+        let cur = match slots.iter().position(|s| Some(*s) == Slot::of(self.focus)) {
+            Some(at) => at as i32,
             // Nothing focused: forward starts at the first, backward at the last.
-            Focus::None => if dir < 0 { total } else { -1 },
+            None => if dir < 0 { total } else { -1 },
         };
-        let next = (cur + dir).rem_euclid(total) as usize;
-        if next < self.tiles.len() {
-            self.focus = Focus::Tile(next);
-            return None;
+        match slots[(cur + dir).rem_euclid(total) as usize] {
+            Slot::Tile(t) => {
+                self.focus = Focus::Tile(t);
+                None
+            }
+            Slot::Float(i) => {
+                self.focus = Focus::Float(i);
+                None
+            }
+            Slot::Minimized(m) => Some(self.minimized[m].win.clone()),
         }
-        if next < n {
-            self.focus = Focus::Float(next - self.tiles.len());
-            return None;
-        }
-        Some(self.minimized[self.minimized.len() - 1 - (next - n)].win.clone())
+    }
+
+    /// Alt+Tab's order as `switch_step` walks it (wave 53: a Windows room's strip shows it): each tile's top
+    /// window, the floats, the minimised ones newest first; and where the focused one is in it.
+    pub fn switch_list(&self) -> (Vec<&W>, Option<usize>) {
+        let slots: Vec<Slot> = self.switch_slots().collect();
+        let at = slots.iter().position(|s| Some(*s) == Slot::of(self.focus));
+        let list = slots
+            .into_iter()
+            .map(|s| match s {
+                Slot::Tile(t) => &self.tiles[t].stack[self.tiles[t].top],
+                Slot::Float(i) => &self.floating[i].win,
+                Slot::Minimized(m) => &self.minimized[m].win,
+            })
+            .collect();
+        (list, at)
     }
 
     /// Every window of the workspace, the minimised ones too.
@@ -117,6 +158,33 @@ impl<W: Clone + PartialEq> Workspace<W> {
 #[cfg(test)]
 mod tests {
     use super::super::{Focus, Rect, Workspace};
+
+    /// Wave 53: the strip's list and Alt+Tab's steps agree: each step lands on the entry after the focused one
+    /// (forward) or before it (back), a minimised one too (it comes back as the caller restores it).
+    #[test]
+    fn the_switch_list_is_the_order_alt_tab_walks() {
+        let mut ws = Workspace::default();
+        for w in [1, 2, 3, 4] {
+            ws.add(w);
+        }
+        ws.focus_window(&2);
+        ws.stack_focused();
+        ws.toggle_float(&3, AREA);
+        ws.focus_window(&4);
+        assert!(ws.minimize(&4));
+        ws.focus_window(&1);
+        for dir in [1, 1, 1, 1, -1, -1, -1] {
+            let (list, at) = ws.switch_list();
+            let list: Vec<u32> = list.into_iter().copied().collect();
+            let want = list[(at.unwrap() as i32 + dir).rem_euclid(list.len() as i32) as usize];
+            if let Some(w) = ws.switch_step(dir) {
+                assert!(ws.restore(&w));
+            }
+            assert_eq!(ws.focused(), Some(&want), "dir {dir} from {list:?} at {at:?}");
+        }
+        let empty: Workspace<u32> = Workspace::default();
+        assert_eq!(empty.switch_list(), (vec![], None));
+    }
 
     const AREA: Rect = Rect { x: 0, y: 0, w: 1600, h: 900 };
 

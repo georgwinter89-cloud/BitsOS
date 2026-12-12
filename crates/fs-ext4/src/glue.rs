@@ -36,6 +36,33 @@ struct Inodes {
     swept: usize,
 }
 
+/// auto_da_alloc (linux-7.3.1/fs/ext4/namei.c:3877, VS-2 CR4): a file renamed over another gets its data written
+/// first, so a cut after the rename's commit never finds the new name with 0 bytes (the write-then-rename save
+/// Brave's profile uses). Linux ignores the result too; the rename goes on (the failure is logged).
+fn flush_replacing(old: &Arc<Inode>) -> Result<(), i64> {
+    replace_written(old, old.sync(vfs::pagecache::SyncKind::Background))
+}
+
+/// `flush_replacing` under the names lock, after `before_replace` wrote the file: only what came since. Dirty
+/// pages are written; a write-back step of the file that took its pages in between (the flusher's, their dirty
+/// marks gone) is waited for at the cache's write-back lock, so the rename joins the journal after that step's
+/// `write_end` booked the size and extents, as the whole sync before W67 did. Neither walks a clean file's pages.
+fn flush_replacing_since(old: &Arc<Inode>) -> Result<(), i64> {
+    let Some(c) = old.page_cache() else { return Ok(()) };
+    let one = c.lock_sync();
+    if c.own_dirty() == 0 {
+        return Ok(());
+    }
+    replace_written(old, c.sync_ranges_locked(&one, &[(0, u64::MAX)], vfs::pagecache::SyncKind::Background))
+}
+
+fn replace_written(old: &Arc<Inode>, r: Result<(), i64>) -> Result<(), i64> {
+    if let Err(e) = r {
+        klog::event!(Warn, "ext4", "rename.flush_failed", ino = ino_of(old)?, errno = e; "the renamed file's data was not written before the rename");
+    }
+    Ok(())
+}
+
 fn ino_of(i: &Inode) -> Result<u32, i64> {
     u32::try_from(i.meta.ino).map_err(|_| EXDEV)
 }
@@ -163,19 +190,19 @@ impl vfs::FsOps for Ext4Ops {
         Ok(())
     }
 
+    /// W67: the data of a file renamed over another is written here, before the names lock (`flush_replacing`).
+    fn before_replace(&self, old: &Arc<Inode>) -> Result<(), i64> {
+        flush_replacing(old)
+    }
+
     fn rename(&self, odir: &Arc<Dentry>, old: &Arc<Dentry>, ndir: &Arc<Dentry>, nname: &[u8], target: Option<&Arc<Dentry>>) -> Result<(), i64> {
         let t = match target {
             Some(t) => Some(ino_of(&t.inode)?),
             None => None,
         };
-        // auto_da_alloc (linux-7.3.1/fs/ext4/namei.c:3877, VS-2 CR4): a file renamed over another gets its data
-        // written first, so a cut after the rename's commit never finds the new name with 0 bytes (the
-        // write-then-rename save Brave's profile uses). Linux ignores the result too; the rename goes on.
-        if t.is_some()
-            && old.inode.is_reg()
-            && let Err(e) = old.inode.sync(vfs::pagecache::SyncKind::Background)
-        {
-            klog::event!(Warn, "ext4", "rename.flush_failed", ino = ino_of(&old.inode)?, errno = e; "the renamed file's data was not written before the rename");
+        // `before_replace` wrote it already (or the target appeared after that look): only what came since.
+        if t.is_some() && old.inode.is_reg() {
+            flush_replacing_since(&old.inode)?;
         }
         self.vol.rename(ino_of(&odir.inode)?, &old.name(), ino_of(&old.inode)?, ino_of(&ndir.inode)?, nname, t)?;
         if let (Some(t), Some(td)) = (t, target)
@@ -192,8 +219,15 @@ impl vfs::FsOps for Ext4Ops {
         self.vol.exchange(ino_of(&pa.inode)?, &a.name(), ino_of(&a.inode)?, ino_of(&pb.inode)?, &b.name(), ino_of(&b.inode)?)
     }
 
+    /// fsync of a directory, syncfs: every change committed and on stable storage (Linux `ext4_sync_fs` and a
+    /// directory's `ext4_sync_file`: a journal commit, `flush`). W67: not `sync_fs`, which also empties the log
+    /// under `ext4.vol` (the home writes of the whole log at the device: 10 s in the jam); that is for unmount,
+    /// freeze and the stop pass. Except while a transaction written around the log has its mark on the superblock
+    /// (`write_around`, rare): only `make_clean` clears it, so this sync does, and a cut after it never leaves a
+    /// volume that mounts read-only for e2fsck.
     fn sync(&self) -> Result<(), i64> {
-        self.vol.sync_fs()
+        let marked = crate::le::g16(&self.vol.lock().sb, crate::sb::STATE) & crate::sb::STATE_ERROR != 0;
+        if marked { self.vol.sync_fs() } else { self.vol.flush() }
     }
 
     /// `freeze_super`'s `sync_filesystem` + `ext4_freeze`: every file's dirty pages written back (their
@@ -250,6 +284,15 @@ impl vfs::FsOps for Ext4Ops {
     fn dir_attr(&self, dir: &Inode) -> Option<(u64, u64)> {
         let ino = ino_of(dir).ok()?;
         self.dir_stats.get(ino).or_else(|| self.vol.dir_stat_slow(ino).ok())
+    }
+
+    /// `ext4_fileattr_get` (linux-7.3.1/fs/ext4/ioctl.c:995): the disk inode's visible flags, PROJINHERIT not on
+    /// regular files. Wine asks it of every directory it looks into (casefold).
+    fn fileattr_flags(&self, inode: &Inode) -> Option<Result<u32, i64>> {
+        Some(ino_of(inode).and_then(|ino| self.vol.stat(ino)).map(|d| {
+            let f = d.flags() & di::FL_USER_VISIBLE;
+            if d.ftype() == di::S_IFREG { f & !di::FL_PROJINHERIT } else { f }
+        }))
     }
 }
 

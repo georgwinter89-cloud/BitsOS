@@ -39,7 +39,7 @@ pub enum Class {
     /// QEMU plain and release, never hardware: it needs a device or a state only QEMU has (the fake DRM device,
     /// a driverless function, nothing holding a card).
     QemuAll,
-    /// A program from its own stick tree (Brave, LibreOffice, Cobalt, ...): runs only on the Mini-PC, never under
+    /// A program from its own stick tree (Brave, LibreOffice, ...): runs only on the Mini-PC, never under
     /// QEMU (Georg 30.10.: "Programme werden nur noch am Mini PC getestet und nicht mehr in QEMU").
     Program,
     /// Only the real machine has what it tests (the 780M, RAPL, the firmware's EDID): Mini-PC, either run.

@@ -117,9 +117,7 @@ pub fn outputs(hdmi: bool, jack: Option<bool>, playing: Option<&str>) -> Vec<&'s
 }
 
 fn small(p: &Path) -> Option<String> {
-    let mut s = String::new();
-    std::fs::File::open(p).ok()?.take(SMALL).read_to_string(&mut s).ok()?;
-    Some(s.trim().to_string())
+    crate::report::text::read(p, SMALL).map(|s| s.trim().to_string())
 }
 
 /// Linux's HID batteries `hid-<uniq or dev_name>-battery`, each with the HID_PHYS of its `device/uevent` (the HID
@@ -131,7 +129,8 @@ pub fn batteries(dir: &Path) -> Vec<(String, Battery)> {
     names
         .iter()
         .map(|p| {
-            let capacity = small(&p.join("capacity")).and_then(|c| c.parse::<u8>().ok()).filter(|c| *c <= 100);
+            let cap = p.join("capacity");
+            let capacity = small(&cap).and_then(|c| crate::report::text::shape(&cap.to_string_lossy(), c.parse::<u8>().ok())).filter(|c| *c <= 100);
             let status = small(&p.join("status")).unwrap_or_else(|| "Unknown".into());
             let phys = small(&p.join("device/uevent")).and_then(|u| u.lines().find_map(|l| l.strip_prefix("HID_PHYS=").map(str::to_string))).unwrap_or_default();
             (phys, Battery { capacity, status })
@@ -187,13 +186,13 @@ fn power(p: &Path, op: &str, physical: bool) -> (String, bool) {
         Err(e) => return (format!("Der Startdienst ist nicht erreichbar: {e}"), false),
     };
     let end = Instant::now() + DEADLINE;
-    let _ = s.set_write_timeout(Some(DEADLINE));
+    crate::report::socket_option("power", s.set_write_timeout(Some(DEADLINE)));
     if let Err(e) = (&s).write_all(power_line(op, physical).as_bytes()) {
         return (format!("Der Startdienst nahm nichts an: {e}"), false);
     }
     let mut line = Vec::new();
     let left = end.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-    let _ = s.set_read_timeout(Some(left));
+    crate::report::socket_option("power", s.set_read_timeout(Some(left)));
     match BufReader::new(&s).take(SMALL).read_until(b'\n', &mut line) {
         Ok(_) if line.ends_with(b"\n") => power_answer(op, &String::from_utf8_lossy(&line)),
         Ok(_) => ("Der Startdienst antwortete nicht.".into(), false),
@@ -278,7 +277,7 @@ fn worker(paths: Paths, tx: Sender<Msg>, jobs: mpsc::Receiver<Job>) {
                 // only itself, never the volume and snapshot jobs behind it.
                 let run = move || {
                     let (text, down) = p.as_deref().map_or_else(|| (power_later(op).into(), false), |p| power(p, op, physical));
-                    let _ = tx.send(Msg::Power(text, down));
+                    crate::report::receiver_may_be_gone(tx.send(Msg::Power(text, down)));
                 };
                 if let Err(e) = std::thread::Builder::new().name("bitscomp-sofa-power".into()).spawn(run) {
                     Msg::Power(format!("Der Startdienst ist nicht erreichbar: {e}"), false)
@@ -350,8 +349,17 @@ mod tests {
         assert_eq!(pad_battery(&["usb-0000:00:14.0-2/input0"], &list), Some(&b80));
         assert_eq!(pad_battery(&["usb-0000:00:14.0-1/input0"], &list), None, "a wired pad beside a mouse with a battery: Kabel");
         assert_eq!(pad_battery(&[""], &list), None, "a pad without phys");
+        let c = crate::report::tests::capture();
         std::fs::write(pad.join("capacity"), "garbage").unwrap();
         assert_eq!(pad_battery(&["usb-0000:00:14.0-2/input0"], &batteries(&d)).unwrap().capacity, None);
+        let said = crate::report::tests::lines(&c);
+        assert!(said.iter().any(|l| l.starts_with("bitscomp file.bad_shape file=") && l.contains("capacity")), "a capacity that is no number is said: {said:?}");
+        // A status that cannot be read reads as Linux's "Unknown", as a missing one, and is said.
+        std::fs::remove_file(pad.join("status")).unwrap();
+        std::fs::create_dir(pad.join("status")).unwrap();
+        assert_eq!(pad_battery(&["usb-0000:00:14.0-2/input0"], &batteries(&d)).unwrap().status, "Unknown");
+        let said = crate::report::tests::lines(&c);
+        assert!(said.iter().any(|l| l.starts_with("bitscomp file.read_failed path=") && l.contains("/status")), "{said:?}");
         std::fs::remove_file(pad.join("device/uevent")).unwrap();
         assert_eq!(pad_battery(&[""], &batteries(&d)), None, "no uevent: no pad's");
         let _ = std::fs::remove_dir_all(&d);

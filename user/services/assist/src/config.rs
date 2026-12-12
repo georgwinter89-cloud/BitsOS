@@ -2,7 +2,7 @@
 //! and the one level (`ai.level`). Read anew for every question, so a change takes effect at once. This file
 //! also holds the rules that decide whether a provider may be contacted at all, before any connection exists.
 
-use crate::net::url::{Url, is_private};
+use httpc::{Url, is_private};
 use crate::provider::{Kind, Place, Provider, program};
 use crate::secret::Secret;
 use crate::settings::{self, Refused, Settings};
@@ -42,11 +42,13 @@ pub struct Config {
     /// `ai.cloud_notice`: Georg is told when a question goes to a cloud provider ("geht an <Anbieter>").
     /// settingsd brings the key and the name's (CL-5s), so no other program chooses their defaults.
     pub cloud_notice: bool,
+    /// Every `ai.role.<job>` there is, with its value: who answers for a role other than the chat (`--role`).
+    pub roles: BTreeMap<String, String>,
 }
 
 /// What a provider may be called and how the list `ai.providers` is read: settingsd's rules, since it makes
 /// the provider keys from that list (CL-5s).
-pub use settingsd::providers::{ids as parse_ids, valid_id};
+pub use settingsd::providers::ids as parse_ids;
 
 /// The most a name may take: what settingsd allows `ai.assistant.name`.
 const NAME_MAX: usize = 64;
@@ -75,6 +77,7 @@ pub fn load(s: &dyn Settings) -> Result<Config, Refused> {
             (id.clone(), Entry { kind: f("kind"), address: f("address"), model: f("model"), place: f("place") })
         })
         .collect();
+    let roles = ai.keys().filter_map(|k| k.strip_prefix("ai.role.")).map(|job| (job.to_string(), text(&format!("ai.role.{job}")))).collect();
     let name = ai.get("ai.assistant.name").and_then(|(v, _)| v.as_str()).map(short_name).filter(|n| !n.is_empty());
     Ok(Config {
         ids,
@@ -90,6 +93,7 @@ pub fn load(s: &dyn Settings) -> Result<Config, Refused> {
         mcp_ask_tools: ai.get("ai.mcp.ask_tools").and_then(|(v, _)| v.as_bool()).unwrap_or(false),
         name: name.unwrap_or_else(|| "Assistent".into()),
         cloud_notice: ai.get("ai.cloud_notice").and_then(|(v, _)| v.as_bool()).unwrap_or(true),
+        roles,
     })
 }
 
@@ -101,7 +105,7 @@ impl Config {
         }
         if self.chat.is_empty() {
             return Err(format!(
-                "Noch ist kein Anbieter für das Gespräch gewählt. Eingerichtet sind: {}.\nWähle einen: settings set ai.role.chat NAME",
+                "Noch ist kein Anbieter für das Gespräch gewählt. Eingerichtet sind: {}.\nWähle einen auf der Seite „KI“ der Einstellungen (ai.role.chat).",
                 self.ids.join(", ")
             ));
         }
@@ -114,29 +118,46 @@ impl Config {
         Ok(out)
     }
 
+    /// The same settings with the role `job` (`ai.role.<job>`, its fallbacks `ai.role.<job>_fallback`) in the place of
+    /// the chat's. Err: the German sentence when the role is not there or names nobody.
+    pub fn with_role(mut self, job: &str) -> Result<Config, String> {
+        if job == "chat" {
+            return Ok(self);
+        }
+        let Some(id) = self.roles.get(job).filter(|_| !job.is_empty() && !job.ends_with("_fallback")) else {
+            return Err(format!("Die Rolle „{job}“ gibt es in den Einstellungen nicht (ai.role.{job})."));
+        };
+        if id.is_empty() {
+            return Err(format!("Für die Rolle „{job}“ ist kein Anbieter gewählt (ai.role.{job}). Wähle einen auf der Seite „KI“ der Einstellungen."));
+        }
+        self.chat = id.clone();
+        self.fallback = parse_ids(self.roles.get(&format!("{job}_fallback")).map_or("", String::as_str));
+        Ok(self)
+    }
+
     /// The provider `id` without its key, or what is still missing (German).
     pub fn provider(&self, id: &str) -> Result<Provider, String> {
         let Some(e) = self.entries.get(id) else {
-            return Err(format!("Der Anbieter „{id}“ ist nicht eingerichtet (ai.providers nennt ihn nicht). Anlegen: assist --add {id}"));
+            return Err(format!("Der Anbieter „{id}“ ist nicht eingerichtet (ai.providers nennt ihn nicht). Anlegen auf der Seite „KI“ der Einstellungen."));
         };
-        let kind = Kind::parse(&e.kind).ok_or_else(|| format!("Beim Anbieter „{id}“ fehlt die Art: settings set ai.provider.{id}.kind {}", Kind::NAMES.join("|")))?;
+        let kind = Kind::parse(&e.kind).ok_or_else(|| format!("Beim Anbieter „{id}“ fehlt die Art ({}): auf der Seite „KI“ der Einstellungen (ai.provider.{id}.kind)", Kind::NAMES.join("|")))?;
         let place = match e.place.as_str() {
             "cloud" => Place::Cloud,
             "local" => Place::Local,
-            _ => return Err(format!("Beim Anbieter „{id}“ fehlt, ob er in der Cloud oder lokal läuft: settings set ai.provider.{id}.place cloud|local (das legst du fest, BitsOS rät es nicht)")),
+            _ => return Err(format!("Beim Anbieter „{id}“ fehlt, ob er in der Cloud oder lokal läuft: auf der Seite „KI“ der Einstellungen (ai.provider.{id}.place; das legst du fest, BitsOS rät es nicht)")),
         };
         if e.address.is_empty() {
-            return Err(format!("Beim Anbieter „{id}“ fehlt die Adresse: settings set ai.provider.{id}.address ADRESSE ({})", crate::de::address_hint(kind)));
+            return Err(format!("Beim Anbieter „{id}“ fehlt die Adresse ({}): auf der Seite „KI“ der Einstellungen (ai.provider.{id}.address)", crate::de::address_hint(kind)));
         }
         if kind == Kind::Program {
             // A helper needs no model name (it may take one) and has no key.
             program::check(&e.address).map_err(|why| format!("Das Hilfsprogramm des Anbieters „{id}“ ist nicht brauchbar ({}): {why} (ai.provider.{id}.address)", e.address))?;
             return Ok(Provider { id: id.to_string(), kind, address: e.address.clone(), model: e.model.clone(), key: Secret::default(), place, max_tokens: self.max_tokens });
         }
-        Url::parse(&e.address)
+        provider_url(&e.address)
             .map_err(|why| format!("Die Adresse des Anbieters „{id}“ ist nicht brauchbar: {why} (ai.provider.{id}.address).{}", crate::de::not_an_address(&e.address)))?;
         if e.model.is_empty() {
-            return Err(format!("Beim Anbieter „{id}“ fehlt das Modell: settings set ai.provider.{id}.model MODELL"));
+            return Err(format!("Beim Anbieter „{id}“ fehlt das Modell: auf der Seite „KI“ der Einstellungen (ai.provider.{id}.model)"));
         }
         Ok(Provider { id: id.to_string(), kind, address: e.address.clone(), model: e.model.clone(), key: Secret::default(), place, max_tokens: self.max_tokens })
     }
@@ -148,12 +169,21 @@ impl Config {
         }
         // A helper program has no address on the network; where it sends the text is its own doing, and
         // `place` is Georg's word for that.
-        let https = p.kind == Kind::Program || Url::parse(&p.address).is_ok_and(|u| u.https);
+        let https = p.kind == Kind::Program || provider_url(&p.address).is_ok_and(|u| u.https);
         if !https && p.place == Place::Cloud {
             return Err(format!("Der Anbieter „{}“ läuft in der Cloud, seine Adresse beginnt aber mit http:// (unverschlüsselt). Das geht nur bei lokalen Anbietern im Heimnetz.", p.id));
         }
         Ok(())
     }
+}
+
+/// A provider's address, `http(s)://host[:port][/base]`, in Georg's words when it is not one. No user part, query
+/// or fragment: the key travels in a header, and a query would be glued to the adapter's own path.
+pub fn provider_url(address: &str) -> Result<Url, String> {
+    if address.trim().contains(['?', '#', '@']) {
+        return Err(crate::de::url_error(httpc::UrlError::Blanks).into());
+    }
+    Url::parse(address).map_err(|e| crate::de::url_error(e).into())
 }
 
 /// What the addresses a provider's name resolves to must satisfy, every one of them, before a socket is
@@ -175,7 +205,7 @@ pub fn admit_addrs(p: &Provider, https: bool, local_only: bool, addrs: &[SocketA
 }
 
 pub fn key_missing(id: &str) -> String {
-    format!("Beim Anbieter „{id}“ fehlt der Schlüssel. Trag ihn ein: assist --key {id}")
+    format!("Beim Anbieter „{id}“ fehlt der Schlüssel. Trag ihn auf der Seite „KI“ der Einstellungen ein.")
 }
 
 /// Puts the key into `p`, read from settingsd at the last moment. A cloud provider without one is not asked.

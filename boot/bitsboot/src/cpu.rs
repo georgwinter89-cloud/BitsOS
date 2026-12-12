@@ -51,10 +51,8 @@ pub fn rdtsc() -> u64 {
     // SAFETY: RDTSC exists on every x86-64 CPU and is allowed in ring 0.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
-#[allow(unused_unsafe)]
 pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
-    // SAFETY: CPUID exists on every x86-64 CPU; an unsupported leaf returns data, never faults.
-    let r = unsafe { core::arch::x86_64::__cpuid_count(leaf, 0) };
+    let r = core::arch::x86_64::__cpuid_count(leaf, 0);
     (r.eax, r.ebx, r.ecx, r.edx)
 }
 

@@ -89,7 +89,7 @@ $o"
 desk_pids() {
   ps_=
   for p in $(pidof bitscomp); do
-    case "$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" in
+    case "$(tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline")" in
       *" page "* | *" ctl "* | *" page" | *" ctl") ;;
       *) ps_="$ps_${ps_:+ }$p" ;;
     esac
@@ -107,11 +107,11 @@ find_desk() {
   [ $# -gt 0 ] || { why="none runs (start the desktop first)"; return 1; }
   [ $# = 1 ] || { why="$# desktops run"; return 1; }
   sock=wayland-bits-0 prev=
-  for a in $(tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null); do
+  for a in $(tr '\0' '\n' 2>/dev/null <"/proc/$1/cmdline"); do
     [ "$prev" != --socket ] || sock=$a
     prev=$a
   done
-  xdg=$(tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null | sed -n 's/^XDG_RUNTIME_DIR=//p' | head -n 1)
+  xdg=$(tr '\0' '\n' 2>/dev/null <"/proc/$1/environ" | sed -n 's/^XDG_RUNTIME_DIR=//p' | head -n 1)
   [ -n "$xdg" ] || { why="its XDG_RUNTIME_DIR cannot be read (/proc/$1/environ)"; return 1; }
   WD=$xdg/$sock
   [ -S "$WD" ] || { why="its socket $WD is missing"; WD=; return 1; }

@@ -4,6 +4,10 @@
 # 2560x1440, so bitsboot switches to it by default; screen=WxH overrides; a size the firmware does not offer,
 # an unreadable value and screen=firmware keep the firmware's mode (with a loader log event); a display
 # without 2560x1440 (cirrus) keeps its mode. The kernel's display line proves what it got.
+# proves: bitsboot switches to 2560x1440 by default, takes screen=WxH, and keeps the firmware's mode for a size it lacks, a bad value and screen=firmware
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 . "$(dirname "$0")/lib.bash"
 
 # 1. Default: native 2560x1440.

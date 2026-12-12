@@ -1,9 +1,14 @@
 //! NW-3b ktests: the random ephemeral start (RFC 6056), memory refusals as `NoMemory` (R2), and the
-//! private-only listener through `KSocket` (spec §2.4) on two stacks joined by an in-kernel cable.
+//! private-only listener through `KSocket` (spec §2.4) and the reserve of a program listener (W67 MR) on two stacks
+//! joined by an in-kernel cable.
 
-use super::{configured, e, st, SEC};
+use super::{configured, e, st, wait_for, SEC};
+use crate::conn::Conn;
+use crate::loopback::Side;
+use crate::stack::sockets::{ProgBufs, ProgListener};
 use crate::stack::{self, ephemeral_start, Stack, EPHEMERAL};
 use crate::{Ipv4, KSocket, NetError, SockAddr};
+use alloc::boxed::Box;
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
@@ -18,6 +23,8 @@ use ktest::{kassert, ktest, TestResult};
 const LISTEN_PORT: u16 = 24980;
 const CABLE_PORT: u16 = 24981;
 const RESERVE_PORT: u16 = 24984;
+/// The program that listens with the reserve (bitsmcp on V2).
+const MCP: policy::Subject = policy::Subject { program: policy::ProgramId(961), pid: 0, uid: 961, tree: 0 };
 
 /// The kernel stack's ephemeral counter starts inside the range, and the seed it comes from moves (the TSC):
 /// sixteen seeds taken now give many different starts, so a reloaded kernel (clock at 0 again) does not start
@@ -46,6 +53,19 @@ fn ephemeral_random() -> TestResult {
     Ok(())
 }
 ktest!("nw.stack.ephemeral_random", Safe, ephemeral_random);
+
+/// The stack's seed takes the CPU's random value (RDSEED or RDRAND): on a CPU that has RDRAND no seed is made
+/// from the TSC and the clock alone (`net.seed_without_hw` stays). A CPU without RDRAND cannot show it: red.
+fn seed_hw() -> TestResult {
+    kassert!(hal::cpu::live().has("rdrand"), "this CPU has no RDRAND: the seed's hardware part cannot be shown");
+    let before = stack::SEED_WITHOUT_HW.get();
+    let seeds: BTreeSet<u64> = (0..16).map(|_| stack::seed()).collect();
+    let without = stack::SEED_WITHOUT_HW.get() - before;
+    kassert!(without == 0, "{without} of 16 seeds were made without a hardware value on a CPU with RDRAND");
+    kassert!(seeds.len() == 16, "16 seeds, {} different", seeds.len());
+    Ok(())
+}
+ktest!("nw.stack.seed_hw", Safe, seed_hw);
 
 /// R2 on the kernel's stack, with the failure injected on this thread only (MCP and the poll thread are not
 /// touched): connect, listen and UDP bind answer `NoMemory`, nothing is left behind, and each works again once
@@ -192,10 +212,10 @@ impl Drop for Cable {
     }
 }
 
-/// Spec §2.4 / B8 through the contract: `KSocket::tcp_listen_private` on the stack refuses a peer from a public
-/// address with RST (no connection reaches the accept queue, `net.tcp_refused_public` counts it), and since NW-4
-/// so does a plain `KSocket::tcp_listen` (every BitsOS listener is private); only the stack's own
-/// `tcp_listen_public` (tests) takes that peer. The private listener takes a private one.
+/// Spec §2.4 / B8 through the contract: since NW-4 every `KSocket::tcp_listen` of the stack is private, so it
+/// refuses a peer from a public address with RST (no connection reaches the accept queue,
+/// `net.tcp_refused_public` counts it); only the stack's own `tcp_listen_public` (tests) takes that peer. The
+/// same listener takes a private one.
 fn listen_private() -> TestResult {
     let cab = Cable::new(1)?;
     let (a, b) = (cab.a, cab.b);
@@ -203,17 +223,13 @@ fn listen_private() -> TestResult {
         let (pub_a, pub_b) = (Ipv4([198, 51, 100, 1]), Ipv4([198, 51, 100, 2]));
         cab.addrs(pub_a, pub_b, 24)?;
         let ks: &dyn KSocket = b;
-        let private = ks.tcp_listen_private(SockAddr { ip: Ipv4::ANY, port: CABLE_PORT }, 2).map_err(e)?;
-        let plain = ks.tcp_listen(SockAddr { ip: Ipv4::ANY, port: CABLE_PORT + 2 }, 2).map_err(e)?;
+        let private = ks.tcp_listen(SockAddr { ip: Ipv4::ANY, port: CABLE_PORT }, 2).map_err(e)?;
         let open = b.tcp_listen_public(SockAddr { ip: Ipv4::ANY, port: CABLE_PORT + 1 }, 2).map_err(e)?;
         let refused0 = stack::TCP_REFUSED_PUBLIC.get();
         let c = a.tcp_connect(SockAddr { ip: pub_b, port: CABLE_PORT }, Some(10 * SEC));
         kassert!(c.as_ref().err() == Some(&NetError::ConnectionRefused), "public peer to a private listener: {:?}", c.as_ref().err().map(|_| ()));
         kassert!(stack::TCP_REFUSED_PUBLIC.get() > refused0, "net.tcp_refused_public not counted");
         kassert!(private.accept(Some(SEC / 10)).is_err(), "nothing reached the accept queue");
-        let c = a.tcp_connect(SockAddr { ip: pub_b, port: CABLE_PORT + 2 }, Some(10 * SEC));
-        kassert!(c.as_ref().err() == Some(&NetError::ConnectionRefused), "public peer to a plain KSocket listener: {:?}", c.as_ref().err().map(|_| ()));
-        kassert!(plain.accept(Some(SEC / 10)).is_err(), "nothing reached the plain listener");
         let c = a.tcp_connect(SockAddr { ip: pub_b, port: CABLE_PORT + 1 }, Some(10 * SEC)).map_err(|x| format!("public listener: {x:?}"))?;
         let s = open.accept(Some(5 * SEC)).map_err(e)?;
         c.write_all(b"pub", Some(5 * SEC)).map_err(e)?;
@@ -243,32 +259,34 @@ fn listen_private() -> TestResult {
 }
 ktest!("nw.stack.listen_private", Safe, listen_private);
 
-/// The MCP reserve (NW-4, V2-PLAN §6) on a cable stack of its own: with every socket buffer of stack B refused
-/// on every thread (memory gone), its reserved listener accepts 3 connections side by side and serves them in
-/// four rounds, because its kept sockets come back after each connection; a plain listener made meanwhile gets
-/// `NoMemory`. The pool stays bounded and is freed with the listener. Rerunnable (own stacks, own ports).
+/// The reserve (W67 MR, V2-PLAN §6) on a cable stack of its own: with every socket buffer of stack B refused on
+/// every thread (memory gone), a program listener with the reserve (bitsmcp's, `TCP_BITSOS_RESERVE`) accepts 3
+/// connections side by side and serves them in four rounds, because its kept sockets come back after each
+/// connection; a program listener without it made meanwhile gets `NoMemory`. The pool stays bounded and is freed
+/// with the listener. Without the reserve the listener holds no pool and the test is red before memory goes
+/// (no spares); without the pool's return the first round's kept sockets do not come back within 10 s.
+/// Rerunnable (own stacks, own ports).
 fn reserve() -> TestResult {
     let cab = Cable::new(2)?;
     let (a, b) = (cab.a, cab.b);
     let r = (|| -> TestResult {
         let (ia, ib) = (Ipv4([10, 78, 0, 1]), Ipv4([10, 78, 0, 2]));
         cab.addrs(ia, ib, 24)?;
-        let ks: &dyn KSocket = b;
-        let mcp = ks.tcp_listen_private(SockAddr { ip: Ipv4::ANY, port: RESERVE_PORT }, 3).map_err(e)?;
+        let mcp = b.listen_prog(SockAddr { ip: Ipv4::ANY, port: RESERVE_PORT }, Side::V4, 3, MCP, ProgBufs::Reserve).map_err(e)?;
         // Listening sockets and the idle spares exist before memory goes (the poll thread may still be making
-        // the last spare when `tcp_listen_private` returns).
-        let end = time::now_ns() + 5 * SEC;
-        while b.kept_info().idle < b.kept_info().spare && time::now_ns() < end {
-            sched::sleep_ns(10_000_000);
-        }
+        // the last spare when `listen_prog` returns).
+        wait_for(5 * SEC, || {
+            let k = b.kept_info();
+            k.idle >= k.spare
+        });
         let k0 = b.kept_info();
         let made = k0.made;
         kassert!(k0.spare >= crate::stack::iface::RESERVE_MIN && k0.idle >= k0.spare, "spares not made: {k0:?}");
         kassert!(made >= 2 * crate::stack::iface::RESERVE_MIN, "pre-created {made}");
         b.inject_no_memory(u32::MAX, None);
         let res = (|| -> TestResult {
-            let plain = ks.tcp_listen(SockAddr { ip: Ipv4::ANY, port: RESERVE_PORT + 1 }, 2);
-            kassert!(plain.as_ref().err() == Some(&NetError::NoMemory), "plain listener without memory: {:?}", plain.as_ref().err());
+            let plain = b.listen_prog(SockAddr { ip: Ipv4::ANY, port: RESERVE_PORT + 1 }, Side::V4, 2, MCP, ProgBufs::Own(4096, 4096));
+            kassert!(plain.as_ref().err() == Some(&NetError::NoMemory), "a listener without the reserve, without memory: {:?}", plain.as_ref().err().map(|_| ()));
             for round in 0..4 {
                 let k_round = b.kept_info();
                 let mut pairs = Vec::new();
@@ -278,21 +296,18 @@ fn reserve() -> TestResult {
                 }
                 let mut srv = Vec::new();
                 for _ in 0..3 {
-                    srv.push(mcp.accept(Some(10 * SEC)).map_err(|x| format!("round {round}: accept {x:?}"))?);
+                    srv.push(take(&mcp).ok_or_else(|| format!("round {round}: nothing to accept within 10 s"))?);
                 }
                 // Refilled after accept without any heap: the 3 spares went to listening while the connections
                 // are still open (taken from the pool, nothing new made).
-                let end = time::now_ns() + 10 * SEC;
-                while b.kept_info().reused < k_round.reused + 3 && time::now_ns() < end {
-                    sched::sleep_ns(10_000_000);
-                }
+                wait_for(10 * SEC, || b.kept_info().reused >= k_round.reused + 3);
                 let k = b.kept_info();
                 kassert!(k.reused >= k_round.reused + 3 && k.made == k_round.made, "round {round}: not refilled from the spares: {k:?}");
                 for (c, s) in pairs.iter().zip(&srv) {
                     c.write_all(b"log", Some(5 * SEC)).map_err(e)?;
                     let mut buf = [0u8; 8];
-                    kassert!(s.read(&mut buf, Some(5 * SEC)) == Ok(3), "round {round}: request");
-                    s.write_all(b"answer", Some(5 * SEC)).map_err(e)?;
+                    kassert!(conn_read(&**s, &mut buf[..3]), "round {round}: request");
+                    kassert!(conn_write(&**s, b"answer"), "round {round}: answer");
                     let mut got = 0;
                     while got < 6 {
                         got += c.read(&mut buf[got..], Some(5 * SEC)).map_err(e)?;
@@ -302,10 +317,10 @@ fn reserve() -> TestResult {
                 drop(srv);
                 drop(pairs);
                 // The kept sockets come back once the connections have closed (FIN both ways): spares again.
-                let end = time::now_ns() + 10 * SEC;
-                while (b.kept_info().returned < returned + 3 || b.kept_info().idle < k_round.idle) && time::now_ns() < end {
-                    sched::sleep_ns(10_000_000);
-                }
+                wait_for(10 * SEC, || {
+                    let k = b.kept_info();
+                    k.returned >= returned + 3 && k.idle >= k_round.idle
+                });
                 let k = b.kept_info();
                 kassert!(k.returned >= returned + 3 && k.idle >= k_round.idle, "round {round}: the 3 kept sockets did not come back within 10 s: {k:?}");
             }
@@ -324,3 +339,38 @@ fn reserve() -> TestResult {
     r
 }
 ktest!("nw.stack.reserve", Safe, reserve);
+
+/// The next connection of a program listener within 10 s (taken without waiting, as the socket layer does).
+fn take(l: &ProgListener) -> Option<Box<dyn Conn>> {
+    let mut got = None;
+    wait_for(10 * SEC, || {
+        got = l.try_accept();
+        got.is_some()
+    });
+    got
+}
+
+/// Fills `buf` from a program connection within 5 s (false also when it ends or breaks first).
+fn conn_read(c: &dyn Conn, buf: &mut [u8]) -> bool {
+    let (mut have, mut broken) = (0, false);
+    wait_for(5 * SEC, || {
+        match c.try_recv(&mut buf[have..], false) {
+            Ok(Some(0)) | Err(_) => broken = true,
+            Ok(Some(n)) => have += n,
+            Ok(None) => {}
+        }
+        broken || have == buf.len()
+    }) && !broken
+}
+
+/// Sends all of `b` on a program connection within 5 s.
+fn conn_write(c: &dyn Conn, b: &[u8]) -> bool {
+    let (mut done, mut broken) = (0, false);
+    wait_for(5 * SEC, || {
+        match c.try_send(&b[done..]) {
+            Ok(n) => done += n,
+            Err(_) => broken = true,
+        }
+        broken || done == b.len()
+    }) && !broken
+}

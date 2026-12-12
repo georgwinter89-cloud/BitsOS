@@ -1,7 +1,7 @@
 //! `Env` over std threads and clocks, for host tests (with `net::host::StdSockets`).
 
 extern crate std;
-use crate::server::{Env, ThreadKind};
+use crate::shared::{Env, SpawnFailed, Urgency};
 use alloc::boxed::Box;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -17,8 +17,9 @@ impl Env for StdEnv {
     fn sleep_ns(&self, ns: u64) {
         std::thread::sleep(Duration::from_nanos(ns));
     }
-    fn spawn(&self, name: &str, _kind: ThreadKind, f: Box<dyn FnOnce() + Send + 'static>) -> Result<(), crate::server::SpawnFailed> {
-        std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|_| crate::server::SpawnFailed)
+    /// std threads have no class: `urgency` matters in the kernel only.
+    fn spawn(&self, name: &str, _urgency: Urgency, f: Box<dyn FnOnce() + Send + 'static>) -> Result<(), SpawnFailed> {
+        std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ()).map_err(|_| SpawnFailed)
     }
     /// Off the kernel `WaitQueue` has no scheduler to wake us: look every millisecond.
     fn wait(&self, _wq: &ksync::WaitQueue, cond: &mut dyn FnMut() -> bool, timeout_ns: u64) -> bool {

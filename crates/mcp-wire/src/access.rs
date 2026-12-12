@@ -12,6 +12,7 @@
 //! than trusted). A jump back by less than that does not lengthen it: the monotonic time since it was seen
 //! counts too.
 
+use crate::der::{OID_CN, tlv};
 use crate::{Json, json};
 use alloc::format;
 use alloc::string::String;
@@ -259,7 +260,7 @@ pub fn common_name(der: &[u8]) -> Option<String> {
         sets = r;
         let (_, atv, _) = tlv(set)?;
         let (otag, oid, r) = tlv(atv)?;
-        if otag == 0x06 && oid == [0x55, 0x04, 0x03] {
+        if otag == 0x06 && oid == OID_CN {
             let (_, v, _) = tlv(r)?;
             return core::str::from_utf8(v).ok().map(|s| clean(s, NAME_MAX));
         }
@@ -267,25 +268,42 @@ pub fn common_name(der: &[u8]) -> Option<String> {
     None
 }
 
-/// One DER TLV: (tag, contents, what follows). Definite lengths up to 4 bytes only.
-fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let tag = *b.first()?;
-    let first = *b.get(1)?;
-    let (len, head) = if first < 0x80 {
-        (first as usize, 2)
-    } else {
-        let n = (first & 0x7f) as usize;
-        if n == 0 || n > 4 {
-            return None;
+/// The grants file's form (bitsinstall keeps it in `/data/bitsos-access/grants`; xtask writes it into QEMU test
+/// images): one line `client until set_at nvme` (nvme 0 or 1) per grant.
+pub fn to_text(list: &[Grant]) -> String {
+    list.iter().map(|g| format!("{} {} {} {}\n", g.client, g.until, g.set_at, u8::from(g.nvme))).collect()
+}
+
+/// The file as written: first `hw <unix s>`, the wall clock's high-water mark, then the grants.
+pub fn to_text_hw(list: &[Grant], hw: i64) -> String {
+    format!("hw {hw}\n{}", to_text(list))
+}
+
+/// The high-water mark in the file's text (None: none, or not one number).
+pub fn high_water(text: &str) -> Option<i64> {
+    text.lines().find_map(|l| l.strip_prefix("hw ")).and_then(|v| v.trim().parse::<i64>().ok())
+}
+
+/// Reads the file's form; lines that do not parse (or a client named twice) are skipped and counted. The clock
+/// rule is applied when the grants are taken (bitsinstall's `Access::new` sweeps).
+pub fn from_text(text: &str) -> (Vec<Grant>, usize) {
+    let mut v: Vec<Grant> = Vec::new();
+    let mut bad = 0;
+    for line in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("hw ")) {
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let g = match w[..] {
+            [c, u, s, n] if is_client(c) && (n == "0" || n == "1") => match (u.parse::<i64>(), s.parse::<i64>()) {
+                (Ok(until), Ok(set_at)) if until > set_at && until.checked_sub(set_at).is_some_and(|d| d <= MAX_S) => Some(Grant { client: c.into(), until, set_at, nvme: n == "1" }),
+                _ => None,
+            },
+            _ => None,
+        };
+        match g {
+            Some(g) if !v.iter().any(|o| o.client == g.client) => v.push(g),
+            _ => bad += 1,
         }
-        let mut l = 0usize;
-        for i in 0..n {
-            l = (l << 8) | *b.get(2 + i)? as usize;
-        }
-        (l, 2 + n)
-    };
-    let end = head.checked_add(len)?;
-    Some((tag, b.get(head..end)?, b.get(end..)?))
+    }
+    (v, bad)
 }
 
 #[cfg(test)]

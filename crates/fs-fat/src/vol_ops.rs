@@ -120,6 +120,7 @@ impl Volume {
             return Err(ENOENT);
         }
         self.rules().remove(class).map_err(|e| self.refused("remove", ino, e))?;
+        self.guard_config_gone(&mut st, ino, class)?;
         if is_dir && !self.dir_empty(&mut st, ino)? {
             return Err(ENOTEMPTY);
         }
@@ -178,6 +179,7 @@ impl Volume {
                 rules.remove(tclass).map_err(|e| self.refused("rename", t, e))?;
                 let newclass = protect::child_class(npclass, &tname, &crate::name::short_key(&tshort));
                 rules.create(npclass, newclass).map_err(|e| self.refused("rename", ndir, e))?;
+                self.guard_config_move(&mut st, ino, sclass, sdir, newclass, Some(t))?;
                 if tdir && !self.dir_empty(&mut st, t)? {
                     return Err(ENOTEMPTY);
                 }
@@ -211,6 +213,7 @@ impl Volume {
                 let (set, short) = self.entry_set(&mut st, ndir, nname, &e)?;
                 let newclass = protect::child_class(npclass, nname, &crate::name::short_key(&short));
                 rules.create(npclass, newclass).map_err(|e| self.refused("rename", ndir, e))?;
+                self.guard_config_move(&mut st, ino, sclass, sdir, newclass, None)?;
                 self.begin(&mut st)?;
                 // Room first: a full volume refuses before the old entry is cleared (never a lost file).
                 self.room_for(&mut st, ndir, set.len())?;

@@ -260,6 +260,99 @@ fn pane(c: &mut Canvas, p: &Px, l: &Look, t: &Theme) {
     }
 }
 
+/// What a tab shows in the pane: its head, its rows, its lines, what is chosen, whether there is a way up.
+#[derive(Default)]
+struct Shown {
+    head: String,
+    rows: Vec<RowLook>,
+    lines: Vec<(String, bool)>,
+    says: String,
+    up: bool,
+}
+
+/// The folders of the chosen state: the rows in view, a line while loading, after an error or for an empty one.
+fn path_shown(r: &rewind::Rewind, pane: &PaneGeo) -> Shown {
+    let b = &r.browse;
+    let (head, up) = (b.path.clone(), rewind::parent(&b.path).is_some());
+    let rows = pane
+        .rows
+        .iter()
+        .enumerate()
+        .filter_map(|(k, rect)| {
+            let i = b.first + k;
+            let e = b.entries.get(i)?;
+            let detail = match (e.kind, e.bytes) {
+                (EntryKind::Folder, _) if e.open => "Ordner ›".to_string(),
+                (EntryKind::Folder, _) => "Ordner".into(),
+                (EntryKind::Link, _) => "Verknüpfung".into(),
+                (_, Some(n)) => rewind::size(n),
+                _ => String::new(),
+            };
+            Some(RowLook { rect: *rect, title: e.name.clone(), detail, folder: e.kind == EntryKind::Folder, pick: b.pick == Some(i), hover: r.hover == Some(Hot::Row(i)) })
+        })
+        .collect();
+    let mut lines = Vec::new();
+    if b.loading {
+        lines.push(("Wird geladen …".into(), false));
+    } else if let Some(e) = &b.error {
+        lines.push((e.clone(), true));
+    } else if b.entries.is_empty() {
+        lines.push(("Dieser Ordner ist in diesem Stand leer.".into(), false));
+    }
+    let says = match b.pick.and_then(|i| b.entries.get(i)) {
+        Some(e) => format!("Gewählt: {}", e.name),
+        None if up => "Gewählt: dieser Ordner".into(),
+        None => String::new(),
+    };
+    Shown { head, rows, lines, says, up }
+}
+
+/// The programs with data in the chosen state.
+fn program_shown(r: &rewind::Rewind, pane: &PaneGeo) -> Shown {
+    let pr = &r.progs;
+    let head = Theme::label(Style::Label, "Programme in diesem Stand");
+    let rows = pane
+        .rows
+        .iter()
+        .enumerate()
+        .filter_map(|(k, rect)| {
+            let i = pr.first + k;
+            let e = pr.list.get(i)?;
+            let detail = match (&e.version, &e.now) {
+                (Some(v), Some(n)) if v != n => format!("{v} · jetzt {n}"),
+                (Some(v), _) => format!("Version {v}"),
+                (None, _) if e.data => "nur Daten".into(),
+                _ => String::new(),
+            };
+            Some(RowLook { rect: *rect, title: e.name.clone(), detail, folder: e.data, pick: pr.pick == Some(i), hover: r.hover == Some(Hot::Row(i)) })
+        })
+        .collect();
+    let mut lines = Vec::new();
+    if pr.loading {
+        lines.push(("Wird geladen …".into(), false));
+    } else if let Some(e) = &pr.error {
+        lines.push((e.clone(), true));
+    } else if pr.list.is_empty() {
+        lines.push(("In diesem Stand gibt es keine Programme mit Daten.".into(), false));
+    }
+    let mut says = String::new();
+    if let Some(e) = pr.pick.and_then(|i| pr.list.get(i)) {
+        says = format!("Gewählt: {}", e.name);
+    }
+    Shown { head, rows, lines, says, up: false }
+}
+
+/// Everything back: the text, and the note of a reset set for the next start.
+fn all_shown(r: &rewind::Rewind) -> Shown {
+    let mut lines: Vec<(String, bool)> = rewind::ALL_TEXT.iter().map(|s| (s.to_string(), false)).collect();
+    lines[0].1 = true;
+    if r.set_for_start || r.pending.is_some() {
+        lines.push((String::new(), false));
+        lines.push(("Für den nächsten Start ist ein Zurücksetzen eingestellt.".into(), true));
+    }
+    Shown { lines, ..Shown::default() }
+}
+
 fn look(app: &App) -> Look {
     let r = &app.rewind;
     let g = app.rewind_geo();
@@ -276,81 +369,12 @@ fn look(app: &App) -> Look {
             Some(ChipLook { rect: *rect, time: rewind::clock(sn.created_s, off), day: rewind::day(sn.created_s, off, now), kind: sn.kind, pick: i == r.pick, hover: r.hover == Some(Hot::Chip(i)) })
         })
         .collect();
-    let (mut head, mut rows, mut lines, mut says, mut up) = (String::new(), Vec::new(), Vec::new(), String::new(), false);
-    match r.tab {
-        Tab::Choose => {}
-        Tab::Path => {
-            let b = &r.browse;
-            (head, up) = (b.path.clone(), rewind::parent(&b.path).is_some());
-            rows = pane
-                .rows
-                .iter()
-                .enumerate()
-                .filter_map(|(k, rect)| {
-                    let i = b.first + k;
-                    let e = b.entries.get(i)?;
-                    let detail = match (e.kind, e.bytes) {
-                        (EntryKind::Folder, _) if e.open => "Ordner ›".to_string(),
-                        (EntryKind::Folder, _) => "Ordner".into(),
-                        (EntryKind::Link, _) => "Verknüpfung".into(),
-                        (_, Some(n)) => rewind::size(n),
-                        _ => String::new(),
-                    };
-                    Some(RowLook { rect: *rect, title: e.name.clone(), detail, folder: e.kind == EntryKind::Folder, pick: b.pick == Some(i), hover: r.hover == Some(Hot::Row(i)) })
-                })
-                .collect();
-            if b.loading {
-                lines.push(("Wird geladen …".into(), false));
-            } else if let Some(e) = &b.error {
-                lines.push((e.clone(), true));
-            } else if b.entries.is_empty() {
-                lines.push(("Dieser Ordner ist in diesem Stand leer.".into(), false));
-            }
-            says = match b.pick.and_then(|i| b.entries.get(i)) {
-                Some(e) => format!("Gewählt: {}", e.name),
-                None if up => "Gewählt: dieser Ordner".into(),
-                None => String::new(),
-            };
-        }
-        Tab::Program => {
-            let pr = &r.progs;
-            head = Theme::label(Style::Label, "Programme in diesem Stand");
-            rows = pane
-                .rows
-                .iter()
-                .enumerate()
-                .filter_map(|(k, rect)| {
-                    let i = pr.first + k;
-                    let e = pr.list.get(i)?;
-                    let detail = match (&e.version, &e.now) {
-                        (Some(v), Some(n)) if v != n => format!("{v} · jetzt {n}"),
-                        (Some(v), _) => format!("Version {v}"),
-                        (None, _) if e.data => "nur Daten".into(),
-                        _ => String::new(),
-                    };
-                    Some(RowLook { rect: *rect, title: e.name.clone(), detail, folder: e.data, pick: pr.pick == Some(i), hover: r.hover == Some(Hot::Row(i)) })
-                })
-                .collect();
-            if pr.loading {
-                lines.push(("Wird geladen …".into(), false));
-            } else if let Some(e) = &pr.error {
-                lines.push((e.clone(), true));
-            } else if pr.list.is_empty() {
-                lines.push(("In diesem Stand gibt es keine Programme mit Daten.".into(), false));
-            }
-            if let Some(e) = pr.pick.and_then(|i| pr.list.get(i)) {
-                says = format!("Gewählt: {}", e.name);
-            }
-        }
-        Tab::All => {
-            lines = rewind::ALL_TEXT.iter().map(|s| (s.to_string(), false)).collect();
-            lines[0].1 = true;
-            if r.set_for_start || r.pending.is_some() {
-                lines.push((String::new(), false));
-                lines.push(("Für den nächsten Start ist ein Zurücksetzen eingestellt.".into(), true));
-            }
-        }
-    }
+    let Shown { head, rows, lines, says, up } = match r.tab {
+        Tab::Choose => Shown::default(),
+        Tab::Path => path_shown(r, &pane),
+        Tab::Program => program_shown(r, &pane),
+        Tab::All => all_shown(r),
+    };
     let foot = r.busy.clone().map(|b| (b, false)).or_else(|| r.msg.clone());
     Look {
         g: g.clone(),

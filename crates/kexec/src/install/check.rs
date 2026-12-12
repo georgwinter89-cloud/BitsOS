@@ -6,6 +6,7 @@
 
 use crate::Fnv;
 use crate::elf::{self, ElfError};
+use crate::fetch::KERNEL_FILE_MAX;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,8 +16,6 @@ use bootinfo::layout::KERNEL_BASE;
 /// A Linux `vmlinux` or another loader's ELF at the kernel base passes the ELF rules but not this.
 pub const SIGNATURE: &[u8] = b"BitsOS V2 kernel";
 
-/// Hostile-input bound (Reload's): the kernel file may be at most this long.
-pub const KERNEL_FILE_MAX: u64 = crate::stage::KERNEL_FILE_MAX;
 /// Hostile-input bound: an initramfs larger than this is a mistake, not a system (the kernel unpacks it into RAM).
 pub const INITRD_FILE_MAX: u64 = 1 << 30;
 
@@ -278,7 +277,8 @@ pub fn services(b: &[u8]) -> Result<Vec<(&'static str, usize)>, String> {
 /// A new `\BITSOS2\CONFIG.TXT` against the one on the stick: FS-7's guard (no `nvme_write`,
 /// `stick_write`, `usb_msd_write` line added or changed; `wlan` is free, R8d), compared as the parsers read them), its size bound,
 /// and the lifeline: a stick whose CONFIG.TXT names an MCP `token=` keeps one (without it MCP would answer no
-/// one on any generation, and only a plug-over could repair that).
+/// one on any generation, and only a plug-over could repair that); its `mcp=service` line can neither go nor
+/// change (the guard's FIXED_KEYS: the one switch of remote access, W65-8).
 pub fn config(old: Option<&[u8]>, new: &[u8]) -> Result<(), String> {
     if new.len() as u64 > fs_fat::protect::CONFIG_MAX {
         return Err(format!("CONFIG.TXT: {} bytes, more than {} KiB", new.len(), fs_fat::protect::CONFIG_MAX >> 10));

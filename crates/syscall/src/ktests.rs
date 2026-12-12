@@ -48,10 +48,18 @@ pub(crate) fn elf(code: &[u8]) -> Vec<u8> {
 }
 
 fn start(name: &str, code: &[u8]) -> Result<Arc<proc::Process>, String> {
+    start_as(name, code, 0)
+}
+
+/// `start` with the first thread's personality(2).
+fn start_as(name: &str, code: &[u8], personality: u32) -> Result<Arc<proc::Process>, String> {
     if code.is_empty() {
         return Err(String::from("no test program in this build"));
     }
-    proc::spawn_image(name, &elf(code), &[name], &["HOME=/"], policy::ProgramId(1)).map_err(|e| format!("spawn {name}: {e:?}"))
+    let argv = [name];
+    let mut o = proc::SpawnOptions::new(&argv, &["HOME=/"], policy::ProgramId(1));
+    o.personality = personality;
+    proc::spawn_image_with(name, &elf(code), &o).map_err(|e| format!("spawn {name}: {e:?}"))
 }
 
 fn finish(name: &str, p: &proc::Process, timeout_s: u64) -> TestResult {
@@ -68,13 +76,19 @@ fn run(name: &str, code: &[u8], timeout_s: u64) -> TestResult {
     finish(name, &p, timeout_s)
 }
 
+/// The same with Linux's fixed layout (`setarch -R`): for a program that knows where its stack ends.
+fn run_fixed(name: &str, code: &[u8], timeout_s: u64) -> TestResult {
+    let p = start_as(name, code, uapi::ab::personality::ADDR_NO_RANDOMIZE)?;
+    finish(name, &p, timeout_s)
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Process tests
 
 ktest!("ab.syscall.bad_pointers", Safe, bad_pointers);
 fn bad_pointers() -> TestResult {
     let before = hal::usercopy::stats();
-    run("ab-badptr", test_programs::bad_pointers(), 10)?;
+    run_fixed("ab-badptr", test_programs::bad_pointers(), 10)?;
     let after = hal::usercopy::stats();
     if after.fast_path {
         // Since MM-5a the address space's copies refuse unmapped ranges before copying; only the path string of

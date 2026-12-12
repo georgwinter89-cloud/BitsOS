@@ -579,7 +579,7 @@ impl<L: Link> Bot<L> {
     }
 
     /// Reset recovery is due before the next command, as after a failure (ktests).
-    pub fn mark_reset_due(&mut self) {
+    pub(crate) fn mark_reset_due(&mut self) {
         self.needs_reset = true;
     }
 

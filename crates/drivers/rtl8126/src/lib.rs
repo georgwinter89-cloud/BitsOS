@@ -82,7 +82,7 @@ static WAKE: WaitQueue = WaitQueue::new();
 const WORKER_TICK_NS: u64 = 250_000_000;
 
 /// True for a function this driver drives.
-pub fn is_rtl8126(f: &pci::PciFunction) -> bool {
+pub(crate) fn is_rtl8126(f: &pci::PciFunction) -> bool {
     f.vendor == regs::VENDOR_REALTEK && f.device == regs::DEVICE_8126
 }
 
@@ -250,6 +250,7 @@ impl Uplink for StackUplink {
     }
 }
 
+// Forwards to `Card` as igc's does (one per crate); only `mtu` is this chip's own.
 impl<M: machine::Machine> NetDevice for Card<M> {
     fn name(&self) -> &str {
         Card::name(self)

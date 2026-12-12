@@ -54,13 +54,65 @@ pub fn tidy(root: &std::path::Path) -> usize {
     n + crate::bench::memory::tidy_fills(std::path::Path::new("/tmp"))
 }
 
-impl Run<'_> {
+/// What a run made ready before its first benchmark: the desktop's count at the start, the folders, the muted
+/// sound and the registry of the programs it starts.
+struct Prepared<'m> {
+    start_desk: Option<crate::rules::Desk>,
+    kids: Kids,
+    started_ms: u64,
+    date: String,
+    done_dir: std::path::PathBuf,
+    dir: std::path::PathBuf,
+    muted: Option<crate::ton::Muted<'m>>,
+}
+
+impl<'a> Run<'a> {
     pub fn go(&self) -> End {
+        let p = match self.prepare() {
+            Ok(p) => p,
+            Err(end) => return end,
+        };
+        let stopped = Cell::new(false);
+        let last = RefCell::new(Instant::now() - POLL);
+        let stop = || {
+            if stopped.get() {
+                return true;
+            }
+            let (Some(c), Some(d0)) = (self.comp, p.start_desk) else { return false };
+            if last.borrow().elapsed() < POLL {
+                return false;
+            }
+            *last.borrow_mut() = Instant::now();
+            // A desktop that stops answering cannot say whether someone came: the safe side is to stop.
+            let came = c.idle().map_or(true, |d| crate::rules::input_came(&d0, &d));
+            stopped.set(came);
+            came
+        };
+        let prof = crate::prof::start(&self.cfg.bitsprof, &p.dir, &p.kids);
+        let ctx = Ctx { cfg: self.cfg, comp: self.comp, stop: &stop, dir: p.dir.clone(), kids: &p.kids };
+        let (ok, benches) = self.run_benches(&ctx, &stop);
+        crate::events::tidy_dir(self.cfg.tmp());
+        if !ok || stop() {
+            if let Ok(pr) = prof {
+                pr.abandon();
+            }
+            drop(p.muted);
+            p.kids.clear();
+            crate::events::tidy_dir(&p.dir);
+            event("run.stopped", &format!("night={} why=input", p.date));
+            return End::Stopped;
+        }
+        self.seal(p, prof, benches)
+    }
+
+    /// Everything before the first benchmark: the desktop's count, what a killed run left, the night's folder,
+    /// the sound muted. Err: the run's end without running.
+    fn prepare(&self) -> Result<Prepared<'a>, End> {
         let root = &self.cfg.root;
-        let start_desk = self.comp.and_then(|c| c.idle().ok());
+        let start_desk = self.comp.and_then(|c| c.idle().map_err(|e| crate::events::failed("night.desk_unreachable", "idle", e)).ok());
         // Without the desktop's count at the start no input could ever stop the run: no run.
         if self.comp.is_some() && start_desk.is_none() {
-            return End::Refused("die Arbeitsfläche antwortet nicht".into());
+            return Err(End::Refused("die Arbeitsfläche antwortet nicht".into()));
         }
         let left = tidy(root);
         if left > 0 {
@@ -75,14 +127,14 @@ impl Run<'_> {
         let done_dir = store::bench_dir(root).join(&date);
         let dir = store::bench_dir(root).join(format!("{date}.neu"));
         if let Err(e) = std::fs::create_dir_all(dir.join("logs")) {
-            return End::Refused(format!("{}: {e}", dir.display()));
+            return Err(End::Refused(format!("{}: {e}", dir.display())));
         }
         crate::ton::recover(self.mixer, root);
         let muted = match crate::ton::mute(self.mixer, root) {
             Ok(m) => Some(m),
             Err(e) if self.need_mute => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return End::Refused(format!("Ton nicht stumm: {e}"));
+                crate::events::tidy_dir(&dir);
+                return Err(End::Refused(format!("Ton nicht stumm: {e}")));
             }
             Err(e) => {
                 event("sound.not_muted", &format!("why={}", q(&e)));
@@ -90,24 +142,12 @@ impl Run<'_> {
             }
         };
         event("run.start", &format!("night={date} dir={}", dir.display()));
-        let stopped = Cell::new(false);
-        let last = RefCell::new(Instant::now() - POLL);
-        let stop = || {
-            if stopped.get() {
-                return true;
-            }
-            let (Some(c), Some(d0)) = (self.comp, start_desk) else { return false };
-            if last.borrow().elapsed() < POLL {
-                return false;
-            }
-            *last.borrow_mut() = Instant::now();
-            // A desktop that stops answering cannot say whether someone came: the safe side is to stop.
-            let came = c.idle().map_or(true, |d| crate::rules::input_came(&d0, &d));
-            stopped.set(came);
-            came
-        };
-        let prof = crate::prof::start(&self.cfg.bitsprof, &dir, &kids);
-        let ctx = Ctx { cfg: self.cfg, comp: self.comp, stop: &stop, dir: dir.clone(), kids: &kids };
+        Ok(Prepared { start_desk, kids, started_ms, date, done_dir, dir, muted })
+    }
+
+    /// The benchmarks of the set this run wants, until one is stopped by input; false when stopped. The values
+    /// come back by benchmark.
+    fn run_benches(&self, ctx: &Ctx, stop: &dyn Fn() -> bool) -> (bool, BTreeMap<String, Outcome>) {
         let mut benches = BTreeMap::new();
         let mut take = |id: &str, r: Result<Vec<f64>, Fail>| -> bool {
             match r {
@@ -131,40 +171,35 @@ impl Run<'_> {
                 break;
             }
             ok = match b.id {
-                "boot" => take("boot", bench::boot::run(&ctx)),
-                "brave_start" => match bench::brave::run(&ctx) {
+                "boot" => take("boot", bench::boot::run(ctx)),
+                "brave_start" => match bench::brave::run(ctx) {
                     Ok(t) => take("brave_start", Ok(t.start)) && take("brave_load", Ok(t.load)) && take("brave_scroll", t.scroll.map_err(Fail::Missing)),
                     Err(Fail::Missing(w)) => ["brave_start", "brave_load", "brave_scroll"].iter().all(|id| take(id, Err(Fail::Missing(w.clone())))),
                     Err(Fail::Stopped) => false,
                 },
                 // Measured with Brave's start.
                 "brave_load" | "brave_scroll" => true,
-                "desktop_frame" => take("desktop_frame", bench::desktop::run(&ctx)),
-                "game_frame" => take("game_frame", bench::game::run(&ctx)),
-                "steam_start" => take("steam_start", bench::steam::run(&ctx)),
-                "file_read" => take("file_read", bench::files::read(&ctx)),
-                "file_mix" => take("file_mix", bench::files::mix(&ctx)),
-                "memory_load" => take("memory_load", bench::memory::run(&ctx)),
+                "desktop_frame" => take("desktop_frame", bench::desktop::run(ctx)),
+                "game_frame" => take("game_frame", bench::game::run(ctx)),
+                "steam_start" => take("steam_start", bench::steam::run(ctx)),
+                "file_read" => take("file_read", bench::files::read(ctx)),
+                "file_mix" => take("file_mix", bench::files::mix(ctx)),
+                "memory_load" => take("memory_load", bench::memory::run(ctx)),
                 _ => true,
             };
         }
-        let _ = std::fs::remove_dir_all(self.cfg.tmp());
-        if !ok || stop() {
-            if let Ok(p) = prof {
-                p.abandon();
-            }
-            drop(muted);
-            kids.clear();
-            let _ = std::fs::remove_dir_all(&dir);
-            event("run.stopped", &format!("night={date} why=input"));
-            return End::Stopped;
-        }
+        (ok, benches)
+    }
+
+    /// A complete night: the profile kept, the folder named for its date, the results written.
+    fn seal(&self, p: Prepared<'_>, prof: Result<crate::prof::Prof, String>, benches: BTreeMap<String, Outcome>) -> End {
+        let Prepared { kids, started_ms, date, done_dir, dir, muted, .. } = p;
         drop(muted);
         let profile = prof.and_then(|p| p.finish(&kids));
         kids.clear();
-        let _ = std::fs::remove_dir_all(&done_dir);
+        crate::events::tidy_dir(&done_dir);
         if let Err(e) = std::fs::rename(&dir, &done_dir) {
-            let _ = std::fs::remove_dir_all(&dir);
+            crate::events::tidy_dir(&dir);
             return End::Refused(format!("{}: {e}", done_dir.display()));
         }
         let night = Night {

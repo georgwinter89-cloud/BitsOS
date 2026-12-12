@@ -7,10 +7,16 @@
 # trash nor remove from it; on tmpfs it removes for real; the same `rm -rf` outside the tree deletes for real and
 # leaves the trash as it was; Georg's `empty` removes the entry. Then the ktest fs.trash.scenario (over MCP).
 # papierkorb_check.py does the steps. Ports: lane range + 60 (MCP forward).
+# proves: rm -rf inside the assistant's tree on /data moves everything into one trash entry that comes back byte for byte, the tree cannot empty it, and outside the tree rm deletes for real
+# run: gate
+# vcpus: 4
+# mem: 4G
 set -eu
 export LC_ALL=C
 for t in python3 mcopy mkfs.fat; do command -v $t >/dev/null || { echo "RED: $t missing"; exit 1; }; done
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/fs-60-papierkorb}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -33,7 +39,7 @@ stop() {
 }
 trap stop EXIT
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64"
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64"
 IMG="target/xtask/$NAME.img"
 [ -f "$IMG" ] || { echo "RED: no image $IMG"; exit 1; }
 # Room for data.img (64 MiB) and the 512 MiB V2 keeps free: the FAT image made anew from xtask's ESP tree, larger.

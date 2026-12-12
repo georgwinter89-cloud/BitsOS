@@ -119,7 +119,12 @@ fn status(root: &Path) -> i32 {
         desk: desk.as_ref().ok().copied(),
         power: bitsbench::probe::power(),
         rx_bps: Some(0.0),
-        last_done_s: store::read_json(&store::bench_dir(root).join("report.json")).ok().flatten().and_then(|j| j.get("done_ms").and_then(mcpreg::Json::as_u64)).map(|ms| (ms / 1000) as i64),
+        last_done_s: store::read_json(&store::bench_dir(root).join("report.json"))
+            .map_err(|e| eprintln!("bitsbench: {e}; counted as no report"))
+            .ok()
+            .flatten()
+            .and_then(|j| j.get("done_ms").and_then(mcpreg::Json::as_u64))
+            .map(|ms| (ms / 1000) as i64),
         sound: bitsbench::probe::sound_playing(),
     };
     println!("settings on={} from={} to={}{}", s.on, s.from_h, s.to_h, note.map(|n| format!(" note={n:?}")).unwrap_or_default());
@@ -149,7 +154,9 @@ fn report(root: &Path) -> i32 {
 }
 
 fn newest_night(root: &Path) -> Option<String> {
-    let mut v: Vec<String> = std::fs::read_dir(store::bench_dir(root)).ok()?.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| store::is_night_name(n)).collect();
+    let rd = std::fs::read_dir(store::bench_dir(root)).map_err(|e| eprintln!("bitsbench: {}: {e}", store::bench_dir(root).display())).ok()?;
+    // A name that is not UTF-8 is no night's.
+    let mut v: Vec<String> = rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| store::is_night_name(n)).collect();
     v.sort();
     v.pop()
 }
@@ -163,7 +170,7 @@ fn enter(root: &Path, args: &mut Vec<String>) -> i32 {
     }
     let Some(v) = value.replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0) else { return usage() };
     let p = store::bench_dir(root).join(&night).join("results.json");
-    let Some(mut n) = store::read_json(&p).ok().flatten().as_ref().and_then(Night::from_json) else {
+    let Some(mut n) = store::read_json(&p).map_err(|e| eprintln!("bitsbench: {e}")).ok().flatten().as_ref().and_then(Night::from_json) else {
         eprintln!("bitsbench: no results in {}", p.display());
         return 1;
     };

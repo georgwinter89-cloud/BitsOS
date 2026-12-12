@@ -10,10 +10,10 @@ use assist::serve::peer::Gate;
 use assist::serve::{self, Ctx, Parts};
 use assist::tools::both::Tools;
 use assist::tools::local::Why;
+use common::client::Client;
 use common::{Fake, Hit, KEY, Reply, World, recording, tool_stream};
 use settingsd::peer::{Peer, Source};
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ struct Svc {
 }
 
 fn parts(w: &Arc<World>, chats: PathBuf, desk_wait: Duration, ev: Events) -> Parts {
-    let gate = Gate { uid: 1000, seen: Box::new(|_| Peer { pid: 412, uid: Some(1000), exe: Some("/boot/BITSOS2/bin/bitscomp".into()), by: Source::Kernel }), holder: Box::new(|| Ok(Some("holder=412\n".into()))) };
+    let gate = Gate { uid: 1000, seen: Box::new(|_| Peer { pid: 412, uid: Some(1000), exe: Some("/boot/BITSOS2/bin/bitscomp".into()), by: Source::Kernel, mcp_run: Some(false) }), holder: Box::new(|| Ok(Some("holder=412\n".into()))) };
     Parts {
         settings: w.clone(),
         tools: Box::new(|s, seat| Box::new(Tools::new(s, Err(Why::Absent)).with_native(seat.chat).with_desk(seat.desk))),
@@ -52,10 +52,15 @@ impl Svc {
 
     /// The service on `w` again, as after a restart: the same chats' folder, a new socket.
     fn on(w: Arc<World>, desk_wait: Duration, sock: &str) -> Svc {
-        let path = w.root.join(sock);
+        let chats = w.root.join("chats");
+        Svc::with_chats(w, desk_wait, sock, chats)
+    }
+
+    fn with_chats(w: Arc<World>, desk_wait: Duration, sock: &str, chats: PathBuf) -> Svc {
+        let path = w.sockets.join(sock);
         let (l, _) = serve::bind::bind_by(&path, &|_| unreachable!(), &|_| unreachable!()).unwrap();
-        let (ev, events) = Events::capture();
-        let ctx = serve::start(parts(&w, w.root.join("chats"), desk_wait, ev)).unwrap();
+        let (ev, events) = Events::capture("assist");
+        let ctx = serve::start(parts(&w, chats, desk_wait, ev)).unwrap();
         let c = ctx.clone();
         std::thread::spawn(move || serve::serve(&c, &l));
         Svc { w, path, events, ctx }
@@ -71,7 +76,7 @@ impl Svc {
     fn connect(&self) -> Client {
         let s = UnixStream::connect(&self.path).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        Client { r: BufReader::new(s.try_clone().unwrap()), w: s, replies: VecDeque::new(), events: VecDeque::new() }
+        Client::new(s, std::convert::identity)
     }
 
     fn events(&self) -> String {
@@ -87,53 +92,7 @@ impl Svc {
     }
 }
 
-struct Client {
-    r: BufReader<UnixStream>,
-    w: UnixStream,
-    replies: VecDeque<Json>,
-    events: VecDeque<Json>,
-}
-
 impl Client {
-    fn send(&mut self, line: &str) {
-        writeln!(self.w, "{line}").unwrap();
-    }
-    fn read(&mut self) {
-        let mut line = String::new();
-        let n = self.r.read_line(&mut line).unwrap();
-        assert!(n > 0, "the service closed the connection");
-        let j = json::parse(line.trim()).unwrap();
-        if j.get("ev").is_some() { self.events.push_back(j) } else { self.replies.push_back(j) }
-    }
-    fn reply(&mut self) -> Json {
-        while self.replies.is_empty() {
-            self.read();
-        }
-        self.replies.pop_front().unwrap()
-    }
-    fn ask(&mut self, line: &str) -> Json {
-        self.send(line);
-        self.reply()
-    }
-    fn event(&mut self) -> Json {
-        while self.events.is_empty() {
-            self.read();
-        }
-        self.events.pop_front().unwrap()
-    }
-    /// The events of question `id` up to its last one.
-    fn to_end(&mut self, id: i64) -> Vec<Json> {
-        let mut out = Vec::new();
-        loop {
-            let e = self.event();
-            assert_eq!(e.get("id").and_then(Json::as_i64), Some(id), "{}", e.to_text());
-            let last = matches!(e.str("ev"), Some("done" | "error"));
-            out.push(e);
-            if last {
-                return out;
-            }
-        }
-    }
     /// Events up to the first that `stop` says yes to (it is returned last).
     fn until(&mut self, stop: impl Fn(&Json) -> bool) -> Vec<Json> {
         let mut out = Vec::new();
@@ -240,6 +199,28 @@ fn chats_are_made_listed_asked_shown_renamed_and_removed() {
 }
 
 #[test]
+fn a_chat_folder_that_cannot_be_made_private_takes_no_chat_and_says_why() {
+    // The kernel refuses every chmod in /proc, root's too (fs/proc/base.c proc_setattr).
+    let w = Arc::new(World::new("v2-open-folder"));
+    let s = Svc::with_chats(w, serve::DESK_WAIT, "assist.sock", PathBuf::from("/proc/self/task"));
+    let mut c = s.connect();
+    for line in [r#"{"op":"new","origin":"popup"}"#, r#"{"op":"new"}"#] {
+        let r = c.ask(line);
+        assert_eq!((r.get("ok"), r.str("error")), (Some(&Json::Bool(false)), Some("store")), "{line}: {}", r.to_text());
+        let m = r.str("message").unwrap();
+        assert!(m.starts_with("Der Chat ließ sich nicht anlegen (/proc/self/task: ") && m.contains("„nur für dich“"), "{m}");
+    }
+    // A question is refused at the folder before its chat is looked up or made, a chat already there too.
+    for line in [r#"{"op":"ask","id":1,"text":"Hallo"}"#, r#"{"op":"ask","id":2,"chat":"c1-0","text":"Hallo"}"#] {
+        let r = c.ask(line);
+        assert_eq!((r.get("ok"), r.str("error")), (Some(&Json::Bool(false)), Some("store")), "{line}: {}", r.to_text());
+        let m = r.str("message").unwrap();
+        assert!(m.starts_with("Die Frage wird nicht gestellt: der Chat ließe sich nicht sicher speichern (/proc/self/task: ") && m.contains("„nur für dich“"), "{m}");
+    }
+    assert_eq!(c.ask(r#"{"op":"chats"}"#).to_text(), r#"{"ok":true,"op":"chats","chats":[]}"#);
+}
+
+#[test]
 fn two_chats_work_at_once_one_question_each_three_at_most() {
     let s = Svc::start("v2-two", serve::DESK_WAIT);
     let fake = s.fake(|h, _| if h.body.contains("HAENGT") { Reply::Hang(Vec::new()) } else { Reply::Sse(recording("anthropic-text.sse")) });
@@ -305,6 +286,28 @@ fn chats_survive_a_restart_and_a_damaged_file_is_skipped() {
     assert!(body.contains("Merk dir die Zahl 7") && body.contains("ANTHROPIC-OK") && body.contains("Welche Zahl?"), "{body}");
     // A request of before K1 means the newest sidebar chat.
     assert!(c.ask(r#"{"op":"history"}"#).get("turns").unwrap().to_text().contains("Welche Zahl?"));
+}
+
+#[test]
+fn a_chat_that_cannot_be_loaded_is_asked_on_without_its_history_and_said() {
+    let s = Svc::start("v2-unloadable", serve::DESK_WAIT);
+    let fake = s.fake(|_, _| Reply::Sse(recording("anthropic-text.sse")));
+    let mut c = s.connect();
+    let chat = c.new_chat(r#","origin":"sidebar""#);
+    c.send(&format!(r#"{{"op":"ask","chat":"{chat}","id":1,"text":"Merk dir die Zahl 7"}}"#));
+    c.to_end(1);
+    drop(c);
+    let again = Svc::on(s.w.clone(), serve::DESK_WAIT, "assist2.sock");
+    let file = s.w.root.join(format!("chats/{chat}.jsonl"));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let mut c = again.connect();
+    c.send(&format!(r#"{{"op":"ask","chat":"{chat}","id":2,"text":"Welche Zahl?"}}"#));
+    c.to_end(2);
+    let body = fake.hits()[1].body.clone();
+    assert!(body.contains("Welche Zahl?") && !body.contains("Merk dir die Zahl 7"), "asked on without the history, as before: {body}");
+    assert!(again.events().contains(&format!("assist serve.chat.load_failed chat={chat} ")), "{}", again.events());
+    std::fs::remove_dir(&file).unwrap();
 }
 
 #[test]
@@ -477,7 +480,7 @@ fn the_level_decides_what_is_offered_and_the_native_tools_run_as_georg() {
 #[test]
 fn the_scripted_service_the_views_test_against() {
     let w = World::new("v2-fake");
-    let sock = w.root.join("fake.sock");
+    let sock = w.sockets.join("fake.sock");
     let script = assist::serve::fake::Script::parse(
         r#"{"level":"ask","answers":[{"match":"such","rounds":[{"text":"Ich schreibe es hinein. ","tool":"handeln","args":{"element":"w3/1a","aktion":"type","text":"Georg","name":"Adresse","warum":"Georg sucht."}},{"tool":"probe_aendern","args":{"was":"x"}},{"text":"Erledigt."}]}]}"#,
     )
@@ -485,7 +488,7 @@ fn the_scripted_service_the_views_test_against() {
     let ctx = assist::serve::fake::start(&sock, w.root.join("chats"), script).unwrap();
     let s = UnixStream::connect(&sock).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let mut c = Client { r: BufReader::new(s.try_clone().unwrap()), w: s, replies: VecDeque::new(), events: VecDeque::new() };
+    let mut c = Client::new(s, std::convert::identity);
     let chat = c.new_chat(r#","origin":"popup""#);
     c.send(&format!(r#"{{"op":"ask","chat":"{chat}","id":1,"text":"such nach Georg","context":{{"window":{{"id":"w3","app":"brave","title":"Suchseite"}}}}}}"#));
     let desk = c.until(|e| e.str("ev") == Some("desk")).pop().unwrap();

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """CL-3a on the host: the full-screen chat of `assist` driven through a pseudo-terminal, against a real settingsd
 and the fake provider. Typing with umlauts, the streamed answer, the yes/no question before a change, scrolling,
-line editing, Esc and Ctrl-D, and the terminal handed back as it was.
+line editing, Esc and Ctrl-D, and the terminal handed back as it was. Two settingsd starts: an empty stick (the
+chat explains where Georg adds a provider), then one whose settings/ai.toml names the provider (wave 64: only the
+page KI changes the AI's settings, so this check prepares the file as the page would have left it).
 
-Usage: assist_tty_check.py <assist> <settings> <socket> <fake port> <fake key> <fake log> <run dir>
+Usage: assist_tty_check.py empty|chat <assist> <settings> <socket> <fake port> <fake key> <fake log> <run dir>
+       assist_tty_check.py state <fake port> <fake key> <settings dir>    writes ai.toml and MIGRATED
 """
 import fcntl
 import json
@@ -16,7 +19,12 @@ import sys
 import termios
 import time
 
-ASSIST, SETTINGS, SOCK, PORT, KEY, FAKE_LOG, RUN_DIR = sys.argv[1:8]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves the script's own folder out
+import assist_state  # noqa: E402  (the prepared file's form and the migration marker, shared with cl/30)
+
+PHASE = sys.argv[1]
+if PHASE != "state":
+    ASSIST, SETTINGS, SOCK, PORT, KEY, FAKE_LOG, RUN_DIR = sys.argv[2:9]
 COLS, ROWS = 110, 14
 
 
@@ -92,26 +100,29 @@ class Chat:
         raise SystemExit(f"RED: {what}: assist did not end")
 
 
-def main():
-    # Nothing configured: the chat opens, explains, and Esc leaves it.
+def state(port, key, out):
+    """The provider `claude` at the fake, the chat's role, and the level that asks (the question before a change is
+    what this check is about); the key in the file only."""
+    v = assist_state.toml_value
+    lines = [f"ai.providers = {v('claude')}", *assist_state.provider_lines("claude", "anthropic", f"http://127.0.0.1:{port}", "claude-opus-5-5", "local", key),
+             f"ai.role.chat = {v('claude')}", f"ai.level = {v('ask')}"]
+    assist_state.write_state(out, "\n".join(lines) + "\n")
+
+
+def empty():
+    """Nothing configured: the chat opens, explains where Georg adds a provider, and Esc leaves it."""
     c = Chat()
     c.wait("kein KI-Anbieter eingerichtet", "without a provider the chat explains how to add one")
-    c.wait("assist --add NAME", "... with the commands")
+    c.wait("auf der Seite „KI“ ein", "... on the page KI")
     need(b"\x1b[?1049h" in c.seen, "the chat uses the alternate screen")
     c.type("\x1b")
     c.end("Esc leaves the chat")
     need(c.seen.rstrip().endswith(b"\x1b[?1049l"), "the console's own screen is back afterwards", c.seen[-40:])
+    print("assist chat on a terminal, empty stick: green")
 
-    r = subprocess.run([ASSIST, "--socket", SOCK, "--add", "claude"], capture_output=True, text=True, timeout=30)
-    need(r.returncode == 0, "assist --add claude", r.stderr)
-    set_("ai.provider.claude.kind", "anthropic")
-    set_("ai.provider.claude.address", f"http://127.0.0.1:{PORT}")
-    set_("ai.provider.claude.model", "claude-opus-5-5")
-    set_("ai.provider.claude.place", "local")
-    set_("ai.role.chat", "claude")
-    r = subprocess.run([ASSIST, "--socket", SOCK, "--key", "claude"], capture_output=True, text=True, input=KEY + "\n", timeout=30)
-    need(r.returncode == 0 and KEY not in r.stdout + r.stderr, "assist --key claude stores the key without printing it", r.stderr)
 
+def chat():
+    need(settings("get", "ai.level").get("value") == "ask" and settings("get", "ai.role.chat").get("value") == "claude", "settingsd took the prepared ai.toml (level ask, chat claude)")
     c = Chat()
     c.wait("claude · claude-opus-5-5 · lokal", "the status line names provider, model and place")
     # A question with umlauts, edited on the way: typed wrong, cursor back, fixed.
@@ -182,4 +193,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if PHASE == "state":
+        state(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+    else:
+        {"empty": empty, "chat": chat}[PHASE]()

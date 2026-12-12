@@ -5,8 +5,11 @@ Taichi OCF, Intel Core Ultra 7 265K, RX 9070 XT, RTL8126 cable card) in its safe
 tiers `gp_net=on` (cable network), maybe `gp_stick=on` (BitsOS may write its own boot stick, nothing else) and,
 after Georg's SSD guide (plan/guides/gaming-pc-ssd.md), `gp_nvme=` (the Lexar SSD alone gets a driver, under the
 Mini-PC's window rules).
-You reach it only over MCP on the cable network. Georg does not program: he plugs, powers, photographs and
-decides. This folder is everything you need; nothing here needs bash, WSL or a build tool.
+You reach it only over MCP on the cable network, **encrypted (mutual TLS) through BitsOS's MCP service bitsmcp**, from
+this machine only once Georg paired it at the Gaming-PC's keyboard, and with nearly every tool only while he granted
+full access there (wave 65: the kernel's plain-HTTP listener is gone, no fallback). Georg does not program: he plugs,
+powers, photographs, types the code the Gaming-PC shows and decides. This folder is everything you need; nothing
+here needs bash, WSL or a build tool.
 
 **Round 2** (GP-R3) runs in phases, one at a time, each stopping at its first red: section 5b. Georg's own guide for
 it is `plan/guides/gaming-pc-runde2.md` (in the repository); it says what he does at the keyboard in each phase.
@@ -28,18 +31,77 @@ it is `plan/guides/gaming-pc-runde2.md` (in the repository); it says what he doe
   so a call to the Mini-PC never carries the Gaming-PC's token. `BITSOS_TOKEN_FILE=<path>` moves the place,
   `--token-file <path>` overrides it per call, `BITSOS_TOKEN` (the value itself) also works. The tools never print
   the token.
-- **No TLS trust is needed** for this round: the stick has no `mcp=` line, so the kernel's own server answers
-  plain HTTP on port 8765 with the token. Only if a later stick sets `mcp=both` or `mcp=service`: pair once with
-  `node host\mcp\pair.mjs <host> --token-file <token file>`; the key store is then made next to the token file
-  (`%USERPROFILE%\.config\bitsos-gaming-pc\bitsos-mcp\`: `client.key`, `client.crt`, `pins\<host>.der`) and every
-  tool takes `--tls auto`. The store must stay outside the repository (the tools refuse one inside).
+- **The key store of the pairing**, made by `pair.mjs` beside the token file:
+  `%USERPROFILE%\.config\bitsos-gaming-pc\bitsos-mcp\` (`client.key`: this machine's key, `client.crt`,
+  `pins\<address>.der`: the Gaming-PC's key as the pairing received it). Every tool given `--gaming-pc` (or
+  `--token-file` of that file) and `--tls auto` finds it there; `collect.mjs` and `selftest.mjs` always do.
+  `BITSOS_MCP_STORE=<dir>` moves it. It must stay outside the repository (the tools refuse one inside) and never
+  reach git. A connection that shows another key than the pinned one is refused before anything is sent.
+
+## 1b. Pairing and full access (once, with Georg at the Gaming-PC)
+
+The Gaming-PC's CONFIG.TXT needs the line `mcp=service`, written by Georg himself under CachyOS (a guarded key:
+nothing remote can write it; his steps: plan/guides/gaming-pc.md, "Fernzugang einrichten"). Then:
+
+1. **The key to expect.** The report page's network group has the row **"Gekoppelt: noch kein Rechner. …
+   Schlüssel dieses PCs: 3f2a 9c1b …"** (16 groups of four hex digits; Georg's photo). Join the groups without
+   spaces: that is the SHA-256 of the Gaming-PC's key. The key must reach you **outside the network**: a photo of
+   the page, or of the same row in the report file on the Gaming-PC's boot volume (`\BITSOS2\REPORT\`, the newest
+   `GPnnnnnn.TXT`, written with `gp_stick=on`; Georg opens it under CachyOS after a BitsOS start with `mcp=service`). Never take it from an MCP
+   answer (hw_info's report): before the pinning, whoever answers over the network could write any key there.
+   The row has no key to expect when it says "noch nicht angelegt" (the service's first start makes it), "noch
+   nicht gelesen", "unvollständig, nicht zum Vergleichen" or "nicht lesbar (…), nicht zum Vergleichen": then
+   there is nothing to compare yet; ask Georg for the page or the file of the next start.
+2. **Your key first.** `--expect` pins only the Gaming-PC's key; the code Georg types proves only that someone
+   sits at its keyboard. What keeps another machine on the cable network (one that has the token, or sits in the
+   middle and swaps your certificate in the request) from being paired and then granted with his keystrokes is
+   that he compares **your** key in both questions before he types. Tell Georg first that a question is coming
+   and that he waits for your four groups before he types anything. Then start, in the background (it waits up to
+   5 minutes for his code; exit 0 paired, 1 he said no):
+   ```
+   node host\mcp\pair.mjs <address> --gaming-pc --expect <the 64 hex digits>
+   ```
+   Before it asks it prints the line `the questions at the keyboard name this host's key: xxxx xxxx xxxx xxxx …`
+   (the question then waits about 4 minutes). Tell Georg at once: "In der Frage „Neuen Rechner koppeln“ müssen
+   in der Zeile „fingerprint:“ die ersten 16 Zeichen xxxx xxxx xxxx xxxx sein (ohne die Leerzeichen). Nur dann zwei
+   Sekunden warten und die vier Buchstaben auf der Tastatur des Gaming-PCs tippen, sonst N." (The new machine the
+   dialog names is you, the Mini-PC; the report page gives way to it and comes back after it.) **Any failure after it asked** (refused,
+   the one-time pairing already spent, another key paired, no TLS answer afterwards) ends with a `STOP:` line: tell
+   Georg at once to answer N to every question at the Gaming-PC, the "Vollzugriff" question too, and unpair
+   (point 5) before you try again. Never run collect with `--request-access` after such a failure.
+   **No key from a photo** (the desktop covered the page and Georg cannot open the file now): pairing without it (`--trust-first-use` instead of
+   `--expect`) is **not verified**, and only Georg decides it. Tell him so in plain words: if another machine on
+   the cable network answered in the Gaming-PC's place, that machine is paired instead, and the four letters he
+   types do not show it (they only prove that someone sits at the Gaming-PC). Nothing you can ask over MCP
+   afterwards shows it either: such a machine answers those calls too. What does: at his next CachyOS start,
+   Georg photographs the "Gekoppelt" row of the newest report file, and you compare its key with the one pair.mjs
+   printed ("the Mini-PC's key: sha256 …"). Another key: stop, tell Georg, unpair (point 5).
+3. **Full access:** `collect.mjs` checks it before its first step. Without it, it stops with
+   `ASK  access: …` (exit 3). Tell Georg: "Gleich kommt am Gaming-PC die Frage „Vollzugriff für diesen Rechner
+   (…, xxxx xxxx xxxx xxxx)“. Nur wenn am Ende der Überschrift genau diese vier Gruppen stehen: die Dauer wählen
+   (1 = eine Stunde, 8, 2 = 24 Stunden, 7 = sieben Tage), zwei Sekunden warten und die vier Buchstaben tippen.
+   Sonst N." (the same four groups as in point 2). Then the same collect command with `--request-access` (optionally `--hours 1..168`: the time you would
+   like, shown to him; default 8; he picks); it waits up to about 4 minutes for him and goes on. `node host\mcp\access.mjs <address>
+   status --gaming-pc --tls auto` says how long it runs; `access.mjs <address> request --gaming-pc --tls auto` asks
+   without running the list. Narrow tools work without it (version, hw_info, log, reload_info, ktest Safe only,
+   gpu, system_list …); read_file, list_dir, nvme, net_info, input, snd, msr_read, pci_read, screen, send_keys,
+   run, write_file, latency and the installer's tools need it.
+4. **When it ends** (the hours ran out, or Georg took it back) a step answers "is not offered by the user-space MCP
+   service": collect says `ASK  <step>: the full access ended` (exit 3, not red) and names the command to go on
+   (`--request-access`, in a phase `--from <step>`).
+5. **Paired already / another key:** pair.mjs refuses when this store has a pin for that address; the service
+   takes a new pairing only with Georg's yes. To start over: Georg deletes the folder `BITSOS2\mcp\paired` on the
+   Gaming-PC's boot volume under CachyOS (his guide says how), you delete `pins\<address>.der` in the store.
 
 ## 2. The Gaming-PC's address
 
-The report page on the Gaming-PC's screen says it in the row **"MCP erreichbar unter a.b.c.d:8765"** (Georg's
-photo), and `hw_info {"section":"report"}` says the same once you are in. If the row says
+The report page on the Gaming-PC's screen says it in the row **"MCP erreichbar unter a.b.c.d:8765"** (Georg's photo; the
+row "Gekoppelt: …" below it says whether a machine is paired), and `hw_info {"section":"report"}` says the same once you are in. With the
+card's desktop up (wave 47) the page is not shown: use the address of the last round (or Georg's router). If the row says
 "MCP nicht erreichbar ..." or "MCP läuft, aber die Karte hat noch keine Adresse" (the page renews that row once when the address comes later), there is no network: work from
-Georg's photos and the report file on the stick (section 6). The address is the card's own MAC's lease, so
+Georg's photos and the report file on the stick (section 6). "MCP nicht gestartet: auf dem Stick fehlt die Zeile
+mcp=service …" means nothing listens at all (there is no other way in since wave 65): Georg writes the line (his
+guide, "Fernzugang einrichten") and starts again. The address is the card's own MAC's lease, so
 probably the one the router gives CachyOS on that PC (round 1: 192.168.100.96, by DHCP from 192.168.100.1).
 
 ## 3. First steps
@@ -49,8 +111,9 @@ node host\remote-desk\selftest.mjs
 node host\remote-desk\selftest.mjs --host <address>
 node host\remote-desk\collect.mjs <address>
 ```
-`selftest.mjs` checks Node, the tools, the arguments files and the token file (exit 0 = ready); with `--host` it
-makes one read-only call. `collect.mjs` runs the ordered check list of section 5 (read-only steps only), saves
+`selftest.mjs` checks Node, the tools, the arguments files, the token file and the pairing's key store (exit 0 =
+ready; before the pairing it says FIX and the pair command, section 1b); with `--host` it makes one read-only call
+over TLS and says whether this machine has full access. `collect.mjs` runs the ordered check list of section 5 (read-only steps only), saves
 every answer to `host\remote-desk\out\<time>\<step>.txt` and prints `ok` or `RED` per step with what to look at.
 `--write` adds the two write checks, `--ktest` the ktest round, `--only 03,15` single steps. The report (step 03)
 comes up to a minute after MCP first answers: if it says "not ready yet", wait a minute and run `--only 03` again.
@@ -95,22 +158,22 @@ plan/guides/gaming-pc.md): then steps A17 and A18 want the energy preference 0x1
 
 | Tool | What | Windows notes |
 |---|---|---|
-| `host\mcp\mcp-call.mjs <host> <tool> [json or @file.json] (--gaming-pc | --token-file F) [--png F] [--save F]` | one MCP call; exit 0 done, 1 the tool refused, 2 BitsOS not reachable | JSON quoting differs per shell: use `@host\remote-desk\args\<step>.json` (one file per check step), or PowerShell 7: `'{"section":"cpu"}'`, or cmd: `"{\"section\":\"cpu\"}"` |
-| `host\remote-desk\collect.mjs <host>` | the check list | |
+| `host\mcp\mcp-call.mjs <host> <tool> [json or @file.json] (--gaming-pc | --token-file F) --tls auto [--png F] [--save F]` | one MCP call; exit 0 done, 1 the tool refused, 2 BitsOS not reachable (or another key: never retried) | JSON quoting differs per shell: use `@host\remote-desk\args\<step>.json` (one file per check step), or PowerShell 7: `'{"section":"cpu"}'`, or cmd: `"{\"section\":\"cpu\"}"` |
+| `host\remote-desk\collect.mjs <host> [--request-access [--hours H]]` | the check list (always TLS with the store of section 1) | exit 3 = waits for Georg (his access, his keys, the tone) |
 | `host\remote-desk\selftest.mjs` | this folder's self-test | |
 | `host\mcp\install.mjs <host> --bundle B --upload --reboot` | a new generation onto the boot medium (the stick with `gp_stick=on`, or the Lexar's BITSOS partition when BitsOS started from it), reboot, wait for its confirmation; phase A runs it for you | use `--upload` (write_file pieces, no listening port, no `--bind`: GP-R3): the HTTP mode needs an inbound port 8770-8799 that Windows' firewall asks about [U: not reached in round 1] |
 | `host\mcp\push.mjs <host> --tree <dir> --via write` | a package tree onto the stick | `--via write` for the same reason; `--add` adds and replaces files and removes nothing (the firmware set, section 6) |
 | `host\mcp\reload.mjs <host> --kernel K --initrd I --bind <this PC's LAN address>` | a Reload without writing the stick | never builds on Windows (no cargo here): always `--kernel` and `--initrd`; it listens on port 25410, Windows' firewall asks once [U: not reached in round 1] |
-| `host\mcp\pair.mjs`, `host\mcp\access.mjs` | TLS pairing, full-access status | only with `mcp=service`/`both`, not this round |
+| `host\mcp\pair.mjs <host> --gaming-pc --expect K`, `host\mcp\access.mjs <host> status|request --gaming-pc --tls auto` | the one-time pairing, the full access (section 1b) | Georg answers both at the Gaming-PC's keyboard |
 
 One call of each kind, as plain one-liners (PowerShell or cmd; `--gaming-pc` = the token from the file of section 1,
-or `--token-file T` instead):
+or `--token-file T` instead; `--tls auto` = the store beside it):
 ```
-node host\mcp\mcp-call.mjs 192.168.100.20 hw_info @host\remote-desk\args\03-report.json --gaming-pc
-node host\mcp\mcp-call.mjs 192.168.100.20 screen @host\remote-desk\args\01-version.json --png page.png --gaming-pc
-node host\mcp\push.mjs 192.168.100.20 --tree bundle\BITSOS2\bin --via write --gaming-pc
-node host\mcp\install.mjs 192.168.100.20 --bundle bundle --upload --reboot --gaming-pc
-node host\mcp\reload.mjs 192.168.100.20 --kernel bundle\KERNEL --initrd bundle\INITRD --bind <this PC> --gaming-pc
+node host\mcp\mcp-call.mjs 192.168.100.20 hw_info @host\remote-desk\args\03-report.json --gaming-pc --tls auto
+node host\mcp\mcp-call.mjs 192.168.100.20 screen @host\remote-desk\args\01-version.json --png page.png --gaming-pc --tls auto
+node host\mcp\push.mjs 192.168.100.20 --tree bundle\BITSOS2\bin --via write --gaming-pc --tls auto
+node host\mcp\install.mjs 192.168.100.20 --bundle bundle --upload --reboot --gaming-pc --tls auto
+node host\mcp\reload.mjs 192.168.100.20 --kernel bundle\KERNEL --initrd bundle\INITRD --bind <this PC> --gaming-pc --tls auto
 ```
 (`192.168.100.20` stands for the address of section 2; `screen` with `{}` as arguments gives the picture.)
 Kernels and initramfs come from the desk's build on CachyOS before the swap (the bundle is copied along with
@@ -126,7 +189,8 @@ on this machine yet. Expected texts of the page: the round-1 page `plan/hw/gamin
 |---|---|---|---|
 | 01-version | read | `version` `{}` | has `BitsOS` — the kernel answers over the cable |
 | 02-kernel | read | `hw_info` `{"section": "kernel"}` | has `profile=gaming-pc reason=dmi tiers=net` — seen 15.11.: profile=gaming-pc reason=dmi tiers=net,stick (gp_stick=on); reason=cpuid would mean the board's names were not read |
-| 03-report | read | `hw_info` `{"section": "report"}` | has `BitsOS-Bericht für den Gaming-PC`; `Startprogramm, Profil und Freigaben`; `Prozessor, Uhr und Tabellen`; `Geräteschutz`; `Geräteliste (beide Anschluss-Stränge)`; `Platten`; `Bild`; `USB`; `Netzwerk`; `Grafikkarte`; `Wächter`; `Ton`; `MCP erreichbar unter`; not `not ready yet`; `EINGESCHALTET`; with gp_nvme=: also has `Treiber an (in CONFIG.TXT mit gp_nvme freigegeben)`; `(Georgs Windows- oder CachyOS-Platte, nie freigebbar)`; with booted from the SSD: also has `Gestartet von der SSD (Partition BITSOS)` — the page Georg photographed, as text; compare row by row with the round-1 page plan/hw/gaming-pc-round1-2026-11-15/GP000001.TXT. EINGESCHALTET in Geräteschutz = stop (a minimal VT-d identity map would have to come first); with gp_nvme=: in Platten the Lexar's row 'Treiber an (in CONFIG.TXT mit gp_nvme freigegeben)', both Samsungs 'kein Treiber, nicht gelesen (... nie freigebbar)', booted from the SSD the start line 'Gestartet von der SSD (Partition BITSOS) ...' |
+| 02b-mcp | read | `read_file` `{"path": "/proc/bitsos/mcp", "encoding": "text"}` | has `mode=service`; `confirmer=bitscomp`; not `confirmer=test` — wave 65: the desk reaches the Gaming-PC through the MCP service bitsmcp (TLS, paired); the pairing and full-access questions go to Georg at the real keyboard (bitscomp's dialog, or the text console without a desktop), never to the test confirmer |
+| 03-report | read | `hw_info` `{"section": "report"}` | has `BitsOS-Bericht für den Gaming-PC`; `Startprogramm, Profil und Freigaben`; `Prozessor, Uhr und Tabellen`; `Geräteschutz`; `Geräteliste (beide Anschluss-Stränge)`; `Platten`; `Bild`; `USB`; `Netzwerk`; `Grafikkarte`; `Wächter`; `Ton`; `MCP erreichbar unter`; `Gekoppelt: ja`; not `not ready yet`; `EINGESCHALTET`; with gp_nvme=: also has `Treiber an (in CONFIG.TXT mit gp_nvme freigegeben)`; `(Georgs Windows- oder CachyOS-Platte, nie freigebbar)`; with booted from the SSD: also has `Gestartet von der SSD (Partition BITSOS)` — the page Georg photographed, as text; compare row by row with the round-1 page plan/hw/gaming-pc-round1-2026-11-15/GP000001.TXT. EINGESCHALTET in Geräteschutz = stop (a minimal VT-d identity map would have to come first); with gp_nvme=: in Platten the Lexar's row 'Treiber an (in CONFIG.TXT mit gp_nvme freigegeben)', both Samsungs 'kein Treiber, nicht gelesen (... nie freigebbar)', booted from the SSD the start line 'Gestartet von der SSD (Partition BITSOS) ...' |
 | 04-loader | read | `log` `{"subsystem": "boot", "name": "loader.line", "max": 2000}` | has `profile.chosen name=gaming-pc reason=dmi`; `profile.tiers net=on`; not `generation.unguarded`; `profile.normal_refused`; `profile.intel_fallback`; with gp_nvme=: also has `profile.tiers … nvme=on`; `safe mode: only the NVMe controller gp_nvme=`; without gp_nvme=: also not `profile.tiers … nvme=on`; with booted from the SSD: also has `stick: the boot volume is an NVMe partition`; `stick: device path … NVMe(` — stick.id_withheld without gp_stick, stick.id_handed with it; with gp_nvme= (the Lexar named): profile.tiers ... nvme=on and the safe-mode line naming the controller (booted from the SSD also 'stick: the boot volume is an NVMe partition') |
 | 05-config | read | `log` `{"subsystem": "kernel", "name": "config"}` | has `gp_net=on`; `nvme_bind=off`; `nvme_write=off`; `stick_write=off`; `usb_msd_write=off`; `screen=firmware`; not `nvme_data=`; `nvme_boot=`; with gp_nvme= instead: has `gp_net=on`; `gp_nvme=81:00.0/1d97:5236`; `gp_nvme_loader=on`; `nvme_bind=off`; `nvme_write=on`; `stick_write=off`; `usb_msd_write=off`; `screen=firmware` — the forced lines of the profile; with gp_nvme= the stick's own nvme_write=on, nvme_boot= and (after bitsdisk) nvme_data= stand for the named controller, gp_nvme=81:00.0/1d97:5236 and the loader's gp_nvme_loader=on beside them (GP-DISK decision 6, 8) |
 | 06-profile-guard | read | `log` `{"subsystem": "kernel", "name": "profile."}` | not `profile.guard`; `profile.missing` — nothing: the loader forced every line itself (a line with reason=dmi means the bitsboot on the stick is older than GP-GUARD: write a new stick) |
@@ -468,7 +532,11 @@ After it:
   yes in this session, once per yes (section 5b); nothing else plays.
 - Never change the picture (`ktest_picture`), the BIOS, or anything on this Windows machine's own disks beyond this
   folder and its `out\`.
-- Never push to GitHub, never copy the token or a capture with serial numbers or MAC addresses into the repository.
+- Never push to GitHub, never copy the token, the key store or a capture with serial numbers or MAC addresses into the
+  repository.
+- Never pair or ask for full access without telling Georg first what will appear on the Gaming-PC; never
+  `--trust-first-use` while a photo of the key (page or report file) is to be had, and never without his word that
+  he takes an unverified pairing (section 1b).
 - Never `poweroff` while Georg is not told; `reboot` only when a step needs it (it ends your connection for about a
   minute).
 - Never a GPU stage beyond `state`, `alive`, `bootloader`, `smu` (phase E), never `smu` twice in one boot; after phase E

@@ -33,13 +33,13 @@ pub struct Fetcher {
 
 impl Fetcher {
     pub fn standard(exe: PathBuf, ca: Option<String>) -> Fetcher {
-        let root = usys::geteuid().map(|u| u == 0).unwrap_or(false);
+        let root = usys::geteuid().expect("geteuid cannot fail") == 0;
         Fetcher { exe, drop_to: root.then_some((NOBODY, NOBODY)), ca, timeout: 30, max_time: 600 }
     }
 
     /// The folder downloads go to: made for the user fetch runs as, empty.
     pub fn folder(&self, path: &Path) -> Result<(), String> {
-        let _ = std::fs::remove_dir_all(path);
+        crate::remove_work(path);
         std::fs::create_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -66,8 +66,12 @@ impl Fetcher {
         }
         let mut child = c.spawn().map_err(|e| Got::Other(format!("{}: {e}", self.exe.display())))?;
         if let Some(mut si) = child.stdin.take() {
-            if let Some(t) = token {
-                let _ = si.write_all(format!("{t}\n").as_bytes());
+            // A fetch that ended before it read the token (BrokenPipe) says why in its exit code below.
+            if let Some(t) = token
+                && let Err(e) = si.write_all(format!("{t}\n").as_bytes())
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                crate::report("token.pipe_failed", &format!("err={}", svcevents::q(&e.to_string())));
             }
         }
         let o = child.wait_with_output().map_err(|e| Got::Other(format!("fetch: {e}")))?;

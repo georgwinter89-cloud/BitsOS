@@ -4,7 +4,10 @@
 //! the assistant from Georg's own programs by the pid a socket names. Written only by the process itself (EPERM
 //! for any other writer, the kernel's included):
 //! - `enter`: into a fresh tree; EPERM when it is in one (nothing takes a process out, nothing moves it);
-//! - `chat <label>`: its chat label (`policy::tree::valid_chat`), inside a tree only; fork and execve keep it.
+//! - `chat <label>`: its chat label (`policy::tree::valid_chat`), inside a tree only; fork and execve keep it;
+//! - `origin <label>`: the name the Papierkorb's records give its removals instead of the command (the file
+//!   view's remover: "Dateiansicht"), by the same rules, once and only by the tree's root process; not shown in
+//!   the line above.
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -33,6 +36,7 @@ pub(super) fn write(g: &Group, data: &[u8]) -> Result<usize, Errno> {
             g.enter_tree(me.pid)?;
         }
         Some(("chat", label)) => g.set_chat(label)?,
+        Some(("origin", label)) => g.set_origin(me.pid, label)?,
         _ => return Err(EINVAL),
     }
     Ok(data.len())

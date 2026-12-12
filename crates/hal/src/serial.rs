@@ -34,9 +34,10 @@ pub fn wanted(test: bool, hypervisor: bool) -> bool {
     test || hypervisor
 }
 
-/// The CPUID hypervisor bit (leaf 1, ECX bit 31). No allocation: it runs before the heap.
+/// The CPUID hypervisor bit (leaf 1, ECX bit 31), read where every other part reads it (`cpu::detect().hypervisor`),
+/// so the parts that judge time on real hardware only cannot disagree. No allocation: it runs before the heap.
 pub fn under_hypervisor() -> bool {
-    crate::cpu::cpuid(1, 0).ecx & (1 << 31) != 0
+    crate::cpu::live().has("hypervisor")
 }
 
 /// Whether the port is in use (a usable sink: a UART answered and the mode wants it).

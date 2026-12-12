@@ -664,7 +664,7 @@ fn dr9_fake_vm_map_after_deferred_clear_keeps_order() {
     let fx = Fx::new();
     let x = fx.create(P, GTT, 0).unwrap();
     let mem = fx.bo(0, x).memory().clone();
-    let m = |va| PtOp::Map { va, pages: 1, mem: mem.clone(), first: 0, place: None, uswc: false, flags: 0 };
+    let m = |va| PtOp::Map { va, pages: 1, mem: mem.clone(), first: 0, place: None, uswc: false, flags: 0, bo_flags: 0 };
     assert_eq!(vm.update(&[m(0x1000)]).error, None);
     assert!(vm.translate(0x1000).is_some());
     let gate = crate::fence::Fence::new(crate::fence::context_alloc(1), 1, "test", "gate");

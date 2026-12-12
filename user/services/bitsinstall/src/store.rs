@@ -145,7 +145,11 @@ impl Keep for FileKeep {
         self.dir_checked()?;
         let tmp = self.dir.join(format!("{}.new", self.name));
         let dst = self.dir.join(self.name);
-        let _ = fs::remove_file(&tmp);
+        // A leftover of a save that died; one that cannot go would fail the create below anyway.
+        match fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(fail(&tmp, e)),
+            _ => {}
+        }
         let mut f = fs::OpenOptions::new().write(true).create_new(true).custom_flags(O_NOFOLLOW).mode(0o600).open(&tmp).map_err(|e| fail(&tmp, e))?;
         f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| fail(&tmp, e))?;
         drop(f);

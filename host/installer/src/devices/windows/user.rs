@@ -35,7 +35,8 @@ fn token() -> io::Result<Token> {
 
 /// This process runs with administrator rights (elevated).
 pub fn elevated() -> bool {
-    let Ok(t) = token() else { return false };
+    // A token that cannot be opened counts as not elevated (the write is refused as without the rights); it is noted.
+    let Some(t) = crate::ui::report(token(), || "cannot open this process's token".into()) else { return false };
     let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut got = 0u32;
     // SAFETY: `e` is the structure TokenElevation fills, of the size given.

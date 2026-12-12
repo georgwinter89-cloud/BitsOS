@@ -26,6 +26,7 @@ pub fn args(p: &Plan) -> Vec<OsString> {
             Op::Proc { dst } => push(&["--proc", dst]),
             Op::RemountRo { dst } => push(&["--remount-ro", dst]),
             Op::UnshareNet => push(&["--unshare-net"]),
+            Op::UnsharePid => push(&["--unshare-pid"]),
         }
     }
     push(&["--chdir", &p.chdir, "--"]);

@@ -258,6 +258,7 @@ pub fn opened(e: &Engine, a: &Value) -> R {
     let i = match (s_arg(a, "doc"), s_arg(a, "path")) {
         (Some(d), _) => g.by_id.get(d).copied(),
         (None, Some(p)) => {
+            // A path that cannot be resolved (gone, say) is compared as it was given.
             let canon = std::fs::canonicalize(p).ok().map(|c| c.display().to_string());
             g.cat.docs.iter().position(|d| d.paths.iter().any(|x| x.path == p || Some(&x.path) == canon.as_ref())).map(|i| i as u32)
         }
@@ -446,6 +447,7 @@ fn ws_add(e: &Engine, a: &Value, caller: Caller) -> R {
         targets.push((id, i));
     }
     for p in str_list(a, "paths")?.unwrap_or_default() {
+        // A path that cannot be resolved (gone, say) is compared as it was given.
         let canon = std::fs::canonicalize(&p).ok().map(|c| c.display().to_string());
         let i = g
             .cat
@@ -677,8 +679,11 @@ fn forget(e: &Engine, a: &Value, caller: Caller) -> R {
             let i = doc_visible(&g, id, caller).ok_or_else(|| err("not_found", "no such document"))?;
             let hash = g.cat.docs[i as usize].hash.clone();
             let ws = e.ws.remove_doc_everywhere(id);
-            e.store.drop_text(&hash);
-            e.store.drop_vecs(&hash);
+            // decision for Georg, cleanup-survey.md: the answer says nothing of files that stayed behind.
+            let left = e.store.drop_text(&hash) + e.store.drop_vecs(&hash);
+            if left > 0 {
+                crate::event!("warn", "forget.left_behind", count = left);
+            }
             json!({"workspaces_changed": ws, "note": "the file is still under a root; it returns at the next scan unless excluded"})
         }
         "workspace" => {

@@ -266,7 +266,8 @@ impl HrTimer {
         (q != NONE && q != POLLED_Q).then_some(q)
     }
     /// Whether its callback runs right now (on some CPU).
-    pub fn is_running(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
         self.h.t.running_on.load(Ordering::Acquire) != NONE
     }
 }

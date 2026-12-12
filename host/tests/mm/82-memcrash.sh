@@ -4,6 +4,10 @@
 # MEMCRASH: the Mini-PC's panic of 13.11.2026 (generation 150, a 60 GB download) in small: 2 GiB, 12 CPUs, three
 # minutes of file writes and reads beside a program with a few hundred VMAs whose threads look up futex keys while
 # others unmap and map, and kernel buffers of order 2 and 3 (crates/mm/src/memcrash_ktest.rs). Run it alone.
+# proves: the 13.11. memory panic in small (file traffic, many VMAs, futex lookups, order 2 and 3 buffers on 12 CPUs) runs three minutes without a fault
+# run: gate
+# vcpus: 12
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mm-82-memcrash}"

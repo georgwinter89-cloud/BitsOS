@@ -1,0 +1,16 @@
+# host/gaming-pc/gx-trace-drm.py load plan/hw/gaming-pc-gpu-2026-11-18/trace-load.txt.zst: Linux 7.3.1's view of kwin's session on the RX 9070 XT (18.11.)
+create 1 2 2 208 2
+create 1 2 2 288 488
+create 1 2 2 289 1
+create 2 4 4 120e 3
+create 2 4 6 20c 3
+create 2 4 6 1020e 6
+create 2 6 6 288 1
+create 2 6 6 28d 9
+map a 1
+map e 508
+map 82 11
+map 8a 7
+map 8e 1
+cs comp 2 489
+cs gfx 1 3

@@ -161,7 +161,7 @@ pub fn screen_text(w: i32, h: i32) -> String {
 impl App {
     /// The quick menu's thread (main.rs, once); `real`: bitscomp shows BitsOS's screen (the fbdev back end).
     pub fn sofa_io_start(&mut self, handle: &smithay::reexports::calloop::LoopHandle<'static, App>, real: bool) {
-        let paths = io::Paths::of(real, |k| std::env::var(k).ok());
+        let paths = io::Paths::of(real, crate::report::env);
         self.sofa.quick.power = paths.power.clone();
         if paths.card.is_none() {
             eprintln!("bitscomp: sofa: no sound card to ask (not on BitsOS): the volume shows \"Ton –\"");
@@ -314,7 +314,7 @@ impl App {
     /// start screen's hero brings it back, GM-6b's rule).
     fn sofa_quick_settings(&mut self, section: usize) {
         if let Some((w, _)) = self.sofa_running() {
-            let _ = self.minimize(&w, "sofa quick menu: Einstellungen");
+            self.minimize(&w, "sofa quick menu: Einstellungen");
         }
         self.sofa.nav.quick = false;
         self.sofa.confirm = None;

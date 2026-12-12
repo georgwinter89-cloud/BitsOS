@@ -3,10 +3,8 @@
 //! restarting) the defaults hold, so the snapshots never stop because the registry is away.
 
 use crate::retention::{MONTH_S, Policy};
-use settingsd::json::{self, Json};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use settingsd::json::Json;
+use settingsd::owned::{self, IntKey};
 
 pub const SOCKET: &str = "/run/bitsos/settings.sock";
 pub const OWNER: &str = "bitssnap";
@@ -21,7 +19,7 @@ const OLD_MIN_FREE_PCT: i64 = 15;
 pub const MIGRATION_SOURCE: &str = "bitssnap-migration";
 
 /// (key, min, max, default, German, English); `snap.enabled` is the one bool.
-const INTS: &[(&str, i64, i64, i64, &str, &str)] = &[
+const INTS: &[IntKey] = &[
     ("snap.interval_min", 1, 1440, 5, "Alle wie viele Minuten /data gesichert wird", "Minutes between snapshots of /data"),
     ("snap.keep_all_hours", 1, 720, 24, "So viele Stunden bleibt jede Sicherung", "Hours in which every snapshot is kept"),
     ("snap.hourly_days", 0, 365, 7, "So viele Tage bleibt eine Sicherung pro Stunde", "Days in which one snapshot per hour is kept"),
@@ -59,88 +57,61 @@ impl Settings {
         }
     }
 
-    fn set(&mut self, key: &str, v: &Json) {
+    /// Takes `key`'s value; false when it is of another type than the key's (it keeps the default then).
+    fn set(&mut self, key: &str, v: &Json) -> bool {
         // The schema's range (`INTS`) holds here too: the registry is another program, and an out-of-range
         // value must not overflow the seconds computed from it (VS-2b).
         let range = INTS.iter().find(|k| k.0 == key).map_or((0, i64::MAX), |k| (k.1, k.2));
-        let n = || v.as_i64().map(|n| n.clamp(range.0, range.1) as u64);
-        match key {
-            "snap.enabled" => self.enabled = v.as_bool().unwrap_or(self.enabled),
-            "snap.interval_min" => self.interval_min = n().unwrap_or(self.interval_min).max(1),
-            "snap.keep_all_hours" => self.keep_all_hours = n().unwrap_or(self.keep_all_hours),
-            "snap.hourly_days" => self.hourly_days = n().unwrap_or(self.hourly_days),
-            "snap.daily_days" => self.daily_days = n().unwrap_or(self.daily_days),
-            "snap.weekly_months" => self.weekly_months = n().unwrap_or(self.weekly_months),
-            "snap.min_free_pct" => self.min_free_pct = n().unwrap_or(self.min_free_pct),
-            _ => {}
-        }
+        let n = v.as_i64().map(|n| n.clamp(range.0, range.1) as u64);
+        let slot = match key {
+            "snap.enabled" => {
+                let Some(b) = v.as_bool() else { return false };
+                self.enabled = b;
+                return true;
+            }
+            "snap.interval_min" => &mut self.interval_min,
+            "snap.keep_all_hours" => &mut self.keep_all_hours,
+            "snap.hourly_days" => &mut self.hourly_days,
+            "snap.daily_days" => &mut self.daily_days,
+            "snap.weekly_months" => &mut self.weekly_months,
+            "snap.min_free_pct" => &mut self.min_free_pct,
+            _ => return true,
+        };
+        let Some(n) = n else { return false };
+        *slot = if key == "snap.interval_min" { n.max(1) } else { n };
+        true
     }
 }
 
 /// The registration request (the keys with their schema, default and texts).
 pub fn register_request() -> String {
-    let text = |de: &str, en: &str| Json::obj().with("de", de).with("en", en);
-    let mut keys = vec![
-        Json::obj()
-            .with("key", "snap.enabled")
-            .with("schema", Json::obj().with("type", "bool"))
-            .with("default", true)
-            .with("text", text("Sicherungen von /data alle paar Minuten", "Snapshots of /data every few minutes")),
-    ];
-    for (k, min, max, d, de, en) in INTS {
-        keys.push(
-            Json::obj()
-                .with("key", *k)
-                .with("schema", Json::obj().with("type", "int").with("min", *min).with("max", *max))
-                .with("default", *d)
-                .with("text", text(de, en)),
-        );
-    }
-    Json::obj().with("op", "register").with("owner", OWNER).with("keys", keys).to_text()
-}
-
-fn ask(sock: &str, req: &str) -> Result<Json, String> {
-    let s = UnixStream::connect(sock).map_err(|e| format!("{sock}: {e}"))?;
-    // B4: a registry that hangs never stops the snapshots.
-    s.set_read_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
-    s.set_write_timeout(Some(Duration::from_secs(3))).map_err(|e| e.to_string())?;
-    let mut w = s.try_clone().map_err(|e| e.to_string())?;
-    writeln!(w, "{req}").map_err(|e| e.to_string())?;
-    let mut line = String::new();
-    BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
-    json::parse(line.trim()).map_err(|e| format!("settingsd answered {line:?}: {e}"))
+    let mut keys = vec![owned::bool_key("snap.enabled", true, "Sicherungen von /data alle paar Minuten", "Snapshots of /data every few minutes")];
+    keys.extend(INTS.iter().map(owned::int_key));
+    owned::register(OWNER, keys)
 }
 
 /// The current values: registered first when settingsd does not know them yet. Err only says why the
 /// defaults (or what was read) are used; the settings returned are always usable.
 pub fn load(sock: &str) -> (Settings, Option<String>) {
     let mut s = Settings::default();
-    let get = |key: &str| ask(sock, &Json::obj().with("op", "get").with("key", key).to_text());
-    let first = match get("snap.enabled") {
-        Ok(j) if j.str("error") == Some("unknown_key") => match ask(sock, &register_request()) {
-            Ok(r) if r.get("ok").and_then(Json::as_bool) == Some(true) => get("snap.enabled"),
-            Ok(r) => return (s, Some(format!("settingsd refused the snap.* keys: {}", r.to_text()))),
-            Err(e) => return (s, Some(e)),
-        },
-        other => other,
-    };
-    let j = match first {
-        Ok(j) => j,
-        Err(e) => return (s, Some(e)),
-    };
-    let mut note = None;
-    for key in std::iter::once("snap.enabled").chain(INTS.iter().map(|k| k.0)) {
-        let a = if key == "snap.enabled" { Ok(j.clone()) } else { get(key) };
-        match a {
-            Ok(a) if a.get("ok").and_then(Json::as_bool) == Some(true) => {
-                if let Some(v) = a.get("value") {
-                    s.set(key, v);
-                }
-            }
-            Ok(a) => note = Some(format!("{key}: {}", a.to_text())),
-            Err(e) => note = Some(format!("{key}: {e}")),
+    let rest: Vec<&str> = INTS.iter().map(|k| k.0).collect();
+    let mut wrong = Vec::new();
+    let note = owned::load(sock, &register_request, "snap.enabled", &rest, &[], &mut |k, v| {
+        if !s.set(k, v) {
+            wrong.push(k.to_string());
         }
+    });
+    // A value of another type than its key's keeps the default, as before; said once per change (every wake-up
+    // loads the settings again).
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *said != wrong {
+        if !wrong.is_empty() {
+            crate::log_warn(&format!("settings: {} not of the key's type; the default holds", wrong.join(", ")));
+        }
+        *said = wrong;
     }
+    drop(said);
     (s, note)
 }
 
@@ -163,19 +134,19 @@ pub fn migration_blocked(history: &[Json]) -> bool {
 pub fn migrate(sock: &str) -> Result<Option<String>, String> {
     let key = "snap.min_free_pct";
     let ok = |j: Json| if j.get("ok").and_then(Json::as_bool) == Some(true) { Ok(j) } else { Err(format!("{key}: {}", j.to_text())) };
-    let cur = ok(ask(sock, &Json::obj().with("op", "get").with("key", key).to_text())?)?;
+    let cur = ok(owned::ask(sock, &Json::obj().with("op", "get").with("key", key).to_text())?)?;
     let stored = cur.get("changed").and_then(Json::as_bool) == Some(true);
     if !stored || cur.get("value").and_then(Json::as_i64) != Some(OLD_MIN_FREE_PCT) {
         return Ok(None);
     }
     // The whole journal of the key (R1: no fixed count); settingsd keeps `settings.history_keep` entries.
-    let h = ok(ask(sock, &Json::obj().with("op", "history").with("prefix", key).with("n", i64::MAX).to_text())?)?;
+    let h = ok(owned::ask(sock, &Json::obj().with("op", "history").with("prefix", key).with("n", i64::MAX).to_text())?)?;
     let Some(Json::Arr(es)) = h.get("entries") else { return Err(format!("{key}: history without entries: {}", h.to_text())) };
     if migration_blocked(es) {
         return Ok(None);
     }
     let set = Json::obj().with("op", "set").with("key", key).with("value", MIN_FREE_PCT).with("source", MIGRATION_SOURCE);
-    let r = ok(ask(sock, &set.to_text())?)?;
+    let r = ok(owned::ask(sock, &set.to_text())?)?;
     let seq = r.get("seq").and_then(Json::as_i64).map_or_else(String::new, |s| format!(", journal entry {s}"));
     Ok(Some(format!(
         "settings: snap.min_free_pct {OLD_MIN_FREE_PCT} -> {MIN_FREE_PCT} (the new default: automatic snapshots alone now stay below 75 % full{seq}; settingsd undo takes it back)"
@@ -191,6 +162,7 @@ mod tests {
     use settingsd::store::Paths;
     use std::os::unix::net::UnixListener;
     use std::sync::Arc;
+    use std::time::Duration;
 
     /// A settingsd of its own (in this process, on its own socket) with `snap_toml` as the group file on the
     /// stick, the way an older settingsd or a hand edit left it.
@@ -203,16 +175,28 @@ mod tests {
             std::fs::write(root.join("stick/settings/snap.toml"), t).unwrap();
         }
         let paths = Paths { stick: root.join("stick"), fallback: root.join("fb"), sys: root.join("sys"), socket: root.join("s.sock") };
-        let reg = Registry::open(paths.clone(), Events::capture().0, Duration::from_millis(500));
+        let reg = Registry::open(paths.clone(), Events::capture("settingsd").0, Duration::from_millis(500));
         let l = UnixListener::bind(&paths.socket).unwrap();
         std::thread::spawn(move || server::serve(l, Arc::new(Shared::new(reg))));
         paths.socket.to_string_lossy().into_owned()
     }
 
     fn req(sock: &str, j: Json) -> Json {
-        let a = ask(sock, &j.to_text()).unwrap();
+        let a = owned::ask(sock, &j.to_text()).unwrap();
         assert_eq!(a.get("ok").and_then(Json::as_bool), Some(true), "{}", a.to_text());
         a
+    }
+
+    /// A value of another type than its key's is not taken (the default stays) and is told to `load`.
+    #[test]
+    fn a_value_of_the_wrong_type_keeps_the_default() {
+        let mut s = Settings::default();
+        assert!(!s.set("snap.interval_min", &Json::Str("oft".into())));
+        assert!(!s.set("snap.enabled", &Json::Int(1)));
+        assert_eq!((s.interval_min, s.enabled), (Settings::default().interval_min, true));
+        assert!(s.set("snap.interval_min", &Json::Int(0)));
+        assert_eq!(s.interval_min, 1, "the range and the minimum of one minute hold");
+        assert!(s.set("snap.unknown", &Json::Null), "a key bitssnap does not know is no error");
     }
 
     #[test]
@@ -273,7 +257,7 @@ mod tests {
 
     #[test]
     fn registration_parses_as_settingsd_reads_it() {
-        let j = json::parse(&register_request()).unwrap();
+        let j = settingsd::json::parse(&register_request()).unwrap();
         let Some(Json::Arr(keys)) = j.get("keys") else { panic!("no keys") };
         assert_eq!(keys.len(), 7);
         for k in keys {

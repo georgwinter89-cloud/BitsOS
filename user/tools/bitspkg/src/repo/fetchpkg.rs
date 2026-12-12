@@ -18,10 +18,11 @@ use super::refresh::{SIG_MAX, event};
 use super::syncdb::Pkg;
 use crate::fsx::{self, err};
 use crate::pgp::Keyring;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -88,33 +89,94 @@ impl Drop for CacheUse {
         if f.try_lock().is_err() {
             if !self.names.is_empty() {
                 let later = self.dir.join(format!(".later-{}", std::process::id()));
-                let _ = fsx::write_atomic(&later, self.names.join("\n").as_bytes(), 0o644);
+                // Lost, the names only stay in the cache (disk, not a wrong file): said.
+                if let Err(e) = fsx::write_atomic(&later, self.names.join("\n").as_bytes(), 0o644) {
+                    fsx::io_event("pkg.cache.later_failed", &later, &e);
+                }
                 event("pkg.cache.later", &[("files", &self.names.len().to_string())]);
             }
             return;
         }
         let mut names = std::mem::take(&mut self.names);
         if let Ok(rd) = fs::read_dir(&self.dir) {
-            for e in rd.flatten() {
+            for e in fsx::entries(rd, &self.dir, "pkg.cache.left") {
                 let n = e.file_name().to_string_lossy().into_owned();
                 if n.starts_with(".later-") {
                     if let Ok(t) = fs::read_to_string(e.path()) {
                         names.extend(t.lines().map(str::to_string));
                     }
-                    let _ = fs::remove_file(e.path());
+                    fsx::drop_file(&e.path(), "pkg.cache.left");
                 } else if n.starts_with(".slot-") {
-                    let _ = fsx::remove_tree(&e.path());
+                    fsx::drop_tree(&e.path(), "pkg.cache.left");
                 }
             }
         }
         for n in names.iter().filter(|n| !n.is_empty() && !n.contains('/') && !n.starts_with('.')) {
-            let _ = fs::remove_file(self.dir.join(n));
-            let _ = fs::remove_file(self.dir.join(format!("{n}.sig")));
+            fsx::drop_file(&self.dir.join(n), "pkg.cache.left");
+            fsx::drop_file(&self.dir.join(format!("{n}.sig")), "pkg.cache.left");
         }
-        let _ = fs::remove_file(&p);
-        let _ = fs::remove_dir(&self.dir);
+        fsx::drop_file(&p, "pkg.cache.left");
+        // Another holder's file keeps the folder (ENOTEMPTY): that is the usual case, not an error.
+        if let Err(e) = fs::remove_dir(&self.dir)
+            && !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty)
+        {
+            fsx::io_event("pkg.cache.left", &self.dir, &e);
+        }
         drop(f);
     }
+}
+
+/// A download left in the cache: its name and bytes (a `.slot-*` folder counts its files).
+pub type Leftover = (String, u64);
+
+/// The cache's entries `which` takes (`bitspkg clean`, CR-PK-7a-4), each with its bytes; `.inuse` never. A
+/// listing or an entry that cannot be read stops before anything is removed (wave 51).
+pub fn leftovers(dir: &Path, which: &dyn Fn(&str) -> bool) -> Result<Vec<Leftover>, String> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(err(dir, e)),
+    };
+    let mut out = Vec::new();
+    for e in rd {
+        let e = e.map_err(|x| err(dir, x))?;
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n == INUSE || !which(&n) {
+            continue;
+        }
+        out.push((n, fsx::tree_bytes(&e.path()).map_err(|b| b.to_string())?));
+    }
+    out.sort();
+    Ok(out)
+}
+
+
+/// Removes `which`'s leftovers while no run uses the cache (its `.inuse` held alone, as `CacheUse` ends a
+/// run); None when another bitspkg holds it (a download is running: nothing is removed). The empty folder goes
+/// too (B2).
+pub fn clear(dir: &Path, which: &dyn Fn(&str) -> bool) -> Result<Option<Vec<Leftover>>, String> {
+    if !fsx::try_look(dir).map_err(|e| err(dir, e))?.is_some_and(|m| m.is_dir()) {
+        return Ok(Some(Vec::new()));
+    }
+    let p = dir.join(INUSE);
+    let f = fs::File::options().create(true).truncate(false).write(true).open(&p).map_err(|e| err(&p, e))?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(e)) => return Err(err(&p, e)),
+    }
+    let found = leftovers(dir, which)?;
+    for (n, _) in &found {
+        fsx::remove_tree(&dir.join(n))?;
+    }
+    fsx::remove_stale(&p)?;
+    if let Err(e) = fs::remove_dir(dir)
+        && !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty)
+    {
+        return Err(err(dir, e));
+    }
+    drop(f);
+    Ok(Some(found))
 }
 
 #[derive(Clone, Debug)]
@@ -142,8 +204,9 @@ fn sha_ok(p: &Path, pkg: &Pkg) -> bool {
         && fsx::hash_file(p).map(|(h, n)| h == pkg.sha256 && n == pkg.csize).unwrap_or(false)
 }
 
-/// One package: from the cache when it is complete there, else from the first mirror that gives the right bytes.
-fn one(fetcher: &Fetcher, cache: &Path, slot: usize, job: &Job) -> Result<Have, String> {
+/// One package: from the cache when it is complete there, else from the first mirror that gives the right bytes
+/// and that `skips` does not avoid for the package's source.
+fn one(fetcher: &Fetcher, cache: &Path, slot: usize, job: &Job, skips: &Skips) -> Result<Have, String> {
     let pkg = &job.pkg;
     let dst = cache.join(&pkg.filename);
     let sig_dst = cache.join(format!("{}.sig", pkg.filename));
@@ -166,50 +229,73 @@ fn one(fetcher: &Fetcher, cache: &Path, slot: usize, job: &Job) -> Result<Have, 
         let wd = fetcher.workdir(&base)?;
         let mut fallbacks = Vec::new();
         for s in &job.servers {
+            if skips.avoided(&job.repo, s) {
+                continue;
+            }
             let url = format!("{}/{}", s.trim_end_matches('/'), pkg.filename);
             event("pkg.download.start", &[("pkg", &pkg.name), ("url", &url)]);
-            let why = match fetcher.get(&wd, &url, &pkg.filename, pkg.csize) {
-                Fetched::File(p) if sha_ok(&p, pkg) => {
-                    let sig = match fetcher.get(&wd, &format!("{url}.sig"), &format!("{}.sig", pkg.filename), SIG_MAX) {
-                        Fetched::File(sp) => {
-                            fsx::rename(&sp, &sig_dst)?;
-                            Some(sig_dst.clone())
-                        }
-                        Fetched::Missing(_) => {
-                            let _ = fs::remove_file(&sig_dst);
-                            None
-                        }
-                        Fetched::Failed(e) => {
-                            // The database's %PGPSIG% stands in; without one the check refuses the package.
-                            event("pkg.download.sig_failed", &[("pkg", &pkg.name), ("url", &url), ("reason", &e)]);
-                            let _ = fs::remove_file(&sig_dst);
-                            None
-                        }
+            // Copied out of the download user's folder into root's slot folder while hashed (audit B4): the copy is
+            // what was checked, whatever the download user does with its own file meanwhile.
+            let mine = base.join(&pkg.filename);
+            let got = match fetcher.get(&wd, &url, &pkg.filename, pkg.csize) {
+                Fetched::File(t) => t.copy_to(&mine, 0o644),
+                Fetched::Missing(m) => {
+                    // The database lists this file, so a 404 for it is as much a refusal as a 403.
+                    if let Some(code @ (403 | 404)) = super::download::http_status(&m) {
+                        skips.refused(&job.repo, s, &pkg.name, code);
+                    }
+                    Err(format!("nicht vorhanden ({m})"))
+                }
+                Fetched::Failed(m) => Err(m),
+            };
+            let why = match got {
+                Ok((h, n)) if h == pkg.sha256 && n == pkg.csize => {
+                    let ms = base.join(format!("{}.sig", pkg.filename));
+                    // Without a .sig the database's %PGPSIG% stands in; without one the check refuses the package.
+                    let failed = |e: &str| {
+                        event("pkg.download.sig_failed", &[("pkg", &pkg.name), ("url", &url), ("reason", e)]);
+                        fsx::drop_file(&sig_dst, "pkg.cache.left");
+                        None
                     };
-                    fsx::rename(&p, &dst)?;
+                    let sig = match fetcher.get(&wd, &format!("{url}.sig"), &format!("{}.sig", pkg.filename), SIG_MAX) {
+                        Fetched::File(st) => match st.copy_to(&ms, 0o644) {
+                            Ok(_) => {
+                                fsx::rename(&ms, &sig_dst)?;
+                                Some(sig_dst.clone())
+                            }
+                            Err(e) => failed(&e),
+                        },
+                        Fetched::Missing(_) => {
+                            fsx::drop_file(&sig_dst, "pkg.cache.left");
+                            None
+                        }
+                        Fetched::Failed(e) => failed(&e),
+                    };
+                    fsx::rename(&mine, &dst)?;
                     event("pkg.download.done", &[("pkg", &pkg.name), ("bytes", &pkg.csize.to_string()), ("from", s)]);
                     return Ok(Have { file: dst.clone(), sig, from: s.clone(), bytes: pkg.csize, fallbacks });
                 }
-                Fetched::File(p) => {
-                    let got = fsx::hash_file(&p).map(|(h, n)| format!("sha256 {h}, {n} Bytes")).unwrap_or_else(|e| e);
-                    let _ = fs::remove_file(&p);
-                    format!("falscher Inhalt ({got}; die Datenbank sagt sha256 {}, {} Bytes)", pkg.sha256, pkg.csize)
+                Ok((h, n)) => {
+                    fsx::drop_file(&mine, "pkg.cache.left");
+                    format!("falscher Inhalt (sha256 {h}, {n} Bytes; die Datenbank sagt sha256 {}, {} Bytes)", pkg.sha256, pkg.csize)
                 }
-                Fetched::Missing(m) => format!("nicht vorhanden ({m})"),
-                Fetched::Failed(m) => m,
+                Err(e) => e,
             };
             event("pkg.download.retry", &[("pkg", &pkg.name), ("url", &url), ("reason", &why)]);
             fallbacks.push(format!("{s}: {why}"));
         }
+        if fallbacks.is_empty() {
+            return Err(format!("{}: jeder Server der Quelle {} ist in diesem Lauf übersprungen (403 oder 404 für mehrere Pakete)", pkg.filename, job.repo));
+        }
         Err(format!("{}: von keinem Server zu bekommen ({})", pkg.filename, fallbacks.join("; ")))
     })();
-    let _ = fsx::remove_tree(&base);
+    fsx::drop_tree(&base, "pkg.cache.left");
     r
 }
 
 /// Every job, `PARALLEL` at a time; the results in the jobs' order. The workers only download and hash: steps
 /// of the cut test and the report are the caller's (one thread), so their order never depends on the network.
-pub fn fetch_all(fetcher: &Fetcher, cache: &Path, jobs: &[Job]) -> Vec<Result<Have, String>> {
+pub fn fetch_all(fetcher: &Fetcher, cache: &Path, jobs: &[Job], skips: &Skips) -> Vec<Result<Have, String>> {
     let next = AtomicUsize::new(0);
     let out: Vec<Mutex<Option<Result<Have, String>>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
     let workers = PARALLEL.min(jobs.len()).max(1);
@@ -227,7 +313,7 @@ pub fn fetch_all(fetcher: &Fetcher, cache: &Path, jobs: &[Job]) -> Vec<Result<Ha
                     if i >= jobs.len() {
                         break;
                     }
-                    let r = one(fetcher, cache, slot, &jobs[i]);
+                    let r = one(fetcher, cache, slot, &jobs[i], skips);
                     if let Ok(mut g) = out[i].lock() {
                         *g = Some(r);
                     }
@@ -241,8 +327,78 @@ pub fn fetch_all(fetcher: &Fetcher, cache: &Path, jobs: &[Job]) -> Vec<Result<Ha
     // A job no worker reached (no thread could start): fetched here, one after the other.
     out.into_iter()
         .enumerate()
-        .map(|(i, m)| m.into_inner().ok().flatten().unwrap_or_else(|| one(fetcher, cache, 0, &jobs[i])))
+        .map(|(i, m)| {
+            // A worker that panicked holding its slot: the job is done here again, as an unreached one.
+            let got = m.into_inner().unwrap_or_else(|_| {
+                event("pkg.download.worker_died", &[("job", &i.to_string())]);
+                None
+            });
+            got.unwrap_or_else(|| one(fetcher, cache, 0, &jobs[i], skips))
+        })
         .collect()
+}
+
+/// The mirrors one run (one install) avoids: a server that answered 403, or 404 for a package file the database
+/// lists, for two packages of the same source is not asked again for that source in this run (mirror.krfoss.org
+/// answered 403 68 times for cachyos-*-znver4 in one install, 27.11.2026). Shared by the download workers; the
+/// sha256 and signature checks stay as they are.
+#[derive(Default)]
+pub struct Skips {
+    /// Per (source, server): the answers that count, and once it is avoided the report's line.
+    state: Mutex<BTreeMap<(String, String), Refusals>>,
+}
+
+#[derive(Default)]
+struct Refusals {
+    /// (package, HTTP status), one per package.
+    seen: Vec<(String, u16)>,
+    /// Set when the server is avoided for the source: the report's line.
+    line: Option<String>,
+    /// The line is in the report already.
+    said: bool,
+}
+
+impl Skips {
+    fn state(&self) -> MutexGuard<'_, BTreeMap<(String, String), Refusals>> {
+        // Only plain memory is changed under the lock, so a worker's panic cannot leave it half done.
+        self.state.lock().unwrap_or_else(|p| {
+            event("pkg.mirror.skips_poisoned", &[]);
+            p.into_inner()
+        })
+    }
+
+    fn avoided(&self, repo: &str, server: &str) -> bool {
+        self.state().get(&(repo.to_string(), server.to_string())).is_some_and(|r| r.line.is_some())
+    }
+
+    fn refused(&self, repo: &str, server: &str, pkg: &str, status: u16) {
+        let mut st = self.state();
+        let r = st.entry((repo.to_string(), server.to_string())).or_default();
+        if !r.seen.iter().any(|(p, _)| p == pkg) {
+            r.seen.push((pkg.to_string(), status));
+        }
+        if r.seen.len() < 2 || r.line.is_some() {
+            return;
+        }
+        let statuses: Vec<String> = r.seen.iter().map(|(_, c)| c.to_string()).collect::<BTreeSet<_>>().into_iter().collect();
+        let names: Vec<&str> = r.seen.iter().map(|(p, _)| p.as_str()).collect();
+        event("pkg.mirror.skipped", &[("repo", repo), ("mirror", server), ("status", &statuses.join(",")), ("pkgs", &names.join(","))]);
+        let pkgs: Vec<String> = r.seen.iter().map(|(p, c)| format!("{p} (HTTP {c})")).collect();
+        r.line = Some(format!("Übersprungen: {server} für {repo}: verweigerte {} (für den Rest dieser Installation nicht mehr gefragt)", pkgs.join(", ")));
+    }
+
+    /// The report lines of servers avoided since the last call.
+    pub fn new_lines(&self) -> Vec<String> {
+        let mut st = self.state();
+        let mut lines = Vec::new();
+        for r in st.values_mut().filter(|r| !r.said) {
+            if let Some(l) = &r.line {
+                lines.push(l.clone());
+                r.said = true;
+            }
+        }
+        lines
+    }
 }
 
 /// The detached signature of `have`: the mirror's `.sig`, else the database's %PGPSIG% (plan 1.4 item 2, the
@@ -283,19 +439,10 @@ pub fn check_sig(kr: &Keyring, pkg: &Pkg, have: &Have) -> Result<String, String>
     Err(why.join("; "))
 }
 
-/// The sha256 against %SHA256SUM% once more, on the file as it lies in the cache now.
-pub fn check_sha(pkg: &Pkg, have: &Have) -> Result<(), String> {
-    match fsx::hash_file(&have.file) {
-        Ok((h, n)) if h == pkg.sha256 && n == pkg.csize => Ok(()),
-        Ok((h, n)) => Err(format!("sha256 {h} ({n} Bytes) statt {} ({} Bytes) laut Datenbank", pkg.sha256, pkg.csize)),
-        Err(e) => Err(e),
-    }
-}
-
 /// A refused or used download goes from the cache (a bad file must never be taken by the next run).
 pub fn drop_cached(have: &Have) {
-    let _ = fs::remove_file(&have.file);
+    fsx::drop_file(&have.file, "pkg.cache.left");
     if let Some(s) = &have.sig {
-        let _ = fs::remove_file(s);
+        fsx::drop_file(s, "pkg.cache.left");
     }
 }

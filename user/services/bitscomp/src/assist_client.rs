@@ -10,6 +10,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,6 +42,50 @@ pub enum Msg {
     Line(Json),
     /// The clipboard's text for the input line (`assist_paste`), and whose key asked for it.
     Paste(String, Origin),
+    /// The requests waiting for the writer went below [`BACKLOG`] after the main loop found them past it.
+    Drained,
+}
+
+/// The requests waiting for the assistant past which no program's line is read (pwin's `held`): one frame's worth
+/// (progwin's `MAX_FRAME`, what one program line holds unread anyway). A program sends pictures of up to a frame each,
+/// faster than the assistant may read them; held at this bound, bitscomp keeps at most two frames' worth of them, and
+/// a program that sends faster waits in its own socket, as a Wayland client does.
+pub const BACKLOG: usize = progwin::frame::MAX_FRAME;
+
+/// The bytes of the request lines the writer has not taken yet.
+#[derive(Default)]
+pub struct Backlog {
+    bytes: AtomicUsize,
+    /// The main loop found the bytes past [`BACKLOG`] and waits for `Msg::Drained`.
+    waiting: AtomicBool,
+}
+
+impl Backlog {
+    fn add(&self, n: usize) {
+        self.bytes.fetch_add(n, Ordering::SeqCst);
+    }
+
+    /// `n` bytes left the queue (written, or dropped without a connection); true once they are within [`BACKLOG`]
+    /// again while the main loop waits for that (said once).
+    pub fn taken(&self, n: usize) -> bool {
+        let before = self.bytes.fetch_sub(n, Ordering::SeqCst);
+        before - n <= BACKLOG && self.waiting.swap(false, Ordering::SeqCst)
+    }
+
+    /// Whether the queue is past [`BACKLOG`]; when it is, the writer says `Msg::Drained` once it is not.
+    pub fn over(&self) -> bool {
+        if self.bytes.load(Ordering::SeqCst) <= BACKLOG {
+            return false;
+        }
+        self.waiting.store(true, Ordering::SeqCst);
+        // Looked at again: the writer may have taken the rest before it saw the main loop waiting.
+        self.bytes.load(Ordering::SeqCst) > BACKLOG
+    }
+}
+
+/// What a request line counts in the backlog: its bytes and the newline the writer adds.
+pub(crate) fn weight(line: &str) -> usize {
+    line.len() + 1
 }
 
 /// The socket in the session's runtime directory.
@@ -52,6 +97,8 @@ type Shared = Arc<Mutex<Option<UnixStream>>>;
 
 pub struct Client {
     lines: mpsc::Sender<String>,
+    /// What waits in `lines`.
+    pub backlog: Arc<Backlog>,
     poke: mpsc::Sender<()>,
     /// For what else comes back to the main loop as `Msg` (a paste).
     pub tx: SyncSender<Msg>,
@@ -72,16 +119,18 @@ pub fn start(handle: &LoopHandle<'static, App>, socket: PathBuf, guard: Option<A
     let (lines, line_rx) = mpsc::channel::<String>();
     let (poke, poke_rx) = mpsc::channel::<()>();
     let shared: Shared = Arc::new(Mutex::new(None));
-    let (s2, t2) = (shared.clone(), tx.clone());
+    let backlog = Arc::new(Backlog::default());
+    let (s2, t2, t3, b2) = (shared.clone(), tx.clone(), tx.clone(), backlog.clone());
     std::thread::Builder::new()
         .name("bitscomp-assist".into())
         .spawn(move || read_loop(&socket, guard.as_deref(), &s2, &poke_rx, &mut |m| t2.send(m).is_ok()))
         .map_err(|e| format!("assist: no reader thread: {e}"))?;
     std::thread::Builder::new()
         .name("bitscomp-assist-w".into())
-        .spawn(move || write_loop(&shared, &line_rx))
+        // Fails only when the main loop is gone: then no line waits for it.
+        .spawn(move || write_loop(&shared, &line_rx, &b2, &mut || crate::report::receiver_may_be_gone(t3.send(Msg::Drained))))
         .map_err(|e| format!("assist: no writer thread: {e}"))?;
-    Ok(Client { lines, poke, tx })
+    Ok(Client { lines, backlog, poke, tx })
 }
 
 impl Client {
@@ -91,22 +140,22 @@ impl Client {
         let (tx, _) = channel::sync_channel::<Msg>(QUEUE);
         let (lines, line_rx) = mpsc::channel::<String>();
         let (poke, _) = mpsc::channel::<()>();
-        (Client { lines, poke, tx }, line_rx)
+        (Client { lines, backlog: Arc::default(), poke, tx }, line_rx)
     }
 
     pub fn send(&self, line: String) {
-        let _ = self.lines.send(line);
+        self.backlog.add(weight(&line));
+        // The writer ends only with this sender, so its receiver is there while the client is.
+        crate::report::receiver_may_be_gone(self.lines.send(line));
     }
 
     /// Try to connect now (Georg uses the sidebar) instead of after the wait.
     pub fn poke(&self) {
-        let _ = self.poke.send(());
+        // The reader ends only when the main loop is gone.
+        crate::report::receiver_may_be_gone(self.poke.send(()));
     }
 }
 
-fn lock(s: &Shared) -> std::sync::MutexGuard<'_, Option<UnixStream>> {
-    s.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// Connects, reads lines until the connection ends, and again; `out` false: the main loop is gone. What keeps
 /// it from a connection (no socket, a stranger, no second handle) is said once per reason, then waited out.
@@ -116,12 +165,12 @@ pub fn read_loop(socket: &Path, guard: Option<&Guard>, shared: &Shared, poke: &R
     loop {
         let fail = match connect(socket, guard) {
             Ok((s, w)) => {
-                *lock(shared) = Some(w);
+                *crate::report::lock(shared) = Some(w);
                 if !out(Msg::Up) {
                     return;
                 }
                 let why = read_lines(s, out);
-                *lock(shared) = None;
+                *crate::report::lock(shared) = None;
                 if let Some(g) = guard {
                     g.set_served(false);
                 }
@@ -158,7 +207,7 @@ fn connect(socket: &Path, guard: Option<&Guard>) -> Result<(UnixStream, UnixStre
     }
     // Without a second handle nothing could be asked: no connection, and the next try waits like any other.
     let w = s.try_clone().map_err(|e| Msg::Down(format!("no second handle for the socket: {e}")))?;
-    let _ = w.set_write_timeout(Some(WRITE_WAIT));
+    crate::report::socket_option("assistant", w.set_write_timeout(Some(WRITE_WAIT)));
     if let Some(g) = guard {
         g.set_served(true);
     }
@@ -190,17 +239,26 @@ fn read_lines(s: UnixStream, out: &mut dyn FnMut(Msg) -> bool) -> Option<String>
     }
 }
 
-fn write_loop(shared: &Shared, lines: &Receiver<String>) {
+/// Writes the request lines; `drained` tells the main loop that the backlog it waits on is within its bound again.
+fn write_loop(shared: &Shared, lines: &Receiver<String>, backlog: &Backlog, drained: &mut dyn FnMut()) {
     for l in lines {
-        let Some(mut s) = lock(shared).as_ref().and_then(|s| s.try_clone().ok()) else {
-            eprintln!("bitscomp: assist: not connected, a request was not sent");
-            continue;
-        };
-        if let Err(e) = s.write_all(format!("{}\n", l.trim()).as_bytes()) {
-            eprintln!("bitscomp: assist: the request was not taken ({e}): connection closed");
-            // The reader sees the end and connects again.
-            let _ = s.shutdown(std::net::Shutdown::Both);
+        write_one(shared, &l);
+        if backlog.taken(weight(&l)) {
+            drained();
         }
+    }
+}
+
+fn write_one(shared: &Shared, l: &str) {
+    // A handle that cannot be cloned (no descriptor left) is said like no connection.
+    let Some(mut s) = crate::report::lock(shared).as_ref().and_then(|s| s.try_clone().ok()) else {
+        eprintln!("bitscomp: assist: not connected, a request was not sent");
+        return;
+    };
+    if let Err(e) = s.write_all(format!("{}\n", l.trim()).as_bytes()) {
+        eprintln!("bitscomp: assist: the request was not taken ({e}): connection closed");
+        // The reader sees the end and connects again.
+        crate::report::shut("assistant", &s);
     }
 }
 
@@ -245,8 +303,13 @@ mod tests {
         // A request goes out through the shared half, lines come back, a broken one is dropped.
         let (lines, line_rx) = mpsc::channel::<String>();
         let s3 = shared.clone();
-        let w = std::thread::spawn(move || write_loop(&s3, &line_rx));
-        lines.send(r#"{"op":"status"}"#.into()).unwrap();
+        // Counted as Client::send counts it: the writer takes out of the backlog what went in.
+        let backlog = Arc::new(Backlog::default());
+        let b3 = backlog.clone();
+        let w = std::thread::spawn(move || write_loop(&s3, &line_rx, &b3, &mut || {}));
+        let status = r#"{"op":"status"}"#;
+        backlog.add(weight(status));
+        lines.send(status.into()).unwrap();
         let mut req = String::new();
         BufReader::new(c.try_clone().unwrap()).read_line(&mut req).unwrap();
         assert_eq!(req.trim(), r#"{"op":"status"}"#);
@@ -256,8 +319,36 @@ mod tests {
         assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Msg::Down(_))));
         drop((lines, poke, rx));
         w.join().unwrap();
+        assert_eq!(backlog.bytes.load(Ordering::SeqCst), 0, "the writer took the line it wrote out of the backlog");
         t.join().unwrap();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The writer counts what it took out of the backlog and tells the main loop once, when what waits is within
+    /// BACKLOG again after the main loop found it past. Without the word a held program line was never read again.
+    #[test]
+    fn the_writer_says_once_when_the_backlog_is_within_its_bound_again() {
+        let (mine, mut theirs) = UnixStream::pair().unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Some(mine)));
+        let backlog = Backlog::default();
+        let (lines, line_rx) = mpsc::channel::<String>();
+        for l in ["x".repeat(BACKLOG), "{}".into(), "{}".into()] {
+            backlog.add(weight(&l));
+            lines.send(l).unwrap();
+        }
+        assert!(backlog.over());
+        drop(lines);
+        let reader = std::thread::spawn(move || {
+            let mut all = Vec::new();
+            theirs.read_to_end(&mut all).unwrap();
+            all.len()
+        });
+        let mut said = 0;
+        write_loop(&shared, &line_rx, &backlog, &mut || said += 1);
+        assert_eq!(said, 1, "said once, when the big line was taken");
+        assert!(!backlog.over());
+        drop(shared);
+        assert_eq!(reader.join().unwrap(), BACKLOG + 1 + 3 + 3);
     }
 
     #[test]
@@ -273,7 +364,7 @@ mod tests {
         let (s2, p2, g2) = (shared.clone(), sock.clone(), guard.clone());
         let t = std::thread::spawn(move || read_loop(&p2, Some(&g2), &s2, &poke_rx, &mut |m| tx.send(m).is_ok()));
         assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Ok(Msg::Stranger(_))));
-        assert!(lock(&shared).is_none() && !guard.served(), "nothing can be written to a stranger");
+        assert!(crate::report::lock(&shared).is_none() && !guard.served(), "nothing can be written to a stranger");
         // The same refusal is not said again; the real helper is found at the next try.
         poke.send(()).unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());

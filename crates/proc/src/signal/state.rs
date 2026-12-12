@@ -10,7 +10,9 @@ use uapi::ab::siginfo::*;
 use vfs::Errno;
 
 mod timers;
+mod wake;
 pub use timers::*;
+pub use wake::Wake;
 
 /// A pending set with its queued siginfos (`struct sigpending`).
 #[derive(Clone, Debug, Default)]
@@ -137,28 +139,9 @@ impl ThreadSig {
         self.flag.load(Ordering::Acquire)
     }
     /// For host tests: TIF_SIGPENDING of this thread.
-    pub fn flag_is_set(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn flag_is_set(&self) -> bool {
         self.flag.load(Ordering::Acquire)
-    }
-}
-
-/// Which threads a change must wake (their kernel threads' ids): the caller kicks them outside the lock.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Wake(pub Vec<u64>);
-
-impl Wake {
-    fn add(&mut self, kthread: u64) {
-        if kthread != 0 && !self.0.contains(&kthread) && self.0.try_reserve(1).is_ok() {
-            self.0.push(kthread);
-        }
-    }
-    fn merge(&mut self, o: Wake) {
-        for k in o.0 {
-            self.add(k);
-        }
-    }
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 }
 
@@ -421,6 +404,7 @@ impl Signals {
         self.pending_blocked_of(self.view)
     }
     /// Thread `key`'s pending set and the group's (for /proc and the tests).
+    /// Ktest seam: used by syscall's ktests.
     pub fn pending_of(&self, key: u64) -> (u64, u64) {
         (self.threads.get(&key).map_or(0, |t| t.pending.set), self.shared.set)
     }
@@ -951,26 +935,6 @@ impl Signals {
     /// The queued count (tests, /proc's SigQ).
     pub fn queued(&self) -> u64 {
         self.queued
-    }
-    /// SigIgn / SigCgt for /proc (`collect_sigign_sigcatch`).
-    pub fn ign_cgt(&self) -> (u64, u64) {
-        let (mut ign, mut cgt) = (0, 0);
-        for s in 1..=NSIG {
-            match self.action(s).handler {
-                SIG_IGN => ign |= bit(s),
-                SIG_DFL => {}
-                _ => cgt |= bit(s),
-            }
-        }
-        (ign, cgt)
-    }
-}
-
-impl Wake {
-    /// Joins two wake lists (`Signals` operations that do several things).
-    pub fn and(mut self, o: Wake) -> Wake {
-        self.merge(o);
-        self
     }
 }
 

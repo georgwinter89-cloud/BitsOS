@@ -146,3 +146,25 @@ fn brave_comes_from_its_maker_and_a_changed_file_is_not_installed() {
     assert_eq!(kernel_read(&v, &[b"BITSOS2", b"brave", b"lib", b"libgtk-3.so.0"]).unwrap(), b"gtk");
     assert!(kernel_read(&v, &[b"BITSOS2", b"brave", b"VENDOR.txt"]).is_none(), "the list stays on the host");
 }
+
+/// A BitsOS stick whose generations cannot be read is never updated (nothing on it changes), but can be erased: the
+/// way back to a stick that starts.
+#[test]
+fn a_stick_whose_generations_cannot_be_read_is_erased_not_updated() {
+    let r = release("flow-unread-sys", None);
+    let id = devices::make_id("image", 256 << 20);
+    crate::flow::run(r.opts(&r.host(), &r.erase())).unwrap();
+    let mut f = devices::open_image(&r.img, None).unwrap();
+    crate::tests::with_fs(&mut f, |root| {
+        crate::fat::remove_tree(root, "BITSOS2/SYS").unwrap();
+        crate::fat::write_bytes(root, "BITSOS2/SYS", b"not a folder").unwrap();
+    });
+    drop(f);
+    let before = sha::of_file(&r.img).unwrap();
+    let e = crate::flow::run(r.opts(&r.host(), &format!("--update {id}"))).unwrap_err();
+    assert!(e.contains("\\BITSOS2\\SYS cannot be read") && e.contains("can be erased, not updated. Plug it in again") && e.ends_with("generations. Nothing was written."), "{e}");
+    assert_eq!(sha::of_file(&r.img).unwrap(), before, "refused before the stick was touched");
+    crate::flow::run(r.opts(&r.host(), &r.erase())).unwrap();
+    let mut f = devices::open_image(&r.img, None).unwrap();
+    assert_eq!(kernel_read(&kernel_view(&mut f), &[b"BITSOS2", b"SYS", b"1", b"KERNEL"]).unwrap(), b"\x7fELF kernel 0.9.0");
+}

@@ -21,6 +21,7 @@ fn check(t: &VmaTree) {
     }
     assert!(t.iter().all(|v| v.start < v.end));
     assert_eq!(t.pages(), t.iter().map(|v| v.pages()).sum::<u64>(), "kept total = sum of the VMAs");
+    assert_eq!(t.data_pages(), t.iter().filter(|v| v.is_data()).map(|v| v.pages()).sum::<u64>(), "kept data_vm = sum of the data VMAs");
     assert!(t.peak_pages() >= t.pages());
 }
 
@@ -118,6 +119,26 @@ fn gaps_top_down_and_bottom_up() {
     assert_eq!(t.gap_bottomup(5 * P, 79 * P, 100 * P), Some(85 * P));
     assert_eq!(t.gap_bottomup(6 * P, 79 * P, 100 * P), None);
     assert_eq!(t.gap_topdown(0, P, 100 * P), None);
+}
+
+/// VmData counts private writable VMAs that are not stack, and follows mprotect to writable and back.
+#[test]
+fn data_vm_counts_private_writable_non_stack_vmas() {
+    let mut t = VmaTree::new();
+    t.insert(anon(0, 4 * P, RW)).unwrap();
+    t.insert(anon(10 * P, 12 * P, RO)).unwrap();
+    t.insert(Vma::anon(20 * P, 28 * P, RW, VmaKind::Stack)).unwrap();
+    let mut g = anon(30 * P, 31 * P, RW);
+    g.flags.growsdown = true;
+    t.insert(g).unwrap();
+    assert_eq!(t.data_pages(), 4, "only the plain writable VMA");
+    t.protect(10 * P, 12 * P, RW).unwrap();
+    assert_eq!(t.data_pages(), 6, "mprotect to writable makes data");
+    t.protect(P, 2 * P, RO).unwrap();
+    assert_eq!(t.data_pages(), 5, "and back");
+    t.remove(0, 11 * P).unwrap();
+    assert_eq!(t.data_pages(), 1);
+    check(&t);
 }
 
 #[test]

@@ -20,6 +20,26 @@ mod v0;
 
 use std::path::PathBuf;
 
+/// An error the profiler goes on after (B6): one svcevents line, the first time per event name (the sampling
+/// loop and the saves repeat the same reads; the same failure is the same state).
+pub fn warn_once(name: &str, fields: &str) {
+    svcevents::shared("bitsprof").emit_once(svcevents::Level::Warn, name, fields);
+}
+
+/// A file of the system the profiler reads; one that is not there is `None` without a word (another kernel,
+/// a process that ended), another error is reported once and reads as not there.
+pub fn read_text(path: &str, what: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound && e.raw_os_error() != Some(3) {
+                warn_once(what, &svcevents::io_fields(std::path::Path::new(path), &e));
+            }
+            None
+        }
+    }
+}
+
 /// Marks an error of the work itself (no usage text after it).
 const FAILED: &str = "\u{0}";
 const USAGE: &str = "Aufruf:\n  bitsprof run --out ORDNER [--hz 1000] [--seconds N] [--max-mb 64] [--pages 64]\n  bitsprof report ORDNER [--top N] [--json]\n";

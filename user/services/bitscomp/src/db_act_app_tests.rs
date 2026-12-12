@@ -272,13 +272,18 @@ fn nur_antworten_set_while_a_step_waits_refuses_it_at_once() {
     a.db_act_go(1);
     assert!(!a.lib.open && a.db.stage != Stage::Step, "neither run nor asked");
     assert_eq!(f.result(&mut a, "d1"), Some((ANSWER_ONLY.to_string(), true)));
-    // The pill: the step that waits is refused when Georg (or anyone) tightens to Nur antworten.
+    // The pill: the step that waits is refused when Georg tightens to Nur antworten. Nobody else tightens it
+    // (RV-4: before, less freedom was anyone's).
     let (_d, mut a, mut f) = assist_fake::app();
     let chat = asked(&mut a, &mut f, true);
     let args = press_programme(&a, false);
     f.desk(&mut a, &chat, "d1", ACT_TOOL, args);
+    let before = Level::of(&a.settings);
     a.assist_level_pick(Level::Answer, Origin::Injected, false);
-    assert_eq!(Level::of(&a.settings), Level::Answer, "less freedom is anyone's");
+    assert_eq!(Level::of(&a.settings), before, "injected input changes the level in no direction");
+    assert!(a.db_acting(), "the step still waits");
+    a.assist_level_pick(Level::Answer, Origin::Physical, false);
+    assert_eq!(Level::of(&a.settings), Level::Answer, "less freedom needs no armed pill");
     assert_eq!(f.result(&mut a, "d1"), Some((ANSWER_ONLY.to_string(), true)), "refused at once");
     assert!(!a.db_acting());
 }

@@ -5,12 +5,14 @@ use crate::*;
 use rdna4_core::ipfacts::{TABLE, find, hw};
 use std::vec::Vec;
 
+mod cg12;
 mod gc12;
 mod gc12cp;
 mod gc12ring;
 mod mes12;
 mod sdma7;
 mod wave42;
+mod vmid12;
 
 fn bases(hw_id: u16) -> &'static [u32] {
     find(&TABLE, hw_id, 0).expect("the card has this IP").bases

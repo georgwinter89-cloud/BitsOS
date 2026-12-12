@@ -45,6 +45,8 @@ pub use error::Rtw89Error;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod testutil;
+#[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod test_desk;
 #[cfg(all(test, feature = "std"))]

@@ -20,8 +20,14 @@
 # unchanged from bitsboot's first line on (no read, write, flush or discard reached them); no `nvme probe` for them,
 # both `pci untouched ... key=nvme_bind`; on the Lexar every byte outside the two windows as it was.
 # Ports: the lane's range (BITSOS_PORT_LO): MCP LO+460, install.mjs's server LO+470..LO+489.
+# proves: the Gaming-PC moves from its stick onto two Lexar-like partitions in QEMU, drives only the named controller, and no read or write reaches the two other disks
+# run: fullrun
+# vcpus: 4
+# mem: 4G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nv-45-gp-ssd}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -172,7 +178,7 @@ after r
 
 # ---- S. bitsdisk at the keyboard, from the stick
 BASE="token=$TOKEN;mcp_port=8765;loglevel=info;data_img_mb=64;gp_net=on;gp_stick=on;gp_nvme=$NAMED;nvme_write=on;nvme_boot=$EKEY"
-cargo xtask image --name "$NAME" --config-extra "$BASE" > "$RUN_DIR/image.out" 2>&1 || { tail -20 "$RUN_DIR/image.out"; fail "image"; }
+mcp_image --name "$NAME" --config-extra "$BASE" > "$RUN_DIR/image.out" 2>&1 || { tail -20 "$RUN_DIR/image.out"; fail "image"; }
 grow_stick
 start s --net virtio --hostfwd "$FWD:8765" -- "${KBD[@]}" -qmp "unix:$QMP,server=on,wait=off"
 CHECK report "$QMP" "$RUN_DIR/s.log" || fail "S: the report page"
@@ -189,6 +195,8 @@ mtype -i "target/xtask/$NAME.img" ::BITSOS2/CONFIG.TXT | tr -d '\r' | grep -q "^
 mcopy -n -i "target/xtask/$NAME.img" ::BITSOS2/data.img "$RUN_DIR/data.img" || fail "S: the stick has no data.img"
 sum "$RUN_DIR/data.img" > "$RUN_DIR/data-img.sum"
 rm -f "$RUN_DIR/data.img"
+# Wave 65: /data lies on the window from now on: the test key's full-access grant goes into the pool bitsdisk made.
+mcp_grant_window "$LEXAR" "$DATA_FIRST" "$DATA_N" || fail "M: the test grant on the window's pool"
 start m --net virtio --hostfwd "$FWD:8765" -- "${KBD[@]}" -qmp "unix:$QMP,server=on,wait=off"
 CHECK report "$QMP" "$RUN_DIR/m.log" || fail "M: the report page"
 python3 -I "$NV/window_check.py" moved "$FWD" "$TOKEN" "$QMP" "$RUN_DIR/m.log" "$SERIAL" 3 "$DATA_FIRST" "$DATA_N" || fail "M: /data on the window"

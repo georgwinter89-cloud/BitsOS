@@ -2,8 +2,7 @@
 //! every parser, and random mutations of the Mini-PC world, sometimes with the checksum fixed afterwards so
 //! the parsers behind the checksum see the garbage too.
 
-#[allow(unused_imports)]
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use crate::testkit::*;
 use crate::parse::parse;
 

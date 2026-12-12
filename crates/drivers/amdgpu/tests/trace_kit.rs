@@ -18,8 +18,14 @@ fn the_capture_never_hands_back_an_empty_trace_silently() {
         .env("BITSOS_ROOT", &root)
         .env("BITSOS_RUN_DIR", &run)
         .stdin(Stdio::null())
-        .output()
-        .expect("bash missing (install bash)");
+        .output();
+    // The folder goes on every path, also when bash did not start or the script failed (its output names every
+    // check).
+    let gone = std::fs::remove_dir_all(&run);
+    let out = out.expect("bash missing (install bash)");
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    if let Err(e) = gone {
+        panic!("removing {}: {e}\n{text}", run.display());
+    }
     assert!(out.status.success() && text.contains("PASS: trace kit checks"), "{text}");
 }

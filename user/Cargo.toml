@@ -2,7 +2,7 @@
 # Owner of the folder layout: desk; programs: UL (and the lanes named in V2-LANES.md §2).
 [workspace]
 resolver = "3"
-members = ["smoke/hello-rs", "init", "tools/usys", "tools/stress", "tools/fetch", "tools/procs", "tools/bitsprof", "tools/evtest", "tools/fbtest", "tools/memstress", "tools/blkbench", "abi-tests", "lib/mcpreg", "lib/bitsupdate", "lib/bitsact", "ports/brave/actions", "services/settingsd", "services/assist", "tools/bitspkg", "tools/bitsrun", "tools/bitssnap", "tools/bitsdisk", "tools/gpu-messung", "services/bitsjournal", "services/bitsmusik", "services/bitsbench", "services/bitsmcp", "services/bitsinstall", "services/bitspkgd", "ports/steam/reaper", "lib/steamlib", "lib/uilist", "services/bitsaccess", "lib/bitstree", "tools/bits"]
+members = ["smoke/hello-rs", "init", "tools/usys", "tools/stress", "tools/fetch", "tools/procs", "tools/bitsprof", "tools/evtest", "tools/fbtest", "tools/memstress", "tools/blkbench", "abi-tests", "lib/mcpreg", "lib/bitsupdate", "lib/bitsact", "lib/seccompbpf", "lib/gatelink", "lib/svcevents", "lib/animsetid", "ports/brave/actions", "services/settingsd", "services/assist", "tools/bitspkg", "tools/bitsrun", "tools/bitssnap", "tools/bitsdisk", "tools/gpu-messung", "services/bitsjournal", "services/bitsmusik", "services/bitsbench", "services/bitsmcp", "services/bitsinstall", "services/bitspkgd", "ports/steam/reaper", "lib/steamlib", "lib/uilist", "services/bitsaccess", "lib/bitstree", "lib/yescrypt", "tools/sudo", "tools/bits", "lib/laufwerke", "lib/desktopentry", "lib/files", "lib/papierkorb", "services/bitseject", "services/permd", "lib/httpc", "lib/httpd", "services/fritzd", "services/fritzd/fakebox", "lib/progwin", "tools/progwin-demo"]
 
 [profile.release]
 opt-level = 2

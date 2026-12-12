@@ -10,12 +10,24 @@ bootinfo = { path = "../../crates/bootinfo" }
 bitsos-install = { path = "../installer" }
 # UPDATE: update-release checks the version mark (bitsver) and the disk guard's mark (gp-platform) in the
 # stripped kernel; the initramfs gets etc/bitsos/version.
-bitsver = { path = "../../crates/bitsver" }
+# Without its stamp (crates/bitsver/Cargo.toml `stamp`): a BITSOS_VERSION of a build does not rebuild xtask.
+bitsver = { path = "../../crates/bitsver", default-features = false }
 gp-platform = { path = "../../crates/gp-platform" }
-
-[dev-dependencies]
-# ledger.rs: the ledger's reading of a class against the kernel's rule.
+# The kernel's own filter rule (`ktest::matches`): the gate's area boots and their counts read filters as the kernel
+# does (suite/ktest_split.rs, suite/part_b.rs); ledger.rs's tests read a class against the kernel's rule.
 ktest = { path = "../../crates/ktest" }
+# AS-4: the animation sets' still start pictures, written and checked by the rule the kernel reads them with.
+bitspng = { path = "../../crates/bitspng" }
+# Wave 65: the words bitsmcp says while the grants are not loaded yet (abi-diff waits through them).
+mcp-wire = { path = "../../crates/mcp-wire" }
+# Wave 65: abi-diff reaches V2 through bitsmcp over mutual TLS 1.3 with the pinned key, as host/mcp/mcp-call.mjs does.
+# The versions bitsmcp builds with (user/services/bitsmcp/Cargo.toml), without aws-lc-rs (not cached, needs cmake).
+# Licences: rustls Apache-2.0 OR ISC OR MIT, ring Apache-2.0 AND ISC, rustls-pki-types MIT OR Apache-2.0.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "=1.15.1", features = ["std"] }
+# PK-F: `pkgfile` compresses a program's package file as pacman's .pkg.tar.zst; the version the installer and
+# bitspkg use (in the lock already), without its `hash` feature (twox-hash is not cached).
+ruzstd = { version = "=0.8.1", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

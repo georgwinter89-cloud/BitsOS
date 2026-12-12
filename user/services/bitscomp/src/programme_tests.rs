@@ -394,3 +394,107 @@ fn addresses_open_their_tab_and_bytes_are_german() {
     assert_eq!(text::bytes(340_000_000), "340 MB");
     assert_eq!(text::bytes(12_300_000_000), "12 GB");
 }
+
+const FILE_PLAN: &str = r#"{"ok":true,"action":"install","name":"(datei)/pfdemo","plan_id":"p9","installable":true,"program":"pfdemo","version":"1.0-1",
+  "summary":"pfdemo 1.0-1, 1 Teile, 1 kB (Download 0 B)","download":0,"installed":1000,"from_file":true,
+  "packages":[{"repo":"(datei)","name":"pfdemo","version":"1.0-1"}],"refused":[],"permissions":[],
+  "file":{"name":"pfdemo","version":"1.0-1","filename":"pfdemo-1.0-1-x86_64.pkg.tar.zst","bytes":873,"commands":["pfdemo"],
+    "launchers":[{"file":"usr/share/applications/pfdemo.desktop","name":"Pfdemo","exec":"pfdemo","window":"pfdemo","serve":["serve"]}],
+    "notes":[],"origin":"nicht aus den Arch-Quellen: keine Signatur prüft diese Datei; installiert wird nur auf deinen Klick"}}"#;
+
+/// PK-F: a package file's plan asks bitspkgd with the file's full path; the card takes the program's name and
+/// shows what the file is and brings (commands, starters with their window and service), that it is no Arch
+/// package, and it can run only after that answer; a refusal (a name the sources know) is the card's line.
+#[test]
+fn a_package_file_is_planned_and_shown_before_anything_runs() {
+    let now = t0();
+    let mut m = Model::new("/apps".into());
+    let job = m.plan_file("/data/home/1000/Downloads/pfdemo-1.0-1-x86_64.pkg.tar.zst", now);
+    assert!(job.line.contains(r#""file":"/data/home/1000/Downloads/pfdemo-1.0-1-x86_64.pkg.tar.zst""#) && job.line.contains(r#""action":"install""#), "{}", job.line);
+    assert!(m.go(now).is_none(), "nothing runs before the plan is there");
+    m.on(Msg::End(job.id, j(FILE_PLAN)), now);
+    let c = m.card.clone().unwrap();
+    assert_eq!((c.name.as_str(), c.phase, c.plan_id.as_deref()), ("pfdemo", Phase::Ready, Some("p9")));
+    let lines: Vec<String> = text::card_lines(&c).into_iter().map(|(l, _)| l).collect();
+    for want in [
+        "pfdemo installieren",
+        "Aus der Datei pfdemo-1.0-1-x86_64.pkg.tar.zst (873 Bytes)",
+        "Achtung: nicht aus den Arch-Quellen: keine Signatur prüft diese Datei; installiert wird nur auf deinen Klick.",
+        "Befehle: pfdemo",
+        "Starter: Pfdemo (pfdemo) · eigenes Programmfenster „pfdemo“ · läuft als Dienst: serve",
+    ] {
+        assert!(lines.iter().any(|l| l == want), "{want}: {lines:?}");
+    }
+    let run = m.go(now).unwrap();
+    assert_eq!(run.line, r#"{"op":"do","plan_id":"p9"}"#);
+
+    let job = m.plan_file("/data/home/1000/Downloads/jq-9-1-x86_64.pkg.tar.zst", now);
+    m.on(Msg::End(job.id, j(r#"{"ok":false,"error":"refused","kind":"conflict","message":"jq-9-1-x86_64.pkg.tar.zst: jq heißt wie extra/jq der Paketquellen"}"#)), now);
+    let c = m.card.clone().unwrap();
+    assert_eq!(c.phase, Phase::Refused);
+    assert!(c.line.contains("heißt wie extra/jq"), "{}", c.line);
+    assert!(m.go(now).is_none());
+}
+
+/// PK-F: a file's plan reads the whole file, so it waits on progress, not on a total: each line of the reading
+/// shows on the card and moves the deadline on; DO_IDLE of silence ends it as late; the answer clears the line.
+#[test]
+fn a_file_plan_waits_while_the_file_is_read() {
+    let now = t0();
+    let mut m = Model::new("/apps".into());
+    let job = m.plan_file("/data/home/1000/Downloads/pfdemo-1.0-1-x86_64.pkg.tar.zst", now);
+    assert!(job.stream && job.idle == DO_IDLE, "{job:?}");
+    let mut at = now;
+    for done in [4u64 << 20, 8 << 20, 12 << 20] {
+        at += DO_IDLE / 2;
+        m.on(Msg::Line(job.id, j(&format!(r#"{{"progress":"file","done_bytes":{done},"total_bytes":16777216}}"#))), at);
+        assert!(m.expire(job.id, at + DO_IDLE / 2).is_empty());
+        assert_eq!(m.card.as_ref().unwrap().phase, Phase::Asking, "still read after {:?}", at - now);
+    }
+    let lines: Vec<String> = text::card_lines(m.card.as_ref().unwrap()).into_iter().map(|(l, _)| l).collect();
+    assert!(lines.iter().any(|l| l.starts_with("Datei wird gelesen: ")), "{lines:?}");
+    m.on(Msg::Line(job.id, j(r#"{"progress":"plan"}"#)), at);
+    m.on(Msg::End(job.id, j(FILE_PLAN)), at);
+    let c = m.card.clone().unwrap();
+    assert_eq!((c.phase, c.line.as_str()), (Phase::Ready, ""));
+
+    let job = m.plan_file("/data/home/1000/Downloads/pfdemo-1.0-1-x86_64.pkg.tar.zst", now);
+    m.expire(job.id, now + DO_IDLE + Duration::from_secs(1));
+    let c = m.card.clone().unwrap();
+    assert!(c.phase == Phase::Failed && c.line.contains(LATE), "{c:?}");
+}
+
+/// PK-F: the file view's address hands the file's path as given (its case kept), only a full path without `..`;
+/// the page then is Hinzufügen with the button for the file dialog (usable once bitspkgd names `file`). A program
+/// from a file says so in its view, with the clash when a source has its name now.
+#[test]
+fn a_file_address_and_a_program_from_a_file() {
+    assert_eq!(View::file_of("programme/datei/data/home/1000/Downloads/Pf-1-1.pkg.tar.zst").as_deref(), Some("/data/home/1000/Downloads/Pf-1-1.pkg.tar.zst"));
+    for bad in ["programme/datei", "programme/datei/", "programme/dateix/a", "programme/datei/a/../b", "programme/foot"] {
+        assert_eq!(View::file_of(bad), None, "{bad}");
+    }
+    let v = View::of_address("programme/datei/data/home/1000/downloads/x.pkg.tar.zst");
+    assert_eq!((v.tab, v.address()), (Tab::Add, "programme/hinzufuegen".to_string()));
+    let mut m = Model::new("/apps".into());
+    let lib = Lib { index: &crate::library::Index::builtin(), rows: &[] };
+    let items = view::items(&m, &View { tab: Tab::Add, ..View::default() }, &lib);
+    assert!(items.contains(&Item::Buttons(vec![(ProgPart::FromFile, "Aus Datei installieren …".into(), false)])), "an older service: {items:?}");
+    assert!(items.contains(&Item::Line(text::NO_FILE.into(), Tone::Muted)), "{items:?}");
+    m.features = Some(vec!["file".into()]);
+    let items = view::items(&m, &View { tab: Tab::Add, ..View::default() }, &lib);
+    assert!(items.contains(&Item::Buttons(vec![(ProgPart::FromFile, "Aus Datei installieren …".into(), true)])), "{items:?}");
+    let mut m = Model::new("/apps".into());
+    let clash = "pfdemo (aus einer Datei) heißt wie extra/pfdemo der Paketquellen: …";
+    m.installed.push(Installed { name: "pfdemo".into(), current: Some("1.0-1+1".into()), from_file: Some(true), clash: Some(clash.into()), ..Default::default() });
+    m.listed = true;
+    let items = view::items(&m, &View { tab: Tab::Program, program: Some("pfdemo".into()), keep_data: false }, &lib);
+    assert!(items.iter().any(|i| matches!(i, Item::Line(l, _) if l.starts_with("Aus einer Datei installiert, nicht aus den Arch-Quellen"))), "{items:?}");
+    assert!(items.contains(&Item::Line(clash.into(), Tone::Bad)), "{items:?}");
+    // bitspkgd could not read where it comes from (from_file null): said, never shown as a source's program.
+    let mut m = Model::new("/apps".into());
+    m.installed.push(Installed { name: "pfdemo".into(), current: Some("1.0-1+1".into()), from_file: None, ..Default::default() });
+    m.listed = true;
+    let items = view::items(&m, &View { tab: Tab::Program, program: Some("pfdemo".into()), keep_data: false }, &lib);
+    assert!(items.iter().any(|i| matches!(i, Item::Line(l, Tone::Bad) if l.starts_with("Herkunft nicht lesbar"))), "{items:?}");
+    assert!(!items.iter().any(|i| matches!(i, Item::Line(l, _) if l.starts_with("Quelle:"))), "{items:?}");
+}

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """GP-START (85-gp-start.sh): the first start of the Gaming-PC on a slow USB-2 stick without data.img, as in round 1.
 
-Usage: gp_start_check.py <mcp port> <token> <qmp socket> <serial log>
+Usage: gp_start_check.py <mcp port> <token> <qmp socket> <serial log> <key store>
 Waits for /data (the kernel makes data.img on the throttled stick), reads settingsd's lines, turns the report page by
 keys and types at the console (QMP send-key: the keyboard's own path), prints the kernel's console latency, checks
 data.img is root's alone, then restarts the machine cleanly (MCP reboot; QEMU runs with -no-reboot and ends).
-Exit 0 = green. GPS_BEFORE=1 only reports (the measurement of the code before GP-START)."""
+Exit 0 = green. GPS_BEFORE=1 only reports (the measurement of the code before GP-START). MCP is bitsmcp over TLS
+with the key store the script paired and granted at the keyboard once /data was up (wave 65, W65-3)."""
 import http.client
 import json
 import os
@@ -13,8 +14,10 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
-PORT, TOKEN, QMP, LOG = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+PORT, TOKEN, QMP, LOG, STORE = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 BEFORE = os.environ.get("GPS_BEFORE") == "1"
 CREATE_MAX_S = int(os.environ.get("GPS_CREATE_MAX_S", "30"))
 EXPECT_BUSY = os.environ.get("GPS_EXPECT_BUSY") == "1"
@@ -51,7 +54,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=60, store=STORE)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "gp-start", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -125,7 +128,11 @@ print("--- settingsd while data.img was made")
 time.sleep(5)
 if EXPECT_BUSY:
     wait_log("settingsd back_on_stick", 120)
-sd = [l for l in log_text().splitlines() if "text=\"settingsd " in l or "text=settingsd " in l]
+# GPS_LOG_UNTIL: the log's length when the script began to pair at the keyboard (85-gp-start.sh).
+until = int(os.environ["GPS_LOG_UNTIL"]) if os.environ.get("GPS_LOG_UNTIL", "").isdigit() else None
+with open(LOG, "rb") as f:
+    window = f.read()[:until].decode("utf-8", "replace")
+sd = [l for l in window.splitlines() if "text=\"settingsd " in l or "text=settingsd " in l]
 for l in sd:
     print("  " + l.strip())
 need(not any("hung?" in l for l in sd), "settingsd never took the busy stick for a hung one")
@@ -139,9 +146,13 @@ if any("fallback" in l for l in sd):
     print("  " + st.strip().replace("\n", "\n  "))
     need(not err and "\"place\":\"stick\"" in st.replace(" ", ""), "settingsd is on the stick again", st[:400])
 err, ls = call(c, "list_dir", {"path": "/boot/BITSOS2"})
-img = next((l for l in ls.splitlines() if l.rstrip().endswith(" data.img")), "")
-print(f"  {img.strip()}")
-need(re.match(r"\s*-0600\s+0:0\s", img) is not None, "data.img is root's alone (-0600 0:0)", ls[:800])
+# A list_dir that did not answer (its deadline on the slow stick) is its own red: data.img's mode is judged only
+# from an answer, so a real change of its mode or owner never hides behind a slow stick.
+need(not err, "list_dir /boot/BITSOS2 answered", ls[:400])
+if not err:
+    img = next((l for l in ls.splitlines() if l.rstrip().endswith(" data.img")), "")
+    print(f"  {img.strip()}")
+    need(re.match(r"\s*-0600\s+0:0\s", img) is not None, "data.img is root's alone (-0600 0:0)", ls[:800])
 
 if not KEYS:
     try:

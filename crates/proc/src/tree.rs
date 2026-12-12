@@ -1,6 +1,7 @@
 //! EINS-C (K5): a thread group's assistant tree (`policy::tree`). Set once, by the group's own entry or at fork
 //! from the parent, kept by execve (the group stays), never cleared: no call takes a process out, and a process
-//! in a tree cannot enter another. The chat label travels the same way and only a tree process sets its own.
+//! in a tree cannot enter another. The chat label and the origin travel the same way and only a tree process sets
+//! its own.
 //!
 //! Two ways in: a process puts itself into a fresh tree (`/proc/self/bitsos_tree`, "enter"), and the kernel puts
 //! `/bin/assist` in one at its execve when the parent is the compositor (holds the screen's compositor grant, or
@@ -54,16 +55,39 @@ impl Group {
     }
     /// Sets the chat label (`policy::tree::valid_chat`). Only inside a tree.
     pub fn set_chat(&self, label: &str) -> Result<(), Errno> {
+        let new = self.label(label)?;
+        let old = self.chat.lock().replace(new);
+        drop(old);
+        Ok(())
+    }
+    /// The origin the Papierkorb's records name instead of the command (None: none set).
+    pub fn origin(&self) -> Option<Arc<str>> {
+        self.origin.lock().clone()
+    }
+    /// Sets the origin, by the chat label's rules, for the process `pid`. Only inside a tree (whose removals
+    /// alone get records), only by the process that is the tree's root and only once (EPERM otherwise): the
+    /// assistant's commands run as children of its tree's root (`assist serve`), so none of them can give its
+    /// removals another name; the chat label and the tree stay in the record beside it.
+    pub fn set_origin(&self, pid: u32, label: &str) -> Result<(), Errno> {
+        let new = self.label(label)?;
+        if self.tree.get().is_none_or(|t| t.root != pid) {
+            return Err(EPERM);
+        }
+        let mut o = self.origin.lock();
+        if o.is_some() {
+            return Err(EPERM);
+        }
+        *o = Some(new);
+        Ok(())
+    }
+    fn label(&self, label: &str) -> Result<Arc<str>, Errno> {
         if self.tree.get().is_none() {
             return Err(EPERM);
         }
         if !policy::tree::valid_chat(label.as_bytes()) {
             return Err(EINVAL);
         }
-        let new: Arc<str> = Arc::from(label);
-        let old = self.chat.lock().replace(new);
-        drop(old);
-        Ok(())
+        Ok(Arc::from(label))
     }
     /// fork/clone of `parent`: the child is in the parent's tree, with its chat label (before it runs).
     pub(crate) fn inherit_tree(&self, parent: &Group) {
@@ -71,6 +95,8 @@ impl Group {
             self.tree.get_or_init(|| t.clone());
             let c = parent.chat.lock().clone();
             *self.chat.lock() = c;
+            let o = parent.origin.lock().clone();
+            *self.origin.lock() = o;
         }
     }
 }

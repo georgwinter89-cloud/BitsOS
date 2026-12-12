@@ -5,10 +5,21 @@ import os
 import re
 
 from gx_messung_help import check_lines, ih_after, ih_total, lines, nm, part, r_simple, row
+from gx_messung_boot import CHECKS as BOOT_CHECKS
 from gx_messung_cp import CP_CHECKS
 from gx_messung_mes import CHECKS as MES_CHECKS
+from gx_messung_mm import CHECKS as MM_CHECKS
 from gx_messung_ring import CHECKS as RING_CHECKS
 from gx_messung_therm import CHECKS as THERMAL
+from gx_messung_vm import CHECKS as VM_CHECKS
+from gx_messung_dcn import CHECKS as DCN
+from gx_messung_dmub import CHECKS as DMUB
+from gx_messung_gd import CHECKS as GD_CHECKS
+from gx_messung_ms import CHECKS as MS_CHECKS
+from gx_messung_flip import CHECKS as FLIP
+from gx_messung_join import CHECKS as JOIN
+from gx_messung_runde import CHECKS as RUNDE
+from gx_messung_pm import CHECKS as PM
 from gx_messung_late import (r_after_failure, r_bootload_value, r_enable_time, r_fill_form, r_flush_both, r_gchub, r_gcboot, r_grbm, r_irq, r_layout, r_link, r_pcie, r_pmfw_answers, r_pptlimit, r_pulses, r_rundcbtc, r_rungs, r_scpm, r_video)
 
 def spec_keys(root):
@@ -371,4 +382,15 @@ CHECKS = {
     **MES_CHECKS,
     **RING_CHECKS,
     **THERMAL,
+    **MM_CHECKS,
+    **VM_CHECKS,
+    **DCN,
+    **DMUB,
+    **FLIP,
+    **JOIN,
+    **BOOT_CHECKS,
+    **RUNDE,
+    **GD_CHECKS,
+    **MS_CHECKS,
+    **PM,
 }

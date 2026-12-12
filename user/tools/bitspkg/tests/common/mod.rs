@@ -1,19 +1,77 @@
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary that includes this module uses a part of it")]
+
+pub mod mirror;
+pub mod pkgfile;
+pub mod repodata;
+pub mod universe;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// A fresh folder per test under cargo's integration-test temp dir.
-pub fn tmp(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bitspkg").join(name);
+/// A fresh folder per test; see `Tmp`.
+pub fn tmp(name: &str) -> Tmp {
+    let d = tmp_base().join(name);
     if d.exists() {
         make_writable(&d);
         fs::remove_dir_all(&d).unwrap();
     }
     fs::create_dir_all(&d).unwrap();
-    d
+    Tmp(d)
+}
+
+/// A test's folder, removed when the value goes, also when the test fails (its assert messages carry what the
+/// commands said). bitspkg installs versions read-only, so the folder is made writable first; a folder left behind
+/// otherwise needs a chmod before a worktree can be deleted.
+pub struct Tmp(PathBuf);
+
+impl std::ops::Deref for Tmp {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Tmp {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Tmp {
+    // Never a second panic while the test is failing: that would abort the binary and lose the test's message.
+    fn drop(&mut self) {
+        match writable(&self.0).and_then(|()| fs::remove_dir_all(&self.0)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if std::thread::panicking() => eprintln!("the failed test's folder {} stays: {e}", self.0.display()),
+            Err(e) => panic!("{}: {e}", self.0.display()),
+        }
+    }
+}
+
+/// A mount a test made, unmounted when the value goes (before the test's `Tmp`, also when an assert failed).
+pub struct Unmount(pub PathBuf);
+
+impl Drop for Unmount {
+    fn drop(&mut self) {
+        match Command::new("umount").arg(&self.0).status() {
+            Ok(s) if s.success() => {}
+            other if std::thread::panicking() => eprintln!("umount {}: {other:?}", self.0.display()),
+            other => panic!("umount {}: {other:?}", self.0.display()),
+        }
+    }
+}
+
+/// The tests' folders, on tmpfs: bitspkg fsyncs what it installs and every folder it changes, which on a disk is
+/// most of a cut test's time, and a cut is a process exit, so whether the data reached the disk is not what the
+/// tests look at. One folder per worktree, as under its target directory before; a folder a killed run left is
+/// removed by its test's next run (`tmp`). The tests re-run inside their own namespaces (`leftovers.rs`) find the
+/// same folder.
+fn tmp_base() -> PathBuf {
+    assert!(Path::new("/dev/shm").is_dir(), "/dev/shm is missing on this host: the bitspkg tests keep their folders there");
+    Path::new("/dev/shm/bitspkg-tests").join(env!("CARGO_TARGET_TMPDIR").trim_start_matches('/'))
 }
 
 /// A short private folder for one test's Unix sockets (removed when dropped): a socket path under the cargo
@@ -22,15 +80,23 @@ pub fn sock_dir() -> bitspkg::clean::SockDir {
     bitspkg::clean::SockDir::new().unwrap()
 }
 
+/// Every folder below `p` writable again (bitspkg installs versions read-only); a missing `p` is nothing to do.
 pub fn make_writable(p: &Path) {
-    if let Ok(md) = fs::symlink_metadata(p)
-        && md.is_dir()
-    {
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
-        for e in fs::read_dir(p).unwrap().flatten() {
-            make_writable(&e.path());
+    match writable(p) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("making {} writable: {e}", p.display()),
+    }
+}
+
+fn writable(p: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(p)?.is_dir() {
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755))?;
+        for e in fs::read_dir(p)? {
+            writable(&e?.path())?;
         }
     }
+    Ok(())
 }
 
 pub fn write(p: &Path, data: &str, mode: u32) {

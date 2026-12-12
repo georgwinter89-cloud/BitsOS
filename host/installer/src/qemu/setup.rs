@@ -56,7 +56,7 @@ fn system32(exe: &str) -> PathBuf {
 }
 
 fn program_files() -> Vec<Option<String>> {
-    ["ProgramW6432", "ProgramFiles"].iter().map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).collect()
+    ["ProgramW6432", "ProgramFiles"].iter().map(|k| crate::ui::env_var(k).filter(|v| !v.is_empty())).collect()
 }
 
 /// Where QEMU for Windows lands when this installer installs it (its installer's default).
@@ -66,7 +66,8 @@ pub fn windows_default_dir() -> String {
 }
 
 fn windows() -> Option<Found> {
-    let reg = Command::new(system32("reg.exe")).args(["query", "HKLM\\SOFTWARE\\QEMU", "/v", "Install_Dir"]).output().ok().and_then(|o| win::parse_reg_install_dir(&String::from_utf8_lossy(&o.stdout)));
+    // QEMU not registered is a reg.exe answer without the value; a reg.exe that cannot start is noted.
+    let reg = crate::ui::report(Command::new(system32("reg.exe")).args(["query", "HKLM\\SOFTWARE\\QEMU", "/v", "Install_Dir"]).output(), || "cannot start reg.exe".into()).and_then(|o| win::parse_reg_install_dir(&String::from_utf8_lossy(&o.stdout)));
     let i = win::candidates(reg, &program_files()).iter().map(|d| win::install_in(d)).find(|i| i.exe.is_file() && i.code.is_file() && i.vars.is_file())?;
     let display = host::display_of(&i.exe).unwrap_or("sdl");
     Some(Found { qemu: i.exe, code: i.code, vars: i.vars, display: window(display) })
@@ -134,7 +135,8 @@ fn locked_if_pinned(f: &Path, p: &win::Pinned) -> Option<std::fs::File> {
         // FILE_SHARE_READ only: no writer and no rename or delete (which would let another file take the name).
         o.share_mode(0x1);
     }
-    let h = o.open(f).ok()?;
+    // Not downloaded yet is the usual answer; a file that cannot be opened is noted and fetched again.
+    let h = crate::ui::report_absent(o.open(f), || format!("cannot open {}", f.display()))?;
     let ok = h.metadata().is_ok_and(|m| m.len() == p.size) && crate::sha512::of_reader(std::io::BufReader::with_capacity(1 << 20, &h)).is_ok_and(|(sum, _)| sum == p.sha512);
     ok.then_some(h)
 }
@@ -151,8 +153,12 @@ fn windows_install(cache: &Path, offline: bool) -> Result<(), String> {
             crate::fetch::curl_ready()?;
             crate::fetch::download(p.url, &file)?;
             locked_if_pinned(&file, p).ok_or_else(|| {
-                let _ = std::fs::remove_file(&file);
-                format!("refused: the downloaded {} is not the file this installer pins (size or SHA-512 differ); it was deleted and not started", p.file_name())
+                // What the message says is what happened to the file.
+                let fate = match std::fs::remove_file(&file) {
+                    Ok(()) => "it was deleted".to_string(),
+                    Err(e) => format!("it could not be deleted ({e})"),
+                };
+                format!("refused: the downloaded {} is not the file this installer pins (size or SHA-512 differ); {fate} and not started", p.file_name())
             })?
         }
     };
@@ -172,52 +178,76 @@ pub fn windows_shortcuts(script: &Path, dir: &Path, icon: &Path) -> Vec<PathBuf>
     let ps = system32("WindowsPowerShell\\v1.0\\powershell.exe");
     let text = win::shortcut_script(&script.display().to_string(), &dir.display().to_string(), &icon.display().to_string());
     let out = Command::new(&ps).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]).arg(text).output();
-    if let Some(o) = out.ok().filter(|o| o.status.success()) {
+    // PowerShell that cannot start, or says no, gets the .cmd files below; why is noted.
+    let out = match out {
+        Ok(o) if o.status.success() => Some(o),
+        Ok(o) => {
+            crate::ui::note_err("PowerShell", &format!("{}: {}", o.status, String::from_utf8_lossy(&o.stderr).trim()));
+            None
+        }
+        Err(e) => {
+            crate::ui::note_err(&format!("cannot start {}", ps.display()), &e);
+            None
+        }
+    };
+    if let Some(o) = out {
         let made: Vec<PathBuf> = String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| l.ends_with("BitsOS.lnk")).map(PathBuf::from).filter(|p| p.is_file()).collect();
         if !made.is_empty() {
             return made;
         }
     }
     println!("note: PowerShell could not make the shortcuts; BitsOS.cmd files start BitsOS instead");
-    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).map(PathBuf::from);
+    let env = |k: &str| crate::ui::env_var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let dirs = [env("USERPROFILE").map(|u| u.join("Desktop")), env("APPDATA").map(|a| a.join("Microsoft\\Windows\\Start Menu\\Programs"))];
     let body = super::args::forward_cmd(&script.display().to_string());
-    dirs.into_iter().flatten().filter(|d| d.is_dir()).map(|d| d.join("BitsOS.cmd")).filter(|p| std::fs::write(p, &body).is_ok()).collect()
+    dirs.into_iter().flatten().filter(|d| d.is_dir()).map(|d| d.join("BitsOS.cmd")).filter(|p| crate::ui::report(std::fs::write(p, &body), || format!("cannot write {}", p.display())).is_some()).collect()
+}
+
+#[cfg(windows)]
+fn launcher(script: &Path, _output: &Path) -> Result<Command, String> {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new(system32("cmd.exe"));
+    c.raw_arg(format!("/c \"\"{}\"\"", script.display()));
+    // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW: no console window beside QEMU's.
+    c.creation_flags(0x0000_0200 | 0x0800_0000);
+    c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    Ok(c)
+}
+
+#[cfg(not(windows))]
+fn launcher(script: &Path, output: &Path) -> Result<Command, String> {
+    use std::os::unix::process::CommandExt;
+    let out = std::fs::File::create(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    let mut c = Command::new(script);
+    // Its own process group: closing the terminal this ran in does not take QEMU with it.
+    c.process_group(0);
+    c.stdout(out).stderr(err);
+    Ok(c)
 }
 
 /// Starts the launcher on its own, so it outlives this program and its terminal. On Linux QEMU's messages go to
 /// `output`; the Windows script writes its own `qemu-output.log` (the shortcut starts it the same way).
 pub fn start(script: &Path, output: &Path) -> Result<u32, String> {
-    let mut c;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = output;
-        c = Command::new(system32("cmd.exe"));
-        c.raw_arg(format!("/c \"\"{}\"\"", script.display()));
-        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW: no console window beside QEMU's.
-        c.creation_flags(0x0000_0200 | 0x0800_0000);
-        c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    }
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::process::CommandExt;
-        let out = std::fs::File::create(output).map_err(|e| format!("{}: {e}", output.display()))?;
-        let err = out.try_clone().map_err(|e| e.to_string())?;
-        c = Command::new(script);
-        // Its own process group: closing the terminal this ran in does not take QEMU with it.
-        c.process_group(0);
-        c.stdout(out).stderr(err);
-    }
+    let mut c = launcher(script, output)?;
     let child = c.stdin(std::process::Stdio::null()).spawn().map_err(|e| format!("cannot start {}: {e}", script.display()))?;
     Ok(child.id())
 }
 
 /// QEMU still runs this image: its pid file names a live QEMU (Linux), or QEMU still holds the file open (Windows).
-pub fn running(pidfile: &Path, image: &Path) -> bool {
+/// No pid file is no QEMU; one that cannot be read or holds no process number is an error, since QEMU may run then.
+/// `proc` is `/proc`.
+pub fn running(pidfile: &Path, image: &Path, proc: &Path) -> Result<bool, String> {
+    let unreadable = |p: &Path, e: std::io::Error| crate::ui::unreadable(p.display(), &e);
+    let Some(meta) = crate::ui::absent(std::fs::metadata(pidfile)).map_err(|e| unreadable(pidfile, e))? else { return Ok(false) };
     if OS == Os::Windows {
-        return pidfile.is_file() && std::fs::OpenOptions::new().write(true).open(pidfile).is_err();
+        // QEMU holds its pid file open while it runs. Any refusal to open it for writing counts as running: the safe side.
+        return Ok(meta.is_file() && std::fs::OpenOptions::new().write(true).open(pidfile).is_err());
     }
-    let Some(pid) = std::fs::read_to_string(pidfile).ok().and_then(|t| t.trim().parse::<u32>().ok()) else { return false };
-    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains(&image.display().to_string()))
+    let Some(text) = crate::ui::absent(std::fs::read_to_string(pidfile)).map_err(|e| unreadable(pidfile, e))? else { return Ok(false) };
+    let pid: u32 = text.trim().parse().map_err(|_| format!("{} holds no process number", pidfile.display()))?;
+    // A pid file left behind by a QEMU that was killed names a process that is gone.
+    let cmdline = proc.join(pid.to_string()).join("cmdline");
+    let Some(c) = crate::ui::absent(std::fs::read(&cmdline)).map_err(|e| unreadable(&cmdline, e))? else { return Ok(false) };
+    Ok(String::from_utf8_lossy(&c).contains(&image.display().to_string()))
 }

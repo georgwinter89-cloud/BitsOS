@@ -59,8 +59,18 @@ pub fn parse_source(t: &str) -> Source {
     s
 }
 
+/// SOURCE.TXT's settings; without the file (NotFound) the defaults. A file that cannot be read is reported, and the
+/// defaults hold as before.
 pub fn source(d: &Path) -> Source {
-    std::fs::read_to_string(d.join(SOURCE)).map(|t| parse_source(&t)).unwrap_or_default()
+    match std::fs::read_to_string(d.join(SOURCE)) {
+        Ok(t) => parse_source(&t),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::report_io("source.failed", &d.join(SOURCE), &e);
+            }
+            Source::default()
+        }
+    }
 }
 
 /// A token's form: a known prefix, then letters, digits and `_` only, 20 to 255 characters in all.
@@ -68,8 +78,18 @@ pub fn token_ok(t: &str) -> bool {
     (20..=255).contains(&t.len()) && TOKEN_PREFIXES.iter().any(|p| t.starts_with(p)) && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// The stored token; none stored (NotFound) is `None`. A token file that cannot be read is reported, and counts as
+/// none as before (the value itself is never in a line).
 pub fn read_token(d: &Path) -> Option<String> {
-    let t = std::fs::read_to_string(d.join(TOKEN)).ok()?;
+    let t = match std::fs::read_to_string(d.join(TOKEN)) {
+        Ok(t) => t,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::report_io("token.failed", &d.join(TOKEN), &e);
+            }
+            return None;
+        }
+    };
     let t = t.trim().to_string();
     token_ok(&t).then_some(t)
 }
@@ -82,7 +102,12 @@ pub fn store_token(d: &Path, t: &str) -> Result<(), String> {
     }
     // settingsd's folder: made 0700 as settingsd makes it (the stick's FAT refuses the chmod and shows it root-only).
     std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-    let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+    // On the stick's FAT the chmod is refused (EPERM) and the folder shows as root-only anyway.
+    if let Err(e) = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))
+        && e.raw_os_error() != Some(1)
+    {
+        crate::report_io("token_dir.chmod_failed", d, &e);
+    }
     let tmp = d.join("update.tok.new");
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     f.write_all(format!("{t}\n").as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;

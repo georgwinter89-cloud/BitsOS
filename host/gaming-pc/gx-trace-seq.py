@@ -57,11 +57,19 @@ WAITS = [
     # gfx_v12_0_ring_test_ring: the scratch register until the ring's SET_UCONFIG_REG wrote it; a timeout is
     # -ETIMEDOUT, and hw_init returns it.
     (r"SCRATCH_REG0", ("mask", 0xFFFFFFFF, 0xDEADBEEF), None, POLLS, "fails the ring test (-ETIMEDOUT)", "gfx_v12_0.c:477-486"),
+    # dmub_srv_wait_for_auto_load(dmub_srv, 100000): SCRATCH0 until dal_fw and mailbox_rdy, i from 0 to 100000 in
+    # steps of 100 (1001 reads, udelay(100) between them); dm_dmub_hw_init only warns at a timeout.
+    (r"DMCUB_SCRATCH0", ("mask", 0x3, 0x3), None, 1001, "logs it and goes on", "dmub_srv.c:1075-1097 and amdgpu_dm_dmub.c:252-254"),
+    # gfx_v12_0_set_safe_mode: RLC_SAFE_MODE until its CMD bit is clear, `usec_timeout` reads 1 us apart; a timeout
+    # is silent and the gating goes on.
+    (r"RLC_SAFE_MODE", ("mask", 0x1, 0x0), None, POLLS, "goes on silently", "gfx_v12_0.c:4041-4046"),
 ]
+# A wait whose reads are not 1 us apart: the microseconds between two of its reads (the fixture's header says so).
+WAIT_STEP_US = {r"DMCUB_SCRATCH0": 100}
 # A wait rule that holds in these sections only: the same register read elsewhere stays plain reads until the
 # wave that consumes that section adds it here.
 # CP_STAT in gc-boot is half of the autoload's pair poll (two plain reads, `Rule::PairPoll`), not this wait.
-WAIT_ONLY_IN = {r"MP1_SMN_C2PMSG_90": ("smu",), r"CP_STAT": ("gc-cp",), r"SCRATCH_REG0": ("gc-ring",)}
+WAIT_ONLY_IN = {r"MP1_SMN_C2PMSG_90": ("smu",), r"CP_STAT": ("gc-cp",), r"SCRATCH_REG0": ("gc-ring",), r"DMCUB_SCRATCH0": ("dmub",), r"RLC_SAFE_MODE": ("late",)}
 # Linux's sleeps of a millisecond or more: (register written before it, the value or None for any, us, where).
 SLEEPS = [
     (r"MPASP_SMN_C2PMSG_35", 0x00020000, 20000, "mdelay(20) after PSP_BL__LOAD_SOSDRV, psp_v14_0.c:229-230"),
@@ -77,7 +85,13 @@ QUIET_READS = [
 ]
 GAP_US = 1000
 # Sections this wave's stages are compared with: a run of equal reads there must have a wait rule.
-CONSUMED = ("nbif", "mmhub", "ih", "psp-boot", "psp-ring", "smu", "gc-boot", "gc-hub", "gc-cp", "mes", "gc-ring", "sdma")
+CONSUMED = ("nbif", "mmhub", "ih", "psp-boot", "psp-ring", "smu", "dmub", "gc-boot", "gc-hub", "gc-cp", "mes", "gc-ring", "sdma")
+# Parts of a section cut out as a fixture of their own, the section keeping its lines: (name, in which section,
+# what starts it, the registers it holds). `dmub` is dm_dmub_hw_init (amdgpu_dm_dmub.c:138-325): the support check
+# (a read of CC_DC_PIPE_DIS) that the reset's read of DMCUB_CNTL follows, up to the first access of another
+# register (the display SMU mailbox of dc_hardware_init's clock manager).
+CARVE = [("dmub", "display", "read of CC_DC_PIPE_DIS followed by a read of DMCUB_CNTL (dmub_srv_has_hw_support, then dmub_dcn401_reset)",
+          r"DMCUB_\w+|HOST_INTERRUPT_CSR|MMHUBBUB_SOFT_RESET|CC_DC_PIPE_DIS")]
 
 
 def stop(why):
@@ -206,6 +220,20 @@ def cut(acc):
         starts.append((name, i))
         at = i
     return starts
+
+
+def carve(acc, starts):
+    """Where each part of CARVE lies in `acc`: (name, its section, first index, index after it)."""
+    out = []
+    for name, sec, what, regs in CARVE:
+        n = [x for x, _ in starts].index(sec)
+        lo, hi = starts[n][1], starts[n + 1][1] if n + 1 < len(starts) else len(acc)
+        i = next((k for k in range(lo, hi - 1) if acc[k].kind == "R" and acc[k].name == "CC_DC_PIPE_DIS" and acc[k + 1].kind == "R" and acc[k + 1].name == "DMCUB_CNTL"), None)
+        if i is None:
+            stop("section %s: no %s in %s" % (name, what, sec))
+        j = next((k for k in range(i + 1, hi) if not re.fullmatch(regs, acc[k].name)), hi)
+        out.append((name, sec, i, j))
+    return out
 
 
 def cond_ok(cond, v):
@@ -351,15 +379,20 @@ def main(src, dst):
     label = os.path.relpath(full, V2) if full.startswith(V2 + os.sep) else os.path.basename(src)
     sha = hashlib.sha256(open(src, "rb").read()).hexdigest()
     files, said = [], []
+    cuts = carve(acc, starts)
+    parts = []
     for n, (name, i) in enumerate(starts):
-        end = starts[n + 1][1] if n + 1 < len(starts) else len(acc)
+        parts.append((name, i, starts[n + 1][1] if n + 1 < len(starts) else len(acc)))
+        parts.extend((c, i0, j0) for c, sec, i0, j0 in cuts if sec == name)
+    for name, i, end in parts:
         part = acc[i:end]
         body, used, slept, count = lines_of(name, part, acc[end] if end < len(acc) else None)
         head = ["# linuxseq %s: %s sha256 %s, init lines %d-%d, by %s; regenerate: python3 %s %s %s" % (
             name, label, sha, part[0].line, part[-1].line, ME, ME, label, OUT_DIR)]
         for reg, cond, most, late, where in used:
             how = "(value & 0x%08x) == 0x%08x" % (cond[1], cond[2]) if cond[0] == "mask" else "value != 0" if cond[0] == "nonzero" else "value != the read before the wait"
-            head.append("# wait %s: until %s; after %d reads 1 us apart Linux %s; %s" % (reg, how, most, late, where))
+            step = next((us for rx, us in WAIT_STEP_US.items() if re.fullmatch(rx, reg)), 1)
+            head.append("# wait %s: until %s; after %d reads %d us apart Linux %s; %s" % (reg, how, most, step, late, where))
         for reg, us, where in slept:
             head.append("# sleep after a write of %s: %d us, %s" % (reg, us, where))
         files.append((name, "\n".join(head + body) + "\n"))

@@ -14,7 +14,7 @@ use mcpreg::Json;
 use crate::assist::{ARM, Hand};
 use crate::ki;
 use crate::ki_guard::Typing;
-use crate::page::Part;
+use crate::page::{Kind, Part};
 use crate::settings_write::Req;
 use crate::state::App;
 use crate::text::Weight;
@@ -54,14 +54,33 @@ impl App {
         Hand { press: self.desk.press_origin, release: self.input_origin, moved: self.pointer_origin }.real()
     }
 
-    /// False, and the page says why, when the click or key being handled is not Georg's own.
-    pub(crate) fn ki_real(&mut self, pid: u32, what: &str) -> bool {
+    /// False, and the page says why, when the click or key being handled is not Georg's own; `area` names the
+    /// page in the journal. The pages "KI", "Aktualisieren" and "Fernseher-Sperre" share it.
+    pub(crate) fn page_real(&mut self, pid: u32, area: &str, what: &str) -> bool {
         if self.pages.real {
             return true;
         }
-        eprintln!("bitscomp: ki: {what} by injected input refused");
+        eprintln!("bitscomp: {area}: {what} by injected input refused");
         self.page_say(pid, REAL_INPUT, true);
         false
+    }
+
+    /// The field being edited on `pid` is a secret's (a key, a token, a password).
+    pub(crate) fn page_secret_edit(&self, pid: u32) -> bool {
+        let Some((Part::Field(r), _)) = self.pages.by_pid.get(&pid).and_then(|s| s.edit.as_ref()) else { return false };
+        matches!(self.page_rows_of(pid).rows.get(*r).map(|r| &r.kind), Some(Kind::Secret { .. }))
+    }
+
+    /// A key for the page's field: true when it must not reach a secret's field (injected input types no secret);
+    /// the edit ends and nothing is stored.
+    pub(crate) fn page_secret_guard(&mut self, pid: u32, area: &str) -> bool {
+        if self.pages.real || !self.page_secret_edit(pid) {
+            return false;
+        }
+        eprintln!("bitscomp: {area}: an injected key reached a secret's field: edit ended, nothing stored");
+        self.page_edit_end();
+        self.page_say(pid, REAL_INPUT, true);
+        true
     }
 
     /// The content of page `pid`'s window (host tests have none: room for the widest dialog).
@@ -90,7 +109,7 @@ impl App {
     /// A click into a provider's key field: the page first shows in full where the key will go.
     pub(crate) fn ki_key_begin(&mut self, pid: u32, key: &str) {
         let Some((id, _)) = ki::provider_of(key) else { return };
-        if !self.ki_real(pid, "typing a key") {
+        if !self.page_real(pid, "ki", "typing a key") {
             return;
         }
         match self.ki_key_lines(pid, id) {
@@ -189,7 +208,7 @@ impl App {
             What::Change { .. } => "a change of the chat provider",
             What::Chat { .. } => "a new chat provider",
         };
-        if !self.ki_real(pid, what) {
+        if !self.page_real(pid, "ki", what) {
             return;
         }
         if a.tainted {

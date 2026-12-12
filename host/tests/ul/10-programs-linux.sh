@@ -4,6 +4,10 @@
 # DHCP view file), stress, and the abi-a/b/c transcripts against user/abi-tests/expected/wave-*.txt (all three
 # waves must equal CachyOS exactly here; on BitsOS the kernel's ul.abi.* ktests compare the same files with the
 # known-difference lists). Then stress for one second with every CPU.
+# proves: the user workspace's host tests pass on Linux, the abi transcripts equal CachyOS exactly, and stress runs a second on every CPU
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -eu
 BITSOS_ROOT="${BITSOS_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 cd "$BITSOS_ROOT/user"

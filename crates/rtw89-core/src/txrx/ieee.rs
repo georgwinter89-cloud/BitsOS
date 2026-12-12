@@ -4,6 +4,9 @@
 //! what the AP sends are in `parse.rs`. Layouts: IEEE 802.11-2020 clause 9; the choices
 //! mac80211 makes are named where they matter. mac80211 is not in the local Linux tree, so
 //! its function names below are references, not line cites.
+//!
+//! The constant lists (frame types, flags, element IDs, capability bits, cipher and AKM suites)
+//! mirror ieee80211.h's names; they stay whole, also the names nothing here sends or checks yet.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -117,7 +120,6 @@ pub mod rsn_cap {
 }
 
 pub const BCAST: Mac = [0xff; 6];
-pub const WLAN_REASON_DEAUTH_LEAVING: u16 = 3;
 
 // Linux: rtw89_sband_2ghz / rtw89_sband_5ghz bitrates (core.c:297, 309): rtw89_bitrates
 // (core.c:153) in 100 kbit/s; the 5 GHz band starts at the first OFDM rate
@@ -202,20 +204,6 @@ pub const fn hdr_len(fc: u16) -> usize {
         return if fc & 0x00e0 == 0x00c0 { 10 } else { 16 }; // CTS and ACK are short
     }
     24
-}
-
-/// A MAC address from text (`aa:bb:cc:dd:ee:ff` or with `-`); `None` unless six hex bytes
-pub fn parse_mac(s: &str) -> Option<Mac> {
-    let mut out = [0u8; 6];
-    let mut n = 0;
-    for part in s.split([':', '-']) {
-        if n == 6 {
-            return None;
-        }
-        out[n] = u8::from_str_radix(part, 16).ok()?;
-        n += 1;
-    }
-    (n == 6).then_some(out)
 }
 
 /// The %pM format (lib/vsprintf.c)

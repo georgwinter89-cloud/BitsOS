@@ -24,6 +24,9 @@ pub mod msg {
     pub const POWER_DOWN_JPEG: u16 = 0x2D;
     pub const RUN_DC_BTC: u16 = 0x36;
     pub const ALLOW_IH_HOST_INTERRUPT: u16 = 0x4D;
+    /// Wave 50: what BitsOS sends after its start for power management (`refuse::SMU_POWER`).
+    pub const ALLOW_GFXOFF: u16 = 0x28;
+    pub const DISALLOW_GFXOFF: u16 = 0x29;
 }
 
 /// The driver interface Linux 7.3.1 is built for (T:74). The firmware names its own with GetDriverIfVersion; Linux

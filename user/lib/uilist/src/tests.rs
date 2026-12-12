@@ -139,8 +139,31 @@ fn own_programs_file_is_bounded_and_scrubbed() {
     assert!(parse_own(format!(r#"{{"elements":[{deep}]}}"#).as_bytes()).is_err());
     let many = vec![r#"{"id":"","role":"text","name":"x","rect":[0,0,1,1]}"#; 2001].join(",");
     assert!(parse_own(format!(r#"{{"elements":[{many}]}}"#).as_bytes()).is_err());
-    remove_own(&dir, 4242);
+    remove_own(&dir, 4242).unwrap();
     assert!(!own_file(&dir, 4242).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn own_file_errors_are_returned_and_absence_is_none() {
+    let dir = std::env::temp_dir().join(format!("uilist-own-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let v = vec![Element::new(Role::Button, "Quadrat", [0, 0, 1, 1])];
+    // A file that is not there is no error at the end; the folder made earlier is no error for the next write.
+    remove_own(&dir, 7).unwrap();
+    write_own(&dir, 7, &v).unwrap();
+    write_own(&dir, 7, &v).unwrap();
+    // A runtime "folder" that is a file: the folder cannot be made, and that is the error.
+    let file = dir.join("not-a-folder");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(write_own(&file, 7, &v).is_err());
+    // A leftover temporary that cannot be removed (a folder in its place) is the error, not skipped.
+    std::fs::create_dir_all(dir.join(OWN_DIR).join(".8.json.new")).unwrap();
+    assert!(write_own(&dir, 8, &v).is_err());
+    // An own "file" that cannot be removed (a folder) is the error.
+    std::fs::create_dir_all(own_file(&dir, 9)).unwrap();
+    assert!(remove_own(&dir, 9).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

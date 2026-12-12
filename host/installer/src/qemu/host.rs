@@ -2,6 +2,7 @@
 //! firmware, KVM and a window. Every lookup takes the root folder, so the tests hand it a fake tree.
 
 use crate::json::{self, Value};
+use crate::ui::{report, report_absent};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -28,8 +29,10 @@ pub fn parse_os_release(text: &str) -> Distro {
     d
 }
 
+/// No os-release: an unknown distribution; one that cannot be read is noted and counts the same.
 pub fn distro(root: &Path) -> Distro {
-    ["etc/os-release", "usr/lib/os-release"].iter().find_map(|p| std::fs::read_to_string(root.join(p)).ok()).map(|t| parse_os_release(&t)).unwrap_or_default()
+    let read = |p: &&str| report_absent(std::fs::read_to_string(root.join(p)), || format!("cannot read {}", root.join(p).display()));
+    ["etc/os-release", "usr/lib/os-release"].iter().find_map(read).map(|t| parse_os_release(&t)).unwrap_or_default()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,8 +148,10 @@ const KNOWN: &[(&str, &str)] = &[
 /// QEMU's own descriptors first (in their priority order: by file name, /etc over /usr/share), then the known paths.
 pub fn find_firmware(root: &Path) -> Option<Firmware> {
     let mut seen: Vec<(String, PathBuf)> = Vec::new();
+    // A folder or descriptor that is not there has nothing; one that cannot be read is noted and passed over.
     for d in ["etc/qemu/firmware", "usr/share/qemu/firmware"] {
-        for e in std::fs::read_dir(root.join(d)).into_iter().flatten().flatten() {
+        let rd = report_absent(std::fs::read_dir(root.join(d)), || format!("cannot list {}", root.join(d).display()));
+        for e in rd.into_iter().flatten().filter_map(|e| report(e, || format!("cannot list {}", root.join(d).display()))) {
             let n = e.file_name().to_string_lossy().into_owned();
             if n.ends_with(".json") && !seen.iter().any(|(s, _)| *s == n) {
                 seen.push((n, e.path()));
@@ -154,7 +159,7 @@ pub fn find_firmware(root: &Path) -> Option<Firmware> {
         }
     }
     seen.sort();
-    seen.iter().find_map(|(_, p)| std::fs::read_to_string(p).ok().and_then(|t| descriptor(root, &t))).or_else(|| {
+    seen.iter().find_map(|(_, p)| report(std::fs::read_to_string(p), || format!("cannot read {}", p.display())).and_then(|t| descriptor(root, &t))).or_else(|| {
         KNOWN.iter().map(|(c, v)| Firmware { code: under(root, c), vars: under(root, v) }).find(|f| f.code.is_file() && f.vars.is_file())
     })
 }
@@ -177,7 +182,13 @@ pub fn kvm(root: &Path) -> Kvm {
     let p = root.join("dev/kvm");
     match std::fs::OpenOptions::new().read(true).write(true).open(&p) {
         Ok(_) => Kvm::Usable,
-        Err(_) if p.exists() => Kvm::NoAccess,
+        // The note says what to do about a missing right; another error is noted beside it.
+        Err(e) if p.exists() => {
+            if e.kind() != std::io::ErrorKind::PermissionDenied {
+                crate::ui::note_err(&format!("cannot open {}", p.display()), &e);
+            }
+            Kvm::NoAccess
+        }
         Err(_) => Kvm::Missing,
     }
 }
@@ -200,7 +211,8 @@ pub fn pick_display(help: &str) -> Option<&'static str> {
 }
 
 pub fn display_of(qemu: &Path) -> Option<&'static str> {
-    let out = std::process::Command::new(qemu).args(["-display", "help"]).stdin(std::process::Stdio::null()).output().ok()?;
+    // A QEMU that cannot run has no window to offer: noted.
+    let out = report(std::process::Command::new(qemu).args(["-display", "help"]).stdin(std::process::Stdio::null()).output(), || format!("cannot run {}", qemu.display()))?;
     pick_display(&String::from_utf8_lossy(&out.stdout))
 }
 

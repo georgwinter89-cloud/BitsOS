@@ -88,7 +88,15 @@ impl Config {
 
     pub fn load(root: &Path, bitsos: bool) -> Config {
         let c = Config::defaults(root, bitsos);
-        let text = std::fs::read_to_string(root.join("bench.conf")).unwrap_or_default();
+        // No bench.conf: the defaults; one that cannot be read: the defaults too, said.
+        let text = match std::fs::read_to_string(root.join("bench.conf")) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                crate::events::failed("config.unreadable", "bench.conf", e);
+                String::new()
+            }
+        };
         let (c, bad) = c.with_text(&text);
         for b in bad {
             crate::events::event("config.line_ignored", &format!("line={}", crate::events::q(&b)));

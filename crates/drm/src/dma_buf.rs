@@ -94,6 +94,11 @@ pub trait Exporter: Send + Sync {
     fn frames(&self) -> Option<Arc<dyn Exporter>> {
         None
     }
+    /// The device must not write these pages: a userptr of read-only memory (Linux's `amdgpu_ttm_tt_is_readonly`;
+    /// `amdgpu_ttm_tt_pte_flags` leaves AMDGPU_PTE_WRITEABLE out for it, amdgpu_ttm.c:1471-1483).
+    fn read_only(&self) -> bool {
+        false
+    }
     /// Kernel access (`dma_buf_vmap` for the kernel and the tests): false outside the buffer.
     fn read(&self, off: u64, out: &mut [u8]) -> bool;
     fn write(&self, off: u64, data: &[u8]) -> bool;

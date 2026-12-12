@@ -336,6 +336,7 @@ pub fn copy_to_user_force(root: u64, dst: u64, src: &[u8]) -> Result<(), Efault>
 }
 
 /// Fills user memory with zeros.
+/// Ktest seam: used by syscall's ktests.
 pub fn zero_user(root: u64, dst: u64, len: usize) -> Result<(), Efault> {
     check(dst, len)?;
     if len == 0 {

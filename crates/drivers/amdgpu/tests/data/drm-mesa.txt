@@ -1,0 +1,9 @@
+# host/gaming-pc/gx-trace-drm.py mesa: radeonsi's (Mesa 26.2.6) calls on the fake RX 9070 XT, host/tests/gx/40-mesa-day-one.sh
+create 2 0 0
+create 2 4 0
+create 4 10006 0
+create 4 1006 0
+create 4 4 0
+cs 0 0 1
+map 8e
+map e

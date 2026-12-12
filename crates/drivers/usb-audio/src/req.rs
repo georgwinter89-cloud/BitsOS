@@ -153,8 +153,8 @@ pub fn set_mute(c: &dyn Ctl, s: &StreamPlan, mute: bool) -> Result<u32, UsbError
     last.map(|_| n)
 }
 
-/// Mute state read back (GET_CUR, the first mute control), for tests and the status line.
-pub fn get_mute(c: &dyn Ctl, s: &StreamPlan) -> Option<bool> {
+/// Mute state read back (GET_CUR, the first mute control), for the tests.
+pub(crate) fn get_mute(c: &dyn Ctl, s: &StreamPlan) -> Option<bool> {
     let f = s.features.iter().find(|f| f.has(FU_MUTE))?;
     let ch = f.channels_with(FU_MUTE).next()?;
     let mut b = [0u8; 1];

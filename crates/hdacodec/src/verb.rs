@@ -61,7 +61,6 @@ pub const ATI_SET_CHANNEL_ALLOCATION: u16 = 0x771;
 pub const ATI_SET_DOWNMIX_INFO: u16 = 0x772;
 pub const ATI_SET_MULTICHANNEL_01: u16 = 0x777;
 pub const ATI_SET_HBR_CONTROL: u16 = 0x77C;
-pub const ATI_SET_MULTICHANNEL_1: u16 = 0x785;
 pub const ATI_SET_MULTICHANNEL_MODE: u16 = 0x789;
 
 // Payload bits.

@@ -72,6 +72,7 @@ impl App {
                 let kept: Vec<&str> = lines
                     .lines()
                     .filter(|l| {
+                        // The history's own lines (`ui_history::Ring`), each one JSON object it wrote.
                         let e: serde_json::Value = serde_json::from_str(l).unwrap_or_default();
                         let app = e.get("app").and_then(serde_json::Value::as_str).unwrap_or("");
                         e.get("t").and_then(serde_json::Value::as_u64).unwrap_or(0) >= from && !hidden(app)

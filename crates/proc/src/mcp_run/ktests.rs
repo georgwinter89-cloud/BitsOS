@@ -1,18 +1,17 @@
-//! MC-5a ktests: `run` over a loopback MCP server of the test's own with the tiny programs of `progs`, sent
+//! MC-5a ktests: `run` through the kernel's call machinery (`mcp::testclient`) with the tiny programs of `progs`, sent
 //! along as `elf_b64` (nothing is written to the file tree): the deadline answer with the output so far, partial
 //! output through `output` (only new bytes, adjacent ranges), `stop` killing the program, a program that never
 //! leaves user mode, separate stderr, the fault message, stdin as base64, a stream above the cap, a finished
-//! job's result through `output` and clean errors for gone or unknown jobs, a stopping server ending its jobs, and
-//! `retry_kill`. All rerunnable (no statics; `with_server` moves to the next port if this one is still taken).
+//! job's result through `output` and clean errors for gone or unknown jobs, a stopping machinery ending its jobs,
+//! and `retry_kill`. All rerunnable (no statics).
 
 use super::progs;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use ktest::{TestResult, kassert, ktest};
-use mcp::testclient::{Client, call_number, with_server};
+use mcp::testclient::{Client, call_number, with_tools};
 
-const PORT: u16 = 25060;
 const SEC: u64 = 1_000_000_000;
 
 pub(super) fn b64(code: &[u8]) -> String {
@@ -92,7 +91,7 @@ fn spin_deadline_then_stop() -> TestResult {
         return r;
     }
     let _cpu0 = OnCpu0::new();
-    with_server(PORT, mcp::TOOLS.entries(), |c| {
+    with_tools(mcp::TOOLS.entries(), |c| {
         let t0 = time::now_ns();
         let r = c.call("run", &format!(r#"{{"elf_b64":"{}","path":"spin","timeout_ms":400}}"#, b64(progs::SPIN)))?;
         let ms = (time::now_ns() - t0) / 1_000_000;
@@ -153,7 +152,7 @@ ktest!("mc.run.spin_beside_the_client_on_cpu0", QemuOnly, spin_beside_the_client
 /// "tick" every 100 ms: the deadline answer has the first ticks, each `output` only the next ones (the byte
 /// ranges follow each other without a gap), the result after `stop` all of them.
 fn sleeploop_partial_output() -> TestResult {
-    with_server(PORT, mcp::TOOLS.entries(), |c| {
+    with_tools(mcp::TOOLS.entries(), |c| {
         let r = c.call("run", &format!(r#"{{"elf_b64":"{}","path":"/t/sleeploop","timeout_ms":650}}"#, b64(progs::SLEEPLOOP)))?;
         kassert!(r.error && r.text.starts_with("Still running"), "{}", r.text);
         kassert!(r.text.contains("--- stdout bytes 0..") && r.text.contains("tick\ntick\n"), "the output so far: {}", r.text);
@@ -182,7 +181,7 @@ ktest!("mc.run.sleeploop_partial_output", Safe, sleeploop_partial_output);
 /// A job that ends by itself after its deadline: `output` hands over the whole result once, then the call is
 /// gone; an unknown call number is a clean error too.
 fn ended_job_result_then_gone() -> TestResult {
-    with_server(PORT, mcp::TOOLS.entries(), |c| {
+    with_tools(mcp::TOOLS.entries(), |c| {
         let r = c.call("run", &format!(r#"{{"elf_b64":"{}","path":"ends-later","timeout_ms":300,"kill_after_ms":900}}"#, b64(progs::SLEEPLOOP)))?;
         kassert!(r.error && r.text.starts_with("Still running"), "{}", r.text);
         let n = call_number(&r.text)?;
@@ -198,7 +197,7 @@ ktest!("mc.run.ended_job_result_then_gone", Safe, ended_job_result_then_gone);
 
 /// stdout and stderr apart, the exit code, the fault message, stdin as bytes, a stream above the cap.
 fn streams_exit_fault_stdin() -> TestResult {
-    with_server(PORT, mcp::TOOLS.entries(), |c| {
+    with_tools(mcp::TOOLS.entries(), |c| {
         let t = c.ok("run", &format!(r#"{{"elf_b64":"{}","path":"two-streams"}}"#, b64(progs::STDERR)))?;
         kassert!(t.contains(" ended: exit 7\n--- stdout (10 bytes) ---\nto stdout\n--- stderr (10 bytes) ---\nto stderr\n"), "{t}");
         let t = c.ok("run", &format!(r#"{{"elf_b64":"{}","path":"faulty"}}"#, b64(progs::FAULT)))?;
@@ -220,10 +219,11 @@ fn streams_exit_fault_stdin() -> TestResult {
 }
 ktest!("mc.run.streams_exit_fault_stdin", Safe, streams_exit_fault_stdin);
 
-/// A stopping server (Reload, reboot) asks its calls to stop: a job still running is killed, not left behind.
+/// A stopping call machinery asks its calls to stop: a job still running is killed, not left behind. Only tests
+/// stop a machinery (the test gate's at the end of `with_tools`); a Reload or reboot resets the machine instead.
 fn server_stop_ends_jobs() -> TestResult {
     let mut job = None;
-    with_server(PORT, mcp::TOOLS.entries(), |c| {
+    with_tools(mcp::TOOLS.entries(), |c| {
         let r = c.call("run", &format!(r#"{{"elf_b64":"{}","path":"left-behind","timeout_ms":300}}"#, b64(progs::SLEEPLOOP)))?;
         kassert!(r.error && r.text.starts_with("Still running"), "{}", r.text);
         job = crate::find(pid_in(&r.text)?);
@@ -231,7 +231,7 @@ fn server_stop_ends_jobs() -> TestResult {
         Ok(())
     })?;
     let p = job.ok_or("no job")?;
-    kassert!(p.wait(Some(5 * SEC)).is_some(), "the job outlived its server");
+    kassert!(p.wait(Some(5 * SEC)).is_some(), "the job outlived its machinery");
     kassert!(p.status() == Some(crate::status::ExitStatus::Signaled(9)), "{:?}", p.status());
     Ok(())
 }
@@ -262,13 +262,13 @@ fn retry_kill_ends_a_spinner() -> TestResult {
 }
 ktest!("mc.run.retry_kill_ends_a_spinner", Safe, retry_kill_ends_a_spinner);
 
-/// Hostile `elf_b64`/`stdin_b64` through the real server and loader: invalid base64, empty, not an ELF, an ELF
+/// Hostile `elf_b64`/`stdin_b64` through the real call machinery and loader: invalid base64, empty, not an ELF, an ELF
 /// cut short, garbage behind a valid header, a body above MC-1's 256 KiB request limit. Each is a clean error
-/// (no panic), no job is left counted, and the server still answers afterwards.
+/// (no panic), no job is left counted, and the machinery still answers afterwards.
 fn bad_elf_b64() -> TestResult {
     let before = super::running();
     let procs_before = crate::processes().len();
-    with_server(PORT, mcp::TOOLS.entries(), |c| {
+    with_tools(mcp::TOOLS.entries(), |c| {
         for (what, args) in [
             ("invalid base64", String::from(r#"{"elf_b64":"%%%%"}"#)),
             ("empty", String::from(r#"{"elf_b64":""}"#)),
@@ -286,15 +286,8 @@ fn bad_elf_b64() -> TestResult {
             let r = c.call("run", &format!(r#"{{"elf_b64":"{b}","path":"bad"}}"#))?;
             kassert!(r.error && r.text.starts_with("ERROR: /bin/bad: "), "{what}: {}", r.text);
         }
-        // Above the request limit: refused by HTTP before any tool runs (a connection of its own: the server
-        // may close it while the body is still being sent).
-        let mut big = c.second();
-        let huge = "A".repeat(mcp::http::BODY_MAX + 1024);
-        match big.call("run", &format!(r#"{{"elf_b64":"{huge}"}}"#)) {
-            Err(e) => kassert!(e.contains("413") || e.contains("write") || e.contains("answer"), "oversized body: {e}"),
-            Ok(r) => kassert!(false, "an oversized body was taken: {:?} {}", r.rpc_error, &r.text[..r.text.len().min(200)]),
-        }
-        big.close();
+        // A body above the request limit never reaches a tool: bitsmcp answers 413 (its test
+        // `limits_over_the_wire`, mcp-wire's `hostile_lengths_and_lines`).
         c.ok("version", "{}")?;
         Ok(())
     })?;

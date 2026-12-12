@@ -14,6 +14,9 @@ import json
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 MODE, PORT, TOKEN, QMP_PATH = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 PROMPT = "/ # "
@@ -48,7 +51,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=90)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=90)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "ul7", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -126,6 +129,7 @@ TRAP = "trap 'echo ul7-got-term > /dev/kmsg; exit 0' TERM\nwhile :; do sleep 1; 
 
 
 def reboot(c, q):
+    sudo_console.to_root_mcp(lambda n, a: tool(c, n, a)[0])
     wait_screen(c, PROMPT.rstrip(), "the console shell's prompt", timeout=90)
     tool(c, "send_keys", {"text": "poweroff\n"})
     wait_screen(c, "power off refused", "an injected poweroff is refused by init (R8f)")
@@ -155,6 +159,7 @@ def reboot(c, q):
 
 
 def poweroff(c, q):
+    sudo_console.to_root_mcp(lambda n, a: tool(c, n, a)[0])
     wait_screen(c, PROMPT.rstrip(), "the console shell's prompt", timeout=90)
     q.type("poweroff\n")
     need(q.gone(120), "QEMU ended after poweroff typed on the keyboard (ACPI S5)")

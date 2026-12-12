@@ -2,7 +2,7 @@
 //! in the kernel into a private frame (never the screen), with its cost (numbers only; timing is judged on the
 //! Mini-PC). Both are Safe and rerunnable.
 
-use crate::bootdraw::{Scene, View};
+use crate::bootdraw::{Ground, Scene, View};
 use crate::bootsteps::{Key, State, Steps};
 use ktest::{TestResult, kassert, ktest};
 
@@ -48,6 +48,33 @@ fn draw_private() -> TestResult {
     Ok(())
 }
 ktest!("in.boot.draw", Safe, draw_private);
+
+/// AS-4: the image's still picture of the set absicht (the one `cargo xtask animset-stills` makes in every build) is
+/// read and decoded by the kernel's own code into the boot screen's ground and drawn under the list into a private
+/// frame (never the screen), with what it costs here (numbers only; timing is judged on the Mini-PC); and
+/// `/proc/bitsos/boot` names the set this boot's screen took.
+fn still_picture() -> TestResult {
+    let path = alloc::format!("/{}", crate::bootstill::path("absicht"));
+    let png = vfs::root_ns().read_file(&path, bitspng::still::MOST_BYTES + 1).map_err(|e| alloc::format!("read {path}: {e:?}"))?;
+    let t0 = time::now_ns();
+    let (rgb, list) = crate::bootstill::decode(&png, "absicht").map_err(|m| alloc::format!("{} {}", m.word(), m.detail()))?;
+    let t1 = time::now_ns();
+    kassert!(list && rgb.len() == 2560 * 1440 * 3, "list {list}, {} bytes", rgb.len());
+    let mut f = display::RamFrame::try_new(2560, 1440).ok_or("no memory for a 2560x1440 frame")?;
+    let scene = Scene::with(2560, 1440, Ground::Picture(&rgb), list).ok_or("the picture is no ground")?;
+    let mut s = Steps::new();
+    s.feed("[    0.010000] I kernel start version=0.1.0 generation=0");
+    scene.draw_all(&mut f, &View::of(&s));
+    let t2 = time::now_ns();
+    let core = f.pixels()[crate::bootdraw::RING_CENTRE.1 as usize * 2560 + crate::bootdraw::RING_CENTRE.0 as usize];
+    kassert!((core >> 8) & 0xFF > 0xB0, "ring core {core:06x}: absicht's picture is today's scene");
+    let text = vfs::root_ns().read_file("/proc/bitsos/boot", 64 * 1024).map_err(|e| alloc::format!("read /proc/bitsos/boot: {e:?}"))?;
+    let text = core::str::from_utf8(&text).map_err(|_| "not UTF-8")?;
+    kassert!(text.lines().any(|l| l.starts_with("set ")), "no set line: {text}");
+    klog::event!(Info, "console", "ktest.boot_still", png_kb = png.len() / 1024, decode_ms = (t1 - t0) / 1_000_000, draw_ms = (t2 - t1) / 1_000_000);
+    Ok(())
+}
+ktest!("in.boot.still", Safe, still_picture);
 
 /// The panic path (`vt::write_emergency`, what klog's emergency lines reach) while the boot screen is up: it ends
 /// the boot screen without a lock or an allocation and paints the text console with the line over the picture.

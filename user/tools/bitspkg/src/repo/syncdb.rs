@@ -106,8 +106,7 @@ pub fn parse(r: impl Read + 'static, repo: &str) -> Result<Db, String> {
 }
 
 fn parse_inner(r: impl Read + 'static, repo: &str) -> Result<Db, String> {
-    let r = unpack::open(r).map_err(|e| format!("Datenbank {repo}: {e}"))?;
-    let mut tar = Tar::new(unpack::Bounded::new(r, DB_MAX, &format!("Datenbank {repo}")));
+    let mut tar = Tar::new(unpack::open(r, DB_MAX, &format!("Datenbank {repo}")).map_err(|e| format!("Datenbank {repo}: {e}"))?);
     let mut db = Db::default();
     let mut seen: BTreeMap<String, Pkg> = BTreeMap::new();
     let fail = |e: String| format!("Datenbank {repo}: {e}");
@@ -155,7 +154,7 @@ fn parse_inner(r: impl Read + 'static, repo: &str) -> Result<Db, String> {
     Ok(db)
 }
 
-fn read_entry<R: Read>(tar: &mut Tar<R>, path: &str, size: u64) -> Result<String, String> {
+pub(crate) fn read_entry<R: Read>(tar: &mut Tar<R>, path: &str, size: u64) -> Result<String, String> {
     if size > ENTRY_MAX {
         return Err(format!("{path}: {size} Bytes, mehr als {} MiB für eine Beschreibung", ENTRY_MAX >> 20));
     }
@@ -176,7 +175,7 @@ fn num(v: &str, what: &str) -> Result<u64, String> {
 }
 
 /// The `%KEY%` blocks of one file (be_sync.c:599-718): a key line, then its value lines up to an empty line.
-fn blocks(text: &str, p: &mut Pkg, warn: &mut Vec<String>) -> Result<(), String> {
+pub(crate) fn blocks(text: &str, p: &mut Pkg, warn: &mut Vec<String>) -> Result<(), String> {
     let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).peekable();
     while let Some(line) = lines.next() {
         if line.is_empty() {

@@ -5,6 +5,10 @@
 # data.img on the emulated stick as on the Mini-PC). Prints the pause, its parts and the device barriers inside it
 # (QEMU timing is shown, not judged: the < 50 ms check is on the Mini-PC list). Afterwards the pool and the volume
 # are checked on the host (e2fsck -fn).
+# proves: a snapshot's freeze pause under Brave-like fsync load is measured with its parts, and the pool and volume stay e2fsck-clean
+# run: fullrun
+# vcpus: 4
+# mem: 2G
 set -eu
 export BITSOS_KTEST_RUN=vs/30-snapshots # snap.fsyncs is one of that run's tests
 export LC_ALL=C

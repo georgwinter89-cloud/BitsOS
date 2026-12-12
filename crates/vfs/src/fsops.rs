@@ -10,8 +10,8 @@
 //!   whoever calls (programs, MCP's file tools, the kernel's own `kapi` helpers);
 //! - answers whether a node's content may change (`may_write`: open for writing, truncate, access W_OK).
 //!
-//! Hooks are called with `vfs.sb.ns` held (except `load_dir`, `alias`, `may_write`, `sync`) and must never
-//! take it or call back into name operations; they may sleep on their disk.
+//! Hooks are called with `vfs.sb.ns` held (except `load_dir`, `alias`, `may_write`, `sync`, `before_replace`) and
+//! must never take it or call back into name operations; they may sleep on their disk.
 
 use crate::dentry::Dentry;
 use crate::inode::{Cred, Inode};
@@ -49,6 +49,12 @@ pub trait FsOps: Send + Sync {
     /// Whether `victim` may be removed or renamed away (asked before the emptiness check, so a protected
     /// region answers EROFS first, as a read-only mount does).
     fn may_remove(&self, _victim: &Dentry) -> Result<(), Errno> {
+        Ok(())
+    }
+    /// W67: the regular file `old` is about to be renamed over another name; called before `vfs.sb.ns`
+    /// (`names_before`), with no VFS lock held, so what the file system writes for it holds up no other name change.
+    /// An error is the rename's answer.
+    fn before_replace(&self, _old: &Arc<Inode>) -> Result<(), Errno> {
         Ok(())
     }
     /// A new regular file or directory (`mode` carries the type) named `name` in `dir`, made on the disk.
@@ -99,6 +105,12 @@ pub trait FsOps: Send + Sync {
     /// stat of a directory of this file system: (st_size, st_blocks in 512-byte units) as its disk holds
     /// them (ext4: the directory's blocks); None keeps the VFS's own (tmpfs-style, 20 bytes a name).
     fn dir_attr(&self, _dir: &crate::inode::Inode) -> Option<(u64, u64)> {
+        None
+    }
+    /// FS_IOC_GETFLAGS (linux-7.3.1/fs/file_attr.c:313 `ioctl_getflags`, the inode's `fileattr_get`): the flags
+    /// `lsattr` shows for `inode`. None: the file system has none (Linux's ENOIOCTLCMD), the file's own ioctl
+    /// answers (ENOTTY by default).
+    fn fileattr_flags(&self, _inode: &crate::inode::Inode) -> Option<Result<u32, Errno>> {
         None
     }
     /// EINS-C (K6): the directory below the top that holds the assistant's trash (`.papierkorb`), as names from

@@ -14,6 +14,11 @@ pub struct Reg {
     pub offset: u32,
 }
 
+/// The same register: hardware id, base index and offset (the name is a label).
+pub const fn same(a: Reg, b: Reg) -> bool {
+    a.hw_id == b.hw_id && a.base_index == b.base_index && a.offset == b.offset
+}
+
 const fn psp(name: &'static str, offset: u32) -> Reg {
     Reg { name, hw_id: hw::MP0, base_index: 0, offset }
 }
@@ -47,6 +52,12 @@ pub const SMU_ANSWER: Reg = smu("MP1_SMN_C2PMSG_90", 0x9A);
 pub const SMU_DEBUG_ARGUMENT: Reg = smu("MP1_SMN_C2PMSG_53", 0x75);
 pub const SMU_DEBUG_ANSWER: Reg = smu("MP1_SMN_C2PMSG_54", 0x76);
 pub const SMU_DEBUG_MESSAGE: Reg = smu("MP1_SMN_C2PMSG_75", 0x8B);
+// Wave 58: the display's own mailbox to the PMFW, DC's clock manager's (`mmDAL_MSG_REG` 0x1628A, `mmDAL_ARG_REG`
+// 0x16273, `mmDAL_RESP_REG` 0x16274: literals in display/dc/clk_mgr/dcn401/dcn401_clk_mgr_smu_msg.c:15-17, MP1's
+// base index 1 here). A second mailbox beside the driver's, with its own numbering (`dalsmc`).
+pub const DAL_MESSAGE: Reg = smu("MP1_SMN_C2PMSG_74", 0x8A);
+pub const DAL_ARGUMENT: Reg = smu("MP1_SMN_C2PMSG_51", 0x73);
+pub const DAL_ANSWER: Reg = smu("MP1_SMN_C2PMSG_52", 0x74);
 
 /// The SMN address Linux reads the SMU's firmware flags at, through the PCIE index pair: `MP1_Public |
 /// smnMP1_FIRMWARE_FLAGS` (../pm/swsmu/inc/smu_v14_0.h:33 and :38; A:../pm/swsmu/smu14/smu_v14_0.c:217-222). A fixed

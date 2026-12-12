@@ -52,7 +52,6 @@ pub mod code {
     pub const LEFTMETA: u16 = 125;
     pub const RIGHTMETA: u16 = 126;
     pub const D: u16 = 32;
-    pub const J: u16 = 36;
 }
 use code::*;
 

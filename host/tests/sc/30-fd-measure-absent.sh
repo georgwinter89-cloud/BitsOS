@@ -7,37 +7,22 @@
 #  2. the plain one has no hook symbol and no hook string, the measuring one has them (so the check sees them);
 #  3. the syscall entry, the user trap/execute stubs and all interrupt vector stubs disassemble identically.
 # Builds in target dirs of its own, so the gate's target is not rebuilt.
+# proves: a release kernel built without the measuring cfg has no hook symbol or string, and its entry and interrupt stubs disassemble identically to the plain build
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"
-fail=0
-ok() { echo "ok   $1"; }
-bad() { echo "FAIL $1"; fail=1; }
+. host/tests/sc/lean-build.bash
 
-# RUSTFLAGS replaces the target rustflags of .cargo/config.toml, so they are repeated here.
-BASE="-C relocation-model=static -C code-model=kernel -C force-frame-pointers=yes"
-BASE="$BASE -C target-feature=+popcnt,+lzcnt,+bmi1,+bmi2,+movbe,+cmpxchg16b --cfg bitsos_no_ktests"
 build() { # tag, extra rustflags
-    local dir="$BITSOS_ROOT/target/fdcmp-$1"
-    if CARGO_TARGET_DIR="$dir" RUSTFLAGS="$BASE $2" CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-        cargo build -q -p kernel --target x86_64-unknown-none --release > "$RUN/build-$1.txt" 2>&1; then
-        cp "$dir/x86_64-unknown-none/release/kernel" "$RUN/kernel-$1"
-        ok "the $1 lean release kernel builds"
-        # CONTRACTS §4 (Georg 29.10.): no compiler warning in any cfg the gate builds, the lean ones included.
-        if grep -q '^warning' "$RUN/build-$1.txt"; then
-            bad "the $1 lean release kernel builds with warnings (build-$1.txt)"
-            grep -A3 '^warning' "$RUN/build-$1.txt" | head -20
-        else
-            ok "the $1 lean release kernel builds without a warning"
-        fi
-    else
-        bad "the $1 lean release kernel does not build (build-$1.txt)"
-        tail -20 "$RUN/build-$1.txt"
-    fi
+    lean_build "the $1 lean release kernel" "fdcmp-$1" kernel kernel "--cfg bitsos_no_ktests $2" \
+        CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 }
 build plain ""
 build measure "--cfg bitsos_fd_measure"
-P="$RUN/kernel-plain" M="$RUN/kernel-measure"
+P="$RUN/fdcmp-plain-kernel" M="$RUN/fdcmp-measure-kernel"
 [ -f "$P" ] && [ -f "$M" ] || { echo "FAIL no kernels to compare"; exit 1; }
 
 # 2. Hook symbols and strings.

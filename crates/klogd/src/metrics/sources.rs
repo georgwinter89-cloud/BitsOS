@@ -96,6 +96,9 @@ impl Sources {
             ("hal.usercopy.hook_replaced", u.hook_replaced),
             ("hal.usercopy.nofault_short", u.nofault_short),
         ]);
-        Some(Reading { now_ns, cpus, procs, mem, nets, disks, counters, temps, pkg_energy, cost_ns, clocks: alloc::vec::Vec::new() })
+        let mut gauges = alloc::vec::Vec::new();
+        gauges.try_reserve_exact(klog::metrics::GAUGES.len()).ok()?;
+        gauges.extend(klog::metrics::gauges());
+        Some(Reading { now_ns, cpus, procs, mem, nets, disks, counters, gauges, temps, pkg_energy, cost_ns, clocks: alloc::vec::Vec::new() })
     }
 }

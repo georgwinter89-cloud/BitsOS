@@ -17,6 +17,7 @@ use crate::fw::FwState;
 use crate::membus::{MemBus, bump_alloc};
 use crate::pci::{self, PciRings};
 use crate::tables::regs::*;
+use crate::testutil::xorshift64;
 
 #[derive(Debug, Clone, Copy)]
 enum Src {
@@ -63,11 +64,7 @@ impl Hostile {
         }
     }
     fn rand(&mut self) -> u64 {
-        // xorshift64
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
+        xorshift64(&mut self.rng)
     }
     /// A garbage value
     fn next(&mut self) -> u32 {

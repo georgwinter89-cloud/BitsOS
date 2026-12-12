@@ -56,8 +56,11 @@ pub fn ioctl(ctx: &Ctx, gpu: &dyn GpuDevice, data: &mut [u8]) -> Result<i64, Err
             if ty as usize >= HW_IP_NUM {
                 return Err(EINVAL);
             }
-            // One instance per type at most (AMDGPU_HW_IP_INSTANCE_MAX_COUNT).
-            u32_out(p.hw_ip(ty).is_some() as u32)
+            match p.ip_count {
+                Some(t) => u32_out(t[ty as usize].ok_or(EINVAL)?),
+                // One instance per type at most (AMDGPU_HW_IP_INSTANCE_MAX_COUNT).
+                None => u32_out(p.hw_ip(ty).is_some() as u32),
+            }
         }
         AMDGPU_INFO_TIMESTAMP => u64_out(gpu.gpu_clock_counter()),
         AMDGPU_INFO_FW_VERSION => {

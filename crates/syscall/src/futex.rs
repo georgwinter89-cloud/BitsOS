@@ -26,6 +26,7 @@ use proc::Process;
 use sched::futex::{self, Deadline, Key, KeyKind, KeyRef, WaitvItem};
 use uapi::errno::*;
 
+/// futex's operations, the whole uapi list (linux/futex.h): FUTEX_FD is gone since Linux 2.6.26 and answers ENOSYS.
 pub const FUTEX_WAIT: u32 = 0;
 pub const FUTEX_WAKE: u32 = 1;
 pub const FUTEX_FD: u32 = 2;
@@ -53,7 +54,7 @@ pub const FUTEX2_MPOL: u32 = 8;
 pub const FUTEX2_PRIVATE: u32 = FUTEX_PRIVATE_FLAG;
 const FUTEX2_VALID_MASK: u32 = FUTEX2_SIZE_MASK | FUTEX2_NUMA | FUTEX2_MPOL | FUTEX2_PRIVATE;
 /// futex_waitv's historical name of FUTEX2_SIZE_U32.
-pub const FUTEX_32: u32 = FUTEX2_SIZE_U32;
+pub(crate) const FUTEX_32: u32 = FUTEX2_SIZE_U32;
 pub const FUTEX_WAITV_MAX: u64 = 128;
 /// x86-64 syscall numbers (uapi::nr does not name them yet).
 pub const NR_FUTEX_WAITV: usize = 449;

@@ -420,18 +420,9 @@ pub fn open_file(d: &Arc<Dentry>, who: crate::inode::Cred, write: bool) -> Resul
     }
 }
 
-/// `open_file` with open(2)'s flags: a node with its own open (FS-3: FIFOs, sockets, device numbers) gets
-/// it here; a FIFO open may wait for the other side.
-pub fn open_file_flags(d: &Arc<Dentry>, who: crate::inode::Cred, flags: u64, write: bool) -> Result<Arc<dyn File>, Errno> {
-    if let Data::Device(f) = &d.inode.data
-        && let Some(r) = f.open_node(flags, who)
-    {
-        return r;
-    }
-    open_file(d, who, write)
-}
-
-/// `open_file_flags` for an open by name: the node's own open sees where it is opened (`File::open_node_at`).
+/// `open_file` with open(2)'s flags for an open by name: a node with its own open (FS-3: FIFOs, sockets, device
+/// numbers) gets it here and sees where it is opened (`File::open_node_at`); a FIFO open may wait for the other
+/// side.
 pub fn open_file_at(at: &crate::Path, who: crate::inode::Cred, flags: u64, write: bool) -> Result<Arc<dyn File>, Errno> {
     if let Data::Device(f) = &at.dentry.inode.data
         && let Some(r) = f.open_node_at(at, flags, who)
@@ -540,5 +531,34 @@ impl Pollable for NodeFile {
             Some(q) => q,
             None => &self.waiters,
         }
+    }
+}
+
+/// A root-only character node (0600) whose every open gets a file of its own from `open` (a reader of a kernel
+/// record: /dev/bitsos/access, /dev/bitsos/events); the node itself is neither read nor written (EINVAL). The uid
+/// is checked at the open too, so a chmod of the node lets nobody else in.
+pub struct RootCharNode {
+    pub rdev: u64,
+    pub open: fn() -> Arc<dyn File>,
+}
+
+impl File for RootCharNode {
+    fn read_at(&self, _pos: u64, _buf: &mut [u8]) -> Result<usize, Errno> {
+        Err(EINVAL)
+    }
+    fn write_at(&self, _pos: u64, _buf: &[u8]) -> Result<usize, Errno> {
+        Err(EINVAL)
+    }
+    fn mode(&self) -> u32 {
+        uapi::S_IFCHR | 0o600
+    }
+    fn rdev(&self) -> u64 {
+        self.rdev
+    }
+    fn open_node(&self, _flags: u64, who: crate::inode::Cred) -> Option<Result<Arc<dyn File>, Errno>> {
+        if who.uid != 0 {
+            return Some(Err(EACCES));
+        }
+        Some(Ok((self.open)()))
     }
 }

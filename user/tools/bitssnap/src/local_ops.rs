@@ -79,17 +79,33 @@ fn open_for(root: &Path, rel: &str, uid: u32, whole: bool) -> Result<PathBuf, St
 /// feel it.
 pub fn tally(p: &Path) -> Option<Json> {
     std::thread::scope(|s| {
-        s.spawn(|| {
-            let _ = usys::sched_setscheduler(0, usys::SCHED_IDLE, 0);
+        let walk = s.spawn(|| {
+            // A refusal keeps the walk in the caller's class: it only runs at a higher priority.
+            if let Err(e) = usys::sched_setscheduler(0, usys::SCHED_IDLE, 0) {
+                crate::log_warn(&format!("tally: no Background class ({e})"));
+            }
             tally_upto(p, TALLY_MAX)
+        });
+        // A walk that panicked (a bug) answers like nothing there, as before; it is said.
+        walk.join().unwrap_or_else(|_| {
+            crate::log_warn(&format!("tally of {}: the walk ended in a panic", p.display()));
+            None
         })
-        .join()
-        .unwrap_or(None)
     })
 }
 
 fn tally_upto(p: &Path, max: u64) -> Option<Json> {
-    let top = fs::symlink_metadata(p).ok()?;
+    let top = match fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::log_warn(&format!("tally of {}: {e}", p.display()));
+            }
+            return None;
+        }
+    };
+    // What the walk could not look at is left out of the counts, as before, and said once at its end.
+    let mut unread: Option<String> = None;
     let (mut files, mut dirs, mut links, mut bytes, mut seen, mut more) = (0u64, 0u64, 0u64, 0u64, 1u64, false);
     let ft = top.file_type();
     let kind = if ft.is_dir() { "folder" } else if ft.is_symlink() { "link" } else { "file" };
@@ -101,14 +117,33 @@ fn tally_upto(p: &Path, max: u64) -> Option<Json> {
         dirs = 1;
         let mut todo = vec![p.to_path_buf()];
         'walk: while let Some(d) = todo.pop() {
-            let Ok(rd) = fs::read_dir(&d) else { continue };
-            for e in rd.flatten() {
+            let rd = match fs::read_dir(&d) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    unread.get_or_insert_with(|| format!("{}: {e}", d.display()));
+                    continue;
+                }
+            };
+            for e in rd {
+                let e = match e {
+                    Ok(e) => e,
+                    Err(err) => {
+                        unread.get_or_insert_with(|| format!("{}: {err}", d.display()));
+                        continue;
+                    }
+                };
                 if seen >= max {
                     more = true;
                     break 'walk;
                 }
                 seen += 1;
-                let Ok(t) = e.file_type() else { continue };
+                let t = match e.file_type() {
+                    Ok(t) => t,
+                    Err(err) => {
+                        unread.get_or_insert_with(|| format!("{}: {err}", e.path().display()));
+                        continue;
+                    }
+                };
                 if t.is_symlink() {
                     links += 1;
                 } else if t.is_dir() {
@@ -116,10 +151,18 @@ fn tally_upto(p: &Path, max: u64) -> Option<Json> {
                     todo.push(e.path());
                 } else if t.is_file() {
                     files += 1;
-                    bytes += e.metadata().map_or(0, |m| m.size());
+                    match e.metadata() {
+                        Ok(m) => bytes += m.size(),
+                        Err(err) => {
+                            unread.get_or_insert_with(|| format!("{}: {err}", e.path().display()));
+                        }
+                    }
                 }
             }
         }
+    }
+    if let Some(first) = unread {
+        crate::log_warn(&format!("tally of {}: not all of it could be read (first: {first})", p.display()));
     }
     Some(Json::obj(vec![("kind", Json::str(kind)), ("files", n(files)), ("dirs", n(dirs)), ("links", n(links)), ("bytes", n(bytes)), ("more", Json::Bool(more)), ("seen", n(seen))]))
 }
@@ -155,7 +198,13 @@ fn live(root: &Path, rel: &str, uid: u32) -> Result<Option<PathBuf>, String> {
             cur.push(p);
         }
         match fs::symlink_metadata(&cur) {
-            Err(_) => return Ok(None),
+            Err(e) => {
+                // Not there: a restore makes it new. Another failed look counts the same and is said.
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    crate::log_warn(&format!("{}: {e}", cur.display()));
+                }
+                return Ok(None);
+            }
             Ok(m) if m.file_type().is_dir() && may_list(&m, uid) => {}
             Ok(_) if uid == 0 => return Ok(None),
             Ok(m) if m.file_type().is_dir() => return Err(format!("{}: a folder that is not yours to look into", cur.display())),
@@ -202,7 +251,7 @@ fn program_names(snap: &Path, apps: Option<&str>, appdata: Option<&str>) -> Vec<
 
 impl Ops for DevOps {
     fn list(&mut self) -> Result<Json, String> {
-        let state = data_state(fs::read_to_string(DATA_STATE).ok().as_deref());
+        let state = data_state(crate::state_text(DATA_STATE).as_deref());
         let word = match &state {
             DataState::Ready => "ready",
             DataState::Pending => "pending",
@@ -314,15 +363,18 @@ impl Ops for DevOps {
         let mut d = dev()?;
         if !dry {
             let r = program::restore_program(&mut d, id, name, Path::new("/"))?;
-            return Ok(Json::obj(vec![
-                ("program", Json::str(&r.name)),
-                ("from", n(r.from)),
-                ("before", n(r.before)),
-                ("version", r.version.as_deref().map_or(Json::Null, Json::str)),
-                ("was", r.was.as_deref().map_or(Json::Null, Json::str)),
-                ("data", r.data.as_ref().map_or(Json::Null, restore_tool::report_json)),
-                ("text", Json::str(&r.text())),
-            ]));
+            return Ok(restore_tool::finished(
+                vec![
+                    ("program", Json::str(&r.name)),
+                    ("from", n(r.from)),
+                    ("before", n(r.before)),
+                    ("version", r.version.as_deref().map_or(Json::Null, Json::str)),
+                    ("was", r.was.as_deref().map_or(Json::Null, Json::str)),
+                    ("data", r.data.as_ref().map_or(Json::Null, restore_tool::report_json)),
+                    ("text", Json::str(&r.text())),
+                ],
+                r.problems(),
+            ));
         }
         let (apps, data) = (program::on_data(&st.apps), program::on_data(&st.data_dir(name)));
         with_snapshot(&mut d, id, |_, snap| {

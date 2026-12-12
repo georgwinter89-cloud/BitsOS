@@ -108,11 +108,6 @@ impl App {
         if self.status.fixed { crate::status::FIXED_SECS } else { crate::status::epoch_secs() }
     }
 
-    /// Windows exist on any workspace (the YouTube tile waits, decision S1).
-    fn sofa_any_windows(&self) -> bool {
-        (0..self.ws_count()).any(|i| self.ws_counts(i).1 > 0)
-    }
-
     /// `f` with the model's input of now.
     pub fn sofa_with<R>(&self, f: impl FnOnce(&Input) -> R) -> R {
         let fixed = self.status.fixed;
@@ -122,7 +117,6 @@ impl App {
             play: &self.sofa.body.book,
             favourites: &self.desk.favourites,
             music: self.sofa.body.music.as_ref(),
-            windows: self.sofa_any_windows(),
             sort: &self.sofa.prefs.sort,
             now: self.sofa_now(),
             tm: &tm,
@@ -171,7 +165,7 @@ impl App {
         }
     }
 
-    /// A screen came: the library starts on its first collection (Medien on YouTube), the music player is asked.
+    /// A screen came: the library starts on its first collection (Medien on Brave), the music player is asked.
     pub fn sofa_body_screen(&mut self, s: Screen) {
         if s != Screen::Suche {
             self.sofa_search_forget_secret();
@@ -314,10 +308,6 @@ impl App {
                 if let Some(k) = h.key {
                     self.sofa_select_key(&k);
                 }
-            }
-            ("card:youtube", ..) => {
-                let t = self.sofa_with(|i| model::tiles(Coll::YouTube, i)).remove(0);
-                self.sofa_run(&t);
             }
             ("card:musik", ..) => {
                 self.sofa_go(Screen::Medien);
@@ -509,10 +499,9 @@ impl App {
         match self.sofa.nav.screen {
             Screen::Start => {
                 let (hero, recent) = self.sofa_start_model();
-                let youtube = self.sofa_with(|i| model::tiles(Coll::YouTube, i)).remove(0);
                 let music = self.sofa.body.music.clone();
                 let passend = self.passend_sofa();
-                Some(BodyLook::Start(crate::sofa_start_draw::StartLook { frame, bw, bh, hero, recent, youtube, music, items, focus, note, motion, passend }))
+                Some(BodyLook::Start(crate::sofa_start_draw::StartLook { frame, bw, bh, hero, recent, music, items, focus, note, motion, passend }))
             }
             Screen::Bibliothek | Screen::Medien => {
                 let coll = self.sofa_coll();

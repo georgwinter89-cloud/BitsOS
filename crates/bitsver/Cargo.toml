@@ -8,5 +8,12 @@ build = "build.rs"
 [lib]
 test = true
 
+[features]
+default = ["stamp"]
+# The build's number in the code (NUMBER, MARK, UTS_VERSION; build.rs watches BITSOS_VERSION for it): the kernel's.
+# xtask reads marks and takes BITSOS_VERSION at run time, so it builds without it: a scenario's versioned
+# `cargo xtask image` must not rebuild the xtask binary that runs the gate's scenarios and `reds`' trials.
+stamp = []
+
 [lints]
 workspace = true

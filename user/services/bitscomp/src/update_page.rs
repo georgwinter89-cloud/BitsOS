@@ -189,7 +189,7 @@ pub fn build(d: &Data) -> Built {
     out
 }
 
-/// Where Georg gets the token (bitsupdate's text::TOKEN_HELP, said here too: bitscomp does not link bitsupdate).
+/// Where Georg gets the token.
 pub fn bitsupdate_help() -> &'static str {
     "Den Schlüssel machst du einmal auf github.com (die Knöpfe heißen dort englisch): Settings › Developer settings › Personal access tokens › Fine-grained tokens › Generate new token. Nur das Archiv bitsos-werkstatt, bei „Contents“ nur „Read-only“. Dann hier einfügen."
 }
@@ -251,5 +251,7 @@ mod tests {
         status(&mut e, &j(r#"{"ok":false,"message":"Kein Netz: GitHub ist nicht erreichbar. Nichts installiert."}"#));
         assert!(rows_text(&build(&e)).contains("Kein Netz"));
         assert_eq!(link_row().kind, Kind::Link("aktualisieren".into()));
+        // The token's help names GitHub's own (English) buttons on purpose.
+        assert!(bitsupdate_help().contains("Fine-grained tokens") && bitsupdate_help().contains("bitsos-werkstatt"));
     }
 }

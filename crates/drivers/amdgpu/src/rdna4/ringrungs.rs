@@ -6,7 +6,10 @@
 //! | eop-on | the end-of-pipe interrupts on for the gfx pipe and MEC 1's two pipes | `amdgpu_fence_driver_hw_init` amdgpu_fence.c:608-635 with `gfx_v12_0_set_eop_interrupt_state` gfx_v12_0.c:4752-4873 |
 //! | ib-gfx, ib-comp0..3 | per ring an IB that writes 0xDEADBEEF into a write-back slot, framed as Linux frames an IB, its fence awaited with its interrupt | `gfx_v12_0_ring_test_ib` :494-557 over `amdgpu_ib_schedule` amdgpu_ib.c:124-335 |
 //! | fence-irq | a fence alone on the gfx ring and on comp_1.0.0: its end-of-pipe entry must arrive through the IH reader | `gfx_v12_0_ring_emit_fence` :4567-4596, `gfx_v12_0_eop_irq` :4875-4933 |
-//! | remap | comp_1.0.0 unmapped through MES and mapped again, then Linux's ring test on it | `amdgpu_gfx_disable_kcq` amdgpu_gfx.c:581-596, `gfx_v12_0_kcq_init_queue`'s restore :3488-3495, `amdgpu_gfx_mes_enable_kcq` :698-737 |
+//!
+//! No remap (a queue unmapped through MES and mapped again, as Linux's suspend and resume do): on the real card it
+//! left the queue wrong (round 3, 25.11.2026: a job in VMID 7 on it never ended, or gave a third end-of-pipe entry),
+//! and nothing needs it before BitsOS suspends (a hang is a restart, Georg 20.11.). It comes back with suspend.
 //!
 //! Linux enables the end-of-pipe interrupts after the blocks (the trace's section late, init.txt 9817-9822) and
 //! runs its IB tests from the delayed work two seconds after init (amdgpu_device.c:3005-3011): the stage stands
@@ -16,26 +19,25 @@
 //! the IB page itself is a system page kept for the boot, as every piece of the card's. A rung that fails keeps
 //! the page bound and an IB test's slot taken: a queue may still read the one and write the other.
 
-use super::gart12::{Gart, flush_hdp};
+use super::gart12::Gart;
 use super::ihring::IhUp;
-use super::meskq::{self, KernelQueue};
+use super::meskq::KernelQueue;
 use super::messtage::{Up, q_stop};
 use super::nb::Io;
 use super::ringih;
 use super::ringops;
-use super::ringstage::{State, ring_name, ring_test};
+use super::ringstage::{State, ring_name};
 use super::sdmaih;
 use super::sdmaq::{sys_read32, sys_write};
-use super::stage::{Ctx, Session, Stop, psp_stop, stop};
+use super::stage::{Ctx, Session, Stop, stop};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use rdna4_core::gc12ring as rg;
 use rdna4_core::hubseq::Op;
-use rdna4_core::mes12api::Unmap;
 use rdna4_core::pte12::PAGE;
 
-pub const RUNGS: [&str; 8] = ["eop-on", "ib-gfx", "ib-comp0", "ib-comp1", "ib-comp2", "ib-comp3", "fence-irq", "remap"];
+pub const RUNGS: [&str; 7] = ["eop-on", "ib-gfx", "ib-comp0", "ib-comp1", "ib-comp2", "ib-comp3", "fence-irq"];
 /// Linux waits a second for an IB test's fence (`AMDGPU_IB_TEST_TIMEOUT`, amdgpu_ib.c:38): polls of the fence
 /// slot `POLL_US` apart, the IH read at each.
 pub const FENCE_POLLS: u32 = 10_000;
@@ -185,45 +187,9 @@ fn rungs(s: &mut Session, io: &mut Io, hdp: (u32, u32), page: u64, out: &mut Vec
         said.push(format!("{}: fence {} after {} polls, its entry (client {:#x}, source {}, ring id {:#x}) arrived: {}", ring_name(&rdna4_core::mes12::KERNEL_QUEUES[i]), f.seq, f.polls, rg::CLIENT_GRBM_CP, rg::SRC_EOP, ringih::ring_id(&rdna4_core::mes12::KERNEL_QUEUES[i]), f.eop));
     }
     r.rung(RUNGS[6], all, "die Meldung eines Befehlsrings ist nicht angekommen", said.join("; "))?;
-    remap(&mut r, up, rings)?;
     // Everything passed: the IB page leaves the GART again.
     let mut tlb = super::mesflush::tlb(r.io.flush()?, mes);
     gart.unmap_with(r.io.card, &mut tlb, ib_mc, r.out).map_err(|e| stop("der Speicher der Befehlsringe lässt sich nicht wieder ausbinden", format!("{e:?}")))?;
     rings.ib_mc = None;
     Ok(())
-}
-
-/// comp_1.0.0 off its pipe as Linux's suspend takes it (`RESET_QUEUES` through MES), restored as its resume restores
-/// it (the MQD as built, the write pointer 0, the ring cleared), the HDP flush and its map again, then Linux's ring
-/// test on it.
-fn remap(r: &mut Rig, up: &mut Up, st: &mut State) -> Result<(), Stop> {
-    let q = KernelQueue::of(up, 0).ok_or_else(|| stop("Reihenfolge stimmt nicht", "no such kernel queue"))?;
-    let legacy = q.legacy(&up.place);
-    let (sent, line) = meskq::unmap_legacy(up, r.io.card, &legacy, Unmap::ResetQueues, (0, 0)).map_err(q_stop)?;
-    r.out.push(line.clone());
-    if !sent.ok() {
-        return r.rung(RUNGS[7], false, "der Planer gibt eine Rechen-Warteschlange nicht frei", format!("REMOVE_QUEUE of {}: {line}", ring_name(&q.kq)));
-    }
-    let mqd = rdna4_core::mqd12::compute(&q.prop(&up.place, 0));
-    let bytes: Vec<u8> = mqd.iter().flat_map(|d| d.to_le_bytes()).collect();
-    sys_write(r.io.card, q.mqd_sys, &bytes).map_err(q_stop)?;
-    st.wptr[0] = 0;
-    sys_write(r.io.card, up.place.slot_sys(q.slots.wptr), &0u64.to_le_bytes()).map_err(q_stop)?;
-    ringops::clear(r.io.card, &q).map_err(q_stop)?;
-    let f = r.io.flush()?;
-    flush_hdp(r.io.card.hw(), &f).map_err(psp_stop)?;
-    let (sent, line) = meskq::map_legacy(up, r.io.card, &legacy).map_err(q_stop)?;
-    r.out.push(line.clone());
-    if !sent.ok() {
-        return r.rung(RUNGS[7], false, "der Planer nimmt eine Rechen-Warteschlange nicht wieder an", format!("ADD_QUEUE of {}: {line}", ring_name(&q.kq)));
-    }
-    let mut lines = Vec::new();
-    let t = ring_test(r.io, up, 0, &mut st.wptr[0], &mut lines);
-    r.out.extend(lines);
-    let passed = t.is_ok();
-    let detail = match t {
-        Ok(()) => format!("{} unmapped (RESET_QUEUES), restored and mapped again through MES; its ring test passed (write pointer {})", ring_name(&q.kq), st.wptr[0]),
-        Err(Stop(_, d)) => format!("{} mapped again, but: {d}", ring_name(&q.kq)),
-    };
-    r.rung(RUNGS[7], passed, "eine Rechen-Warteschlange arbeitet nach dem neuen Anmelden nicht", detail)
 }

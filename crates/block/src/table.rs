@@ -266,9 +266,9 @@ pub fn scan(read: &mut dyn FnMut(u64, u64) -> Option<Vec<u8>>, bs: u32, total: u
                     gpt_announced = true;
                     continue;
                 }
-                mbr_part(&mut s, read, bs64, total, format!("MBR {}", i + 1), t, start as u64, len as u64, (i + 1) as u32);
+                mbr_part(&mut s, read, total, MbrPart { what: format!("MBR {}", i + 1), t, start: start as u64, len: len as u64, number: (i + 1) as u32 });
                 if is_extended(t) {
-                    walk_ebr(&mut s, read, bs64, total, start as u64, &mut logical);
+                    walk_ebr(&mut s, read, total, start as u64, &mut logical);
                 }
             }
         }
@@ -461,18 +461,17 @@ fn check_first(s: &mut Scan, read: &mut dyn FnMut(u64, u64) -> Option<Vec<u8>>, 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mbr_part(
-    s: &mut Scan,
-    read: &mut dyn FnMut(u64, u64) -> Option<Vec<u8>>,
-    _bs: u64,
-    total: u64,
+/// One MBR partition entry, primary or logical: how the log names it, its type, place and number.
+struct MbrPart {
     what: String,
     t: u8,
     start: u64,
     len: u64,
     number: u32,
-) {
+}
+
+fn mbr_part(s: &mut Scan, read: &mut dyn FnMut(u64, u64) -> Option<Vec<u8>>, total: u64, p: MbrPart) {
+    let MbrPart { what, t, start, len, number } = p;
     if let Some(w) = mbr_windows(t) {
         s.windows.push(format!("{what}: {w} at LBA {start}"));
     }
@@ -488,7 +487,7 @@ fn mbr_part(
 /// The logical partitions of an extended partition (msdos.c:130-220 `parse_extended`): each EBR holds one
 /// logical partition (relative to this EBR) and a link to the next EBR (relative to the extended start).
 /// `logical` is the next logical partition's number (Linux's `state->next`, shared by all extended partitions).
-fn walk_ebr(s: &mut Scan, read: &mut dyn FnMut(u64, u64) -> Option<Vec<u8>>, bs: u64, total: u64, ext_start: u64, logical: &mut u32) {
+fn walk_ebr(s: &mut Scan, read: &mut dyn FnMut(u64, u64) -> Option<Vec<u8>>, total: u64, ext_start: u64, logical: &mut u32) {
     let mut at = ext_start;
     let mut seen: Vec<u64> = Vec::new();
     for hop in 0..=EBR_HOPS {
@@ -520,7 +519,7 @@ fn walk_ebr(s: &mut Scan, read: &mut dyn FnMut(u64, u64) -> Option<Vec<u8>>, bs:
             if is_extended(t) {
                 next.get_or_insert(ext_start + rel);
             } else {
-                mbr_part(s, read, bs, total, format!("logical at EBR {at}"), t, at + rel, len, *logical);
+                mbr_part(s, read, total, MbrPart { what: format!("logical at EBR {at}"), t, start: at + rel, len, number: *logical });
                 *logical += 1;
             }
         }

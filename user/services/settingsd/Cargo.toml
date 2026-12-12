@@ -9,6 +9,7 @@ publish = false
 
 
 [dependencies]
+svcevents = { path = "../../lib/svcevents" }
 usys = { path = "../../tools/usys" }
 # MC-6 client library (no dependencies of its own): registers the settings_* MCP tools (CL-2).
 mcpreg = { path = "../../lib/mcpreg" }
@@ -17,6 +18,8 @@ mcpreg = { path = "../../lib/mcpreg" }
 bitsinstall = { path = "../bitsinstall" }
 # PLAN K2 F3: a peer in the assistant's process tree is never Georg's yes (vouch.rs); the one place user space asks.
 bitstree = { path = "../../lib/bitstree" }
+# Wave 66: the rules of an animation set's id and names, the same as bitscomp's (path dependency, std only).
+animsetid = { path = "../../lib/animsetid" }
 
 [lib]
 path = "src/lib.rs"

@@ -336,7 +336,8 @@ impl<T: ?Sized> RwSpinLock<T> {
     pub fn readers(&self) -> usize {
         self.state.load(Ordering::Relaxed) & READERS
     }
-    pub fn is_write_locked(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_write_locked(&self) -> bool {
         self.state.load(Ordering::Relaxed) & WRITER != 0
     }
     pub fn get_mut(&mut self) -> &mut T {

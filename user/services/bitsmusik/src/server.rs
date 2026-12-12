@@ -86,10 +86,13 @@ impl Service {
         let (tx, rx) = channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let player = Player::new(sink, status.clone(), ev.clone(), opts.last);
-        std::thread::Builder::new()
+        // Without the player every command is answered "player gone" (its receiver went with the closure).
+        if let Err(e) = std::thread::Builder::new()
             .name("player".into())
             .spawn(move || player.run(rx))
-            .ok();
+        {
+            ev.emit(Level::Error, "player.thread_failed", &format!("error={}", q(&e.to_string())));
+        }
         let s = Arc::new(Service {
             roots,
             ev,
@@ -149,6 +152,7 @@ impl Service {
     }
 
     fn library(&self) -> Arc<Library> {
+        // Poisoned only by a panic, which its message reported.
         self.lib.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
@@ -276,6 +280,7 @@ impl Service {
     }
 
     fn status_json(&self) -> Json {
+        // Poisoned only by a panic, which its message reported.
         let s = self.status.lock().map(|s| s.clone()).unwrap_or_default();
         let mut j = Json::obj()
             .with("ok", true)
@@ -378,15 +383,31 @@ impl Service {
 
     /// Serves `path` until the process ends. Refuses to start beside a running player on the same socket.
     pub fn serve(self: &Arc<Self>, path: &Path) -> Result<(), String> {
+        self.serve_with(path, &|p| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)))
+    }
+
+    fn serve_with(self: &Arc<Self>, path: &Path, private: &dyn Fn(&Path) -> std::io::Result<()>) -> Result<(), String> {
         if UnixStream::connect(path).is_ok() {
             return Err(format!(
                 "{} answers already: another bitsmusik runs",
                 path.display()
             ));
         }
-        let _ = std::fs::remove_file(path);
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            self.ev.emit(Level::Warn, "serve.stale_kept", &format!("socket={} error={}", q(&path.to_string_lossy()), q(&e.to_string())));
+        }
         let l = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        // A socket with the umask's mode lets others steer the player: it is not offered, and the file goes.
+        if let Err(e) = private(path) {
+            drop(l);
+            let left = match std::fs::remove_file(path) {
+                Ok(()) => String::new(),
+                Err(r) => format!(", and it could not be removed: {r}"),
+            };
+            return Err(format!("{}: could not be made private ({e}){left}", path.display()));
+        }
         self.ev.emit(
             Level::Info,
             "serve.start",
@@ -401,14 +422,28 @@ impl Service {
                     .join(","))
             ),
         );
+        let mut accept_failing = false;
         for c in l.incoming() {
-            let Ok(mut c) = c else { continue };
+            let mut c = match c {
+                Ok(c) => {
+                    accept_failing = false;
+                    c
+                }
+                // Said once per change: a failing accept fails again at once.
+                Err(e) => {
+                    if !std::mem::replace(&mut accept_failing, true) {
+                        self.ev.emit(Level::Warn, "serve.accept_failed", &format!("error={}", q(&e.to_string())));
+                    }
+                    continue;
+                }
+            };
             if self.clients.fetch_add(1, Ordering::SeqCst) >= CLIENTS_MAX {
                 self.clients.fetch_sub(1, Ordering::SeqCst);
                 self.ev
                     .emit(Level::Warn, "serve.too_many", &format!("max={CLIENTS_MAX}"));
-                let _ = c.set_write_timeout(Some(Duration::from_secs(1)));
-                let _ = writeln!(
+                // Linux refuses SO_SNDTIMEO only for a zero or malformed value or a closed descriptor.
+                c.set_write_timeout(Some(Duration::from_secs(1))).expect("1 s on an open socket");
+                let r = writeln!(
                     c,
                     "{}",
                     proto::refusal(&Refusal {
@@ -417,6 +452,7 @@ impl Service {
                     })
                     .to_text()
                 );
+                self.unsent(r);
                 continue;
             }
             let me = self.clone();
@@ -435,9 +471,20 @@ impl Service {
         Ok(())
     }
 
+    /// A reply that did not reach its client: a client that went is the absence, anything else is said.
+    fn unsent(&self, r: std::io::Result<()>) {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+        if let Err(e) = r
+            && !matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected)
+        {
+            self.ev.emit(Level::Warn, "serve.reply_unsent", &format!("error={}", q(&e.to_string())));
+        }
+    }
+
     fn client(self: Arc<Self>, c: UnixStream) {
-        let _ = c.set_read_timeout(Some(IDLE));
-        let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
+        // Linux refuses these only for a zero or malformed value or a closed descriptor.
+        c.set_read_timeout(Some(IDLE)).expect("IDLE on an open socket");
+        c.set_write_timeout(Some(Duration::from_secs(5))).expect("5 s on an open socket");
         let Ok(mut w) = c.try_clone() else { return };
         let mut r = BufReader::new(c);
         loop {
@@ -446,11 +493,19 @@ impl Service {
                 .take(proto::LINE_MAX as u64 + 1)
                 .read_until(b'\n', &mut line)
             {
-                Ok(0) | Err(_) => return,
+                Ok(0) => return,
+                // The connection ends either way: idle for IDLE, the client gone, or said.
+                Err(e) => {
+                    use std::io::ErrorKind::{ConnectionReset, TimedOut, WouldBlock};
+                    if !matches!(e.kind(), WouldBlock | TimedOut | ConnectionReset) {
+                        self.ev.emit(Level::Warn, "serve.read_failed", &format!("error={}", q(&e.to_string())));
+                    }
+                    return;
+                }
                 Ok(_) => {}
             }
             if line.len() > proto::LINE_MAX {
-                let _ = writeln!(
+                let r = writeln!(
                     w,
                     "{}",
                     proto::refusal(&Refusal {
@@ -459,7 +514,7 @@ impl Service {
                     })
                     .to_text()
                 );
-                return;
+                return self.unsent(r);
             }
             let text = String::from_utf8_lossy(&line);
             if text.trim().is_empty() {
@@ -470,5 +525,34 @@ impl Service {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sink::Null;
+
+    #[test]
+    fn a_socket_that_cannot_be_made_private_is_not_offered() {
+        let dir = std::env::temp_dir().join(format!("bitsmusik-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("bitsmusik.sock");
+        let (ev, got) = Events::capture("bitsmusik");
+        let s = Service::start(vec![dir.join("Musik")], Box::new(Null::new()), ev, Opts::default());
+        // In a thread: a serve that went on would never return, and the test must end on an assertion.
+        let p = sock.clone();
+        let t = std::thread::spawn(move || s.serve_with(&p, &|_| Err(std::io::Error::from_raw_os_error(1))));
+        let started = || got.lock().unwrap().iter().any(|l| l.contains("serve.start"));
+        while !t.is_finished() && !started() {
+            std::thread::yield_now();
+        }
+        assert!(!started(), "served without its rights: {:?}", got.lock().unwrap());
+        let e = t.join().unwrap().unwrap_err();
+        assert_eq!(e, format!("{}: could not be made private (Operation not permitted (os error 1))", sock.display()));
+        assert!(std::fs::symlink_metadata(&sock).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound), "the open socket is gone");
+        assert!(UnixStream::connect(&sock).is_err());
+        assert!(!got.lock().unwrap().iter().any(|l| l.contains("serve.start")), "{:?}", got.lock().unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

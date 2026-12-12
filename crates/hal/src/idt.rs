@@ -45,7 +45,15 @@ pub const GENERAL_PROTECTION: u8 = 13;
 pub const DOUBLE_FAULT: u8 = 8;
 pub const NMI: u8 = 2;
 pub const MACHINE_CHECK: u8 = 18;
-pub const SPURIOUS: u8 = 0xFF;
+
+/// The #PF error code's bits, the whole layout (SDM 4.7): not every bit has a reader.
+pub const PF_PRESENT: u64 = 1 << 0;
+pub const PF_WRITE: u64 = 1 << 1;
+pub const PF_USER: u64 = 1 << 2;
+pub const PF_RSVD: u64 = 1 << 3;
+pub const PF_FETCH: u64 = 1 << 4;
+pub const PF_PK: u64 = 1 << 5;
+pub const PF_SS: u64 = 1 << 6;
 
 /// A hook for a kernel-mode exception. Returns true if handled (the trap returns to the interrupted code).
 pub type ExceptionHook = fn(&mut TrapFrame) -> bool;
@@ -214,11 +222,13 @@ pub fn user_frames_fixed() -> u64 {
 
 /// Test only (`cp.entry.nmi_user_ss`): while on, every NMI from user mode gets the frame an AMD CPU saves after
 /// `sysretq` (SS without RPL 3), which QEMU never builds. One relaxed load on the NMI-from-user path.
+/// Ktest seam: used by the ktests of platform and syscall.
 pub fn test_amd_sysret_ss(on: bool) {
     AMD_SS_TEST.store(on, Ordering::Release);
 }
 
 /// NMI frames `test_amd_sysret_ss` changed since boot.
+/// Ktest seam: used by the ktests of platform and syscall.
 pub fn test_amd_sysret_ss_frames() -> u64 {
     AMD_SS_FRAMES.load(Ordering::Relaxed)
 }
@@ -255,6 +265,7 @@ pub(crate) fn ap_setup_begin() {
 /// The AP has its CR4 and has run `entry::init_syscall` (or refused and parks itself, running no code that can
 /// fault); an AP without FSGSBASE turns the check off for good. An AP parked by INIT in between leaves the count
 /// raised: the check then stays off (the safe side) and the window test remains.
+#[cfg(target_os = "none")]
 pub(crate) fn ap_setup_end() {
     if !crate::entry::user_fsgsbase() {
         GS_BASE_CHECK.fetch_and(!GS_CHECK_ARMED, Ordering::AcqRel);
@@ -500,6 +511,7 @@ pub fn probe_iret_repair(frame: &TrapFrame) -> bool {
 /// hal_syscall_entry) is short and holds one `sysretq`, an `iretq` and the four `swapgs` of the sysret, iret and
 /// return-to-kernel paths, and `hal_trap_iret` is an `iretq`. A reorder of entry.rs would otherwise turn CR-2's
 /// window test off without a sound.
+/// Ktest seam: used by platform's ktests.
 pub fn user_gs_window_check() -> Result<(), &'static str> {
     let (start, end, iret) = imp::user_gs_windows();
     if start >= end || end - start > 4096 {
@@ -560,6 +572,7 @@ pub fn soft_int_nmi() {
 
 /// `int 18`: enters the #MC gate and its IST3 stack without a machine check (the IST3 test); test-only, hook
 /// and limitation as above (a real #MC during it clobbers IST3, but a real #MC is fatal anyway).
+/// Ktest seam: used by platform's ktests.
 pub fn soft_int_machine_check() {
     imp::soft_int_mc()
 }
@@ -567,6 +580,7 @@ pub fn soft_int_machine_check() {
 /// Whether `f` is the frame of `soft_int_nmi` (vector 2) or `soft_int_machine_check` (vector 18): the return
 /// address is the instruction after the `int` in hal's own stub and the trap came from kernel code. A real
 /// NMI or #MC never has that `rip`, so hooks use this to tell the two apart.
+/// Ktest seam: used by platform's ktests.
 pub fn is_soft_int_frame(f: &TrapFrame) -> bool {
     let ret = match f.vector as u8 {
         NMI => imp::soft_int_ret().0,
@@ -622,6 +636,7 @@ fn df_hook(f: &mut TrapFrame) -> bool {
 /// hypervisor: the SDM (6.15, interrupt 8) calls the state after a #DF undefined and not restartable, and on real
 /// hardware a wrong frame means a triple fault and a reset (into Windows on the Mini-PC). The check is here, not
 /// only in the caller, so no safe caller can run it on hardware.
+/// Ktest seam: used by platform's ktests.
 pub fn double_fault_selftest() -> Result<DoubleFaultReport, &'static str> {
     if !crate::cpu::live().has("hypervisor") {
         return Err("hardware: resuming from #DF is architecturally undefined; runs under a hypervisor only");
@@ -664,7 +679,6 @@ pub fn init() {
 
 /// Loads the kernel's IDT on this CPU (every AP at start-up; the BSP's `init` does it once). Does nothing before
 /// `init` wrote the table: an all-zero IDT would turn the next exception into a triple fault.
-#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 pub(crate) fn load_this_cpu() {
     if IDT_READY.load(Ordering::Acquire) {
         imp::load_this_cpu()

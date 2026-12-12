@@ -33,9 +33,9 @@ static TOOLS: [ToolEntry; 6] = [
 ];
 
 fn gate() -> Gate {
-    let mut cfg = ServerConfig::new(TOKEN);
-    cfg.addr.port = 8766;
-    Gate::new(cfg, Arc::new(crate::host::StdEnv), &TOOLS, None, Mode::Both)
+    let mut cfg = Config::new(TOKEN);
+    cfg.port = 8766;
+    Gate::new(cfg, Arc::new(crate::host::StdEnv), &TOOLS, None)
 }
 
 fn call(tool: &str, args: &str, timeout_ms: u64) -> Vec<u8> {
@@ -47,7 +47,7 @@ fn hello_and_list_offer_only_the_narrow_set() {
     let g = gate();
     let a = AtomicBool::new(false);
     let h = wire::decode_hello_answer(&g.command(&a, b"hello").unwrap()).unwrap();
-    assert_eq!((h.mode, h.port, h.conns), (Mode::Both, 8766, 8));
+    assert_eq!((h.port, h.conns), (8766, 8));
     let l = wire::decode_list_answer(&g.command(&a, b"list").unwrap()).unwrap();
     let names: Vec<(&str, bool)> = l.iter().map(|t| (t.name.as_str(), t.installer)).collect();
     assert_eq!(names, vec![("events", false), ("hw_info", false), ("output", false), ("reload", true), ("stop", false)]);
@@ -59,6 +59,9 @@ fn hello_and_list_offer_only_the_narrow_set() {
 fn auth_call_install_answered() {
     let g = gate();
     let a = AtomicBool::new(false);
+    // The boot confirmation reads mcp.answered: only `answered` after an `auth` moves it (no other test in this
+    // binary sends `answered`, so the counts are exact).
+    let start = super::ANSWERED.get();
     assert_eq!(g.command(&a, &call("hw_info", "{}", 1000)), Err(EACCES), "a call before auth");
     assert_eq!(g.command(&a, &wire::encode_auth("10.0.2.2:4000", b"wrong-token-xx")), Err(EACCES));
     assert_eq!(g.command(&a, b"answered"), Err(EPERM));
@@ -70,14 +73,15 @@ fn auth_call_install_answered() {
     assert_eq!(g.command(&a, &call("reload", "{}", 1000)), Err(EPERM), "an installer tool is not a call");
     let inst = wire::encode_install(&Request { tool: "reload".into(), args: Json::Obj(Vec::new()), timeout_ms: 1000, peer: "10.0.2.2:4000".into(), client: String::new() });
     assert_eq!(g.command(&a, &inst), Err(EPERM), "no installer has claimed its role");
-    let before = crate::conn::ANSWERED.get();
+    assert_eq!(super::ANSWERED.get(), start, "auth, a call or a refusal moved mcp.answered");
     assert_eq!(g.command(&a, b"answered").as_deref(), Ok("ok\n"));
-    assert!(crate::conn::ANSWERED.get() > before);
+    assert_eq!(super::ANSWERED.get(), start + 1, "one answered, one count");
     assert_eq!(g.command(&a, b"answered"), Err(EPERM), "one answered per auth");
     assert_eq!(g.command(&a, &call("hw_info", "{}", 1000)), Err(EACCES), "answered ends the authentication");
     for bad in [&b"nonsense"[..], b"call {", b""] {
         assert_eq!(g.command(&a, bad), Err(EINVAL));
     }
+    assert_eq!(super::ANSWERED.get(), start + 1, "a refused answered or a bad command moved mcp.answered");
 }
 
 #[test]

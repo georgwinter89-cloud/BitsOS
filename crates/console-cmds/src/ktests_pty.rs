@@ -84,6 +84,18 @@ fn program_devtty() -> TestResult {
 }
 ktest!("in.pty.program_devtty", Safe, program_devtty);
 
+/// `/dev/tty` of a process without a controlling terminal (a new session's leader) is ENXIO, as CachyOS answers
+/// (`tty_open_current_tty`); it never falls back to the console.
+fn program_notty() -> TestResult {
+    let out = match run("notty") {
+        Err(e) if e == "skip" => return ktest::fail("no /bin/abi-pty (user/abi-tests not in this image)"),
+        r => r?,
+    };
+    kassert!(out == "notty: open errno 6\n", "got: {out:?}");
+    Ok(())
+}
+ktest!("in.pty.program_notty", Safe, program_notty);
+
 /// INT-A2b (IN-7 CR2): TIOCGPTPEER through `sys_ioctl` (the lines CachyOS prints for `abi-pty peer`).
 fn program_peer() -> TestResult {
     let out = match run("peer") {

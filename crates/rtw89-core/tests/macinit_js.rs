@@ -8,6 +8,8 @@
 //! (with a line on stderr), but never with BITSOS_GATE or CI set.
 
 mod common;
+#[path = "common/lines.rs"]
+mod lines;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -42,14 +44,8 @@ fn skip(test: &str) -> bool {
     false
 }
 
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"))
-}
-
 fn firmware() -> Firmware {
-    let p = wlan_dir().join("firmware/rtw8852b_fw-2.bin");
+    let p = common::wlan_dir().join("firmware/rtw8852b_fw-2.bin");
     let f = std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     Firmware::parse(f, 1, false).expect("the real file")
 }
@@ -804,14 +800,7 @@ fn macinit_does_what_the_js_driver_and_the_c_do() {
     }
     let js = js_side();
     let ours = rust_side();
-    let mut scenario = String::new();
-    for (i, (o, j)) in ours.iter().zip(js.iter()).enumerate() {
-        if j.starts_with("## ") {
-            scenario = j.clone();
-        }
-        assert_eq!(o, j, "line {} in {scenario}", i + 1);
-    }
-    assert_eq!(ours.len(), js.len(), "as many lines");
+    lines::compare(&ours, &js);
     let scenarios = js.iter().filter(|l| l.starts_with("## ")).count();
     let specs = js.iter().filter(|l| l.starts_with("## spec ")).count();
     assert!(

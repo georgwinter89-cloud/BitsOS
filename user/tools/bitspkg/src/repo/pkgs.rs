@@ -89,15 +89,16 @@ pub fn entries(st: &Store) -> Result<Vec<(String, String)>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
         Err(e) => return Err(err(&top, e)),
     };
-    for e in rd.flatten() {
+    for e in fsx::entries(rd, &top, "pkg.pkgs.unreadable") {
         let Some(p) = e.file_name().to_str().map(str::to_string) else { continue };
-        if p.starts_with('.') || !e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+        if p.starts_with('.') || !is_dir_entry(&e) {
             continue;
         }
-        for v in fs::read_dir(e.path()).map_err(|x| err(&e.path(), x))?.flatten() {
+        let dir = e.path();
+        for v in fsx::entries(fs::read_dir(&dir).map_err(|x| err(&dir, x))?, &dir, "pkg.pkgs.unreadable") {
             if let Some(n) = v.file_name().to_str()
                 && !n.starts_with('.')
-                && v.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && is_dir_entry(&v)
             {
                 out.push((p.clone(), n.to_string()));
             }
@@ -120,9 +121,21 @@ pub fn read_list(st: &Store, pkg: &str, ver: &str) -> Result<List, String> {
     List::parse(&fs::read_to_string(&p).map_err(|e| err(&p, e))?).map_err(|e| err(&p, e))
 }
 
+/// A folder entry of a listing; one whose type cannot be read is said and counts as no folder (left out).
+fn is_dir_entry(e: &fs::DirEntry) -> bool {
+    match e.file_type() {
+        Ok(t) => t.is_dir(),
+        Err(x) => {
+            fsx::io_event("pkg.pkgs.unreadable", &e.path(), &x);
+            false
+        }
+    }
+}
+
 /// The `origin` file of an entry: `sha256 <hex>` of the package file it was unpacked from, and its repository.
+/// (None also for an entry whose `origin` cannot be read, said: it is not taken as the same package.)
 pub fn read_origin_sha(st: &Store, pkg: &str, ver: &str) -> Option<String> {
-    let t = fs::read_to_string(st.pkgs_entry(pkg, ver).join(META_DIR).join("origin")).ok()?;
+    let t = fsx::state_text(&st.pkgs_entry(pkg, ver).join(META_DIR).join("origin"), usize::MAX, "pkg.pkgs.unreadable")?;
     t.lines().find_map(|l| l.strip_prefix("sha256 ").map(str::to_string))
 }
 
@@ -219,13 +232,13 @@ impl<'a> Linker<'a> {
         let (sha, size) = match res {
             Ok(x) => x,
             Err(e) => {
-                let _ = fs::remove_file(&tmp);
+                fsx::drop_file(&tmp, "pkg.unpack.left");
                 return Err(e);
             }
         };
         let cf = self.st.content_file(&sha, exec);
         if self.good(&cf, &sha, size) {
-            let _ = fs::remove_file(&tmp);
+            fsx::drop_file(&tmp, "pkg.unpack.left");
             self.shared += 1;
         } else {
             fsx::rename(&tmp, &cf)?;
@@ -248,7 +261,7 @@ impl<'a> Linker<'a> {
                 let mode = if f.exec { 0o555 } else { 0o444 };
                 let (sha, size) = fsx::copy_hashed(&cf, dst, mode)?;
                 if sha != f.sha256 || size != f.size {
-                    let _ = fs::remove_file(dst);
+                    fsx::drop_file(dst, "pkg.unpack.left");
                     return Err(format!("{}: Inhalt passt nicht (sha256 {sha})", f.path));
                 }
                 self.copied += 1;
@@ -335,6 +348,7 @@ fn mkdir_in(base: &Path, rel: &str) -> Result<(), String> {
         match fs::symlink_metadata(&p) {
             Ok(m) if m.is_dir() => continue,
             Ok(_) => return Err(err(&p, "kein Ordner (ein Verweis oder eine Datei)")),
+            // Not there: made. Another failed look lets the mkdir give its own answer.
             Err(_) => fsx::mkdir(&p, 0o755)?,
         }
     }
@@ -352,113 +366,147 @@ fn parent_in(base: &Path, rel: &str) -> Result<(), String> {
 /// `.MTREE`. `isize` is the database's %ISIZE%: the archive may unpack to little more (tar headers).
 pub fn unpack(lk: &mut Linker, file: &Path, stage: &Path, isize: u64) -> Result<Unpacked, String> {
     let f = File::open(file).map_err(|e| err(file, e))?;
-    let bound = isize.saturating_add(isize / 8).saturating_add(64 << 20);
-    let r = unpack::open(unpack::Bounded::new(f, bound, "Paket")).map_err(|e| format!("Paket: {e}"))?;
+    let r = unpack::open(f, unpack::bound(isize), "Paket").map_err(|e| format!("Paket: {e}"))?;
     let mut tar = Tar::new(r).keep_specials();
-    let mut u = Unpacked::default();
-    let mut mtree_raw: Option<Vec<u8>> = None;
-    let mut meta_files: Vec<(&'static str, Vec<u8>)> = Vec::new();
-    // Every path once, and no leaf (file or link) as a folder of another entry: nothing is written through a link.
-    let mut seen: HashMap<String, char> = HashMap::new();
-    let mut by_path: HashMap<String, usize> = HashMap::new();
-    let mut skipped: HashSet<String> = HashSet::new();
+    let mut un = Unpacking::default();
     while let Some(e) = tar.next_entry()? {
-        if let Some(m) = meta::MEMBERS.iter().find(|m| **m == e.path) {
-            let data = read_all(&mut tar, if *m == meta::MTREE { mtree::MTREE_MAX } else { meta::META_MAX }, m)?;
-            if *m == meta::MTREE {
-                mtree_raw = Some(data);
-            } else {
-                meta_files.push((m, data));
-            }
+        if take_meta(&mut un, &mut tar, &e.path)? {
             continue;
         }
-        if e.path == META_DIR || e.path.starts_with(".meta/") {
-            return Err(format!("{}: der Name .meta ist für BitsOS reserviert", e.path));
-        }
-        if !e.path.is_ascii() && !non_ascii_allowed(&e.path) {
-            u.dropped.non_ascii.push(e.path.clone());
-            skipped.insert(e.path.clone());
-            continue;
-        }
-        check_repo_path(&e.path)?;
-        let mut at = 0;
-        while let Some(i) = e.path[at..].find('/') {
-            let pre = &e.path[..at + i];
-            if skipped.contains(pre) {
-                skipped.insert(e.path.clone());
-                break;
-            }
-            if matches!(seen.get(pre), Some('f' | 'l')) {
-                return Err(format!("{}: {pre} ist eine Datei oder ein Verweis, kein Ordner", e.path));
-            }
-            at += i + 1;
-        }
-        if skipped.contains(&e.path) {
-            if matches!(e.kind, Kind::File) {
-                u.dropped.non_ascii.push(e.path.clone());
-            }
-            continue;
-        }
-        if e.uid != 0 || e.gid != 0 {
-            u.dropped.owners.push(format!("{} ({}:{})", e.path, e.uid, e.gid));
-        }
-        if e.mode & 0o6000 != 0 && matches!(e.kind, Kind::File | Kind::HardLink(_)) {
-            u.dropped.setid.push(e.path.clone());
-        }
-        for x in &e.xattrs {
-            u.dropped.xattrs.push(format!("{} ({x})", e.path));
-        }
-        let kind = match &e.kind {
-            Kind::Dir => 'd',
-            Kind::File | Kind::HardLink(_) => 'f',
-            Kind::Symlink(_) => 'l',
-            Kind::Special(what) => {
-                u.dropped.specials.push(format!("{} ({what})", e.path));
-                skipped.insert(e.path.clone());
-                continue;
-            }
-        };
-        match seen.get(&e.path) {
-            Some('d') if kind == 'd' => continue,
-            Some(_) => return Err(format!("{}: zweimal im Paket", e.path)),
-            None => {}
-        }
-        seen.insert(e.path.clone(), kind);
-        match e.kind {
-            Kind::Dir => {
-                mkdir_in(stage, &e.path)?;
-                u.list.dirs.push(e.path.clone());
-            }
-            Kind::File => {
-                parent_in(stage, &e.path)?;
-                let exec = e.mode & 0o111 != 0;
-                let fe = lk.store(&mut |b| tar.read_data(b), &e.path, exec)?;
-                lk.link(&fe, &stage.join(&e.path))?;
-                by_path.insert(e.path.clone(), u.list.files.len());
-                u.list.files.push(fe);
-            }
-            Kind::HardLink(target) => {
-                let i = *by_path.get(&target).ok_or_else(|| format!("{}: harter Verweis auf {target}, das nicht vorher im Paket steht", e.path))?;
-                let mut fe = u.list.files[i].clone();
-                fe.path = e.path.clone();
-                parent_in(stage, &e.path)?;
-                lk.link(&fe, &stage.join(&e.path))?;
-                by_path.insert(e.path.clone(), u.list.files.len());
-                u.list.files.push(fe);
-            }
-            Kind::Symlink(target) => {
-                check_view_link(&e.path, &target)?;
-                parent_in(stage, &e.path)?;
-                let at = stage.join(&e.path);
-                std::os::unix::fs::symlink(&target, &at).map_err(|x| err(&at, x))?;
-                u.list.symlinks.push(Symlink { path: e.path.clone(), target });
-            }
-            Kind::Special(_) => {}
+        if admitted(&mut un, &e)? {
+            place(&mut un, &mut tar, lk, stage, e)?;
         }
     }
+    finish_unpack(un, stage)
+}
+
+/// An archive on its way into the stage: what is unpacked so far, the `.MTREE` and the other meta members, every
+/// path once with its kind (no leaf, file or link, may be a folder of another entry: nothing is written through
+/// a link), the files by path (for hard links), and what was left out.
+#[derive(Default)]
+struct Unpacking {
+    u: Unpacked,
+    mtree_raw: Option<Vec<u8>>,
+    meta_files: Vec<(&'static str, Vec<u8>)>,
+    seen: HashMap<String, char>,
+    by_path: HashMap<String, usize>,
+    skipped: HashSet<String>,
+}
+
+/// A meta member (`.PKGINFO`, `.MTREE`, ...) is read and kept: true. Anything else is an entry of the tree.
+fn take_meta(un: &mut Unpacking, tar: &mut Tar<Box<dyn Read>>, path: &str) -> Result<bool, String> {
+    let Some(m) = meta::MEMBERS.iter().find(|m| **m == path) else { return Ok(false) };
+    let data = read_all(tar, if *m == meta::MTREE { mtree::MTREE_MAX } else { meta::META_MAX }, m)?;
+    if *m == meta::MTREE {
+        un.mtree_raw = Some(data);
+    } else {
+        un.meta_files.push((m, data));
+    }
+    Ok(true)
+}
+
+/// The checks of an entry before anything is written: its name, its folders, what is dropped of it (owners,
+/// set-id bits, xattrs, specials, a name that is no ASCII), a second copy. True when it goes into the stage.
+fn admitted(un: &mut Unpacking, e: &super::tar::Entry) -> Result<bool, String> {
+    if e.path == META_DIR || e.path.starts_with(".meta/") {
+        return Err(format!("{}: der Name .meta ist für BitsOS reserviert", e.path));
+    }
+    if !e.path.is_ascii() && !non_ascii_allowed(&e.path) {
+        un.u.dropped.non_ascii.push(e.path.clone());
+        un.skipped.insert(e.path.clone());
+        return Ok(false);
+    }
+    check_repo_path(&e.path)?;
+    let mut at = 0;
+    while let Some(i) = e.path[at..].find('/') {
+        let pre = &e.path[..at + i];
+        if un.skipped.contains(pre) {
+            un.skipped.insert(e.path.clone());
+            break;
+        }
+        if matches!(un.seen.get(pre), Some('f' | 'l')) {
+            return Err(format!("{}: {pre} ist eine Datei oder ein Verweis, kein Ordner", e.path));
+        }
+        at += i + 1;
+    }
+    if un.skipped.contains(&e.path) {
+        if matches!(e.kind, Kind::File) {
+            un.u.dropped.non_ascii.push(e.path.clone());
+        }
+        return Ok(false);
+    }
+    if e.uid != 0 || e.gid != 0 {
+        un.u.dropped.owners.push(format!("{} ({}:{})", e.path, e.uid, e.gid));
+    }
+    if e.mode & 0o6000 != 0 && matches!(e.kind, Kind::File | Kind::HardLink(_)) {
+        un.u.dropped.setid.push(e.path.clone());
+    }
+    for x in &e.xattrs {
+        un.u.dropped.xattrs.push(format!("{} ({x})", e.path));
+    }
+    let kind = match &e.kind {
+        Kind::Dir => 'd',
+        Kind::File | Kind::HardLink(_) => 'f',
+        Kind::Symlink(_) => 'l',
+        Kind::Special(what) => {
+            un.u.dropped.specials.push(format!("{} ({what})", e.path));
+            un.skipped.insert(e.path.clone());
+            return Ok(false);
+        }
+    };
+    match un.seen.get(&e.path) {
+        Some('d') if kind == 'd' => return Ok(false),
+        Some(_) => return Err(format!("{}: zweimal im Paket", e.path)),
+        None => {}
+    }
+    un.seen.insert(e.path.clone(), kind);
+    Ok(true)
+}
+
+/// An admitted entry into the stage: a folder made, a file stored and linked, a hard link to an earlier file, a
+/// symbolic link checked and made.
+fn place(un: &mut Unpacking, tar: &mut Tar<Box<dyn Read>>, lk: &mut Linker, stage: &Path, e: super::tar::Entry) -> Result<(), String> {
+    match e.kind {
+        Kind::Dir => {
+            mkdir_in(stage, &e.path)?;
+            un.u.list.dirs.push(e.path.clone());
+        }
+        Kind::File => {
+            parent_in(stage, &e.path)?;
+            let exec = e.mode & 0o111 != 0;
+            let fe = lk.store(&mut |b| tar.read_data(b), &e.path, exec)?;
+            lk.link(&fe, &stage.join(&e.path))?;
+            un.by_path.insert(e.path.clone(), un.u.list.files.len());
+            un.u.list.files.push(fe);
+        }
+        Kind::HardLink(target) => {
+            let i = *un.by_path.get(&target).ok_or_else(|| format!("{}: harter Verweis auf {target}, das nicht vorher im Paket steht", e.path))?;
+            let mut fe = un.u.list.files[i].clone();
+            fe.path = e.path.clone();
+            parent_in(stage, &e.path)?;
+            lk.link(&fe, &stage.join(&e.path))?;
+            un.by_path.insert(e.path.clone(), un.u.list.files.len());
+            un.u.list.files.push(fe);
+        }
+        Kind::Symlink(target) => {
+            check_view_link(&e.path, &target)?;
+            parent_in(stage, &e.path)?;
+            let at = stage.join(&e.path);
+            std::os::unix::fs::symlink(&target, &at).map_err(|x| err(&at, x))?;
+            un.u.list.symlinks.push(Symlink { path: e.path.clone(), target });
+        }
+        Kind::Special(_) => {}
+    }
+    Ok(())
+}
+
+/// After the last entry: the tree checked against `.MTREE`, the package's facts read, the meta members written
+/// into the stage's META_DIR.
+fn finish_unpack(un: Unpacking, stage: &Path) -> Result<Unpacked, String> {
+    let Unpacking { mut u, mtree_raw, mut meta_files, skipped, .. } = un;
     let raw = mtree_raw.ok_or("das Paket hat kein .MTREE: abgelehnt")?;
     let text = {
-        let mut r = unpack::open(unpack::Bounded::new(std::io::Cursor::new(raw.clone()), mtree::MTREE_MAX, ".MTREE")).map_err(|e| format!(".MTREE: {e}"))?;
+        let mut r = unpack::open(std::io::Cursor::new(raw.clone()), mtree::MTREE_MAX, ".MTREE").map_err(|e| format!(".MTREE: {e}"))?;
         let mut s = String::new();
         r.read_to_string(&mut s).map_err(|e| format!(".MTREE: {e}"))?;
         s

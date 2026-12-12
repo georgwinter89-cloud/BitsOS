@@ -23,7 +23,7 @@ use core::ops::Range;
 use rdna4_core::ih7::{Iv, Ring};
 use std::vec::Vec;
 
-const CHAIN: [Stage; 19] = Stage::CHAIN;
+const CHAIN: [Stage; 20] = Stage::CHAIN;
 
 /// The chain on a cold model, nothing before it: every stage's answer, with every write the model saw.
 fn chain() -> (Rig, Session, Vec<Done>, Model) {
@@ -44,15 +44,15 @@ fn the_whole_chain_equals_every_covered_section_of_linuxs_trace_in_one_go() {
     let l = s.layout.clone().unwrap();
     let compared = chainseq::equal(&done, &regs(&rig), &l, s.bump.as_ref(), s.mes.kiq, s.sdma.bound).unwrap_or_else(|e| panic!("{e}"));
     // Linux's order of sections, each whole: (name, Linux's lines). init.txt lines 9-16, 17-205, 624-670, 673-751,
-    // 752-892, 893-1883, 9151-9191, 9192-9361, 9502-9567 and 9604-9671; a line is a write, a read, a wait, a sleep
+    // 752-892, 893-1883, 1960-2051 (dmub, cut out of display), 9151-9191, 9192-9361, 9502-9567 and 9604-9671; a line is a write, a read, a wait, a sleep
     // or a flush.
     let lines: Vec<(&str, usize)> = compared.iter().map(|(n, lines, _)| (*n, *lines)).collect();
-    assert_eq!(lines, [("nbif", 8), ("mmhub", 175), ("ih", 47), ("psp-boot", 47), ("psp-ring", 100), ("smu", 741), ("gc-boot", 41), ("gc-hub", 168), ("gc-cp", 135), ("mes", 64), ("gc-ring", 26), ("sdma", 68)]);
+    assert_eq!(lines, [("nbif", 8), ("mmhub", 175), ("ih", 47), ("psp-boot", 47), ("psp-ring", 100), ("smu", 741), ("dmub", 88), ("gc-boot", 41), ("gc-hub", 168), ("gc-cp", 135), ("mes", 64), ("gc-ring", 26), ("sdma", 68)]);
     assert!(compared.iter().all(|(_, _, accesses)| *accesses > 0));
     // The fixtures the kernel carries are these and the flush after a bind; `discovery` is not among them.
     let carried: Vec<&str> = linuxseq::SECTIONS.iter().map(|(n, _)| *n).collect();
-    assert_eq!(carried, ["nbif", "mmhub", "sw-init", "ih", "psp-boot", "psp-ring", "smu", "gc-boot", "gc-hub", "gc-cp", "mes", "gc-ring", "sdma"]);
-    assert_eq!(chainseq::COVER.map(|(n, _)| n), ["nbif", "mmhub", "ih", "psp-boot", "psp-ring", "smu", "gc-boot", "gc-hub", "gc-cp", "mes", "gc-ring", "sdma"]);
+    assert_eq!(carried, ["nbif", "mmhub", "sw-init", "ih", "psp-boot", "psp-ring", "smu", "dmub", "gc-boot", "gc-hub", "gc-cp", "mes", "gc-ring", "sdma", "late"]);
+    assert_eq!(chainseq::COVER.map(|(n, _)| n), ["nbif", "mmhub", "ih", "psp-boot", "psp-ring", "smu", "dmub", "gc-boot", "gc-hub", "gc-cp", "mes", "gc-ring", "sdma"]);
     assert_eq!(chainseq::COVER.iter().flat_map(|(_, st)| st.iter().copied()).collect::<Vec<_>>(), CHAIN);
     // Nothing was refused on either side, and the card got all of it.
     assert!(m.refused.is_empty() && done.iter().all(|d| d.refused.is_empty()), "{:?}", m.refused);
@@ -107,7 +107,7 @@ fn a_chain_that_is_not_linuxs_is_named() {
     assert!(chainseq::equal(&swapped, &r, &l, s.bump.as_ref(), s.mes.kiq, s.sdma.bound).unwrap_err().starts_with("not Linux's chain"));
     assert!(chainseq::equal(&done[..10], &r, &l, s.bump.as_ref(), s.mes.kiq, s.sdma.bound).unwrap_err().starts_with("not Linux's chain"));
     // One access taken out of a stage, in every section.
-    for (at, section) in [(0, "nbif"), (1, "mmhub"), (2, "ih"), (3, "psp-boot"), (5, "psp-ring"), (11, "smu"), (12, "gc-boot"), (13, "gc-hub"), (14, "gc-cp"), (15, "mes"), (16, "mes"), (17, "gc-ring"), (18, "sdma")] {
+    for (at, section) in [(0, "nbif"), (1, "mmhub"), (2, "ih"), (3, "psp-boot"), (5, "psp-ring"), (11, "smu"), (12, "dmub"), (13, "gc-boot"), (14, "gc-hub"), (15, "gc-cp"), (16, "mes"), (17, "mes"), (18, "gc-ring"), (19, "sdma")] {
         let mut v = done.clone();
         let middle = v[at].trail.len() / 2;
         v[at].trail.remove(middle);
@@ -131,7 +131,7 @@ fn said(d: &Done) -> Vec<&str> {
 fn every_stage_of_the_chain_says_how_it_stands_against_linuxs_trace() {
     let (rig, mut s, done, m) = chain();
     let mut goes_on = Vec::new();
-    for (d, want) in done.iter().zip(["nbif", "mmhub", "ih", "psp-boot", "psp-ring", "psp-ring", "psp-ring", "psp-ring", "psp-ring", "psp-ring", "psp-ring", "smu", "gc-boot", "gc-hub", "gc-cp", "mes", "mes", "gc-ring", "sdma"]) {
+    for (d, want) in done.iter().zip(["nbif", "mmhub", "ih", "psp-boot", "psp-ring", "psp-ring", "psp-ring", "psp-ring", "psp-ring", "psp-ring", "psp-ring", "smu", "dmub", "gc-boot", "gc-hub", "gc-cp", "mes", "mes", "gc-ring", "sdma"]) {
         let line = d.lines.last().unwrap().as_str();
         assert_eq!(said(d), [line], "{:?}: one line, the last", d.stage);
         if d.stage == Stage::Mes {
@@ -170,7 +170,7 @@ fn the_line_names_a_difference_an_answer_of_the_cards_and_a_call_that_stopped() 
     let (r, l) = (regs(&rig), s.layout.clone().unwrap());
     let vram = rig.att.vram_bytes;
     let told = s.nb.gart.as_ref().map(gcstage::Told::of);
-    let ask = |seen: &mut chainseq::Seen, d: &Done, trail: &[Access], lost| chainseq::verdict(seen, d.stage, d.pass, trail, lost, &r, vram, Chosen { l: Some(&l), taken: s.bump.as_ref(), told: told.as_ref(), irq: &[], mes: s.mes.kiq, sdma: s.sdma.bound }).unwrap();
+    let ask = |seen: &mut chainseq::Seen, d: &Done, trail: &[Access], lost| chainseq::verdict(seen, d.stage, d.pass, trail, lost, &r, vram, Chosen { l: Some(&l), taken: s.bump.as_ref(), told: told.as_ref(), irq: &[], mes: s.mes.kiq, sdma: s.sdma.bound, doorbells: None }).unwrap();
     // One access taken out, in each half; a trail that lost accesses proves nothing.
     for (at, section) in [(0, "nbif"), (1, "mmhub"), (2, "ih"), (3, "psp-boot"), (4, "psp-ring")] {
         let mut t = done[at].trail.clone();
@@ -277,20 +277,23 @@ fn the_reservations_hold_across_both_halves() {
     // The power controller's two tables follow them, lowest first: the tools table, then the driver table.
     let (tools, driver) = s.pmfw.tables.clone().unwrap();
     assert_eq!((tools.end - tools.start, driver.end - driver.start, tools.end), (0x19000, 0x4000, driver.start));
-    // The clear-state buffer follows the driver table, as Linux's did (MC 0x83_daafc000 right behind 0x83_daaf8000),
-    // and MES's two `resource_1` pages follow it.
+    // The DMUB's memory follows them (wave 46; Linux's lay below its tables, at MC 0x83_da800000, as its manager
+    // hands out from the top), then the clear-state buffer, which in Linux followed the driver table (MC
+    // 0x83_daafc000 right behind 0x83_daaf8000), and MES's two `resource_1` pages follow it.
+    let bo = s.dmub.bo.clone().unwrap();
+    assert_eq!((bo.start, bo.end - bo.start), (driver.end, u64::from(s.dmub.layout.unwrap().fb_size)));
     let csb = s.cp.csb.clone().unwrap();
-    assert_eq!(csb, driver.end..driver.end + 0x1000);
+    assert_eq!(csb, bo.end..bo.end + 0x1000);
     let r1 = s.mes.resource1.clone().unwrap();
     assert_eq!((r1.end - r1.start, r1.start), (2 * 4096, csb.end));
     assert_eq!(
         bump.taken.iter().map(|t| (t.0, t.1.clone())).collect::<Vec<_>>(),
-        [("GART table", g.table.clone()), ("default page", g.scratch.clone()), ("the PMFW's tools table", tools.clone()), ("the PMFW's driver table", driver.clone()), ("the clear-state buffer", csb.clone()), ("MES resource_1 pages", r1.clone())]
+        [("GART table", g.table.clone()), ("default page", g.scratch.clone()), ("the PMFW's tools table", tools.clone()), ("the PMFW's driver table", driver.clone()), ("the DMUB's memory", bo.clone()), ("the clear-state buffer", csb.clone()), ("MES resource_1 pages", r1.clone())]
     );
     assert!(!bump.given.is_empty() && bump.given.iter().all(|r| r.start >= l.window.start && r.end <= l.window.end));
     let fw: Vec<Range<u64>> = s.reserved.unwrap().iter().map(|r| r.base..r.base + u64::from(r.size)).collect();
     assert_eq!((fw[0].end, fw[0].end - fw[0].start, fw[1].end - fw[1].start), (16304 << 20, 50 << 20, 4 << 20));
-    let mut all: Vec<(&str, Range<u64>)> = std::vec![("picture", 0..PICTURE), ("window", l.window.clone()), ("GART table", g.table.clone()), ("default page", g.scratch.clone()), ("firmware", fw[0].clone()), ("firmware, extended", fw[1].clone()), ("tools table", tools), ("driver table", driver), ("clear-state buffer", csb), ("MES resource_1", r1)];
+    let mut all: Vec<(&str, Range<u64>)> = std::vec![("picture", 0..PICTURE), ("window", l.window.clone()), ("GART table", g.table.clone()), ("default page", g.scratch.clone()), ("firmware", fw[0].clone()), ("firmware, extended", fw[1].clone()), ("tools table", tools), ("driver table", driver), ("the DMUB's memory", bo), ("clear-state buffer", csb), ("MES resource_1", r1)];
     all.extend(bump.given.iter().skip(1).map(|r| ("a buffer of the secure processor", r.clone())));
     for (i, a) in all.iter().enumerate() {
         for b in &all[i + 1..] {
@@ -303,10 +306,10 @@ fn the_reservations_hold_across_both_halves() {
     assert!(in_window(s.pri_mc().unwrap(), 1 << 20) && s.loaded.iter().all(|x| in_window(x.1, u64::from(x.2))) && s.loaded.len() == 22);
     // The model holds the same: what GMC named to the hub is the manager's two ranges.
     assert_eq!(m.nb.vram_held(), [("the GART table", g.table.clone()), ("the default page", g.scratch.clone())]);
-    // The GART's address space holds the IH's one bind, as `ih` left it, and behind it MES's one (with the kernel
+    // The GART's address space holds round 4's lure at page 0, the IH's one bind, as `ih` left it, and behind it MES's one (with the kernel
     // queues' memory) and the copy engines' one.
     let ih = s.nb.ih.as_ref().unwrap();
-    assert_eq!(g.bound.iter().map(|b| (b.0, b.1, b.2.len())).collect::<Vec<_>>(), [("IH rings", 1, 129), ("MES rings, MQDs and the kernel queues", 130, 38), ("SDMA rings", 168, 6)]);
+    assert_eq!(g.bound.iter().map(|b| (b.0, b.1, b.2.len())).collect::<Vec<_>>(), [("the gfx queue's work area", 1, 1), ("IH rings", 2, 129), ("MES rings, MQDs and the kernel queues", 131, 57), ("SDMA rings", 188, 6)]);
     // Each half's write list reaches its own memory and not the other's.
     let (r, n) = (regs(&rig), NbRegs::from(&rig.att.discovery, &regs(&rig)).unwrap());
     let ih_list = nb::allow(Stage::Ih, &s.nb, &n, |x| l.mc(x.start)..l.mc(x.end));
@@ -332,8 +335,10 @@ fn the_reservations_hold_across_both_halves() {
     let (_, m) = rig.pass(&mut s, m, &mut Stick::full(), &[Stage::Destroy]);
     let bump = s.bump.as_ref().unwrap();
     // The power controller's two tables stay too: the PMFW keeps their addresses whatever becomes of the ring; so
-    // do the clear-state buffer, which the RLC keeps, and MES's two pages, which it writes while it runs.
-    assert!(bump.given.is_empty() && bump.taken.len() == 6 && bump.kept().len() == 4 && s.layout.is_some());
+    // do the DMUB's memory, the clear-state buffer, which the RLC keeps, and MES's two pages, which it writes
+    // while it runs, and the DMUB's start.
+    assert!(s.dmub.passed && s.dmub.bo.is_some());
+    assert!(bump.given.is_empty() && bump.taken.len() == 7 && bump.kept().len() == 4 && s.layout.is_some());
     assert!(s.nb.nbif && s.nb.gart.is_some() && s.nb.ih.is_some() && s.next() == Some(Stage::Ring));
     assert!(s.pmfw.passed && s.pmfw.gc_powered() && s.pmfw.tables.is_some(), "the PMFW runs on: its start stands until fw loads its firmware again");
     let (_, m) = rig.pass(&mut s, m, &mut Stick::full(), &[Stage::Ring]);
@@ -358,10 +363,13 @@ fn a_second_firmware_region_over_the_gart_table_keeps_neither() {
     let bump = s.bump.as_mut().unwrap();
     assert!(bump.kept().iter().all(|(k, _)| *k != Kept::Firmware), "{:x?}", bump.kept());
     assert_eq!(bump.taken, taken);
-    // The ceiling is still half of VRAM: the free space behind the default page ends there.
+    // The ceiling is still half of VRAM: the free space behind the default page ends there, at the scanout's
+    // second buffer (wave 45), which `gmc` put right below it.
     let half = (16304u64 << 20) / 2;
-    let room = half - taken.last().unwrap().1.end;
-    assert!(bump.take("up to the half", room, 4096).is_ok_and(|r| r.end == half));
+    let b = bump.named(crate::rdna4::vramheap::SCANOUT_B).unwrap().1.range.clone();
+    assert_eq!(b.end, half);
+    let room = b.start - taken.last().unwrap().1.end;
+    assert!(bump.take("up to the half", room, 4096).is_ok_and(|r| r.end == b.start));
     assert!(bump.take("above the half", 4096, 4096).is_err());
     assert!(m.refused.is_empty(), "{:?}", m.refused);
 }

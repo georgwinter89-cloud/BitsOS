@@ -17,9 +17,11 @@
 #           rb_crash_level_three; boot 2 sees exception=true. RB-13: the controller is stopped here too, before
 #           the delay, and the record names it.
 #   part 3, panic=halt (RB-13): the halt leaves the devices alone: no xHCI stop, watchdog grace or reset step.
-# Needs the desk's panic handler to call kexec::crash::report (RB-2's change request 1);
-# without it the scenario says SKIPPED, and BITSOS_RB_CRASH=required turns that into RED.
 # Ports: the listener on LO+310 (never 6666).
+# proves: a panic and a #GP stop the other CPUs with backtraces, reset the stick's controller and leave a record the next boot reads; panic=halt leaves the devices alone
+# run: gate
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/rb-40-crash}"
@@ -31,16 +33,6 @@ PORT=$((LO + 310))
 LISTENER="${BITSOS_LISTENER:-$HOME/BitsOS/BitsOS-Plattform/console-listen.mjs}"
 SMP="${RB_SMP:-4}"
 
-if ! grep -q "kexec::crash::report(info)" kernel/src/main.rs; then
-    if [ "${BITSOS_RB_CRASH:-}" = required ]; then
-        echo "RED: BITSOS_RB_CRASH=required but kernel/src/main.rs's panic handler does not call kexec::crash::report(info) (change request 1)"
-        exit 1
-    fi
-    echo "GREEN (SKIPPED: kernel/src/main.rs's panic handler does not call kexec::crash::report(info) yet; RB-2's change request 1, plan/spec/robustness.md §3)"
-    exit 0
-fi
-STOP_FIRST=yes
-grep -q "kexec::crash::stop_others();" kernel/src/main.rs || STOP_FIRST=no
 
 LPID=""
 QPID=""
@@ -55,8 +47,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-LISTEN=no
-command -v node > /dev/null && [ -f "$LISTENER" ] && LISTEN=yes
+command -v node > /dev/null || { echo "RED: node is not installed (console-listen.mjs needs it)"; exit 1; }
+[ -f "$LISTENER" ] || { echo "RED: $LISTENER missing"; exit 1; }
 
 listen() { # $1 = output file
     rm -f "$1"
@@ -103,7 +95,7 @@ check_report() { # $1 = boot-1 log, $2 = kind
     fi
     has "$b" "E crash record.written phys=0x[0-9a-f]+ bytes=[0-9]+" "no crash record written"
     if grep -aq "memory allocation of .* failed" "$b"; then red "the panic path allocated" "$b"; fi
-    if [ "$STOP_FIRST" = yes ] && grep -aq "alloc_error_handler" "$b"; then
+    if grep -aq "alloc_error_handler" "$b"; then
         red "another CPU panicked on an allocation: the NMI stop came after the heap's emergency mode" "$b"
     fi
     echo "ok: boot 1 ($2): $((SMP - 1)) CPUs stopped by NMI with registers, levels three/two/one at lines $three/$two/$one, record written"
@@ -134,17 +126,16 @@ NAME=rb-crash-panic
 LOG="$RUN_DIR/panic.serial"
 OUT="$RUN_DIR/panic.console.log"
 rm -f "$LOG"
-MIRROR=""
-[ "$LISTEN" = yes ] && MIRROR=";mirror=10.0.2.2:$PORT"
+MIRROR=";mirror=10.0.2.2:$PORT"
 cargo xtask image --name $NAME --ktest --config-extra "ktest=rb.crash.forced;rb_crash_panic=panic;panic=reboot;panic_delay=1$MIRROR" | tail -1
 host/tests/rb/ksyms.sh $NAME ktest
-[ "$LISTEN" = yes ] && listen "$OUT"
+listen "$OUT"
 TRACE="$RUN_DIR/panic.trace"
 rm -f "$TRACE"
 cargo xtask qemu --name $NAME --smp $SMP --net user --timeout 300 --serial-log "$LOG" -- -action reboot=reset \
     -trace usb_xhci_run -trace usb_xhci_stop -trace usb_xhci_reset -trace cpu_reset -D "$TRACE" > "$LOG.qemu" 2>&1 ||
     red "part 1: QEMU did not end with PASS ($(tail -1 "$LOG.qemu"))" "$LOG"
-[ "$LISTEN" = yes ] && stop_listen
+stop_listen
 split_boots "$LOG" "$RUN_DIR/panic"
 check_report "$RUN_DIR/panic.boot1" panic
 has "$RUN_DIR/panic.boot1" "E crash xhci.stopped ctrl=xhci0 halted=true reset=true ready=true gone=false " "RB-13: the panic did not halt and reset the stick's controller"
@@ -158,16 +149,12 @@ has "$RUN_DIR/panic.boot2" "^bitsboot: BitsOS V2 loader" "boot 2 did not start f
 has "$RUN_DIR/panic.boot2" "I crash previous.line .*xhci0: halted=true reset=true ready=true" "RB-13: the record does not name the controller's halt and reset"
 has "$RUN_DIR/panic.boot2" "I crash previous.line .*reset: .*0xCF9 hard \(0x6\), 0xCF9 full \(0xe\), 8042, triple fault" "RB-13: the record does not name the reset order"
 echo "ok: RB-13: controller halted and reset before the reset (record and trace), boot 2 from the stick"
-if [ "$LISTEN" = yes ]; then
-    has "$OUT" "E kernel panic \| panicked at " "the panic line did not reach the listener"
-    has "$OUT" "E crash frame cpu=0 .*rb_crash_level_three" "the backtrace did not reach the listener"
-    has "$OUT" "E crash cpu cpu=$((SMP - 1)) " "the other CPUs' registers did not reach the listener"
-    has "$OUT" "E crash reboot in_s=1" "the last line did not reach the listener"
-    has "$OUT" "E crash previous " "the next boot's crash.previous did not reach the listener"
-    echo "ok: listener: panic line, backtrace, registers, reboot line, and the next boot's crash.previous"
-else
-    echo "note: node or console-listen.mjs missing: mirror part not checked"
-fi
+has "$OUT" "E kernel panic \| panicked at " "the panic line did not reach the listener"
+has "$OUT" "E crash frame cpu=0 .*rb_crash_level_three" "the backtrace did not reach the listener"
+has "$OUT" "E crash cpu cpu=$((SMP - 1)) " "the other CPUs' registers did not reach the listener"
+has "$OUT" "E crash reboot in_s=1" "the last line did not reach the listener"
+has "$OUT" "E crash previous " "the next boot's crash.previous did not reach the listener"
+echo "ok: listener: panic line, backtrace, registers, reboot line, and the next boot's crash.previous"
 
 # --- Part 2: kernel #GP, the guest waits 300 s, QMP system_reset ---
 NAME=rb-crash-fault

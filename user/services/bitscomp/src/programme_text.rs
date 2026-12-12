@@ -110,6 +110,19 @@ pub fn progress(c: &mut Card, j: &Json) {
     };
 }
 
+/// A progress line of a file's plan: how much of the file is read, then the plan.
+pub fn file_progress(c: &mut Card, j: &Json) {
+    c.line = match j.get("progress").and_then(Json::as_str) {
+        Some("file") => {
+            let d = j.get("done_bytes").and_then(Json::as_u64).unwrap_or(0);
+            let t = j.get("total_bytes").and_then(Json::as_u64).unwrap_or(0).max(d);
+            format!("Datei wird gelesen: {} von {}", bytes(d), bytes(t))
+        }
+        Some("plan") => "Datei gelesen; Plan wird erstellt …".into(),
+        _ => return,
+    };
+}
+
 /// The line of a plan bitspkgd refused (space with its numbers, a part, a signature).
 pub fn refusal(c: &Card) -> String {
     if let Some((free, limit, used, false)) = c.space {
@@ -173,8 +186,12 @@ pub fn card_lines(c: &Card) -> Vec<(String, Tone)> {
     };
     v.push((title, Tone::Head));
     if c.phase == Phase::Asking {
-        v.push(("Plan wird erstellt …".into(), Tone::Muted));
+        let t = if c.line.is_empty() { "Plan wird erstellt …" } else { c.line.as_str() };
+        v.push((t.into(), Tone::Muted));
         return v;
+    }
+    if let Some(f) = &c.file {
+        v.extend(crate::programme::file_lines(f));
     }
     if !c.summary.is_empty() {
         v.push((c.summary.clone(), Tone::Text));
@@ -247,3 +264,5 @@ pub fn day(secs: i64) -> String {
 
 /// "Cache leeren" while bitspkgd has no `clean` op.
 pub const NO_CLEAN: &str = "Cache leeren kann die Programmverwaltung noch nicht.";
+/// "Aus Datei installieren" while bitspkgd has no `file` plan.
+pub const NO_FILE: &str = "Aus einer Datei installieren kann die Programmverwaltung noch nicht.";

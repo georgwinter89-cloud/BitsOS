@@ -5,9 +5,9 @@
 //! and tries again next time. Nodes are never freed (one per distinct name; no maximum, R1).
 
 use crate::cpu::CpuSync;
+use crate::lockstat::{self, Stats};
 use crate::order;
-use crate::slots::Stats;
-use core::sync::atomic::{AtomicPtr, Ordering, fence};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 pub struct LockClass {
     pub(crate) name: &'static str,
@@ -17,6 +17,7 @@ pub struct LockClass {
     /// Not checked by the order checker (unnamed locks, `(pending)`).
     pub(crate) unchecked: bool,
     next: AtomicPtr<LockClass>,
+    /// RV-15: empty in the everyday kernel (`lockstat_off.rs`).
     pub(crate) stats: Stats,
     /// Edges "taken while holding this class" between classes the table leaves unordered (debug builds).
     #[cfg(debug_assertions)]
@@ -79,21 +80,10 @@ fn lookup(name: &str) -> Option<&'static LockClass> {
     find_dynamic(name, DYNAMIC.load(Ordering::Acquire), core::ptr::null_mut())
 }
 
-/// PF-2: gives a class made before the CPU count was known (the order table's, early ones) its per-CPU slots
-/// at a later lock's first resolution.
-pub(crate) fn late_cover(c: &LockClass, cpu: &CpuSync) {
-    // Never for the allocator's own classes: this runs before their lock word is taken, so `alloc_held` is still 0 although the CPU is already inside the
-    // allocator, and covering would enter it again (mm-core mags.rs:101 avoids the same re-entry).
-    // Their slots come only from `prepare_cpus`; if that failed they keep counting in the shared slot.
-    if !c.alloc && c.stats.covered() < crate::slots::target() && cpu.may_alloc() {
-        c.stats.cover(crate::slots::target());
-    }
-}
-
 /// The class of `name`, creating it if needed and allowed. Called inside the bookkeeping section of `cpu`.
 pub(crate) fn resolve(name: &'static str, cpu: &CpuSync) -> Option<&'static LockClass> {
     if let Some(c) = lookup(name) {
-        late_cover(c, cpu);
+        lockstat::late_cover(c, cpu);
         return Some(c);
     }
     if !cpu.may_alloc() {
@@ -111,7 +101,7 @@ pub(crate) fn resolve(name: &'static str, cpu: &CpuSync) -> Option<&'static Lock
     unsafe { p.write(LockClass::fixed(name, level, false)) };
     // Slots before the class is visible: CPUs that find it start counting in their own slot right away.
     // SAFETY: still unpublished, we are the only user.
-    unsafe { (*p).stats.cover(crate::slots::target()) };
+    lockstat::cover_new(unsafe { &(*p).stats });
     let mut head = DYNAMIC.load(Ordering::Acquire);
     let mut seen = core::ptr::null_mut();
     loop {
@@ -130,10 +120,7 @@ pub(crate) fn resolve(name: &'static str, cpu: &CpuSync) -> Option<&'static Lock
             Ok(_) => {
                 // SAFETY: published now and never freed: a 'static shared reference from here on.
                 let c = unsafe { &*p };
-                // Pairs with the fence in `slots::cover_all`: either it walks this class, or we see its target
-                // (a target raised while we built the node).
-                fence(Ordering::SeqCst);
-                c.stats.cover(crate::slots::target());
+                lockstat::cover_published(&c.stats);
                 return Some(c);
             }
             Err(h) => {
@@ -145,6 +132,7 @@ pub(crate) fn resolve(name: &'static str, cpu: &CpuSync) -> Option<&'static Lock
 }
 
 /// Every class: the order table first, then the ones made at run time, then `(unnamed)` and `(pending)`.
+#[cfg(feature = "lockstat")]
 pub(crate) fn for_each(mut f: impl FnMut(&'static LockClass)) {
     for c in order::TABLE.iter() {
         f(c);

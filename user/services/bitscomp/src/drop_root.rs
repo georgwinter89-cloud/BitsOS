@@ -4,7 +4,7 @@
 //! kernel/sys.c `__sys_setresuid` :708, `__sys_setresgid` :810, kernel/groups.c `setgroups` :198), before any
 //! thread, socket or file of the session exists: the sockets, the session file, the foot colours and the font
 //! cache are the user's, `bitscomp ctl` and MCP's programs (uid 1000) reach the sockets, and every program it
-//! starts (foot, Cobalt's launcher) runs as that user too. File descriptors opened before stay open (the kernel
+//! starts (foot, Brave's launcher) runs as that user too. File descriptors opened before stay open (the kernel
 //! checks access at open); hot-plugged keyboards and mice are opened after the drop, which works because V2's
 //! /dev/input/event* belong to uid 1000 (console evdevfs NODE_UID, mode 0660), as /dev/fb0 does.
 //!

@@ -12,15 +12,16 @@
 //!   change: the kernel's record of the program that connected, the compositor's program
 //!   (`bitsinstall::CONFIRMERS`), and its pid the holder of the screen's grant (`/proc/bitsos/compositor`),
 //!   read for every request;
-//! - root. The console's shell is root's, root reads and writes the files anyway (bitspkgd's rule), and what
-//!   MCP starts is never root.
+//! - root. The console's shell is root's, root reads and writes the files anyway (bitspkgd's rule). Not a root
+//!   process MCP's `run` started, nor one whose label could not be asked (`Peer::mcp_run`): bitspkgd and
+//!   bitsaccess draw the same line for root.
 //!
 //! Everybody else is refused with a sentence that says where to do it instead: a command line of his user,
 //! the assistant (whoever drives it), settingsd's own MCP tools. A secret's owner needs none of this for its
 //! own secret (`owners.rs`).
 //!
 //! A kernel without the holder file is a host, where tests and scenarios run: there the compositor is the
-//! program `bitscomp` next to settingsd (as `builtin::HOLDERS` finds `assist`), or the compositor's program by its
+//! program `bitscomp` next to settingsd (as `providers.rs` finds `assist`), or the compositor's program by its
 //! path, and nobody holds a grant.
 
 use crate::change::Who;
@@ -37,7 +38,7 @@ pub type Holder = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 const COMPOSITOR: &str = "bitscomp";
 
 /// Where Georg gives his own yes, for every refusal.
-pub const WHERE: &str = "in den Einstellungen der Oberfläche (Seite „KI“) oder als root an der Konsole";
+pub const WHERE: &str = "in den Einstellungen der Oberfläche (Seite „KI“) oder als root an der Konsole (Alt+↑ oder sudo)";
 pub(crate) const NOT_YOURS: &str = "Die Bestätigung eines anderen Programms zählt hier nicht.";
 
 pub fn holder_file() -> Result<Option<String>, String> {
@@ -51,10 +52,19 @@ pub fn holder_file() -> Result<Option<String>, String> {
 /// May `peer` vouch for Georg's yes? Ok: who it is; Err: why not. Both for the events, never for the asker.
 /// `sysdir` is where the system's programs live, `holder` the kernel's holder file.
 pub fn judge(peer: &Peer, sysdir: Option<&Path>, holder: &dyn Fn() -> Result<Option<String>, String>) -> Result<String, String> {
-    let Some(uid) = peer.uid else { return Err("a caller without a program of its own (settingsd's MCP tools)".into()) };
-    if uid == 0 {
+    if peer.mcp_run != Some(false) {
+        return Err(format!("pid {}: started by MCP's run, or its label could not be asked", peer.pid));
+    }
+    if peer.uid == Some(0) {
         return Ok(format!("root (pid {})", peer.pid));
     }
+    compositor(peer, sysdir, holder)
+}
+
+/// Whether `peer` is the session's compositor: the one program that takes Georg's real input on its pages
+/// (`judge` without root; `rules.rs` asks it alone for the keys of the page „KI“).
+pub fn compositor(peer: &Peer, sysdir: Option<&Path>, holder: &dyn Fn() -> Result<Option<String>, String>) -> Result<String, String> {
+    let Some(uid) = peer.uid else { return Err("a caller without a program of its own (settingsd's MCP tools)".into()) };
     let Some(exe) = peer.exe.as_deref().map(Path::new) else {
         return Err(format!("pid {}: the program could not be told (gone, or in a namespace of its own)", peer.pid));
     };
@@ -76,7 +86,7 @@ pub(crate) const TREE: &str = "a program in the assistant's process tree";
 /// before it sends `confirmed` (EINS-A's fixed rule). A peer settingsd cannot see any more counts as inside; on a
 /// kernel without the tag (the host) nobody is.
 pub(crate) fn in_tree(peer: &Peer) -> bool {
-    if peer.by == Source::Given || !bitstree::kernel_knows() {
+    if matches!(peer.by, Source::Given | Source::Granted) || !bitstree::kernel_knows() {
         return false;
     }
     match bitstree::of_peer(Some(peer.pid)) {
@@ -133,7 +143,7 @@ mod tests {
     use super::*;
 
     fn peer(pid: u32, uid: u32, exe: Option<&str>, by: Source) -> Peer {
-        Peer { pid, uid: Some(uid), exe: exe.map(str::to_string), by }
+        Peer { pid, uid: Some(uid), exe: exe.map(str::to_string), by, mcp_run: Some(false) }
     }
 
     fn says(text: &'static str) -> impl Fn() -> Result<Option<String>, String> {

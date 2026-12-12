@@ -33,7 +33,8 @@ fn rows_show_favourites_recent_by_program_and_all() {
     assert_eq!(r.iter().map(|r| r.title).collect::<Vec<_>>(), [FAVOURITES, RECENT, ALL]);
     assert_eq!(r[0].ids, s(&["terminal", "einstellungen"]), "addresses of no program are left out");
     assert_eq!(r[1].ids, s(&["writer", "einstellungen", "brave"]), "counted by program, not by address");
-    assert_eq!(r[2].ids, s(&["brave", "einstellungen", "sofa-modus", "system", "terminal", "writer"]), "A-Z");
+    // Wave 61: the file view is in every room's library now (a BitsOS room has its look: step 55).
+    assert_eq!(r[2].ids, s(&["brave", "datei-explorer", "einstellungen", "sofa-modus", "system", "terminal", "writer"]), "A-Z");
     // Up to eight recent programs.
     let many: Vec<(String, String)> = (0..12).map(|i| (format!("p{i:02}"), format!("P{i:02}"))).collect();
     let refs: Vec<(&str, &str, &str)> = many.iter().map(|(a, b)| (a.as_str(), b.as_str(), "")).collect();
@@ -68,6 +69,29 @@ fn favourites_edit_keeps_order_and_has_no_duplicates() {
     let two = s(&["programm/writer", "programm/brave", "programm/libreoffice-writer"]);
     assert_eq!(unpin(&ix, &two, "writer"), s(&["programm/brave"]));
     assert_eq!(unpin(&ix, &u, "writer"), u, "not pinned: unchanged");
+}
+
+/// A tile dropped on the favourites bar lands at the drop place: a new one is inserted, a pinned one moves there
+#[test]
+fn a_drop_on_the_bar_pins_at_its_place_and_moves_a_pinned_one() {
+    let ix = index(&[("writer", "Writer", "libreoffice-writer"), ("brave", "Brave", "")]);
+    let favs = s(&["programm/terminal", "einstellungen/aussehen", "dokumente/x"]);
+    assert_eq!(pin_at(&ix, &favs, "brave", 0), s(&["programm/brave", "programm/terminal", "einstellungen/aussehen", "dokumente/x"]));
+    assert_eq!(pin_at(&ix, &favs, "brave", 2), s(&["programm/terminal", "einstellungen/aussehen", "programm/brave", "dokumente/x"]));
+    assert_eq!(pin_at(&ix, &favs, "brave", 3), s(&["programm/terminal", "einstellungen/aussehen", "dokumente/x", "programm/brave"]), "after the last");
+    assert_eq!(pin_at(&ix, &favs, "brave", 99), pin(&ix, &favs, "brave"), "past the end: at the end, as the menu's Anheften");
+    // Pinned already: it moves; the place counts the bar as it was, so a drop right of itself lands there.
+    assert_eq!(pin_at(&ix, &favs, "terminal", 3), s(&["einstellungen/aussehen", "dokumente/x", "programm/terminal"]));
+    assert_eq!(pin_at(&ix, &favs, "terminal", 2), s(&["einstellungen/aussehen", "programm/terminal", "dokumente/x"]));
+    assert_eq!(pin_at(&ix, &favs, "terminal", 0), favs, "dropped where it is: unchanged");
+    assert_eq!(pin_at(&ix, &favs, "terminal", 1), favs, "just right of itself: unchanged");
+    // Pinned by its window word: the address it was pinned by moves, once.
+    let w = s(&["programm/libreoffice-writer", "programm/terminal", "programm/writer"]);
+    assert_eq!(pin_at(&ix, &w, "writer", 2), s(&["programm/terminal", "programm/libreoffice-writer"]), "every address of it goes, the first one comes back");
+    // Einstellungen is pinned by its address, as the menu pins it.
+    let e = pin_at(&ix, &s(&["programm/terminal"]), "einstellungen", 0);
+    assert_eq!(e, s(&["einstellungen", "programm/terminal"]));
+    assert_eq!(pin_at(&ix, &favs, "nothere", 1), favs, "an unknown id changes nothing");
 }
 
 #[test]
@@ -209,4 +233,23 @@ fn the_buttons_open_the_pages_tabs_and_hand_the_search_on() {
     assert_eq!(View::of_address("programme/hinzufuegen/foot").address(), "programme/hinzufuegen", "the page's own address drops the search");
     assert_eq!(crate::address::resolve("apps/hinzufuegen/foot"), crate::address::Open::Programme("hinzufuegen/foot".into()));
     assert_eq!(crate::page_kind::PageKind::of_address("programme/hinzufuegen/foot"), crate::page_kind::PageKind::Programme);
+}
+
+/// Wave 61: the file view is in every room's library and its search (wave 60 offered it in a Windows room only;
+/// wave 61's BitsOS look gave a BitsOS room its own, step 55), named as the room's look: "Dateien" in a BitsOS
+/// room, "Datei-Explorer" in a Windows room; one entry, one address.
+#[test]
+fn the_file_view_is_offered_in_both_rooms_by_their_names() {
+    let ix = crate::library::Index::builtin();
+    let ids = |q: &str| rows(&ix, &[], &[], q).into_iter().flat_map(|r| r.ids).collect::<Vec<_>>();
+    use crate::room::RoomKind::{BitsOs, Windows};
+    assert!(ids("").contains(&"datei-explorer".to_string()));
+    assert_eq!(ids("explorer"), ["datei-explorer"]);
+    assert_eq!(ids("dateien"), ["datei-explorer"]);
+    let e = ix.by_address("dateien").expect("its address");
+    assert_eq!(crate::library::name_in(e, Windows), "Datei-Explorer");
+    assert_eq!(crate::library::name_in(e, BitsOs), "Dateien");
+    let other = ix.by_address("einstellungen").expect("another entry");
+    assert_eq!(crate::library::name_in(other, BitsOs), other.name, "every other entry its own name");
+    assert!(e.exec.is_empty(), "opened by its address, as the other pages");
 }

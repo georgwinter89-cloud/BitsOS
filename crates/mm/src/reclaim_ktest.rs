@@ -168,20 +168,14 @@ fn small_machine() -> Option<TestResult> {
     (total == 0 || total > 5 * (512 * MIB)).then(|| ktest::fail("pressure test for small RAM (60-reclaim.sh, the 2G gate)"))
 }
 
-/// Why a pressure test could not start: the numbers that decide between "something still holds committed memory"
-/// and "the file's pages went again while it was read" (a background reclaimer at work).
-fn no_commit_room(free: u64, cached: u64) -> String {
-    format!(
-        "the commit limit leaves no room past the free memory: free {free} pages, file {cached} pages in the cache, room {} (limit {}, committed {})",
-        commit_room(),
-        crate::commit::limit(),
-        crate::commit::committed()
-    )
-}
-
-/// The pages a pressure test may map beyond its file (strict commit: the room left under the limit).
-fn commit_room() -> u64 {
-    crate::commit::limit().saturating_sub(crate::commit::committed()).saturating_sub(8 * MIB / P)
+/// The pages a pressure test maps: what is free plus half of what its file holds in the cache (one mapping below
+/// RAM, which overcommit mode 0 grants); an error when the file's pages went again while it was read (a background
+/// reclaimer at work), so the test would make no pressure.
+fn spike(free: u64, cached: u64) -> Result<u64, String> {
+    if cached / 2 < 4 * MIB / P {
+        return Err(format!("no pressure to make: free {free} pages, only {cached} pages of the file in the cache"));
+    }
+    Ok(free + cached / 2)
 }
 
 /// Fills memory with a file's clean pages, then writes more program memory than is free: every page arrives
@@ -232,10 +226,7 @@ fn pressure_once() -> TestResult {
     // MemAvailable counts the clean cache (CR1 shows it in /proc/meminfo).
     let avail = vr::mem_available_bytes();
     kassert!(avail > free1 * P && avail <= free1 * P + vr::file_pages() * P, "MemAvailable {avail} vs free {} + file {}", free1 * P, vr::file_pages() * P);
-    let n = (free1 + cached / 2).min(commit_room());
-    if n < free1 + 4 * MIB / P {
-        return Err(no_commit_room(free1, c.pages()));
-    }
+    let n = spike(free1, cached)?;
     let (a, m) = anon(n)?;
     let after = c.pages();
     let (s1, d1) = (vr::stats(), mm_core::reclaim::direct_stats());
@@ -304,10 +295,7 @@ fn mapped_exec() -> TestResult {
     check_file(&c, target)?;
     let s0 = vr::stats();
     let free1 = free_pages();
-    let n = (free1 + c.pages() / 2).min(commit_room());
-    if n < free1 + 4 * MIB / P {
-        return Err(no_commit_room(free1, c.pages()));
-    }
+    let n = spike(free1, c.pages())?;
     let (b, bm) = anon(n)?;
     let mut again = 0u64;
     for pg in 0..mapped {
@@ -384,10 +372,7 @@ fn dirty_pressure() -> TestResult {
     let dirty = dirty_every(&c, target, 2)?;
     let clean = c.pages() - dirty;
     let free1 = free_pages();
-    let n = (free1 + clean / 2).min(commit_room());
-    if n < free1 + 4 * MIB / P {
-        return Err(no_commit_room(free1, c.pages()));
-    }
+    let n = spike(free1, clean)?;
     let (a, m) = anon(n)?;
     let d1 = mm_core::reclaim::direct_stats();
     klog::event!(Info, "mm", "ktest.reclaim_dirty_pressure", file_mb = target * P / MIB, dirty_mb = dirty * P / MIB, program_mb = n * P / MIB,

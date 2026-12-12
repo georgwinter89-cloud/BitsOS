@@ -1,7 +1,6 @@
 //! The register guard against V1's lists (`acpi/guard.asm:11-150`).
 
-#[allow(unused_imports)]
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use crate::guard::{bar_range, bar_range_until, BarRange, FIXED_RANGE, Guard, PciFn, PciSnapshot, PciUnreadable, PciView, Refusal, BAR_GUESS_MAX};
 use crate::mcfg::Ecam;
 use crate::memmap::{MemMap, Region};

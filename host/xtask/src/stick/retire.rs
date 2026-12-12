@@ -2,8 +2,9 @@
 //! copied to a backup folder on the Gaming-PC and compared byte for byte (and by SHA-256 lists, the format of
 //! the desk's backup of 14.10.); only after a green compare does STICK.ID move to `\BITSOS2\` (same bytes) and
 //! V1's `\BITSOS\` and its `\EFI\BOOT\BOOTX64.EFI` go. Nothing else on the stick changes.
-use super::gate::{Ident, Loader, find_ci, id_hex, parse_id, resolve_ci};
+use super::gate::{Ident, Loader, find_ci, id_hex, is_dir, parse_id, refuse, resolve_ci};
 use super::sys::{checkpoint, sync_fs};
+use crate::util::report;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -70,7 +71,9 @@ pub fn plan(id: &Ident, backup: &Path, backup_free: impl Fn(&Path) -> Result<u64
     if !id.v1_dir && id.loader != Loader::V1 {
         return Err("refused: --retire-v1: V1 is not on this stick (no \\BITSOS\\, no V1 loader)".into());
     }
-    if backup.exists() && (!backup.is_dir() || std::fs::read_dir(backup).map(|mut r| r.next().is_some()).unwrap_or(true)) {
+    // A backup folder that cannot be listed counts as not empty: refused, the error reported.
+    let listed = || report(std::fs::read_dir(backup), || format!("cannot list {}", backup.display())).is_none_or(|mut r| r.next().is_some());
+    if backup.exists() && (!backup.is_dir() || listed()) {
         return Err(format!("refused: the backup folder {} exists and is not empty; a backup is never overwritten (give another --backup)", backup.display()));
     }
     let anchor = backup.ancestors().find(|a| a.exists()).ok_or("refused: the backup folder has no existing parent")?;
@@ -86,7 +89,7 @@ pub fn plan(id: &Ident, backup: &Path, backup_free: impl Fn(&Path) -> Result<u64
     let mut v1_paths: Vec<String> = tree.dirs.iter().chain(tree.files.iter().map(|(f, _)| f)).filter(|r| first_is(r, "BITSOS")).cloned().collect();
     v1_paths.sort();
     let loader = if id.loader == Loader::V1 {
-        resolve_ci(&id.point, "EFI/BOOT/BOOTX64.EFI").and_then(|p| p.strip_prefix(&id.point).ok().map(|r| r.to_string_lossy().to_string()))
+        resolve_ci(&id.point, "EFI/BOOT/BOOTX64.EFI").map_err(refuse)?.and_then(|p| p.strip_prefix(&id.point).ok().map(|r| r.to_string_lossy().to_string()))
     } else {
         None
     };
@@ -187,8 +190,9 @@ fn sha_list(root: &Path, t: &Tree) -> Result<String, String> {
     Ok(out)
 }
 
+/// `date` that cannot start gives an empty date, as always; reported.
 fn now(fmt: &str) -> String {
-    Command::new("date").arg(fmt).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    report(Command::new("date").arg(fmt).output(), || "cannot start date".into()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
 pub fn today() -> String {
@@ -210,9 +214,9 @@ pub fn backup(id: &Ident, p: &Plan) -> Result<(), String> {
         let (src, dst) = (id.point.join(f), files.join(f));
         checkpoint(&format!("copy {f}"))?;
         std::fs::copy(&src, &dst).map_err(|e| format!("copy {}: {e}", src.display()))?;
-        if let Ok(t) = std::fs::metadata(&src).and_then(|m| m.modified()) {
-            let _ = File::options().write(true).open(&dst).and_then(|h| h.set_modified(t));
-        }
+        // The copy keeps the stick file's time where it can (the compare does not look at it).
+        let time = std::fs::metadata(&src).and_then(|m| m.modified()).and_then(|t| File::options().write(true).open(&dst).and_then(|h| h.set_modified(t)));
+        report(time, || format!("cannot keep the time of {f} in the backup"));
         fsync(&dst)?;
     }
     for d in p.tree.dirs.iter().rev() {
@@ -282,7 +286,15 @@ pub fn backup(id: &Ident, p: &Plan) -> Result<(), String> {
 /// Steps 3 to 5 on the stick. The caller has checked the stick again just before.
 pub fn remove_v1(id: &Ident, p: &Plan) -> Result<(), String> {
     let point = &id.point;
-    match resolve_ci(point, "BITSOS2/STICK.ID") {
+    // Every look-up before the first change: one that cannot be read leaves V1 whole.
+    let stays = |e: String| format!("{e}; V1 stays");
+    let v2_id = resolve_ci(point, "BITSOS2/STICK.ID").map_err(stays)?;
+    let b2 = find_ci(point, "BITSOS2").map_err(stays)?;
+    let v1 = match find_ci(point, "BITSOS").map_err(stays)? {
+        Some(d) if is_dir(&d).map_err(stays)? => Some(d),
+        _ => None,
+    };
+    match v2_id {
         Some(f) => {
             let b = std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?;
             if parse_id(&b) != Some(id.id) {
@@ -290,7 +302,7 @@ pub fn remove_v1(id: &Ident, p: &Plan) -> Result<(), String> {
             }
         }
         None => {
-            let d = match find_ci(point, "BITSOS2") {
+            let d = match b2 {
                 Some(d) => d,
                 None => {
                     let d = point.join("BITSOS2");
@@ -318,7 +330,7 @@ pub fn remove_v1(id: &Ident, p: &Plan) -> Result<(), String> {
         std::fs::remove_file(point.join(l)).map_err(|e| format!("\\{l}: {e}"))?;
         println!("  deleted V1's loader \\{}", l.replace('/', "\\"));
     }
-    if let Some(d) = find_ci(point, "BITSOS").filter(|d| d.is_dir()) {
+    if let Some(d) = v1 {
         checkpoint("delete \\BITSOS")?;
         std::fs::remove_dir_all(&d).map_err(|e| format!("\\BITSOS: {e}"))?;
         println!("  deleted \\BITSOS\\ ({} entries)", p.v1_paths.len());

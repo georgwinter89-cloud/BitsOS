@@ -20,6 +20,17 @@ fn press(role: Role, name: impl Into<String>, r: [i32; 4], key: impl Into<String
     Element::new(role, name, r).key(key).acts(&[Action::Press])
 }
 
+/// A question with two buttons: its title, text and frame, each button's word and place; `on_ok`: the keyboard's
+/// Enter would press the second.
+pub(crate) struct Question<'a> {
+    pub(crate) title: &'a str,
+    pub(crate) lines: &'a [String],
+    pub(crate) frame: Rect,
+    pub(crate) no: (&'a str, Rect),
+    pub(crate) yes: (&'a str, Rect),
+    pub(crate) on_ok: bool,
+}
+
 impl App {
     pub(crate) fn ui_desktop(&self) -> Vec<Element> {
         // The bars are not drawn under a fullscreen window or a sofa screen (paint::order_with): not shown there.
@@ -28,8 +39,8 @@ impl App {
         if let Some(b) = self.ui_buehne() {
             v.push(b.shown(chrome));
         }
-        if let Some((n, _)) = &self.desk.notice {
-            v.push(Element::new(Role::Text, "Hinweis", self.ui_px(self.chrome().address)).key("notice").value(n.clone()));
+        if let Some(n) = &self.desk.notice {
+            v.push(Element::new(Role::Text, "Hinweis", self.ui_px(self.chrome().address)).key("notice").value(n.text.clone()));
         }
         if let (Some(n), Some(b)) = (self.prog_note_shown(), self.prog_note_boxes()) {
             v.push(Element::new(Role::Text, "Programmfehler", self.ui_px(b.card)).key("prog-note").value(format!("{} {}", n.title, n.reason)));
@@ -43,6 +54,7 @@ impl App {
         v.extend(self.ui_feld());
         v.extend(self.ui_rewind());
         v.extend(self.ui_min_list());
+        v.extend(self.ui_tv_list());
         v.extend(self.ui_ws_ask());
         v.extend(self.ui_assist());
         v.extend(self.ui_dialogs());
@@ -72,6 +84,14 @@ impl App {
         // Typing starts with Ctrl+Alt+L as Georg's does (`ui_act`); the Bühne draws the address read-only.
         let at = if real(self.edit_field()) { self.edit_field() } else { self.buehne().map_or(self.edit_field(), |b| b.address) };
         g = g.child(Element::new(Role::Field, "Adresszeile", px(at)).key(ADDRESS_KEY).value(shown).state_if(State::Focused, editing).acts(&[Action::Type]));
+        // Wave 70 (TB): the TV item: its label is fritzd's state; the grey one's tooltip is a child.
+        if let (Some(r), Some(s)) = (c.tv, self.tv_shown()) {
+            let mut tv = press(Role::Button, "Fernseher", px(r), "tv").value(s.label).state_if(State::Expanded, self.tv.list_open);
+            if let Some(tip) = s.tip {
+                tv = tv.child(Element::new(Role::Text, "Hinweis", px(r)).key("tip").value(tip));
+            }
+            g = g.child(tv);
+        }
         if real(c.ring) {
             g = g.child(press(Role::Button, "Ring", px(c.ring), "ring"));
         }
@@ -109,9 +129,11 @@ impl App {
         g = g.child(list);
         if !c.fav_items.is_empty() {
             let mut favs = Element::new(Role::List, "Favoriten", px(c.favs.unwrap_or(c.top))).key("favs");
+            let shows = self.fav_shows();
             for (i, r) in c.fav_items.iter().enumerate() {
                 let a = self.desk.favourites.get(i).cloned().unwrap_or_default();
-                favs = favs.child(press(Role::Link, crate::chrome::fav_label(&a).to_string(), px(*r), format!("fav:{a}")).value(a));
+                let label = shows.get(i).map_or_else(|| a.clone(), |s| s.label.clone());
+                favs = favs.child(press(Role::Link, label, px(*r), format!("fav:{a}")).value(a));
             }
             g = g.child(favs);
         }
@@ -182,7 +204,7 @@ impl App {
         let mut g = Element::new(Role::Menu, "Kreismenü", self.ui_px(Rect { x: cx - 1, y: cy - 1, w: 2, h: 2 })).key("menu").state_if(State::Expanded, true);
         for (d, it) in m.items.iter().enumerate() {
             if let Some(it) = it {
-                let r = crate::menu::item_rect(d, t);
+                let r = crate::menu::item_box(d, it, t);
                 let at = self.ui_px(Rect { x: cx + r.x, y: cy + r.y, ..r });
                 g = g.child(press(Role::Menuitem, it.label, at, format!("item:{}", it.label)).state_if(State::Disabled, !it.enabled));
             }
@@ -280,15 +302,26 @@ impl App {
         Some(l)
     }
 
+    /// Wave 70 (TB): the TV item's open list of free times.
+    fn ui_tv_list(&self) -> Option<Element> {
+        let rows = self.tv_list_rects();
+        let first = *rows.first()?;
+        let mut l = Element::new(Role::Menu, "Fernseher freigeben", self.ui_px(first)).key("tvlist").state_if(State::Expanded, true);
+        for (i, r) in rows.iter().enumerate() {
+            l = l.child(press(Role::Menuitem, crate::tv::free_label(crate::tv::FREE[i]), self.ui_px(*r), format!("tvfree:{i}")));
+        }
+        Some(l)
+    }
+
     fn ui_ws_ask(&self) -> Option<Element> {
         let a = self.desk.ws_ask.as_ref()?;
         let (f, cancel, ok) = crate::page_confirm::boxes(self.area_full(), a.dialog.lines.len());
-        Some(self.ui_question(&a.dialog.title, &a.dialog.lines, f, ("Abbrechen", cancel), (&a.dialog.ok, ok), a.dialog.on_ok, "wsask"))
+        Some(self.ui_question(Question { title: &a.dialog.title, lines: &a.dialog.lines, frame: f, no: ("Abbrechen", cancel), yes: (&a.dialog.ok, ok), on_ok: a.dialog.on_ok }, "wsask"))
     }
 
-    /// A question with two buttons; `on_ok`: the keyboard's Enter would press the second.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn ui_question(&self, title: &str, lines: &[String], frame: Rect, no: (&str, Rect), yes: (&str, Rect), on_ok: bool, key: &str) -> Element {
+    /// A question with two buttons as the list shows it, under `key`.
+    pub(crate) fn ui_question(&self, q: Question, key: &str) -> Element {
+        let Question { title, lines, frame, no, yes, on_ok } = q;
         let mut d = Element::new(Role::Group, title, self.ui_px(frame)).key(key).state_if(State::Focused, true);
         if !lines.is_empty() {
             d = d.child(Element::new(Role::Text, "Text", self.ui_px(frame)).key("text").value(lines.join(" ")));
@@ -303,8 +336,13 @@ impl App {
         let i = &self.install;
         let mut v = Vec::new();
         if let Some(a) = &i.ask {
-            let (no, yes) = crate::install_draw::ask_buttons(full, a);
-            let mut q = self.ui_question(&a.title, std::slice::from_ref(&a.text), full, ("Nein", no), ("Ja", yes), a.on_yes, "install-ask");
+            let (no, yes, always) = crate::install_draw::ask_buttons(full, a);
+            let words = if a.perm { ("Nie", "Einmal") } else { ("Nein", "Ja") };
+            let mut q = self.ui_question(Question { title: &a.title, lines: std::slice::from_ref(&a.text), frame: full, no: (words.0, no), yes: (words.1, yes), on_ok: a.focus == crate::install_dialog::Btn::Yes }, "install-ask");
+            if let Some(r) = always {
+                // PM-3: a program's question has Immer too.
+                q = q.child(press(Role::Button, "Immer", self.ui_px(r), "always").state_if(State::Focused, a.focus == crate::install_dialog::Btn::Always).settles());
+            }
             q.confirm = true;
             v.push(q);
         }

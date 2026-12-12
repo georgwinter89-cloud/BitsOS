@@ -11,6 +11,9 @@ pub mod audio;
 pub mod block;
 pub mod display;
 pub mod net;
+mod run_state;
+
+pub use run_state::RunState;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

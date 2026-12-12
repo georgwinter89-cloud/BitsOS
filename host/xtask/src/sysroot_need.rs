@@ -18,7 +18,9 @@ pub fn needs_sysroot(root: &Path, script: &Path) -> bool {
 }
 
 fn scan(root: &Path, file: &Path, depth: u32) -> bool {
-    let Ok(text) = std::fs::read_to_string(file) else { return false };
+    // A sourced file that is not there names nothing; one that cannot be read counts the same (the script then runs
+    // without the sysroot and its SKIP is red), reported.
+    let Some(text) = crate::util::report_absent(std::fs::read_to_string(file), || format!("cannot read {}", file.display())) else { return false };
     if IMAGE_COMMANDS.iter().chain(SYSROOT_NAMES).any(|c| text.contains(c)) {
         return true;
     }
@@ -27,7 +29,7 @@ fn scan(root: &Path, file: &Path, depth: u32) -> bool {
 
 /// The file a `. "<path>"` or `source <path>` line reads: below `host/tests/` from the root when the path names
 /// that folder, else next to the script (`$HERE`, `$(dirname "$0")`).
-fn sourced(root: &Path, file: &Path, line: &str) -> Option<PathBuf> {
+pub(crate) fn sourced(root: &Path, file: &Path, line: &str) -> Option<PathBuf> {
     let l = line.trim_start();
     let rest = l.strip_prefix(". ").or_else(|| l.strip_prefix("source "))?;
     // The whole rest: `"$(dirname "$0")/lib.bash"` has a blank inside its quotes.
@@ -35,8 +37,17 @@ fn sourced(root: &Path, file: &Path, line: &str) -> Option<PathBuf> {
     if let Some(i) = word.find("host/tests/") {
         return Some(root.join(&word[i..]));
     }
+    let here = file.parent().unwrap_or(root);
+    // `$(dirname "$0")/../bt/lib.bash`: a library of another folder, from the script's folder.
+    if let Some((_, up)) = word.split_once("/../").filter(|(var, _)| var.starts_with('$')) {
+        let mut p = here.parent()?.to_path_buf();
+        for c in up.split('/') {
+            if c == ".." { p = p.parent()?.to_path_buf() } else { p.push(c) }
+        }
+        return (!up.contains('$')).then_some(p);
+    }
     let name = word.rsplit('/').next()?;
-    (!name.is_empty() && !name.contains('$')).then(|| file.parent().unwrap_or(root).join(name))
+    (!name.is_empty() && !name.contains('$')).then(|| here.join(name))
 }
 
 #[cfg(test)]
@@ -62,6 +73,7 @@ mod tests {
         w("host/tests/wy/lib.bash", "build() { cargo xtask image \"$@\"; }\n");
         w("host/tests/wy/4-here.sh", ". \"$(dirname \"$0\")/lib.bash\"\nbuild\n");
         w("host/tests/wy/5-none.sh", ". \"$HERE/missing.bash\"\necho\n");
+        w("host/tests/wy/7-other.sh", ". \"$(dirname \"$0\")/../mcp/lib.bash\"\nboot a\n");
         w("host/tests/wy/6-cc.sh", "[ -f \"${V2_SYSROOT:-x}/usr/lib/libc.a\" ] || { echo SKIP; exit 0; }\n");
         let n = |p: &str| needs_sysroot(&d, &d.join(p));
         assert!(n("host/tests/wy/1-boot.sh"));
@@ -69,6 +81,7 @@ mod tests {
         assert!(n("host/tests/wy/3-lib.sh"), "through a library below host/tests");
         assert!(n("host/tests/wy/4-here.sh"), "through a library next to the script");
         assert!(!n("host/tests/wy/5-none.sh"));
+        assert!(n("host/tests/wy/7-other.sh"), "through a library of another folder");
         assert!(n("host/tests/wy/6-cc.sh"), "builds against the sysroot");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -87,5 +100,19 @@ mod tests {
         for s in ["ul/20-busybox-linux", "freeze/10-freeze", "dr/20-radv"] {
             assert!(needs_sysroot(&root, &root.join(format!("host/tests/{s}.sh"))), "{s}");
         }
+    }
+
+    /// Outcome 3: a script that cannot be read needs nothing, as always (bash then fails on it, red), and says why.
+    #[test]
+    fn an_unreadable_script_is_reported() {
+        let d = tree().join("shut");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.sh"), "cargo xtask image --name x\n").unwrap();
+        crate::util::unreadable(&d.join("a.sh"));
+        crate::util::take_warnings();
+        assert!(!needs_sysroot(&d, &d.join("a.sh")));
+        assert!(crate::util::take_warnings().iter().any(|w| w.contains("a.sh")));
+        assert!(!needs_sysroot(&d, &d.join("gone.sh")));
+        assert!(crate::util::take_warnings().is_empty(), "a sourced file that is not there names nothing");
     }
 }

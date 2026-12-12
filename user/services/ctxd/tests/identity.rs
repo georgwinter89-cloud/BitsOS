@@ -4,7 +4,7 @@
 mod common;
 use common::*;
 use ctxd::config::{Config, RootCfg};
-use ctxd::engine::{Caller, Engine, EngineOpts};
+use ctxd::engine::{Caller, Engine, EngineOpts, Worker};
 use serde_json::json;
 
 #[test]
@@ -18,7 +18,7 @@ fn rename_change_delete() {
     let mut cfg = Config::default();
     cfg.context.roots = vec![RootCfg { path: root.clone(), private: false }];
     cfg.context.embedder.kind = "fake".into();
-    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker_exe: None }).unwrap();
+    let e = Engine::open(cfg.context, &d.join("data"), EngineOpts { worker: Worker::InProcess }).unwrap();
     let g1 = e.index_now().unwrap().generation.unwrap();
     let id_of = |e: &Engine, name: &str| {
         let g = e.generation().unwrap();
@@ -86,7 +86,7 @@ fn engine(d: &std::path::Path, root: &std::path::Path) -> Engine {
     let mut cfg = Config::default();
     cfg.context.roots = vec![RootCfg { path: root.to_path_buf(), private: false }];
     cfg.context.embedder.kind = "fake".into();
-    Engine::open(cfg.context, &d.join("data"), EngineOpts { worker_exe: None }).unwrap()
+    Engine::open(cfg.context, &d.join("data"), EngineOpts { worker: Worker::InProcess }).unwrap()
 }
 
 fn top_path(e: &Engine, q: &str) -> Option<String> {

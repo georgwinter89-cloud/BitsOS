@@ -65,12 +65,8 @@ pub const GREP: &str = "text_suchen";
 pub const FETCH: &str = "web_holen";
 pub const DELETE: &str = super::permit::DELETE_TOOL;
 
-/// The native tools a helper with tools of its own has its own equivalents of (HELPER.md version 5: it may
-/// leave these out of what it hands its model). `loeschen` is not among them: it asks and keeps the trash.
-pub const EQUIVALENTS: [&str; 9] = [COMMAND, OUTPUT, END, READ, WRITE, EDIT, FIND, GREP, FETCH];
-
 fn spec(name: &str, class: Class, description: &str, schema: &str) -> ToolSpec {
-    ToolSpec { name: name.into(), description: description.into(), schema: json::parse(schema).unwrap_or_else(|_| Json::obj()), class }
+    ToolSpec { name: name.into(), description: description.into(), schema: json::parse(schema).expect("the schema texts are constants of this file, and JSON"), class }
 }
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -121,7 +117,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             FETCH,
             Class::Other,
-            "Fetches a web page (http or https) and answers it as plain text (a page's markup is taken out), capped.",
+            "Fetches a web page (http or https) and answers it as plain text (a page's markup is taken out), capped. Redirects are followed on the same host only, never from https to http; another one is answered with its address, which is fetched by a new call.",
             r#"{"type":"object","properties":{"url":{"type":"string"}},"required":["url"],"additionalProperties":false}"#,
         ),
         spec(

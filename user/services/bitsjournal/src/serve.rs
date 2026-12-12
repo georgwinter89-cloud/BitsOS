@@ -32,6 +32,11 @@ const READ_BUF: usize = 256 << 10;
 pub const PENDING_MAX: usize = 32 * BLOCK_RAW;
 const RETAIN_EVERY: Duration = Duration::from_secs(3600);
 const SETTINGS_EVERY: Duration = Duration::from_secs(60);
+/// Europe/Berlin's standard offset (minutes east of UTC): local times before the kernel named its zone.
+pub const DEFAULT_OFF_MIN: i32 = 60;
+
+/// What the settings said at their last read: the reason defaults hold, and the keys of another type.
+type SaidSettings = (Option<String>, Vec<String>);
 
 /// How far this boot is kept (written to `<dir>/state` after each block; a restart in the same boot skips what
 /// is below). Not fsynced: after a power cut the boot changed anyway.
@@ -138,6 +143,10 @@ pub struct Journal {
     pub metrics_s: u64,
     pub lines: u64,
     pub skipped: u64,
+    /// Lines of the node the parser does not understand (also in `skipped`).
+    pub unparsed: u64,
+    /// The state file could not be written at the last flush (said once until it can again).
+    said_state: bool,
     pub raw_bytes: u64,
     /// A new segment was begun since the retention rules last ran.
     pub rotated: bool,
@@ -145,9 +154,9 @@ pub struct Journal {
 
 impl Journal {
     pub fn open(dir: &Path, s: &Settings) -> Journal {
-        let state = fs::read_to_string(dir.join("state")).ok().and_then(|t| State::parse(&t)).unwrap_or_default();
+        let state = read_state(dir);
         // Europe/Berlin's standard offset until the kernel names the zone.
-        let off = if state.boot != 0 { state.off_min } else { 60 };
+        let off = if state.boot != 0 { state.off_min } else { DEFAULT_OFF_MIN };
         Journal {
             dir: dir.to_path_buf(),
             writer: Writer::new(dir, s.seg_max()),
@@ -162,6 +171,8 @@ impl Journal {
             metrics_s: s.metrics_s,
             lines: 0,
             skipped: 0,
+            unparsed: 0,
+            said_state: false,
             raw_bytes: 0,
             rotated: false,
         }
@@ -182,6 +193,7 @@ impl Journal {
     pub fn feed(&mut self, l: &str) {
         let Some(it) = line::parse(l) else {
             self.skipped += 1;
+            self.unparsed += 1;
             return;
         };
         let st = &mut self.state;
@@ -262,6 +274,7 @@ impl Journal {
                 self.keep(m);
             }
         }
+        // Poisoned only by a panic, which its message reported.
         let lines: Vec<(u64, String)> = self.pending.lock().map(|p| p.clone()).unwrap_or_default();
         if !lines.is_empty() {
             let mut i = 0;
@@ -281,8 +294,13 @@ impl Journal {
                 i = j;
             }
             let tmp = self.dir.join("state.tmp");
-            if fs::write(&tmp, self.state.to_text()).is_ok() {
-                let _ = fs::rename(&tmp, self.dir.join("state"));
+            match fs::write(&tmp, self.state.to_text()).and_then(|()| fs::rename(&tmp, self.dir.join("state"))) {
+                Ok(()) => self.said_state = false,
+                Err(e) if !self.said_state => {
+                    log_warn(&format!("state.write_failed: {e}; after a restart in this boot lines may be kept twice"));
+                    self.said_state = true;
+                }
+                Err(_) => {}
             }
         }
         self.pending_bytes = 0;
@@ -308,7 +326,10 @@ pub fn tools() -> Vec<Tool> {
 
 /// `kind: status`: the journal's files and settings (the desk's size check over MCP).
 pub fn status(dir: &Path, pending: usize, off_min: i32, s: &Settings) -> String {
-    let segs = store::segments(dir).unwrap_or_default();
+    let segs = store::segments(dir).unwrap_or_else(|e| {
+        log_warn(&format!("status.segments_unreadable: {}: {e}; shown as none", dir.display()));
+        Vec::new()
+    });
     let bytes: u64 = segs.iter().map(|g| g.bytes).sum();
     let oldest = segs.first().map_or(0, |g| g.start_s * 1000);
     let newest = segs.last().map_or(0, |g| g.mtime_s * 1000);
@@ -328,12 +349,14 @@ pub fn status(dir: &Path, pending: usize, off_min: i32, s: &Settings) -> String 
 pub fn answer(dir: &Path, pending: &Pending, off_min: i32, args: &Json) -> Reply {
     if args.get("kind").and_then(Json::as_str) == Some("status") {
         let n = pending.lock().map_or(0, |p| p.len());
+        // Why defaults hold and values of another type are said by the service's own reads.
         return Reply::text(status(dir, n, off_min, &settings::load(settings::SOCKET).0));
     }
     let q = match query::Query::from_json(args, now_ms()) {
         Ok(q) => q,
         Err(e) => return Reply::bad_argument(e),
     };
+    // Poisoned only by a panic, which its message reported.
     let p = pending.lock().map(|p| p.clone()).unwrap_or_default();
     match q.kind {
         query::Kind::Events => Reply::text(query::events(&q, dir, &p, off_min)),
@@ -367,7 +390,14 @@ fn mcp_loop(dir: PathBuf, pending: Pending, off: Arc<AtomicI32>) {
 fn wait_data() -> bool {
     let mut said = String::new();
     loop {
-        match crate::data_state(fs::read_to_string(crate::DATA_STATE).ok().as_deref()) {
+        let (state, unread) = crate::read_data_state();
+        if let Some(e) = unread
+            && e != said
+        {
+            log_warn(&format!("data_state.unreadable: {e}; the journal waits"));
+            said = e;
+        }
+        match state {
             crate::DataState::Ready => return true,
             crate::DataState::Pending => std::thread::sleep(Duration::from_secs(1)),
             crate::DataState::Never(why) => {
@@ -385,6 +415,52 @@ fn prepare(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir)?;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+/// The state of the current boot as the last run left it. No file is the journal's first start; a file that
+/// cannot be read or parsed is said and the counters start at 0 (decision for Georg, cleanup-survey.md: a broken
+/// file is overwritten at the next flush and a restart in the same boot keeps its lines again).
+fn read_state(dir: &Path) -> State {
+    let p = dir.join("state");
+    match fs::read_to_string(&p) {
+        Ok(t) => State::parse(&t).unwrap_or_else(|| {
+            log_warn(&format!("state.unparsed: {}: {:?}; the counters start at 0", p.display(), t.trim()));
+            State::default()
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
+        Err(e) => {
+            log_warn(&format!("state.unreadable: {}: {e}; the counters start at 0", p.display()));
+            State::default()
+        }
+    }
+}
+
+/// `ack`, its failure said once until one succeeds again (`said`): the kernel then does not know how far the
+/// journal is durable, and a Reload does not wait for it.
+fn ack_said(node: &mut fs::File, next: u64, said: &mut bool) {
+    match ack(node, next) {
+        Ok(()) => *said = false,
+        Err(e) if !*said => {
+            log_warn(&format!("node.ack_failed: {NODE}: {e}"));
+            *said = true;
+        }
+        Err(_) => {}
+    }
+}
+
+/// The settings read again: the reason defaults hold and values of another type, each said when it changes.
+fn reload_settings(said: &mut SaidSettings) -> Settings {
+    let (s, note, bad) = settings::load(settings::SOCKET);
+    if note != said.0 {
+        log(&format!("settings: {}", note.as_deref().map_or_else(|| "read".to_string(), |w| format!("defaults ({w})"))));
+    }
+    if bad != said.1 {
+        for b in &bad {
+            log_warn(&format!("settings.bad_value: {b}"));
+        }
+    }
+    *said = (note, bad);
+    s
 }
 
 fn retain(j: &Journal, s: &Settings) {
@@ -405,32 +481,16 @@ fn ack(node: &mut fs::File, next: u64) -> io::Result<()> {
 
 /// The service; `once`: one pass over what the node has now, then exit (tests).
 pub fn serve(once: bool) -> i32 {
-    wait_data();
-    let dir = PathBuf::from(DIR);
-    if let Err(e) = prepare(&dir) {
-        log_warn(&format!("cannot make {DIR}: {e}"));
-        return 1;
-    }
-    let (mut s, why) = settings::load(settings::SOCKET);
-    if let Some(w) = why {
-        log(&format!("settings: defaults ({w})"));
-    }
-    let mut j = Journal::open(&dir, &s);
-    retain(&j, &s);
-    {
-        let (d, p, o) = (dir.clone(), j.pending.clone(), j.off_min.clone());
-        if !once {
-            std::thread::Builder::new().name("journal-mcp".into()).spawn(move || mcp_loop(d, p, o)).ok();
-        }
-    }
-    log(&format!("keeping {NODE} in {DIR} (journal.keep_days={}, journal.max_mb={}, metrics every {} s)", s.keep_days, s.max_mb, s.metrics_s));
+    let (mut j, mut s, said_settings) = match start(once) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
     let mut buf = vec![0u8; READ_BUF];
-    let (mut last_retain, mut last_settings) = (Instant::now(), Instant::now());
-    let mut said_write = false;
-    'open: loop {
+    let mut t = Ticks { last_retain: Instant::now(), last_settings: Instant::now(), said_write: false, said_ack: false, said_unparsed: false, said_settings };
+    loop {
         if !s.enabled {
             std::thread::sleep(SETTINGS_EVERY);
-            s = settings::load(settings::SOCKET).0;
+            s = reload_settings(&mut t.said_settings);
             continue;
         }
         let mut node = match OpenOptions::new().read(true).write(true).open(NODE) {
@@ -442,85 +502,148 @@ pub fn serve(once: bool) -> i32 {
             }
         };
         // The first ack attaches us: from now on a Reload waits for the journal.
-        let _ = ack(&mut node, 0);
-        let mut said_full = false;
-        loop {
-            if j.full() {
-                // Writing fails and memory holds PENDING_MAX: retry the write without reading on.
-                match j.flush(now_ms() / 1000) {
-                    Ok(ack_to) => {
-                        log(&format!("the journal writes again ({} lines kept while it could not)", j.lines));
-                        (said_full, said_write) = (false, false);
-                        let _ = ack(&mut node, ack_to);
-                    }
-                    Err(e) => {
-                        if !said_full {
-                            log_warn(&format!("writing the journal: {e}; {PENDING_MAX} bytes wait in memory: not reading on (the kernel reports what is lost)"));
-                            said_full = true;
-                        }
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
+        ack_said(&mut node, 0, &mut t.said_ack);
+        match read_loop(&mut j, &mut s, &mut t, &mut node, &mut buf, once) {
+            Next::Reopen => {}
+            Next::Exit(code) => return code,
+        }
+    }
+}
+
+/// What the read loop keeps across its turns and across a new open of the node: when retention and the
+/// settings last ran, and which failures were said already.
+struct Ticks {
+    last_retain: Instant,
+    last_settings: Instant,
+    said_write: bool,
+    said_ack: bool,
+    said_unparsed: bool,
+    said_settings: SaidSettings,
+}
+
+/// How the read loop ended: open the node again, or end the service.
+enum Next {
+    Reopen,
+    Exit(i32),
+}
+
+/// Waits for /data, makes the folder, reads the settings, opens the journal, applies retention once and starts
+/// the MCP thread. Err: the exit code.
+fn start(once: bool) -> Result<(Journal, Settings, SaidSettings), i32> {
+    wait_data();
+    let dir = PathBuf::from(DIR);
+    if let Err(e) = prepare(&dir) {
+        log_warn(&format!("cannot make {DIR}: {e}"));
+        return Err(1);
+    }
+    let mut said_settings = (None, Vec::new());
+    let s = reload_settings(&mut said_settings);
+    let j = Journal::open(&dir, &s);
+    retain(&j, &s);
+    {
+        let (d, p, o) = (dir.clone(), j.pending.clone(), j.off_min.clone());
+        if !once {
+            // decision for Georg, cleanup-survey.md: without this thread the journal runs without its MCP tool
+            // and nothing says so.
+            std::thread::Builder::new().name("journal-mcp".into()).spawn(move || mcp_loop(d, p, o)).ok();
+        }
+    }
+    log(&format!("keeping {NODE} in {DIR} (journal.keep_days={}, journal.max_mb={}, metrics every {} s)", s.keep_days, s.max_mb, s.metrics_s));
+    Ok((j, s, said_settings))
+}
+
+/// Reads the open node until it must be opened again (a read error, the journal switched off) or the one pass
+/// of `once` is through: lines into the journal, flushes and acks, the settings and retention on their ticks.
+fn read_loop(j: &mut Journal, s: &mut Settings, t: &mut Ticks, node: &mut fs::File, buf: &mut [u8], once: bool) -> Next {
+    let mut said_full = false;
+    loop {
+        if j.full() {
+            // Writing fails and memory holds PENDING_MAX: retry the write without reading on.
+            match j.flush(now_ms() / 1000) {
+                Ok(ack_to) => {
+                    log(&format!("the journal writes again ({} lines kept while it could not)", j.lines));
+                    (said_full, t.said_write) = (false, false);
+                    ack_said(node, ack_to, &mut t.said_ack);
                 }
-                continue;
-            }
-            let n = match node.read(&mut buf) {
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    log_warn(&format!("reading {NODE}: {e}; opening it again"));
+                    if !said_full {
+                        log_warn(&format!("writing the journal: {e}; {PENDING_MAX} bytes wait in memory: not reading on (the kernel reports what is lost)"));
+                        said_full = true;
+                    }
                     std::thread::sleep(Duration::from_secs(1));
-                    continue 'open;
-                }
-            };
-            let text = String::from_utf8_lossy(&buf[..n]);
-            for l in text.lines() {
-                j.feed(l);
-            }
-            if j.due() || (once && n == 0) {
-                match j.flush(now_ms() / 1000) {
-                    Ok(ack_to) => {
-                        said_write = false;
-                        let _ = ack(&mut node, ack_to);
-                        if std::mem::take(&mut j.rotated) {
-                            retain(&j, &s);
-                        }
-                    }
-                    Err(e) => {
-                        if !said_write {
-                            log_warn(&format!("writing the journal: {e} (kept in memory, retrying)"));
-                            said_write = true;
-                        }
-                        std::thread::sleep(Duration::from_secs(1));
-                    }
                 }
             }
-            if once && text.starts_with("I ") {
-                let _ = j.flush(now_ms() / 1000).map(|a| ack(&mut node, a));
-                return 0;
+            continue;
+        }
+        let n = match node.read(buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                log_warn(&format!("reading {NODE}: {e}; opening it again"));
+                std::thread::sleep(Duration::from_secs(1));
+                return Next::Reopen;
             }
-            if last_settings.elapsed() >= SETTINGS_EVERY {
-                last_settings = Instant::now();
-                let (ns, _) = settings::load(settings::SOCKET);
-                if ns != s {
-                    log(&format!("settings: journal.enabled={} keep_days={} max_mb={} metrics_s={}", ns.enabled, ns.keep_days, ns.max_mb, ns.metrics_s));
-                    j.writer.seg_max = ns.seg_max();
-                    j.metrics_s = ns.metrics_s;
-                    let shrink = ns.keep_days < s.keep_days || ns.max_mb < s.max_mb;
-                    s = ns;
-                    if shrink {
-                        retain(&j, &s);
-                    }
-                    if !s.enabled {
-                        let _ = j.flush(now_ms() / 1000);
-                        log("journal.enabled=false: not keeping new events");
-                        continue 'open;
+        };
+        let text = String::from_utf8_lossy(&buf[..n]);
+        let unparsed = j.unparsed;
+        for l in text.lines() {
+            j.feed(l);
+        }
+        // Said once per change: a kernel that writes a line this parser does not know does it every read.
+        let now_unparsed = j.unparsed > unparsed;
+        if now_unparsed && !t.said_unparsed {
+            log_warn(&format!("node.bad_lines: {} lines of {NODE} not understood, left out", j.unparsed - unparsed));
+        }
+        t.said_unparsed = now_unparsed;
+        if j.due() || (once && n == 0) {
+            match j.flush(now_ms() / 1000) {
+                Ok(ack_to) => {
+                    t.said_write = false;
+                    ack_said(node, ack_to, &mut t.said_ack);
+                    if std::mem::take(&mut j.rotated) {
+                        retain(j, s);
                     }
                 }
+                Err(e) => {
+                    if !t.said_write {
+                        log_warn(&format!("writing the journal: {e} (kept in memory, retrying)"));
+                        t.said_write = true;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
             }
-            if last_retain.elapsed() >= RETAIN_EVERY {
-                last_retain = Instant::now();
-                retain(&j, &s);
+        }
+        if once && text.starts_with("I ") {
+            match j.flush(now_ms() / 1000) {
+                Ok(a) => ack_said(node, a, &mut t.said_ack),
+                Err(e) => log_warn(&format!("writing the journal: {e}; the last lines are lost")),
             }
+            return Next::Exit(0);
+        }
+        if t.last_settings.elapsed() >= SETTINGS_EVERY {
+            t.last_settings = Instant::now();
+            let ns = reload_settings(&mut t.said_settings);
+            if ns != *s {
+                log(&format!("settings: journal.enabled={} keep_days={} max_mb={} metrics_s={}", ns.enabled, ns.keep_days, ns.max_mb, ns.metrics_s));
+                j.writer.seg_max = ns.seg_max();
+                j.metrics_s = ns.metrics_s;
+                let shrink = ns.keep_days < s.keep_days || ns.max_mb < s.max_mb;
+                *s = ns;
+                if shrink {
+                    retain(j, s);
+                }
+                if !s.enabled {
+                    if let Err(e) = j.flush(now_ms() / 1000) {
+                        log_warn(&format!("writing the journal: {e}; {} bytes kept in memory", j.pending_bytes));
+                    }
+                    log("journal.enabled=false: not keeping new events");
+                    return Next::Reopen;
+                }
+            }
+        }
+        if t.last_retain.elapsed() >= RETAIN_EVERY {
+            t.last_retain = Instant::now();
+            retain(j, s);
         }
     }
 }
@@ -542,6 +665,21 @@ mod tests {
         assert_eq!(State::parse(&st.to_text()), Some(st));
         assert_eq!(State::parse("boot zz seq 1 round 2 trace "), None);
         assert_eq!(State::parse("boot 1 seq 1 round 2 trace ").map(|s| s.trace.len()), Some(0));
+    }
+
+    #[test]
+    fn a_broken_state_file_starts_at_zero_and_unknown_lines_are_counted() {
+        let d = tmp("broken-state");
+        fs::write(d.join("state"), "boot zz\n").unwrap();
+        let mut j = Journal::open(&d, &Settings::default());
+        assert_eq!(j.state, State::default(), "the counters start at 0 as before");
+        j.feed("Q what is this");
+        j.feed(&ev(0, "t.a"));
+        assert_eq!((j.unparsed, j.skipped, j.lines), (1, 1, 1));
+        fs::remove_file(d.join("state")).unwrap();
+        fs::create_dir(d.join("state")).unwrap();
+        assert_eq!(Journal::open(&d, &Settings::default()).state, State::default(), "an unreadable one too");
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

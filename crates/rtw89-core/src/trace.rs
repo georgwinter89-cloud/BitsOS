@@ -147,11 +147,6 @@ impl Op {
         })
     }
 
-    /// Whether the op is a line of the register trace (the fake's own ops are not)
-    pub fn traced(&self) -> bool {
-        (self.kind as u8) <= OpKind::Now as u8
-    }
-
     /// The line of bringup-golden.txt: `rd32 0x000003F0 0x00000000 0x00000000`
     pub fn line(&self) -> String {
         use OpKind::*;

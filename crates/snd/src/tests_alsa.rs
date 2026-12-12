@@ -117,7 +117,7 @@ fn hw_params_choose_as_linux() {
     }
     assert!(p.iv(params::BUFFER_SIZE).single() && p.iv(params::PERIOD_SIZE).single());
     assert_eq!(p.msbits, 16);
-    // Cobalt's 512-frame request on FLOAT_LE: buffer and period as set; msbits 16 (the mixer is 16-bit).
+    // A player's 512-frame request on FLOAT_LE: buffer and period as set; msbits 16 (the mixer is 16-bit).
     let mut p = HwParams::decode(&testkit::hw(FORMAT_FLOAT_LE, 48000, 2, 0, 4096));
     constraints().hw_params(&mut p).unwrap();
     assert_eq!(p.get(params::BUFFER_SIZE), 4096);
@@ -426,10 +426,11 @@ fn pcm_formats_and_faults() {
     assert_eq!(t.status().appl, 3);
 }
 
-/// Cobalt's ALSA sink (starboard/shared/alsa: FLOAT_LE, buffer near 8192, avail_min 512, start 1024, silence
-/// threshold 256; it writes 512 frames whenever snd_pcm_delay < `min_delay` (2048), else sleeps 5333 us) on the
-/// mixer, both woken late by up to `jitter_us` as threads under load are: the XRUNs in `total_ms` of playback.
-fn cobalt_xruns(latency_ms: u32, min_delay: i64, total_ms: u64, jitter_us: u64) -> u32 {
+/// A player's fixed-period ALSA sink (as YouTube's TV client writes: FLOAT_LE, buffer near 8192, avail_min 512,
+/// start 1024, silence threshold 256; it writes 512 frames whenever snd_pcm_delay < `min_delay` (2048), else sleeps
+/// 5333 us) on the mixer, both woken late by up to `jitter_us` as threads under load are: the XRUNs in `total_ms` of
+/// playback.
+fn fixed_period_xruns(latency_ms: u32, min_delay: i64, total_ms: u64, jitter_us: u64) -> u32 {
     let sh = Arc::new(Shared::new());
     let mut core = Core::new(NoOut, sh.clone(), Config::latency_ms(latency_ms));
     let (f, m) = stream(Arc::new(HostCard(sh.clone())), 0);
@@ -473,13 +474,15 @@ fn cobalt_xruns(latency_ms: u32, min_delay: i64, total_ms: u64, jitter_us: u64) 
     xruns
 }
 
+/// SN-7: a player that keeps a fixed delay gets no XRUN in two minutes at any mixer latency and wake-up jitter; a
+/// mixer that took a whole lead from the ring at once (the delay counting its queue) starves it.
 #[test]
-fn cobalt_sink_policy() {
+fn fixed_period_sink_policy() {
     // Two minutes of playback each, as SN-7 asks. Before SN-7 the mixer took a whole lead from the ring at once
-    // while Cobalt's delay counted the mixer's queue: 1,324 XRUNs in a QEMU session at 40 ms.
-    let x = |lat, keep, jit| cobalt_xruns(lat, keep, 120_000, jit);
+    // while the player's delay counted the mixer's queue: 1,324 XRUNs in a QEMU session at 40 ms.
+    let x = |lat, keep, jit| fixed_period_xruns(lat, keep, 120_000, jit);
     let r = [x(40, 2048, 0), x(40, 2048, 3000), x(20, 2048, 3000), x(40, 4096, 3000), x(40, 1536, 3000), x(5, 2048, 0)];
-    std::println!("cobalt policy: XRUNs in 120 s: 40 ms {} / jitter 3 ms {}, 20 ms {}, 40 ms 4096 kept {}, 40 ms 1536 kept {}, 5 ms {}", r[0], r[1], r[2], r[3], r[4], r[5]);
+    std::println!("fixed-period sink: XRUNs in 120 s: 40 ms {} / jitter 3 ms {}, 20 ms {}, 40 ms 4096 kept {}, 40 ms 1536 kept {}, 5 ms {}", r[0], r[1], r[2], r[3], r[4], r[5]);
     assert_eq!(r, [0; 6]);
 }
 

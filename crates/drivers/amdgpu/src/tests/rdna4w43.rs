@@ -62,7 +62,7 @@ fn one_run_from_a_cold_card_through_the_rungs_equals_linux_in_one_go() {
     let l = s.layout.clone().unwrap();
     let compared = chainseq::equal(&done, &regs(&rig), &l, s.bump.as_ref(), s.mes.kiq, s.sdma.bound).unwrap_or_else(|e| panic!("{e}"));
     let lines: Vec<(&str, usize)> = compared.iter().map(|(name, lines, _)| (*name, *lines)).collect();
-    assert_eq!(lines, [("nbif", 8), ("mmhub", 175), ("ih", 47), ("psp-boot", 47), ("psp-ring", 100), ("smu", 741), ("gc-boot", 41), ("gc-hub", 168), ("gc-cp", 135), ("mes", 64), ("gc-ring", 26), ("sdma", 68)]);
+    assert_eq!(lines, [("nbif", 8), ("mmhub", 175), ("ih", 47), ("psp-boot", 47), ("psp-ring", 100), ("smu", 741), ("dmub", 88), ("gc-boot", 41), ("gc-hub", 168), ("gc-cp", 135), ("mes", 64), ("gc-ring", 26), ("sdma", 68)]);
     // Each stage said so itself, and the rungs' call holds what the trace has of it: the two flushes through MES.
     for (d, section) in done.iter().filter(|d| WAVE.contains(&d.stage)).zip(["smu", "gc-boot", "gc-hub", "gc-cp", "sdma"]) {
         assert_eq!(d.lines.last().unwrap(), &std::format!("linuxseq {section}: equal"), "{:?}", d.stage);
@@ -113,7 +113,7 @@ fn no_graphics_register_takes_a_write_before_the_features_are_on_and_the_autoloa
     all_refused(&mut early, "the features without the autoload");
     // The driver's side, on the card before `pmfw`: each later stage of the wave is refused before any access,
     // and names the stage that must pass first.
-    for (stage, needs) in [(Stage::GcBoot, "pmfw"), (Stage::GcHub, "gcboot"), (Stage::GcCp, "gchub"), (Stage::Mes, "gccp"), (Stage::MesQ, "mes"), (Stage::GcRing, "mesq"), (Stage::Sdma, "gcring"), (Stage::SdmaTest, ""), (Stage::RingTest, "")] {
+    for (stage, needs) in [(Stage::Dmub, "pmfw"), (Stage::GcBoot, "dmub"), (Stage::GcHub, "gcboot"), (Stage::GcCp, "gchub"), (Stage::Mes, "gccp"), (Stage::MesQ, "mes"), (Stage::GcRing, "mesq"), (Stage::Sdma, "gcring"), (Stage::SdmaTest, ""), (Stage::RingTest, "")] {
         let writes = m.writes.len();
         let (d, back) = rig.run(&mut s, stage, m, &mut Stick::full());
         m = back;
@@ -261,9 +261,9 @@ fn the_reservations_hold_across_all_items_and_the_rungs_give_back_what_they_took
     let (mut s, m, _) = up(&rig);
     let l = s.layout.clone().unwrap();
     let names = |s: &Session| -> Vec<&'static str> { s.bump.as_ref().unwrap().taken.iter().map(|t| t.0).collect() };
-    assert_eq!(names(&s), ["GART table", "default page", "the PMFW's tools table", "the PMFW's driver table", "the clear-state buffer", "MES resource_1 pages"]);
+    assert_eq!(names(&s), ["GART table", "default page", "the PMFW's tools table", "the PMFW's driver table", "the DMUB's memory", "the clear-state buffer", "MES resource_1 pages"]);
     let (taken, bound) = (s.bump.as_ref().unwrap().taken.clone(), s.nb.gart.as_ref().unwrap().bound.clone());
-    // While the rungs run their range is the manager's seventh: taken before the guard exists, listed by it.
+    // While the rungs run their range is the manager's eighth: taken before the guard exists, listed by it.
     let range = sdmarungs::take_vram(&mut s).unwrap();
     assert_eq!(names(&s).last(), Some(&"SDMA test ranges"));
     let bump = s.bump.as_ref().unwrap();
@@ -276,13 +276,13 @@ fn the_reservations_hold_across_all_items_and_the_rungs_give_back_what_they_took
             assert!(!overlap(&a.1, &b.1), "{} {:x?} lies over {} {:x?}", a.0, a.1, b.0, b.1);
         }
     }
-    assert_eq!((range.start, range.end - range.start), (l.mc(bump.taken[6].1.start), sdmarungs::VRAM_BYTES));
+    assert_eq!((range.start, range.end - range.start), (l.mc(bump.taken[7].1.start), sdmarungs::VRAM_BYTES));
     // What the card was told lies where the manager says: the hub's table and default page, the PMFW's tables.
     let (tools, driver) = s.pmfw.tables.clone().unwrap();
     assert_eq!(m.nb.vram_held().iter().map(|h| h.1.clone()).collect::<Vec<_>>(), [taken[0].1.clone(), taken[1].1.clone()]);
     assert_eq!((taken[2].1.clone(), taken[3].1.clone()), (tools, driver));
     // The GART's address space: the IH's one bind, MES's and the engines' behind it.
-    assert_eq!(bound.iter().map(|b| (b.0, b.1, b.2.len())).collect::<Vec<_>>(), [("IH rings", 1, 129), ("MES rings, MQDs and the kernel queues", 130, 38), ("SDMA rings", 168, 6)]);
+    assert_eq!(bound.iter().map(|b| (b.0, b.1, b.2.len())).collect::<Vec<_>>(), [("the gfx queue's work area", 1, 1), ("IH rings", 2, 129), ("MES rings, MQDs and the kernel queues", 131, 57), ("SDMA rings", 188, 6)]);
     // The rungs pass and give back: the manager and the GART hold what they held after `sdma`, twice over.
     let mut m = m;
     for _ in 0..2 {
@@ -314,10 +314,11 @@ fn a_second_fw_is_refused_once_the_engines_ran() {
     s.sdma = crate::rdna4::sdmastage::State::new();
     let (d, mut m) = rig.run(&mut s, Stage::Fw, m, &mut Stick::full());
     assert!(!d.pass && d.trail.is_empty() && m.refused.is_empty() && d.line.contains("der Planer der Karte wurde in diesem Start schon gestartet"), "{}", d.line);
-    // The model: a session that forgot MES and the command processor too, on a card whose MES was halted as a Reload halts it, switches GFXHUB
+    // The model: a session that forgot MES, the command processor and the DMUB's start (wave 46) too, on a card whose MES was halted as a Reload halts it, switches GFXHUB
     // off as HB's item does, sends the SMU's image, and the card refuses it while a ring is on.
     s.mes = crate::rdna4::messtage::State::new();
     s.cp = crate::rdna4::cpstage::State::new();
+    s.dmub = crate::rdna4::dmubstage::State::new();
     let cntl = n(&rig).byte(rdna4_core::mes12::CP_MES_CNTL).unwrap();
     let v = m.reg_read(cntl).unwrap();
     took(&mut m, cntl, rdna4_core::mes12::halted(v));
@@ -337,7 +338,7 @@ fn a_second_fw_is_refused_once_the_engines_ran() {
     let v = m.reg_read(cntl).unwrap();
     took(&mut m, cntl, rdna4_core::mes12::halted(v));
     (s.sdma, s.mes) = (crate::rdna4::sdmastage::State::new(), crate::rdna4::messtage::State::new());
-    s.cp = crate::rdna4::cpstage::State::new();
+    (s.cp, s.dmub) = (crate::rdna4::cpstage::State::new(), crate::rdna4::dmubstage::State::new());
     let (d, m) = rig.run(&mut s, Stage::Fw, m, &mut Stick::full());
     assert!(d.pass && m.refused.is_empty() && !m.gc_powered(), "{} {:?}", d.line, m.refused);
 }

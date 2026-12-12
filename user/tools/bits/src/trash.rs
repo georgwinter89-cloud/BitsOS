@@ -41,7 +41,10 @@ pub fn mounts() -> Vec<String> {
     if let Ok(m) = std::env::var("BITS_PAPIERKORB_MOUNTS") {
         return m.split(':').filter(|s| !s.is_empty()).map(str::to_string).collect();
     }
-    let text = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let text = std::fs::read_to_string("/proc/mounts").unwrap_or_else(|e| {
+        crate::report_io("mounts.failed", Path::new("/proc/mounts"), &e);
+        String::new()
+    });
     let mut v: Vec<String> = text
         .lines()
         .filter_map(|l| {
@@ -57,9 +60,34 @@ pub fn mounts() -> Vec<String> {
 
 fn size(p: &Path) -> u64 {
     match std::fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => std::fs::read_dir(p).map(|rd| rd.filter_map(Result::ok).map(|e| size(&e.path())).sum()).unwrap_or(0),
+        Ok(m) if m.is_dir() => match std::fs::read_dir(p) {
+            Ok(rd) => crate::listed(rd, p).map(|e| size(&e.path())).sum(),
+            Err(e) => {
+                crate::report_io("size.failed", p, &e);
+                0
+            }
+        },
         Ok(m) => m.len(),
-        Err(_) => 0,
+        // A name that went away meanwhile weighs nothing.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            crate::report_io("size.failed", p, &e);
+            0
+        }
+    }
+}
+
+impl Entry {
+    /// Who removed it, for the plain list (Georg 28.11.: shown everywhere, not only in --json): the assistant with
+    /// its chat and the command it ran, else the command the record names (the file view writes "Dateiansicht").
+    /// A record without a command (an older kernel's) says so instead of naming nobody.
+    pub fn who(&self) -> String {
+        match (&self.chat, self.command.as_str()) {
+            (Some(chat), "") => format!("Assistent ({chat})"),
+            (Some(chat), cmd) => format!("Assistent ({chat}, {cmd})"),
+            (None, "") => "unbekannt".into(),
+            (None, cmd) => cmd.into(),
+        }
     }
 }
 
@@ -72,8 +100,25 @@ pub fn size_text(b: u64) -> String {
     }
 }
 
+/// One entry of a trash folder; `None` for a folder without its record (one being made or taken back right now).
+/// A record that cannot be read or is no JSON is reported, and the entry is not listed, as before.
 fn read(mount: &str, dir: PathBuf) -> Option<Entry> {
-    let rec: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(RECORD)).ok()?).ok()?;
+    let path = dir.join(RECORD);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            crate::report_io("record.failed", &path, &e);
+            return None;
+        }
+    };
+    let rec: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::report("record.bad", &svcevents::io_fields(&path, &e));
+            return None;
+        }
+    };
     let original = rec["path"].as_str()?.to_string();
     let fs = rec["fs"].as_str().unwrap_or(mount).to_string();
     let content = moved(&dir, &fs, &original);
@@ -103,8 +148,17 @@ pub fn entries() -> R<Vec<Entry>> {
     let mut out = Vec::new();
     for m in mounts() {
         for t in [Path::new(&m).join(DIR), Path::new(&m).join(STICK_HOME).join(DIR)] {
-            let Ok(rd) = std::fs::read_dir(&t) else { continue };
-            out.extend(rd.filter_map(Result::ok).filter(|e| e.path().is_dir()).filter_map(|e| read(&m, e.path())));
+            // A file system without a trash (NotFound) has nothing in it.
+            let rd = match std::fs::read_dir(&t) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        crate::report_io("trash.failed", &t, &e);
+                    }
+                    continue;
+                }
+            };
+            out.extend(crate::listed(rd, &t).filter(|e| e.path().is_dir()).filter_map(|e| read(&m, e.path())));
         }
     }
     out.sort_by(|a, b| b.time.cmp(&a.time).then(a.id.cmp(&b.id)));
@@ -155,8 +209,11 @@ pub fn restore(e: &Entry, to: &str) -> R<()> {
 /// Without the kernel's node: the names move back with the caller's own rights (only the entry's top, so a
 /// restore into a folder that is still there checks the one name).
 fn restore_here(e: &Entry, target: &Path) -> R<()> {
-    if std::fs::symlink_metadata(target).is_ok() {
-        return Err(taken(&target.to_string_lossy()));
+    // Only "not there" is free: a look that fails otherwise could hide a file the rename would replace.
+    match std::fs::symlink_metadata(target) {
+        Ok(_) => return Err(taken(&target.to_string_lossy())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(Fail::failed(format!("{}: {err}; ob dort etwas liegt, lässt sich nicht ansehen. Nichts verschoben.", target.display()))),
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|err| Fail::failed(format!("{}: {err}", parent.display())))?;

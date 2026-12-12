@@ -10,6 +10,10 @@
 #  4. gpg-made test keys: 3 main keys certify a packager (good) / only 2 (refused), a key not in the keyring,
 #     one in -revoked, one with a revocation signature, an expired signing subkey, SHA-1, a critical notation.
 # The host's pacman state is only read: /var/cache/pacman/pkg and /usr/share/pacman/keyrings. Never as root.
+# proves: bitspkg's OpenPGP verifier gives gpg's verdict on every cached pacman package signature, refuses flipped bytes, and handles the test keys' trust cases
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -euo pipefail
 ROOT="${BITSOS_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 RUN="${BITSOS_RUN_DIR:-$ROOT/target/xtask/runs/pk-60-pgp-corpus}"

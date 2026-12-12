@@ -22,7 +22,7 @@ These parts carry code or data derived from other projects and keep those projec
 | `crates/drivers/amdgpu/src/gpucore/gfx11_csb.bin` | the clear-state stream Linux's amdgpu driver writes to the chip, taken from a ring dump | MIT, as that driver |
 | `user/services/bitscomp/fonts/` | Figtree, Bricolage Grotesque, JetBrains Mono | SIL Open Font License 1.1 (`OFL-*.txt` next to the fonts) |
 | `user/sysroot/patches/libcxx/` | LLVM libc++ | Apache-2.0 WITH LLVM-exception |
-| `user/ports/*` | the ported programs (BusyBox, Brave, Cobalt, ...): build recipes and patches for them | each program's own licence; a patch follows the licence of the program it changes |
+| `user/ports/*` | the ported programs (BusyBox, Brave, Steam, ...): build recipes and patches for them | each program's own licence; a patch follows the licence of the program it changes |
 
 Other drivers name Linux files and lines in their comments as the reference for a sequence or a register value;
 their code is written for BitsOS and not copied from Linux.

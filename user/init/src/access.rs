@@ -32,7 +32,7 @@ impl Access {
         cmd.arg("serve").env_clear().env("PATH", search_path).env("HOME", "/root").current_dir("/");
         let err = std::fs::OpenOptions::new().write(true).open("/dev/kmsg").map_or_else(|_| Stdio::null(), Stdio::from);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(err);
-        match cmd.spawn() {
+        match initlib::harvest::spawn(&mut cmd) {
             Ok(child) => {
                 let pid = child.id() as usize;
                 drop(child);

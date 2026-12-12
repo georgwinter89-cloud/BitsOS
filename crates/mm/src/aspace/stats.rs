@@ -43,8 +43,6 @@ pub struct MemStats {
     pub device: u64,
     /// Pages held of the system's commit (VM_ACCOUNT mappings).
     pub committed: u64,
-    /// This process's own commit limit, if any.
-    pub commit_limit: Option<u64>,
     pub vmas: u64,
     /// Page tables of the user half (PDPT, PD, PT; VmPTE = `page_table_bytes` / 1024 kB).
     pub page_tables: u64,
@@ -184,7 +182,6 @@ impl AsCore {
             shmem: c.get(Class::Shmem),
             device: c.get(Class::Device),
             committed: g.space.committed,
-            commit_limit: g.limit,
             vmas: g.space.tree.len() as u64,
             page_tables: c.tables(),
         }
@@ -216,6 +213,11 @@ impl AsCore {
         self.ctr.huge() * HUGE
     }
 
+    /// VmData in pages (Linux `data_vm`, kept by the VMA tree).
+    pub fn data_pages(&self) -> u64 {
+        self.inner.lock().space.tree.data_pages()
+    }
+
     /// VmRSS in pages, without the lock.
     pub fn rss_pages(&self) -> u64 {
         self.ctr.rss()
@@ -233,6 +235,7 @@ impl AsCore {
 
     /// ktests: the numbers `mem_stats` keeps, counted again by walking the page tables (sizes from the VMAs);
     /// the high-water marks are copied from the kept ones (a walk cannot know them).
+    /// Ktest seam: used by vfs-sys's ktests.
     #[doc(hidden)]
     pub fn mem_stats_walked(&self) -> MemStats {
         let g = self.inner.lock();
@@ -242,7 +245,6 @@ impl AsCore {
             peak: tree.peak_pages(),
             hiwater_rss: self.ctr.hiwater_rss(),
             committed: g.space.committed,
-            commit_limit: g.limit,
             vmas: tree.len() as u64,
             // MM-13: the deposited tables of the huge pages count as Linux's nr_ptes does.
             page_tables: paging::count_user_tables(self.root) + g.deposit.len() as u64,
@@ -268,7 +270,7 @@ impl AsCore {
 
     /// ktests: how often a count of this space would have gone below zero (0 unless a path is wrong).
     #[doc(hidden)]
-    pub fn counter_underflows(&self) -> u64 {
+    pub(crate) fn counter_underflows(&self) -> u64 {
         self.ctr.underflows()
     }
 

@@ -5,6 +5,10 @@
 # protocol (QemuVideoDxe, also with VGA edid=on), so the found paths run through the hypervisor-only test hooks
 # bitsboot.test=edid_active / edid_fallback (a generic 2560x1440 test monitor, bitsboot_pure::edid::fixture).
 # The kernel proves arrival: gopfb takes the refresh from the EDID; the kernel glue (main.rs after pci::bind_drivers) has hda name the sink.
+# proves: bitsboot hands the monitor's EDID to the kernel from either EDID protocol, and the kernel takes its refresh rate and names the audio sink from it
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 . "$(dirname "$0")/lib.bash"
 
 # 1. No EDID from the firmware (std VGA with its EDID on): no record, the kernel keeps its estimate.

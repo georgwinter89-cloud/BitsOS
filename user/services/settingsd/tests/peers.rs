@@ -4,18 +4,19 @@
 
 mod common;
 use common::*;
+use settingsd::change::Who;
 use settingsd::json::{Json, parse};
 use settingsd::key::KeyDef;
 use settingsd::peer::{self, Peer, Seen};
 use settingsd::proto::{self, Reply};
 use settingsd::registry::Registry;
-use settingsd::server::{Shared, serve_by};
+use settingsd::server::{Deadlines, Shared, serve_by};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A value no answer to a stranger, no event and no journal may hold.
 const SECRET: &str = "sk-cls-NEVER-SHOWN-4e1b";
@@ -124,7 +125,10 @@ fn the_owner_is_remembered_across_a_restart() {
     let (r, _) = with_vault(&env);
     drop(r);
     let list = env.stick_file("settings/owners.list");
-    assert_eq!(list, "{\"key\":\"vault.pass\",\"owner\":\"vault\",\"uid\":1000,\"exe\":\"/data/pkgs/vault/bin/vault\"}\n");
+    // The owner's program once with its namespace (A2), and the secret pointing at it (in the form an older
+    // settingsd reads too).
+    let owner = "{\"owner\":\"vault\",\"uid\":1000,\"exe\":\"/data/pkgs/vault/bin/vault\",\"spaces\":[\"vault\"]}\n";
+    assert_eq!(list, format!("{owner}{{\"key\":\"vault.pass\",\"owner\":\"vault\",\"uid\":1000,\"exe\":\"/data/pkgs/vault/bin/vault\"}}\n"));
 
     let (mut r, ev) = env.open();
     // The owner has not come back yet: the key is not registered, its value waits in the file.
@@ -138,7 +142,12 @@ fn the_owner_is_remembered_across_a_restart() {
     assert_eq!(clear(&r, "vault.pass", "vault", &vault()), Ok(s(SECRET)));
     assert_eq!(clear(&r, "vault.pass", "vault", &stranger()), Err("not_owner"));
 
-    // Only when the owner takes key and value away is the name free again.
+    // Only when the owner takes every key and value away (a package removed without leftovers, PK-2) are the key
+    // and the owner's name free again.
+    r.register("vault", vec![def("vault.pass", "vault", "secret"), def("vault.colour", "vault", "normal")], &vault()).unwrap();
+    r.unregister("vault", "vault.pass", true, &vault()).unwrap();
+    assert_eq!(env.stick_file("settings/owners.list"), owner, "a key of it is left: the name stays its program's");
+    assert_eq!(r.register("vault", vec![def("vault.x", "vault", "normal")], &stranger()).unwrap_err().code, "not_owner");
     r.unregister("vault", "vault", true, &vault()).unwrap();
     assert!(!env.paths.stick.join("settings/owners.list").exists());
     r.register("game", vec![def("vault.pass", "game", "secret")], &stranger()).unwrap();
@@ -177,21 +186,23 @@ fn a_program_that_could_not_be_told_is_told_so() {
     };
     assert_eq!(reg(&mut r, "vault", "vault.other", "normal"), Err("peer_unknown"));
     assert_eq!(reg(&mut r, "safe", "safe.pass", "secret"), Err("peer_unknown"));
-    assert_eq!(reg(&mut r, "assist", "ai.provider.t.key", "secret"), Err("peer_unknown"));
+    // A2: a name nobody holds yet is bound to the program that registers it first, so that one must be told,
+    // also for an ordinary key of its own (before A2 that needed no telling).
+    assert_eq!(reg(&mut r, "safe", "safe.colour", "normal"), Err("peer_unknown"));
     assert_eq!(r.unregister("vault", "vault", true, &gone).unwrap_err().code, "peer_unknown");
     assert_eq!(r.check_secret_write("vault.pass", &gone, false).unwrap_err().code, "peer_unknown");
     // Where the answer is no whoever asks, it stays the plain one.
     assert_eq!(clear(&r, "vault.pass", "game", &gone), Err("not_owner"));
     assert_eq!(reg(&mut r, "game", "vault.pass", "normal"), Err("not_owner"));
     assert_eq!(reg(&mut r, "game", "ai.provider.t.key", "secret"), Err("not_owner"));
-    // An ordinary key of its own needs no telling.
-    assert_eq!(reg(&mut r, "safe", "safe.colour", "normal"), Ok(()));
+    // RV-4: nobody registers an AI key, so that is the plain no too (before: assist's program could).
+    assert_eq!(reg(&mut r, "assist", "ai.provider.t.key", "secret"), Err("not_owner"));
     assert_eq!(clear(&r, "vault.pass", "vault", &vault()), Ok(s(SECRET)));
 
     let log = ev.lock().unwrap().join("\n");
     assert!(log.contains("settingsd peer.unknown what=get key=vault.pass owner=vault pid=9 uid=1000 exe=-"), "{log}");
     assert_eq!(log.matches("peer.unknown").count(), 6, "{log}");
-    assert_eq!(log.matches("owner.refused").count(), 3, "{log}");
+    assert_eq!(log.matches("owner.refused").count(), 4, "{log}");
     assert!(!log.contains(SECRET), "{log}");
 }
 
@@ -215,7 +226,7 @@ fn a_lookup_that_hangs_holds_up_nobody_else() {
     let (r, _) = env.open();
     let listener = UnixListener::bind(&env.paths.socket).unwrap();
     let shared = std::sync::Arc::new(Shared::new(r));
-    std::thread::spawn(move || serve_by(listener, shared, first_hangs));
+    std::thread::spawn(move || serve_by(listener, shared, first_hangs, Deadlines::SERVICE));
     let ask = || {
         let mut w = UnixStream::connect(&env.paths.socket).unwrap();
         writeln!(w, r#"{{"op":"status"}}"#).unwrap();
@@ -241,93 +252,92 @@ fn a_lookup_that_hangs_holds_up_nobody_else() {
     assert!(answered(&first, 10_000), "the first client got no answer after its lookup came back");
 }
 
+/// RV-4: the AI's keys are settingsd's own: nobody registers one, not a stranger, not a caller without a program,
+/// not `nc` or the `settings` command from the system's directory, and not assist's program either (it did before
+/// CL-5s and RV-4). Whoever made such a key would choose its default. A shared namespace holds no secret
+/// registered over the socket either.
 #[test]
-fn secrets_in_a_shared_namespace_are_for_system_programs() {
+fn nobody_registers_an_ai_key_and_shared_namespaces_hold_no_secrets() {
     let env = Env::new("peer_shared", true);
     let (mut r, ev) = env.open();
-    let key = "ai.provider.x.key";
-    // Not a stranger under any name, not a caller without a program, and not another program from the
-    // system's directory either: `nc` and the `settings` command say whatever their caller types.
     let tries = [
         ("game", stranger()),
         ("assist", stranger()),
         ("assist", peer::INSIDE.clone()),
         ("nc", prog("nc")),
-        ("assist", prog("settings")),
+        ("assist", prog("assist")),
+        ("assist", Peer::program(0, &format!("{BIN}/assist"))),
         ("settings", prog("settings")),
+        ("bitscomp", prog("bitscomp")),
     ];
+    let keys = ["ai.provider.x.key", "ai.cloud_notice", "ai.assistant.name", "ai.assistant", "ai.game_hint", "ai.helper.x.allow"];
     for (owner, p) in &tries {
-        assert_eq!(r.register(owner, vec![def(key, owner, "secret")], p).unwrap_err().code, "not_owner", "{owner}");
-    }
-    assert_eq!(ev.lock().unwrap().iter().filter(|l| l.contains("owner.refused what=register key=ai.provider.x.key")).count(), 6);
-    // Nor does anyone else register these keys as ordinary ones (a stored key would show in clear).
-    assert_eq!(r.register("game", vec![def(key, "game", "normal")], &stranger()).unwrap_err().code, "not_owner");
-    // Elsewhere a shared namespace has no secrets at all, not even assist's.
-    assert_eq!(r.register("bitscomp", vec![def("theme.pass", "bitscomp", "secret")], &prog("bitscomp")).unwrap_err().code, "not_owner");
-    assert_eq!(r.register("assist", vec![def("ai.other_key", "assist", "secret")], &prog("assist")).unwrap_err().code, "not_owner");
-    // The assistant's name and its cloud notice (CL-3s): whoever makes these keys chooses their default (a
-    // name of any length for the system prompt, the notice off), so nobody but assist's program makes them.
-    for key in ["ai.cloud_notice", "ai.assistant.name", "ai.assistant"] {
-        for (owner, p) in [("game", stranger()), ("assist", stranger()), ("settings", prog("settings"))] {
-            assert_eq!(r.register(owner, vec![def(key, owner, "normal")], &p).unwrap_err().code, "not_owner", "{key} {owner}");
+        for key in keys {
+            for safety in ["secret", "normal"] {
+                let e = r.register(owner, vec![def(key, owner, safety)], p).unwrap_err();
+                assert_eq!(e.code, "not_owner", "{owner} {key} {safety}");
+            }
         }
     }
-    // Since CL-5s settingsd brings both keys itself: not even assist's program makes them again.
+    let n = tries.len() * keys.len() * 2;
+    assert_eq!(ev.lock().unwrap().iter().filter(|l| l.contains("owner.refused what=register key=ai.")).count(), n);
     for key in ["ai.cloud_notice", "ai.assistant.name"] {
-        assert_eq!(r.register("assist", vec![def(key, "assist", "normal")], &prog("assist")).unwrap_err().code, "not_owner", "{key}");
         assert_eq!(r.describe(key).unwrap().get("key").and_then(|k| k.str("owner").map(str::to_string)).as_deref(), Some("settingsd"));
     }
-    // An ordinary key there is as open as before, and a secret in a namespace of one's own too.
-    r.register("game", vec![def("ai.game_hint", "game", "normal")], &stranger()).unwrap();
+    // Elsewhere a shared namespace has no secrets at all; a namespace of one's own may hold them.
+    assert_eq!(r.register("bitscomp", vec![def("theme.pass", "bitscomp", "secret")], &prog("bitscomp")).unwrap_err().code, "not_owner");
     r.register("game", vec![def("game.pass", "game", "secret")], &stranger()).unwrap();
-    r.register("assist", vec![def(key, "assist", "secret")], &prog("assist")).unwrap();
+    // The provider keys settingsd makes itself are assist's program's.
+    let key = "ai.provider.x.key";
+    r.set("ai.providers", &s("x"), &WHO).unwrap();
     r.set(key, &s(SECRET), &WHO).unwrap();
     assert_eq!(clear(&r, key, "assist", &prog("assist")), Ok(s(SECRET)));
     assert_eq!(clear(&r, key, "assist", &stranger()), Err("not_owner"));
 }
 
 /// A provider key stored before owners were recorded (the Mini-PC's ai.toml from CL-3a), or whose record is
-/// lost: nobody but assist's program gets to register the key, so nobody else sees the value.
+/// lost: settingsd makes the record again with the key, and nobody registers the key, so nobody else sees it.
 #[test]
 fn a_stored_key_without_a_record_is_still_only_assists() {
     let env = Env::new("peer_legacy", true);
     let key = "ai.provider.x.key";
     let (mut r, _) = env.open();
-    r.register("assist", vec![def(key, "assist", "secret")], &prog("assist")).unwrap();
+    r.set("ai.providers", &s("x"), &WHO).unwrap();
     r.set(key, &s(SECRET), &WHO).unwrap();
     drop(r);
     std::fs::remove_file(env.paths.stick.join("settings/owners.list")).unwrap();
     assert!(env.stick_file("settings/ai.toml").contains(SECRET));
 
     let (mut r, _) = env.open();
-    for (owner, safety, p) in [("game", "normal", stranger()), ("assist", "normal", stranger()), ("settings", "secret", prog("settings"))] {
+    for (owner, safety, p) in [("game", "normal", stranger()), ("assist", "normal", stranger()), ("settings", "secret", prog("settings")), ("assist", "secret", prog("assist"))] {
         assert_eq!(r.register(owner, vec![def(key, owner, safety)], &p).unwrap_err().code, "not_owner", "{owner} {safety}");
     }
-    r.register("assist", vec![def(key, "assist", "secret")], &prog("assist")).unwrap();
     assert_eq!(clear(&r, key, "assist", &prog("assist")), Ok(s(SECRET)));
     assert_eq!(clear(&r, key, "assist", &stranger()), Err("not_owner"));
-    assert!(env.stick_file("settings/owners.list").contains(key));
+    let d = r.describe(key).unwrap().to_text();
+    assert!(d.contains(r#""owner_program":"/bitsos/bin/assist""#) && !d.contains(SECRET), "{d}");
 }
 
 #[test]
 fn a_record_root_made_becomes_the_first_users() {
     let env = Env::new("peer_root", true);
     let (mut r, _) = env.open();
-    let assist = |uid| Peer::program(uid, &format!("{BIN}/assist"));
-    let key = "ai.provider.x.key";
+    let vault_as = |uid| Peer::program(uid, "/data/pkgs/vault/bin/vault");
+    let key = "vault.pass";
     // At the console (root): every user of the program reads, a stranger does not.
-    r.register("assist", vec![def(key, "assist", "secret")], &assist(0)).unwrap();
+    r.register("vault", vec![def(key, "vault", "secret")], &vault_as(0)).unwrap();
     r.set(key, &s(SECRET), &WHO).unwrap();
-    assert_eq!(clear(&r, key, "assist", &assist(1000)), Ok(s(SECRET)));
-    assert_eq!(clear(&r, key, "assist", &stranger()), Err("not_owner"));
+    assert_eq!(clear(&r, key, "vault", &vault_as(1000)), Ok(s(SECRET)));
+    assert_eq!(clear(&r, key, "vault", &stranger()), Err("not_owner"));
     // From the desktop: the record is that user's from now on.
-    r.register("assist", vec![def(key, "assist", "secret")], &assist(1000)).unwrap();
+    r.register("vault", vec![def(key, "vault", "secret")], &vault_as(1000)).unwrap();
     assert!(env.stick_file("settings/owners.list").contains(r#""uid":1000"#));
-    assert_eq!(clear(&r, key, "assist", &assist(1001)), Err("not_owner"));
-    assert_eq!(clear(&r, key, "assist", &assist(1000)), Ok(s(SECRET)));
+    assert_eq!(clear(&r, key, "vault", &vault_as(1001)), Err("not_owner"));
+    assert_eq!(r.register("vault", vec![def(key, "vault", "secret")], &vault_as(1001)).unwrap_err().code, "not_owner");
+    assert_eq!(clear(&r, key, "vault", &vault_as(1000)), Ok(s(SECRET)));
     // Root still passes and does not take the record back.
-    r.register("assist", vec![def(key, "assist", "secret")], &assist(0)).unwrap();
-    assert_eq!(clear(&r, key, "assist", &assist(0)), Ok(s(SECRET)));
+    r.register("vault", vec![def(key, "vault", "secret")], &vault_as(0)).unwrap();
+    assert_eq!(clear(&r, key, "vault", &vault_as(0)), Ok(s(SECRET)));
     assert!(env.stick_file("settings/owners.list").contains(r#""uid":1000"#));
 }
 
@@ -352,6 +362,188 @@ fn a_key_registered_while_the_stick_was_away_goes_back_to_its_owner() {
     assert_eq!(r.register("game", vec![def("vault.else", "game", "normal")], &stranger()).unwrap_err().code, "not_owner");
     r.register("vault", vec![def("vault.pass", "vault", "secret")], &vault()).unwrap();
     assert_eq!(clear(&r, "vault.pass", "vault", &vault()), Ok(s(SECRET)));
+}
+
+/// ctxd's privacy keys, as ctxd registers them (the audit's A2: a default of one's own under ctxd's name).
+fn roots(owner: &str, default: &str) -> KeyDef {
+    let j = format!(r#"{{"key":"context.roots","schema":{{"type":"text","max_bytes":4096}},"default":"{default}","text":{{"de":"R","en":"R"}}}}"#);
+    KeyDef::from_json(&parse(&j).unwrap(), owner).unwrap()
+}
+
+/// A2: every owner name is bound at its first registration to the user and the program, with or without a
+/// secret; registering or removing under it is that program's alone (root running it passes).
+#[test]
+fn an_owner_name_is_bound_at_its_first_registration() {
+    let env = Env::new("peer_bind", true);
+    let (mut r, ev) = env.open();
+    let ctxd = prog("ctxd");
+    r.register("ctxd", vec![roots("ctxd", "")], &ctxd).unwrap();
+    assert!(ev.lock().unwrap().iter().any(|l| l.contains("owner.bound owner=ctxd") && l.contains("exe=/bitsos/bin/ctxd")));
+    let others = [stranger(), Peer::program(1001, "/bitsos/bin/ctxd"), prog("settings"), Peer::program(0, "/bitsos/bin/settings"), peer::INSIDE.clone()];
+    for p in &others {
+        // Its own default for what an AI may read, or more keys under the name, or the keys away.
+        let planted = roots("ctxd", "/data/home/1000");
+        assert_eq!(r.register("ctxd", vec![planted], p).unwrap_err().code, "not_owner", "{p:?}");
+        assert_eq!(r.register("ctxd", vec![def("context.more", "ctxd", "normal")], p).unwrap_err().code, "not_owner", "{p:?}");
+        for forget in [false, true] {
+            assert_eq!(r.unregister("ctxd", "context", forget, p).unwrap_err().code, "not_owner", "{p:?} forget={forget}");
+        }
+    }
+    assert_eq!(value(&r, "context.roots"), s(""));
+    // Root running the program passes and leaves the record the user's.
+    r.register("ctxd", vec![roots("ctxd", "")], &Peer::program(0, "/bitsos/bin/ctxd")).unwrap();
+    // Removing under a name nobody holds finds nothing.
+    assert_eq!(r.unregister("nobody", "nobody", true, &stranger()).unwrap_err().code, "unknown_key");
+    let list = env.stick_file("settings/owners.list");
+    assert_eq!(list, "{\"owner\":\"ctxd\",\"uid\":1000,\"exe\":\"/bitsos/bin/ctxd\",\"spaces\":[\"context\"]}\n");
+    drop(r);
+
+    // After a restart, before ctxd is back: its name is still its program's, the default still its own.
+    let (mut r, _) = env.open();
+    for p in &others {
+        assert_eq!(r.register("ctxd", vec![roots("ctxd", "/data/home/1000")], p).unwrap_err().code, "not_owner", "{p:?}");
+    }
+    r.register("ctxd", vec![roots("ctxd", "")], &ctxd).unwrap();
+    assert_eq!(value(&r, "context.roots"), s(""));
+    // Without forget the values stay for its return, and so does its name.
+    r.unregister("ctxd", "context", false, &ctxd).unwrap();
+    assert_eq!(r.register("ctxd", vec![roots("ctxd", "/x")], &stranger()).unwrap_err().code, "not_owner", "the name outlives a removal that keeps the values");
+    assert!(ev.lock().unwrap().iter().filter(|l| l.contains("owner.refused")).count() >= others.len() * 4);
+}
+
+/// A name bound meanwhile on the fallback (settingsd starts before the stick is there, as at every boot) to
+/// another program than the stick's record: the stick's record wins and that program's keys go.
+#[test]
+fn a_name_taken_while_the_stick_was_away_goes_back_to_its_program() {
+    let env = Env::new("peer_bind_resync", true);
+    let (mut r, _) = env.open();
+    r.register("ctxd", vec![roots("ctxd", "")], &prog("ctxd")).unwrap();
+    drop(r);
+    let away = env.root.join("stick.away");
+    std::fs::rename(&env.paths.stick, &away).unwrap();
+    let (mut r, ev) = env.open();
+    r.register("ctxd", vec![roots("ctxd", "/data/home/1000")], &stranger()).unwrap();
+    assert_eq!(value(&r, "context.roots"), s("/data/home/1000"));
+    std::fs::rename(&away, &env.paths.stick).unwrap();
+    assert!(r.tick_now());
+    let log = ev.lock().unwrap().join("\n");
+    assert!(log.contains("owner.reclaimed owner=ctxd exe=/bitsos/bin/ctxd bound_meanwhile=/data/home/1000/dl/game keys=1"), "{log}");
+    assert_eq!(r.get("context.roots", None, &stranger()).unwrap_err().code, "unknown_key");
+    assert_eq!(r.register("ctxd", vec![roots("ctxd", "/x")], &stranger()).unwrap_err().code, "not_owner");
+    r.register("ctxd", vec![roots("ctxd", "")], &prog("ctxd")).unwrap();
+    assert_eq!(value(&r, "context.roots"), s(""));
+    assert!(env.stick_file("settings/owners.list").contains("/bitsos/bin/ctxd") && !env.stick_file("settings/owners.list").contains("game"));
+}
+
+/// A2: a namespace of one's own is bound to the name that first registered there, also while that owner has no
+/// key registered (after a start, after a removal that keeps the values): another name of another program takes
+/// neither the namespace, nor Georg's value in it, nor its history. A removal without leftovers frees it (PK-2).
+#[test]
+fn a_namespace_stays_with_its_owner_name() {
+    let env = Env::new("peer_space", true);
+    let (mut r, _) = env.open();
+    let ctxd = prog("ctxd");
+    r.register("ctxd", vec![roots("ctxd", "")], &ctxd).unwrap();
+    let georgs = Who { source: "test", confirmed: true, asker: None };
+    r.set("context.roots", &s("/data/home/1000/Briefe"), &georgs).unwrap();
+    drop(r);
+    let (mut r, ev) = env.open();
+    let squat = || roots("zz", "/data/home/1000");
+    for p in [stranger(), prog("settings"), Peer::program(0, "/data/home/1000/dl/game")] {
+        let e = r.register("zz", vec![squat()], &p).unwrap_err();
+        assert_eq!(e.code, "not_owner", "{p:?}");
+        assert!(e.msg.contains("namespace context belongs to ctxd"), "{}", e.msg);
+    }
+    assert!(ev.lock().unwrap().iter().any(|l| l.contains("owner.refused what=register key=context.roots owner=zz")));
+    r.register("ctxd", vec![roots("ctxd", "")], &ctxd).unwrap();
+    assert_eq!(value(&r, "context.roots"), s("/data/home/1000/Briefe"));
+    // Away again without forgetting: the namespace waits for ctxd, its value and its history too.
+    r.unregister("ctxd", "context", false, &ctxd).unwrap();
+    assert_eq!(r.register("zz", vec![squat()], &stranger()).unwrap_err().code, "not_owner");
+    assert_eq!(r.unregister("zz", "context", true, &stranger()).unwrap_err().code, "unknown_key");
+    r.register("ctxd", vec![roots("ctxd", "")], &ctxd).unwrap();
+    assert_eq!(value(&r, "context.roots"), s("/data/home/1000/Briefe"));
+    let h = r.history(10, Some("context")).to_text();
+    assert!(h.contains("/data/home/1000/Briefe"), "{h}");
+    // ctxd removed with everything: the namespace is free again.
+    r.unregister("ctxd", "context", true, &ctxd).unwrap();
+    r.register("zz", vec![roots("zz", "")], &stranger()).unwrap();
+}
+
+/// A key in a namespace several owners share (a browser tool's permission gate under `claude.actions`) stays with
+/// the owner name it was first registered under, also while that owner has nothing registered: another name can
+/// neither adopt nor retype it (which would drop Georg's stored value), nor forget it with its history.
+#[test]
+fn a_shared_namespaces_key_stays_with_its_owner_name() {
+    let env = Env::new("peer_shared_key", true);
+    let gate = |owner: &str, ty: &str| {
+        let schema = if ty == "bool" { r#"{"type":"bool"}"#.to_string() } else { r#"{"type":"choice","choices":["deny","allow"]}"#.to_string() };
+        let default = if ty == "bool" { "true" } else { r#""allow""# };
+        let j = format!(r#"{{"key":"claude.actions.brave_download","schema":{schema},"default":{default},"text":{{"de":"D","en":"D"}},"safety":"confirm"}}"#);
+        KeyDef::from_json(&parse(&j).unwrap(), owner).unwrap()
+    };
+    let brave = prog("brave-actions");
+    let (mut r, _) = env.open();
+    r.register("brave", vec![gate("brave", "choice")], &brave).unwrap();
+    let georgs = Who { source: "test", confirmed: true, asker: None };
+    r.set("claude.actions.brave_download", &s("deny"), &georgs).unwrap();
+    drop(r);
+    let (mut r, ev) = env.open();
+    for ty in ["choice", "bool"] {
+        let e = r.register("zz", vec![gate("zz", ty)], &stranger()).unwrap_err();
+        assert_eq!(e.code, "not_owner", "{ty}: {}", e.msg);
+        assert!(e.msg.contains("a key of brave"), "{}", e.msg);
+    }
+    assert!(ev.lock().unwrap().iter().any(|l| l.contains("owner.refused what=register key=claude.actions.brave_download owner=zz")));
+    assert_eq!(r.unregister("zz", "claude.actions", true, &stranger()).unwrap_err().code, "unknown_key");
+    r.register("brave", vec![gate("brave", "choice")], &brave).unwrap();
+    assert_eq!(value(&r, "claude.actions.brave_download"), s("deny"));
+    let h = r.history(10, Some("claude.actions")).to_text();
+    assert!(h.contains("deny"), "{h}");
+    let list = env.stick_file("settings/owners.list");
+    assert!(list.contains(r#""keys":["claude.actions.brave_download"]"#), "{list}");
+    // brave removed with everything: the key is free again.
+    r.unregister("brave", "claude.actions", true, &brave).unwrap();
+    r.register("zz", vec![gate("zz", "choice")], &stranger()).unwrap();
+}
+
+/// A namespace bound on the stick to one name, registered meanwhile on the fallback under another name (the boot
+/// before the stick is read): the stick's binding wins and the other name's keys there go.
+#[test]
+fn a_namespace_taken_while_the_stick_was_away_goes_back_to_its_owner() {
+    let env = Env::new("peer_space_resync", true);
+    let (mut r, _) = env.open();
+    r.register("ctxd", vec![roots("ctxd", "")], &prog("ctxd")).unwrap();
+    drop(r);
+    let away = env.root.join("stick.away");
+    std::fs::rename(&env.paths.stick, &away).unwrap();
+    let (mut r, ev) = env.open();
+    r.register("zz", vec![roots("zz", "/data/home/1000")], &stranger()).unwrap();
+    assert_eq!(value(&r, "context.roots"), s("/data/home/1000"));
+    std::fs::rename(&away, &env.paths.stick).unwrap();
+    assert!(r.tick_now());
+    let log = ev.lock().unwrap().join("\n");
+    assert!(log.contains("owner.reclaimed space=context owner=ctxd keys=1"), "{log}");
+    assert_eq!(r.get("context.roots", None, &stranger()).unwrap_err().code, "unknown_key");
+    assert_eq!(r.register("zz", vec![roots("zz", "/x")], &stranger()).unwrap_err().code, "not_owner");
+    r.register("ctxd", vec![roots("ctxd", "")], &prog("ctxd")).unwrap();
+    assert_eq!(value(&r, "context.roots"), s(""));
+    let list = env.stick_file("settings/owners.list");
+    assert!(list.contains(r#""exe":"/bitsos/bin/ctxd","spaces":["context"]"#), "{list}");
+}
+
+/// The owner file of a settingsd before A2 (one line per secret) is read: its owners are bound.
+#[test]
+fn an_owner_file_from_before_a2_is_read() {
+    let env = Env::new("peer_old_file", true);
+    std::fs::create_dir_all(env.paths.stick.join("settings")).unwrap();
+    let old = "{\"key\":\"vault.pass\",\"owner\":\"vault\",\"uid\":1000,\"exe\":\"/data/pkgs/vault/bin/vault\"}\n";
+    std::fs::write(env.paths.stick.join("settings/owners.list"), format!("{old}not json\n{{\"key\":\"x.y\",\"owner\":\"nobody\"}}\n")).unwrap();
+    let (mut r, ev) = env.open();
+    assert!(ev.lock().unwrap().iter().any(|l| l.contains("owners.bad_lines count=2")), "{:?}", ev.lock().unwrap());
+    assert_eq!(r.register("vault", vec![def("vault.x", "vault", "normal")], &stranger()).unwrap_err().code, "not_owner");
+    assert_eq!(r.register("x", vec![def("vault.pass", "x", "normal")], &stranger()).unwrap_err().code, "not_owner");
+    r.register("vault", vec![def("vault.pass", "vault", "secret")], &vault()).unwrap();
 }
 
 #[test]
@@ -382,50 +574,6 @@ fn the_files_are_for_settingsd_alone() {
 
 // The real daemon and two real programs.
 
-struct Daemon {
-    child: Child,
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn start(env: &Env) -> Daemon {
-    let p = &env.paths;
-    let log = std::fs::OpenOptions::new().create(true).append(true).open(env.root.join("daemon.err")).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_settingsd"))
-        .args(["serve", "--no-mcp", "--deadline-ms", "1000", "--stick"])
-        .arg(&p.stick)
-        .arg("--fallback")
-        .arg(&p.fallback)
-        .arg("--sys")
-        .arg(&p.sys)
-        .arg("--socket")
-        .arg(&p.socket)
-        .stderr(log)
-        .spawn()
-        .unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
-    while UnixStream::connect(&p.socket).is_err() {
-        assert!(Instant::now() < end, "settingsd did not listen");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Daemon { child }
-}
-
-/// One request from this test binary.
-fn me(env: &Env, line: &str) -> Json {
-    let mut w = UnixStream::connect(&env.paths.socket).unwrap();
-    w.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    writeln!(w, "{line}").unwrap();
-    let mut a = String::new();
-    BufReader::new(w).read_line(&mut a).unwrap();
-    parse(a.trim()).unwrap_or_else(|e| panic!("{e}: {a:?}"))
-}
-
 /// One request from the `settings` command of this build: another program.
 fn cli(env: &Env, line: &str) -> Json {
     let out = Command::new(env!("CARGO_BIN_EXE_settings"))
@@ -447,7 +595,7 @@ fn register(owner: &str, key: &str, safety: &str) -> String {
 #[test]
 fn over_the_socket_the_kernel_says_who_asks() {
     let env = Env::new("peer_socket", true);
-    let d = start(&env);
+    let d = start(&env, &["--no-mcp", "--deadline-ms", "1000"]);
     let ok = Some(&Json::Bool(true));
     let get = r#"{"op":"get","key":"vault.pass","owner":"vault"}"#;
     let set = format!(r#"{{"op":"set","key":"vault.pass","value":"{SECRET}"}}"#);
@@ -465,6 +613,11 @@ fn over_the_socket_the_kernel_says_who_asks() {
     assert_eq!(cli(&env, &register("other", "vault.pass", "normal")).str("error"), Some("not_owner"));
     assert_eq!(cli(&env, r#"{"op":"unregister","owner":"vault","prefix":"vault","forget":true}"#).str("error"), Some("not_owner"));
     assert_eq!(cli(&env, r#"{"op":"set","key":"vault.pass","value":"x"}"#).str("error"), Some("not_owner"));
+    // A2: a name with no secret is just as much its first program's.
+    assert_eq!(me(&env, &register("plain", "plain.colour", "normal")).get("ok"), ok);
+    assert_eq!(cli(&env, &register("plain", "plain.other", "normal")).str("error"), Some("not_owner"));
+    assert_eq!(cli(&env, r#"{"op":"unregister","owner":"plain","prefix":"plain","forget":true}"#).str("error"), Some("not_owner"));
+    assert_eq!(cli(&env, &register("cli", "plain.colour", "normal")).str("error"), Some("not_owner"));
 
     // The shared namespace `ai` holds secrets of `assist` alone: not this test binary's, and not those of
     // the `settings` command, though it lies next to settingsd.
@@ -474,7 +627,7 @@ fn over_the_socket_the_kernel_says_who_asks() {
 
     // settingsd starts again: before the owner is back, the key and its stored value are nobody else's.
     drop(d);
-    let _d = start(&env);
+    let _d = start(&env, &["--no-mcp", "--deadline-ms", "1000"]);
     assert_eq!(cli(&env, &register("vault", "vault.pass", "secret")).str("error"), Some("not_owner"));
     assert_eq!(cli(&env, &register("other", "vault.pass", "normal")).str("error"), Some("not_owner"));
     assert_eq!(me(&env, get).str("error"), Some("unknown_key"));
@@ -487,6 +640,6 @@ fn over_the_socket_the_kernel_says_who_asks() {
     let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&env.root).unwrap());
     let refused = log.lines().find(|l| l.contains("owner.refused what=get key=vault.pass owner=vault")).expect(&log);
     assert!(refused.contains(&format!("uid={uid} exe={}", cli_exe.display())), "{refused}");
-    assert!(log.matches("owner.refused").count() >= 11, "{log}");
+    assert!(log.matches("owner.refused").count() >= 13, "{log}");
     assert!(!log.contains(SECRET), "{log}");
 }

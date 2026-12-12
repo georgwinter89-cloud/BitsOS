@@ -23,11 +23,11 @@ pub const WINDOW_LEN: u64 = 0x4000_0000;
 /// How much above the start break `heap` shows.
 pub const HEAP_LEN: u64 = 0x100_0000;
 
-pub const SCRIPT: &str = include_str!("../abi/mm-ops.txt");
-pub const LINUX_EXPECTED: &str = include_str!("../abi/linux-expected.txt");
+pub(crate) const SCRIPT: &str = include_str!("../abi/mm-ops.txt");
+pub(crate) const LINUX_EXPECTED: &str = include_str!("../abi/linux-expected.txt");
 /// MM-5b: madvise, mremap, mincore, shared anonymous memory.
-pub const SCRIPT2: &str = include_str!("../abi/mm-ops2.txt");
-pub const LINUX_EXPECTED2: &str = include_str!("../abi/linux-expected2.txt");
+pub(crate) const SCRIPT2: &str = include_str!("../abi/mm-ops2.txt");
+pub(crate) const LINUX_EXPECTED2: &str = include_str!("../abi/linux-expected2.txt");
 
 /// What the script needs from a system.
 pub trait MemApi {
@@ -274,7 +274,7 @@ fn step(w: &[&str], ctx: &mut Ctx, api: &mut dyn MemApi) -> Option<String> {
 }
 
 /// The first line where `got` and `want` differ, with both versions (`None`: equal).
-pub fn first_difference(got: &str, want: &str) -> Option<String> {
+pub(crate) fn first_difference(got: &str, want: &str) -> Option<String> {
     let (g, w): (Vec<&str>, Vec<&str>) = (got.lines().collect(), want.lines().collect());
     for i in 0..g.len().max(w.len()) {
         let (a, b) = (g.get(i).copied().unwrap_or("<end>"), w.get(i).copied().unwrap_or("<end>"));

@@ -147,8 +147,7 @@ fn save(p: &Path, text: &str) -> Result<(), String> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let tmp = p.with_extension("txt.new");
-    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, p)).map_err(|e| e.to_string())
+    crate::swap_file::write(p, text).map_err(|e| e.to_string())
 }
 
 /// The file's thread: it reads the file once (`loaded` gets the book on the main loop) and writes every text sent.
@@ -276,7 +275,7 @@ mod tests {
         b.add("steam-32360", 10, 70, day);
         save(&p, &b.encode()).unwrap();
         assert_eq!(Book::parse(&load(&p).unwrap()).0, b);
-        assert!(!p.with_extension("txt.new").exists());
+        assert!(!crate::swap_file::tmp_of(&p).exists(), "the temporary file was renamed over it");
     }
 
     #[test]

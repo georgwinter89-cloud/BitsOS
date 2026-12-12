@@ -168,9 +168,57 @@ fn shown(text: &str) -> bool {
     true
 }
 
-/// Plan 1.5's file rule: kernel modules, firmware or boot files, or nothing but hooks, units, sysusers.d and
-/// tmpfiles.d entries (besides licenses and documentation).
-pub fn system_by_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<String> {
+/// What makes a package a system package by its file list (plan 1.5's file rule).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum System {
+    /// Kernel modules, firmware or boot files among its files: the program is refused.
+    Contains(Part),
+    /// Nothing but hooks, units, sysusers.d, tmpfiles.d and udev entries (besides licenses and documentation):
+    /// below the top level it stays out of the closure (PACKAGES.md 6.7 step 1, Georg 27.11.2026).
+    Services,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Modules,
+    Firmware,
+    Boot,
+}
+
+impl System {
+    /// The word the file lists' index keeps (files.rs).
+    pub fn word(self) -> &'static str {
+        match self {
+            System::Contains(Part::Modules) => "modules",
+            System::Contains(Part::Firmware) => "firmware",
+            System::Contains(Part::Boot) => "boot",
+            System::Services => "services",
+        }
+    }
+    pub fn from_word(w: &str) -> Option<System> {
+        [System::Contains(Part::Modules), System::Contains(Part::Firmware), System::Contains(Part::Boot), System::Services].into_iter().find(|s| s.word() == w)
+    }
+}
+
+impl std::fmt::Display for System {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match self {
+            System::Contains(Part::Modules) => "Linux-Kernmodule",
+            System::Contains(Part::Firmware) => "Firmware",
+            System::Contains(Part::Boot) => "Dateien für den Start (boot/)",
+            System::Services => return f.write_str("besteht nur aus Systemdiensten, Hooks und Systemeinträgen"),
+        };
+        write!(f, "enthält {what}: BitsOS bringt das selbst mit")
+    }
+}
+
+/// No file at all, folders aside: an empty meta package (Georg 27.11.2026, "Auch weglassen").
+pub fn no_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    paths.into_iter().all(|p| norm(p).is_empty() || p.ends_with('/'))
+}
+
+/// Plan 1.5's file rule on a package's file list (.MTREE, the unpacked list or the source's `.files`).
+pub fn system_by_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<System> {
     let mut any = false;
     let mut only_system = true;
     for p in paths {
@@ -178,9 +226,9 @@ pub fn system_by_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<S
         if q.is_empty() || q.ends_with('/') || q.starts_with('.') {
             continue;
         }
-        for (pre, why) in [("usr/lib/modules/", "Linux-Kernmodule"), ("lib/modules/", "Linux-Kernmodule"), ("usr/lib/firmware/", "Firmware"), ("lib/firmware/", "Firmware"), ("boot/", "Dateien für den Start (boot/)")] {
+        for (pre, part) in [("usr/lib/modules/", Part::Modules), ("lib/modules/", Part::Modules), ("usr/lib/firmware/", Part::Firmware), ("lib/firmware/", Part::Firmware), ("boot/", Part::Boot)] {
             if q.starts_with(pre) {
-                return Some(format!("enthält {why}: BitsOS bringt das selbst mit"));
+                return Some(System::Contains(part));
             }
         }
         if q.starts_with("usr/share/licenses/") || q.starts_with("usr/share/doc/") || q.starts_with("usr/share/man/") {
@@ -195,5 +243,5 @@ pub fn system_by_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<S
             || q.starts_with("usr/lib/udev/");
         only_system &= sys;
     }
-    (any && only_system).then(|| "besteht nur aus Systemdiensten, Hooks und Systemeinträgen".to_string())
+    (any && only_system).then_some(System::Services)
 }

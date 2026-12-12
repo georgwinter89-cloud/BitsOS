@@ -5,12 +5,13 @@
 //! - the answer's content blocks go back unchanged in the next request (`Message::raw`): reasoning blocks carry
 //!   a signature bound to the conversation and may not be rebuilt or dropped;
 //! - a tool input arrives as `input_json_delta` pieces and is parsed strictly at `content_block_stop`;
-//! - `stop_reason` `max_tokens` and `refusal` can cut a tool call short, so the engine never runs tools then.
+//! - `stop_reason` `max_tokens` and `refusal` can cut a tool call short, so the engine never runs tools then;
+//! - a program's form goes as `output_config.format` (`json_schema`), every object closed (`crate::form`).
 
 use super::{Adapter, ApiError, ErrKind, Event, HttpRequest, Parser, Provider, bad_event, brief, cut, error_object, kind_of_status};
 use crate::conv::{Conversation, Message, Part, Raw, Role, Stop, ToolCall, Turn};
 use crate::json::{self, Json};
-use crate::net::url::Url;
+use httpc::Url;
 use crate::tools::ToolSpec;
 use std::collections::BTreeMap;
 
@@ -81,6 +82,12 @@ impl Adapter for Anthropic {
                 })
                 .collect();
             body = body.with("tools", list);
+        }
+        // A program's form (`assist --once --json-schema`): structured outputs, `output_config.format` (platform
+        // docs "Structured outputs", read 08.12.2026). The answer then is the JSON in the text block.
+        if let Some(schema) = &conv.schema {
+            let format = Json::obj().with("type", "json_schema").with("schema", schema.clone());
+            body = body.with("output_config", Json::obj().with("format", format));
         }
         HttpRequest {
             path: "/v1/messages".into(),

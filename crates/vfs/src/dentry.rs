@@ -17,8 +17,12 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use ksync::{Mutex, MutexGuard, SpinLock, WaitQueue};
+use ksync::{Mutex, SpinLock, WaitQueue};
 use uapi::errno::*;
+
+mod freeze;
+pub(crate) use freeze::FREEZE_DRAIN_NS;
+pub use freeze::WriteGuard;
 
 static NEXT_DEV_MINOR: AtomicU32 = AtomicU32::new(1);
 
@@ -47,7 +51,7 @@ pub struct SuperBlock {
     /// Set for proc and sysfs: names come from the kernel only.
     pub fixed: Option<Fixed>,
     next_ino: AtomicU64,
-    ns_lock: Mutex<()>,
+    pub(crate) ns_lock: Mutex<()>,
     frozen: AtomicBool,
     /// Content changes under way (`write_begin` guards).
     writers: AtomicUsize,
@@ -149,75 +153,7 @@ impl SuperBlock {
     pub fn next_ino(&self) -> u64 {
         self.next_ino.fetch_add(1, Ordering::Relaxed)
     }
-    /// Held while names on this file system change.
-    pub fn lock_names(&self) -> MutexGuard<'_, ()> {
-        self.ns_lock.lock()
-    }
-    pub fn is_frozen(&self) -> bool {
-        self.frozen.load(Ordering::SeqCst)
-    }
-    /// B1: every change of file content takes this guard for the duration of the change. While the file
-    /// system is frozen it waits (in 100 ms slices, a `vfs freeze.writer_waits` event after 10 s) and answers
-    /// EINTR when the calling program was killed meanwhile (Linux waits uninterruptibly here; B4 wants an end).
-    pub fn write_begin(&self) -> Result<WriteGuard<'_>, Errno> {
-        let mut slices = 0u64;
-        loop {
-            self.wait_thawed_counting(&mut slices)?;
-            // Dekker pair with `freeze`: announce the writer, then look at the flag (both SeqCst).
-            self.writers.fetch_add(1, Ordering::SeqCst);
-            if !self.frozen.load(Ordering::SeqCst) {
-                return Ok(WriteGuard(self));
-            }
-            // A freeze started meanwhile: step back so it can drain, then wait for the thaw.
-            self.write_end();
-        }
-    }
-    /// Waits until the file system is not frozen, without taking a guard (callers that are about to take
-    /// another lock first wait here, so they do not wait while holding it).
-    pub fn wait_thawed(&self) -> Result<(), Errno> {
-        self.wait_thawed_counting(&mut 0)
-    }
-    fn wait_thawed_counting(&self, slices: &mut u64) -> Result<(), Errno> {
-        while self.is_frozen() {
-            if interrupted() {
-                klog::event!(Info, "vfs", "freeze.writer_interrupted", fs = self.fstype, dev = self.dev, waited_ms = *slices * 100);
-                return Err(EINTR);
-            }
-            // The kill check stays outside the condition: conditions run while the thread is about to block
-            // and must be cheap; a kill is seen within one slice.
-            if !self.freeze_wq.wait_until_timeout(|| !self.is_frozen(), FREEZE_SLICE_NS) {
-                *slices += 1;
-                if *slices == 100 {
-                    klog::event!(Warn, "vfs", "freeze.writer_waits", fs = self.fstype, dev = self.dev, seconds = 10);
-                }
-            }
-        }
-        Ok(())
-    }
-    fn write_end(&self) {
-        if self.writers.fetch_sub(1, Ordering::SeqCst) == 1 && self.frozen.load(Ordering::SeqCst) {
-            self.freeze_wq.wake_all();
-        }
-    }
-    /// Content changes under way (B1 freeze waits for 0).
-    pub fn writers(&self) -> usize {
-        self.writers.load(Ordering::SeqCst)
-    }
 }
-
-/// One content change in progress (see `SuperBlock::write_begin`).
-pub struct WriteGuard<'a>(&'a SuperBlock);
-
-impl Drop for WriteGuard<'_> {
-    fn drop(&mut self) {
-        self.0.write_end();
-    }
-}
-
-/// How often a writer held back by a freeze looks for a kill.
-const FREEZE_SLICE_NS: u64 = 100_000_000;
-/// How long `freeze` waits for changes already under way (tmpfs changes are memory copies: generous).
-const FREEZE_DRAIN_NS: u64 = 10_000_000_000;
 
 static INTERRUPT_CHECK: ksync::Once<fn() -> bool> = ksync::Once::new();
 static SIGNAL_CHECK: ksync::Once<fn() -> bool> = ksync::Once::new();
@@ -233,9 +169,9 @@ pub fn set_signal_check(f: fn() -> bool) {
     SIGNAL_CHECK.get_or_init(|| f);
 }
 
-/// Whether the calling program was killed OR (AB-6) has a signal to handle: blocking device reads
-/// (pipe/FIFO/eventfd) ask it between their wait slices and end with EINTR, which the syscall exit restarts
-/// per SA_RESTART (-ERESTARTSYS).
+/// Whether the calling program was killed OR (AB-6) has a signal to handle: blocking waits (pipe/FIFO/eventfd/
+/// inotify, `poll::wait_event_interruptible`) look at it with their condition, the signal's sender wakes the
+/// sleeper (`sched::kick_thread`), and the EINTR is restarted per SA_RESTART (-ERESTARTSYS).
 pub fn interrupted() -> bool {
     INTERRUPT_CHECK.get().is_some_and(|f| f()) || SIGNAL_CHECK.get().is_some_and(|f| f())
 }
@@ -243,45 +179,6 @@ pub fn interrupted() -> bool {
 /// Whether the calling program was killed (the fatal-only check, for callers that must not restart).
 pub fn killed() -> bool {
     INTERRUPT_CHECK.get().is_some_and(|f| f())
-}
-
-impl crate::FsFreeze for SuperBlock {
-    /// Freezing holds new changes back and waits until the ones under way are done (quiescent); then the
-    /// file system writes back and commits (`FsOps::freeze_fs`; tmpfs has nothing to write). If the changes do
-    /// not end within 10 s the freeze is given up with EBUSY.
-    fn freeze(&self) -> Result<(), Errno> {
-        if self.frozen.swap(true, Ordering::SeqCst) {
-            return Err(EBUSY);
-        }
-        if !self.freeze_wq.wait_until_timeout(|| self.writers.load(Ordering::SeqCst) == 0, FREEZE_DRAIN_NS) {
-            let busy = self.writers();
-            self.frozen.store(false, Ordering::SeqCst);
-            self.freeze_wq.wake_all();
-            klog::event!(Warn, "vfs", "freeze.busy", fs = self.fstype, dev = self.dev, writers = busy; "changes under way did not end; not frozen");
-            return Err(EBUSY);
-        }
-        if let Some(ops) = &self.ops
-            && let Err(e) = ops.freeze_fs()
-        {
-            self.frozen.store(false, Ordering::SeqCst);
-            self.freeze_wq.wake_all();
-            klog::event!(Warn, "vfs", "freeze.fs_failed", fs = self.fstype, dev = self.dev, errno = e; "the file system could not freeze; not frozen");
-            return Err(e);
-        }
-        klog::event!(Info, "vfs", "freeze", fs = self.fstype, dev = self.dev);
-        Ok(())
-    }
-    fn thaw(&self) {
-        if self.is_frozen()
-            && let Some(ops) = &self.ops
-        {
-            ops.thaw_fs();
-        }
-        if self.frozen.swap(false, Ordering::SeqCst) {
-            klog::event!(Info, "vfs", "thaw", fs = self.fstype, dev = self.dev);
-        }
-        self.freeze_wq.wake_all();
-    }
 }
 
 struct Link {
@@ -584,6 +481,9 @@ impl Dentry {
             crate::inotify::hooks::created(&self.inode, &d);
             return Ok(d);
         }
+        if self.sb.fstype == "mqueue" {
+            crate::mount_fs::mqueue_may_create(&self.sb, mode, cred)?;
+        }
         // Metadata is charged before anything is allocated (review INT-A1d fs 1): a full pool is ENOSPC here,
         // never an exhausted kernel heap.
         let ic = self.inode_charge(&data)?;
@@ -600,25 +500,6 @@ impl Dentry {
     }
     /// O_TMPFILE: a regular inode below this directory without a name in it (nlink 0, already unlinked; it
     /// goes away with its last open file unless `linkable` lets linkat give it a name).
-    /// Owner and mode of a new node in this directory: a set-group-ID directory gives its group, and its
-    /// S_ISGID to new directories (`inode_init_owner`, linux-7.3.1/fs/inode.c:2718); a new group-executable
-    /// file keeps S_ISGID only when the creator is in that group or root (`mode_strip_sgid`, inode.c:3060).
-    pub fn init_owner(&self, mut mode: u32, mut cred: Cred) -> (u32, Cred) {
-        const S_IXGRP: u32 = 0o010;
-        let dir_mode = self.inode.meta.mode();
-        if dir_mode & crate::abi::S_ISGID == 0 {
-            return (mode, cred);
-        }
-        let gid = self.inode.meta.gid();
-        if mode & uapi::S_IFMT == uapi::S_IFDIR {
-            mode |= crate::abi::S_ISGID;
-        } else if mode & (crate::abi::S_ISGID | S_IXGRP) == crate::abi::S_ISGID | S_IXGRP && cred.uid != 0 && !crate::inode::in_group(cred, gid) {
-            mode &= !crate::abi::S_ISGID;
-        }
-        cred.gid = gid;
-        (mode, cred)
-    }
-
     pub fn tmpfile_child(self: &Arc<Self>, mode: u32, cred: Cred, data: Data, linkable: bool) -> Result<Arc<Dentry>, Errno> {
         let (mode, cred) = self.init_owner(mode, cred);
         if self.sb.ops.is_some() {
@@ -646,13 +527,17 @@ impl Dentry {
     }
     /// A new name for an existing inode (hard link).
     pub fn link_child(self: &Arc<Self>, name: &[u8], inode: Arc<Inode>) -> Result<Arc<Dentry>, Errno> {
+        // mqueue's directory has no link operation (`mount_fs::mqueue_may_create`).
+        if self.sb.fstype == "mqueue" {
+            return Err(EPERM);
+        }
         if let Some(ops) = &self.sb.ops {
             ops.link(self, name, &inode)?;
         }
         let nc = self.name_charge(name)?;
+        inode.add_link()?;
         let d = Dentry::new_charged(self.sb.clone(), inode, name.to_vec(), Some(self.clone()), Some(nc));
-        self.attach(&d)?;
-        d.inode.add_link();
+        self.attach(&d).inspect_err(|_| d.inode.drop_link())?;
         d.inode.meta.touch_ctime();
         self.inode.meta.touch_mtime();
         crate::inotify::hooks::linked(&self.inode, &d.inode, name);

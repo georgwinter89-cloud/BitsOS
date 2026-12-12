@@ -24,8 +24,6 @@ use ksync::user_word::{WordError, WordOp};
 
 /// Linux's ROBUST_LIST_LIMIT.
 pub const ROBUST_LIST_LIMIT: u32 = 2048;
-/// sizeof(struct robust_list_head) on x86-64 (next, futex_offset, list_op_pending).
-pub const HEAD_LEN: u64 = 24;
 
 klog::counter!(DEATHS, "futex.owner_died");
 

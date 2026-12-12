@@ -171,8 +171,8 @@ pub fn parse_prepare(answer: &str) -> Prepared {
 
 /// A `refused <word> <text>` answer, or whatever else stands there.
 fn parse_refused(a: &str) -> Prepared {
-    let mut w = a.trim().splitn(3, ' ');
-    let _ = w.next();
+    // The first word is `refused` itself.
+    let mut w = a.trim().splitn(3, ' ').skip(1);
     Prepared::Refused { word: w.next().unwrap_or("").to_string(), text: w.next().unwrap_or("").to_string() }
 }
 

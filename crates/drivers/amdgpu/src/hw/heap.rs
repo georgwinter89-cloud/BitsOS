@@ -37,10 +37,15 @@ pub enum MemKind {
 
 /// A CPU window over whole pages of the carve-out; offsets are from the window's start. False or None: outside it.
 pub trait Window: Send + Sync {
-    fn read64(&self, off: u64) -> Option<u64>;
-    fn write64(&self, off: u64, value: u64) -> bool;
     fn read(&self, off: u64, out: &mut [u8]) -> bool;
     fn write(&self, off: u64, data: &[u8]) -> bool;
+    fn read64(&self, off: u64) -> Option<u64> {
+        let mut b = [0u8; 8];
+        self.read(off, &mut b).then(|| u64::from_le_bytes(b))
+    }
+    fn write64(&self, off: u64, value: u64) -> bool {
+        self.write(off, &value.to_le_bytes())
+    }
     /// `len` bytes (8-aligned) to one 64-bit value.
     fn fill(&self, off: u64, len: u64, value: u64) -> bool {
         (0..len / 8).all(|i| self.write64(off + i * 8, value))
@@ -55,6 +60,21 @@ pub trait CarveIo: Send + Sync {
     fn barrier(&self);
     /// Programs can map the carve-out's physical pages (false for a fake's made-up addresses).
     fn mappable(&self) -> bool;
+    /// The pages programs map for the VRAM object at the carve-out offsets `range`, kept by the object, when the
+    /// io's memory is none the kernel's mapper knows (a fake card's made-up BAR0 whose VRAM lives in RAM). The
+    /// default, none: the object maps through `mappable` (the 780M's and the card's io).
+    fn object_pages(&self, _range: Range<u64>) -> Option<Arc<dyn ObjectPages>> {
+        None
+    }
+    /// A GEM object in system pages was made (the card's `cardbo::create`), for an io whose card is a model that
+    /// reaches system memory through the objects, never by address (the fake card). The default does nothing.
+    fn system_object(&self, _mem: &Arc<dyn drm::dma_buf::Exporter>) {}
+}
+
+/// Memory a program maps in place of a VRAM object's own pages (`CarveIo::object_pages`): page `i` of the
+/// aperture is page `i` of the object, and every CPU access through the object's windows reaches the same bytes.
+pub trait ObjectPages: Send + Sync {
+    fn aperture(&self) -> mm::device::Aperture;
 }
 
 /// Where slabs come from: the device's manager.
@@ -205,7 +225,14 @@ fn used(h: &Heap) -> u64 {
 
 impl Heaps {
     pub fn new(carve: Carveout, io: Arc<dyn CarveIo>, source: alloc::boxed::Box<dyn SlabSource>) -> Arc<Heaps> {
-        let reserve = (carve.size() / 32).max(RESERVE_MIN).next_multiple_of(SLAB);
+        let reserve = (carve.size() / 32).max(RESERVE_MIN);
+        Heaps::with_reserve(carve, io, source, reserve)
+    }
+
+    /// The same with a table reserve of `reserve` bytes (whole slabs): the RX 9070 XT's 16 GiB of VRAM would keep
+    /// 509 MiB back by the APU's formula, which INFO reports as pinned (`rdna4::cardmem`).
+    pub fn with_reserve(carve: Carveout, io: Arc<dyn CarveIo>, source: alloc::boxed::Box<dyn SlabSource>, reserve: u64) -> Arc<Heaps> {
+        let reserve = reserve.next_multiple_of(SLAB);
         let st = State { user: Heap::new(carve.size()), tables: Heap::new(carve.size()) };
         Arc::new(Heaps { carve, io, source, reserve, st: Mutex::named("amdgpu.hw.heaps", st) })
     }
@@ -307,6 +334,12 @@ impl Heaps {
             g.tables.withdraw(&(offset..offset + TABLE_BYTES), 0, self.reserve)
         };
         self.give_back(gone);
+    }
+
+    /// Whether `r` (carve-out offsets) lies wholly inside one live object of the user heap (wave 46: the RX 9070
+    /// XT's client VMs map BAR0 pages as VRAM only there or in a scanout window).
+    pub fn user_holds(&self, r: &Range<u64>) -> bool {
+        self.st.lock().user.alloc.holds(r)
     }
 
     /// The table reserve, which is also the cushion of free object slabs.

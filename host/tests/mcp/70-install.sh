@@ -5,8 +5,8 @@
 #  1. the protocol test of install.mjs against a fake server (install_proto.mjs);
 #  2. install.mjs --dry-run: exit 0, "generation 2 would be installed", both hashes equal; SYS unchanged;
 #  3. install.mjs --config with nvme_write=on: exit 1 (refused, R8a), SYS and CONFIG.TXT unchanged;
-#  4. the echt suite's install checks (install.proof_counter: wrong-token requests move
-#     mcp.requests, never mcp.answered; install.refusals; install.dry_run with the image's own bundle);
+#  4. the echt suite's install checks (install.proof_counter: wrong-token requests are refused at the gate
+#     and never move mcp.answered; install.refusals; install.dry_run with the image's own bundle);
 #  5. with kernel_path in install_kernel (MC-4b change request 1 to RB): install.mjs --upload --dry-run (files
 #     uploaded with write_file, hash checked, read by install_kernel, deleted again); else a SKIP line;
 #  6. install.mjs --reboot: generation 2 installed (NEW, read back), `reboot` names its one try, MCP back from
@@ -15,8 +15,16 @@
 #     TRY/NEW, \EFI\BOOT\BOOTX64.EFI unchanged, CONFIG.TXT unchanged; the token never in the serial log.
 # Ports: MCP hostfwd LO+140; install.mjs's server on 127.0.0.1 in LO+450..LO+469 (BITSOS_INSTALL_PORTS; the
 # guest fetches from 10.0.2.2, QEMU slirp's way to the host).
+# proves: install.mjs installs generation 2 over MCP with its dry run, refusals and upload, the new generation confirms itself, and the stick stays fsck-clean with \EFI\ unchanged
+# run: fullrun
+# vcpus: 2
+# mem: 4G
 set -euo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib-wait.bash
+. host/tests/lib-wait.bash
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/mc-70-install}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -55,7 +63,7 @@ cleanup() {
 trap cleanup EXIT
 
 # ---- the image: generation 1 confirmed, room for three generations ----
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=2;nvme_write=off" | tail -1
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;boot_confirm_s=20;sys_keep=2;nvme_write=off" | tail -1
 ESP="target/xtask/esp-$NAME"
 B="$RUN_DIR/bundle"
 rm -rf "$B"
@@ -82,8 +90,7 @@ rm -f "$LOG" "$SOCK"
 cargo xtask qemu --name "$NAME" --net virtio --mem 4096 --hostfwd "$FWD:8765" --timeout 900 --serial-log "$LOG" \
     -- -action reboot=reset -qmp "unix:$SOCK,server,nowait" > "$RUN_DIR/qemu.out" 2>&1 &
 WPID=$!
-for _ in $(seq 100); do [ -S "$SOCK" ] && break; sleep 0.1; done
-[ -S "$SOCK" ] || fail "no QMP socket"
+wait_qmp_socket "$SOCK" "$WPID" || fail "no QMP socket"
 python3 -I "$HERE/ovmf_nudge.py" "$LOG" "$SOCK" > "$RUN_DIR/nudge.log" 2>&1 &
 NPID=$!
 CALL() { node host/mcp/mcp-call.mjs "127.0.0.1:$FWD" "$@"; }

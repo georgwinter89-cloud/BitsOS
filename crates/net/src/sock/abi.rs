@@ -1,6 +1,7 @@
 //! The socket ABI of x86-64 Linux (values from linux-7.3.1/include/linux/socket.h,
 //! include/uapi/asm-generic/socket.h, include/uapi/linux/in.h, include/uapi/linux/tcp.h, include/net/scm.h and
-//! include/uapi/linux/net.h). Kept here, not in `uapi`, because only the socket layer reads them.
+//! include/uapi/linux/net.h). Kept here, not in `uapi`, because only the socket layer reads them. Each list
+//! mirrors its Linux table: not every value has a user.
 
 pub const AF_UNSPEC: u16 = 0;
 pub const AF_UNIX: u16 = 1;

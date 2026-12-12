@@ -8,9 +8,30 @@
 extern crate alloc;
 
 pub mod confirm;
+
+/// An error the update goes on after (B6): one svcevents line (stderr and the journal), the first time per name
+/// (a page that checks again meets the same failure again).
+pub fn report(name: &str, fields: &str) {
+    svcevents::shared("bitsupdate").emit_once(svcevents::Level::Warn, name, fields);
+}
+
+/// `report` of a failed step on a file.
+pub fn report_io(name: &str, path: &std::path::Path, e: &std::io::Error) {
+    report(name, &svcevents::io_fields(path, e));
+}
+
+/// Removes a work folder of the update; one that is not there is no work.
+pub fn remove_work(dir: &std::path::Path) {
+    if let Err(e) = std::fs::remove_dir_all(dir)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        report_io("work.remove_failed", dir, &e);
+    }
+}
 pub mod fetchrun;
 pub mod flow;
 pub mod github;
+pub mod keyfile;
 pub mod manifest;
 pub mod node;
 pub mod parts;

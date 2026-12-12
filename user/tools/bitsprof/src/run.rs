@@ -31,7 +31,7 @@ const SIGTERM: u64 = 15;
 
 /// The CPUs online (`/sys/devices/system/cpu/online`, "0-15,18"), else as many as the program may use.
 pub fn online_cpus() -> Vec<i32> {
-    let text = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default();
+    let text = crate::read_text("/sys/devices/system/cpu/online", "cpus.failed").unwrap_or_default();
     let mut v = Vec::new();
     for part in text.trim().split(',').filter(|p| !p.is_empty()) {
         let (a, b) = part.split_once('-').unwrap_or((part, part));
@@ -40,7 +40,14 @@ pub fn online_cpus() -> Vec<i32> {
         }
     }
     if v.is_empty() {
-        v = (0..std::thread::available_parallelism().map_or(1, |n| n.get()) as i32).collect();
+        let n = std::thread::available_parallelism().map_or_else(
+            |e| {
+                crate::warn_once("parallelism.failed", &format!("err={}", svcevents::q(&e.to_string())));
+                1
+            },
+            |n| n.get(),
+        );
+        v = (0..n as i32).collect();
     }
     v
 }
@@ -95,9 +102,11 @@ pub fn run(o: &Opts) -> Result<(), String> {
     let mut m = Model::new(kernel);
     m.scan_proc();
     let started = Instant::now();
-    let wall_start = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let wall_start = SystemTime::now().duration_since(UNIX_EPOCH).expect("Linux keeps the clock at or after 1970").as_secs();
     for c in &cpus {
-        let _ = perf_ioctl(c.fd, IOC_ENABLE as usize, 0);
+        if let Err(e) = perf_ioctl(c.fd, IOC_ENABLE as usize, 0) {
+            crate::warn_once("enable.failed", &format!("err={}", e.name()));
+        }
     }
     let mut win_start = Duration::ZERO;
     let mut last_save = Instant::now();
@@ -105,7 +114,13 @@ pub fn run(o: &Opts) -> Result<(), String> {
     let mut pfds: Vec<usys::PollFd> = cpus.iter().map(|c| usys::PollFd { fd: c.fd as i32, events: usys::POLLIN, revents: 0 }).collect();
     pfds.push(usys::PollFd { fd: sig as i32, events: usys::POLLIN, revents: 0 });
     while !stop {
-        let _ = usys::poll(&mut pfds, 200);
+        // EINTR is the signal the poll also watches; any other error leaves the revents empty and the rings
+        // are drained as after a timeout.
+        if let Err(e) = usys::poll(&mut pfds, 200)
+            && e != usys::EINTR
+        {
+            crate::warn_once("poll.failed", &format!("err={}", e.name()));
+        }
         if pfds.last().is_some_and(|p| p.revents & usys::POLLIN != 0) {
             stop = true;
         }
@@ -114,7 +129,9 @@ pub fn run(o: &Opts) -> Result<(), String> {
         }
         if stop {
             for c in &cpus {
-                let _ = perf_ioctl(c.fd, IOC_DISABLE as usize, 0);
+                if let Err(e) = perf_ioctl(c.fd, IOC_DISABLE as usize, 0) {
+                    crate::warn_once("disable.failed", &format!("err={}", e.name()));
+                }
             }
         }
         drain(&cpus, &mut m);
@@ -131,7 +148,9 @@ pub fn run(o: &Opts) -> Result<(), String> {
     }
     for c in cpus {
         drop(c.ring);
-        let _ = usys::close(c.fd);
+        if let Err(e) = usys::close(c.fd) {
+            crate::warn_once("close.failed", &format!("err={}", e.name()));
+        }
     }
     Ok(())
 }
@@ -186,14 +205,14 @@ pub struct Meta {
 
 /// (sampler_ticks, sampler_ns) of `/proc/bitsos/perf`; None on a kernel without it.
 fn kernel_cost() -> Option<(u64, u64)> {
-    let t = std::fs::read_to_string("/proc/bitsos/perf").ok()?;
+    let t = crate::read_text("/proc/bitsos/perf", "kernel_cost.failed")?;
     let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.trim().parse::<u64>().ok());
     Some((get("sampler_ticks ")?, get("sampler_ns ")?))
 }
 
 /// The profiler's own CPU time so far (ms; `/proc/self/stat` utime + stime at USER_HZ 100).
 fn own_cpu_ms() -> u64 {
-    let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let s = crate::read_text("/proc/self/stat", "own_cpu.failed").unwrap_or_default();
     let rest = s.rsplit_once(')').map_or("", |r| r.1);
     let f: Vec<&str> = rest.split_whitespace().collect();
     // After the name: state (0), ppid, ..., utime (11), stime (12).
@@ -217,7 +236,7 @@ fn save(o: &Opts, p: &Profile, meta: &Meta) -> Result<(), String> {
     let kns = meta.kernel.map_or(0, |k| k.1);
     let all_ns = meta.seconds * 1e9 * meta.cpus.max(1) as f64;
     let cost = if all_ns > 0.0 { (cpu_ms as f64 * 1e6 + kns as f64) / all_ns } else { 0.0 };
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let release = crate::read_text("/proc/sys/kernel/osrelease", "osrelease.failed").unwrap_or_default();
     let json = format!(
         "{{\n  \"version\": 1,\n  \"system\": \"{system}\",\n  \"kernel\": {},\n  \"start_unix\": {},\n  \"seconds\": {:.1},\n  \"hz\": {},\n  \"cpus\": {},\n  \"samples\": {},\n  \"idle_samples\": {},\n  \"lost_records\": {},\n  \"kernel_symbols\": {},\n  \"windows\": {},\n  \"windows_dropped\": {},\n  \"profile_bytes\": {},\n  \"profiler_cpu_ms\": {},\n  \"kernel_sampler_ns\": {},\n  \"cost_share\": {:.4},\n  \"cost_covers\": \"profiler program and sampling work, without the interrupt entry and exit\"\n}}\n",
         crate::report::json_str(release.trim()),

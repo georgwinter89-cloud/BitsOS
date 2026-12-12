@@ -82,6 +82,14 @@ fn settings_from_the_tree_follow_the_level() {
     assert_eq!(w.tree(&["einstellungen", "setzen", "desktop.theme", "hell"]).0, 0);
     assert_eq!(w.tree(&["einstellungen", "setzen", "boot.x", "1"]).0, 5, "a key that asks first stays Georg's");
     assert_eq!(w.tree(&["einstellungen", "setzen", "desktop.theme", "hell", "--bestaetigt"]).0, 5);
+    // RV-4: the AI's own settings, also its level and also stricter: refused without asking anyone.
+    let asked = World::sent(&w.ctl).len();
+    for (key, v) in [("ai.level", "answer"), ("ai.level", "auto"), ("ai.local_only", "true")] {
+        let (code, out) = w.tree(&["einstellungen", "setzen", key, v]);
+        assert_eq!(code, 5, "{key}={v}: {out}");
+        assert!(out["message"].as_str().unwrap().contains("Das kannst nur du auf der Seite KI ändern"), "{out}");
+    }
+    assert_eq!(World::sent(&w.ctl).len(), asked, "nobody was asked on the desktop");
     let sets: Vec<serde_json::Value> = World::sent(&w.settings).iter().map(|l| serde_json::from_str(l).unwrap()).filter(|r: &serde_json::Value| r["op"] == "set").collect();
     assert_eq!(sets.len(), 3);
     assert!(sets.iter().all(|r| r["confirmed"] == false && r["source"] == "assistent"), "{sets:?}");

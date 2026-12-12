@@ -1,6 +1,7 @@
 //! DS-4: the boot screen at run time. The console shows it from `configure` on (the first moment the kernel has
-//! a picture and its CONFIG) when the screen is big enough for the scene, on every machine but the Gaming-PC (its
-//! screen is the report page and the text console until its GPU driver is done).
+//! a picture and its CONFIG) when the screen is big enough for the scene, on every machine (since wave 47 the
+//! Gaming-PC's too: its RX 9070 XT comes up at boot; its report page takes the screen only where no desktop comes,
+//! `report_page::turn_for`).
 //!
 //! - The step sink (`bootsteps`) gets every kernel log line, also the ones from before the console (replay), and
 //!   only updates the model: it never draws, logs or waits (it runs in klogd, or in an emitter before klogd).
@@ -19,11 +20,20 @@
 //!   on any key (the text console is one key away), when the desktop start gives up (`fallback`), on a panic
 //!   (`end_for_panic`, lock-free) and at the latest `CAP_NS` after `kernel ready`.
 //!
+//! - AS-4: the picture's ground is the chosen animation set's still picture (`bootstill`): its bytes are copied out of
+//!   the initramfs in `configure`, decoded by the thread before its first picture (the start never waits for it), and
+//!   the step list is drawn over it only for a set whose start screen stands (`list`); `/proc/bitsos/boot` names the
+//!   set (`set <id> shown`, `set <id> pending`, `set <id> missing <the screen's line>`, `set <id> off` when the boot
+//!   screen did not start), so bitscomp's first frame continues the same set and a test can draw the same picture.
+//!   The bytes are taken only when the screen starts, and go with its thread (dropped with it).
+//!
 //! While it is up the VT keeps its text model but draws nothing (like KD_GRAPHICS) and redraws whole at the end.
 
-use crate::bootdraw::{Scene, View};
+use crate::bootdraw::{Ground, Scene, View};
+use crate::bootstill::{self, Missing};
 use crate::bootsteps::{Init, Steps};
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use ksync::{IrqSpinLock, SpinLock};
 
@@ -39,7 +49,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 0 never shown, 1 shown, 2 handed to a program, 3 ended to the text console.
 static SCREEN: AtomicU8 = AtomicU8::new(0);
 static DRAWN: AtomicU64 = AtomicU64::new(0);
-/// The console starts the desktop (console-cmds reads it): everywhere but under the Gaming-PC's profile.
+/// The console starts the desktop (console-cmds reads it): on every machine, from `configure` on.
 static DESKTOP: AtomicBool = AtomicBool::new(false);
 static PROGRAM: SpinLock<Option<String>> = SpinLock::named("console.desktop_program", None);
 static SINK_ADDED: AtomicBool = AtomicBool::new(false);
@@ -53,6 +63,26 @@ const GPU_UNTOLD: u8 = 0;
 const GPU_HELD: u8 = 1;
 const GPU_UP: u8 = 2;
 const GPU_NONE: u8 = 3;
+/// AS-4: the chosen set (None: CONFIG names none that could be one) and what the screen shows of it.
+static SET: SpinLock<Option<(String, Shown)>> = SpinLock::named("console.bootstill_set", None);
+
+/// What the boot screen shows of the chosen set (`/proc/bitsos/boot`'s word).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shown {
+    /// The screen started; its thread has not decoded the picture yet.
+    Pending,
+    Shown,
+    /// The line the screen says instead.
+    Missing(String),
+    /// No boot screen in this start (no frame, a screen smaller than the scene, no thread): the picture was not read.
+    Off,
+}
+
+fn shown(now: Shown) {
+    if let Some((_, s)) = SET.lock().as_mut() {
+        *s = now;
+    }
+}
 /// A panic ended the boot screen and the text console is not painted over it yet: every emergency line retries
 /// until one gets the VT and the frame (the first may find either busy).
 static PANIC_REPAINT: AtomicBool = AtomicBool::new(false);
@@ -60,10 +90,11 @@ static PANIC_REPAINT: AtomicBool = AtomicBool::new(false);
 /// The desktop program (the test key `ktest_desktop_program=` names a stand-in for the boot-screen scenario).
 pub const DEFAULT_PROGRAM: &str = "/boot/BITSOS2/bin/bitscomp";
 
-/// (start the desktop, why): always, but not under the Gaming-PC's profile (no GPU driver there yet: the text
-/// console stays). Where it starts and the GPU does not come up, console-cmds keeps the text console too.
-pub fn resolve(gaming_pc: bool) -> (bool, &'static str) {
-    if gaming_pc { (false, "gaming_pc") } else { (true, "start") }
+/// Why the desktop starts (the log's word): on every machine; the Gaming-PC's profile says so (wave 47: its card
+/// comes up at boot, before it had no GPU driver and the desktop stayed off). Where the GPU does not come up,
+/// console-cmds keeps the text console with the GPU start's line.
+pub fn why_start(gaming_pc: bool) -> &'static str {
+    if gaming_pc { "gaming_pc" } else { "start" }
 }
 
 /// The boot screen is on the display (the VT draws nothing meanwhile).
@@ -164,41 +195,67 @@ pub fn step_line(line: &str) {
 
 /// (step lines that came through the watch since boot, of them not readable). 0 at loglevel info: nothing is
 /// dropped there.
-pub fn watched_lines() -> (u64, u64) {
+pub(crate) fn watched_lines() -> (u64, u64) {
     (WATCHED.get(), UNPARSED.get())
 }
 
 /// CONFIG and the start of the boot screen (from `configure`, before the console's log sink is attached so the
-/// replayed boot lines go into the text model only). Test key `ktest_desktop_program=<path> [args]`.
-pub(crate) fn configure(get: &dyn Fn(&str) -> Option<String>) {
-    let (on, why) = resolve(crate::gaming_pc());
+/// replayed boot lines go into the text model only). Test key `ktest_desktop_program=<path> [args]`. `initramfs`:
+/// the module's raw archive, readable only during this call (AS-4: the set's still picture is copied out of it).
+pub(crate) fn configure(get: &dyn Fn(&str) -> Option<String>, initramfs: Option<&[u8]>) {
+    let why = why_start(crate::gaming_pc());
     if let Some(p) = get("ktest_desktop_program").filter(|p| p.trim().starts_with('/')) {
         *PROGRAM.lock() = Some(String::from(p.trim()));
     }
-    DESKTOP.store(on, Ordering::Release);
-    klog::event!(Info, "console", "desktop.mode", on = on, why = why, program = desktop_program().as_str());
+    DESKTOP.store(true, Ordering::Release);
+    klog::event!(Info, "console", "desktop.mode", on = true, why = why, program = desktop_program().as_str());
     if !SINK_ADDED.swap(true, Ordering::AcqRel) {
         klog::add_deferred_sink("bootsteps", &STEP_SINK, true);
     }
-    if on {
-        begin();
-    } else {
-        // The list says why nothing starts (DS-5 and `/proc/bitsos/boot` read it).
-        klog::event!(Info, "console", "desktop.off", why = why);
+    let chosen = bootstill::chosen(get);
+    if let Ok(set) = &chosen {
+        *SET.lock() = Some((set.clone(), Shown::Pending));
+    }
+    begin(chosen, initramfs);
+}
+
+/// The thread's ground: the set's picture decoded (and the step list over it or not), or why there is none, said in
+/// the journal and kept for the screen's line.
+fn ground(set: &str, still: Result<Vec<u8>, Missing>) -> Result<(Vec<u8>, bool), String> {
+    let t = time::now_ns();
+    match still.and_then(|png| bootstill::decode(&png, set)) {
+        Ok(g) => {
+            shown(Shown::Shown);
+            klog::event!(Info, "console", "bootscreen.picture", set = set, list = g.1, decode_ms = (time::now_ns() - t) / 1_000_000);
+            Ok(g)
+        }
+        Err(m) => {
+            let line = m.line(set);
+            shown(Shown::Missing(line.clone()));
+            klog::event!(Error, "console", "bootscreen.picture_missing", set = set, reason = m.word(), detail = m.detail(); "the boot screen shows the steps on a plain ground");
+            Err(line)
+        }
     }
 }
 
-fn begin() {
-    let Some((w, h)) = display::with_frame(|f| (f.width, f.height)) else { return };
-    if Scene::new(w, h).is_none() {
-        klog::event!(Info, "console", "bootscreen.skipped", width = w, height = h, art = crate::bootart::ready(); "the scene needs 2560x1440; the text console shows the start");
+fn begin(chosen: Result<String, Missing>, initramfs: Option<&[u8]>) {
+    let size = display::with_frame(|f| (f.width, f.height));
+    let Some(still) = bootstill::for_screen(size, &chosen, initramfs) else {
+        shown(Shown::Off);
+        if let Some((w, h)) = size {
+            klog::event!(Info, "console", "bootscreen.skipped", width = w, height = h, art = crate::bootart::ready(); "the scene needs 2560x1440; the text console shows the start");
+        }
         return;
-    }
+    };
+    let (w, h) = size.unwrap_or_default();
+    let set = chosen.unwrap_or_default();
     ACTIVE.store(true, Ordering::Release);
     SCREEN.store(1, Ordering::Release);
-    if let Err(e) = sched::spawn("bootscreen", sched::Class::Background, thread) {
+    // The picture's bytes go with the thread: a failed spawn drops them at once.
+    if let Err(e) = sched::spawn("bootscreen", sched::Class::Background, move || thread(set, still)) {
         ACTIVE.store(false, Ordering::Release);
         SCREEN.store(3, Ordering::Release);
+        shown(Shown::Off);
         klog::event!(Error, "console", "bootscreen.spawn_failed", error = alloc::format!("{e:?}"));
         return;
     }
@@ -232,7 +289,7 @@ pub fn panic_repainted() {
 }
 
 /// The text console still has to be painted over the boot picture after a panic.
-pub fn panic_repaint_pending() -> bool {
+pub(crate) fn panic_repaint_pending() -> bool {
     PANIC_REPAINT.load(Ordering::Acquire)
 }
 
@@ -272,12 +329,30 @@ fn screen_name() -> &'static str {
 /// `/proc/bitsos/boot`: the step list for DS-5 (bitscomp continues it) and for MCP/tests.
 fn proc_render() -> String {
     let s = *STEPS.lock();
-    s.proc_text(screen_name(), DRAWN.load(Ordering::Acquire))
+    let mut t = s.proc_text(screen_name(), DRAWN.load(Ordering::Acquire));
+    if let Some((set, state)) = SET.lock().clone() {
+        t.push_str(&match state {
+            Shown::Pending => alloc::format!("set {set} pending\n"),
+            Shown::Shown => alloc::format!("set {set} shown\n"),
+            Shown::Missing(line) => alloc::format!("set {set} missing {line}\n"),
+            Shown::Off => alloc::format!("set {set} off\n"),
+        });
+    }
+    t
 }
 vfs::procfile!("/proc/bitsos/boot", proc_render);
 
-fn thread() {
+fn thread(set: String, still: Result<Vec<u8>, Missing>) {
     let t0 = time::now_ns();
+    let (rgb, list, missing) = match ground(&set, still) {
+        Ok((rgb, list)) => (rgb, list, None),
+        Err(line) => (Vec::new(), true, Some(line)),
+    };
+    let ground = match &missing {
+        Some(line) => Ground::Plain(line),
+        None => Ground::Picture(&rgb),
+    };
+    let scene = |w, h| Scene::with(w, h, ground, list);
     let mut drawn: Option<(View, u32, u32)> = None;
     let mut ready_at: Option<u64> = None;
     loop {
@@ -305,14 +380,14 @@ fn thread() {
                     if !active() || (f.width, f.height) != (*w, *h) {
                         return None;
                     }
-                    Scene::new(f.width, f.height)?.draw_changes(f, old, &v);
+                    scene(f.width, f.height)?.draw_changes(f, old, &v);
                     Some((f.width, f.height))
                 })
                 .flatten()
             });
             let size = match changed {
                 Some(s) => Some(s),
-                None if active() => draw_whole(&v),
+                None if active() => draw_whole(&v, &scene),
                 None => None,
             };
             match size {
@@ -349,10 +424,10 @@ fn thread() {
 /// The whole picture in bands of `BAND_ROWS` rows, the frame lock released between them (B4: the KernelRt input
 /// thread waits at most one band). None when the screen ended or the frame no longer fits the scene; a mode
 /// change in the middle starts again at the new size.
-fn draw_whole(v: &View) -> Option<(u32, u32)> {
+fn draw_whole<'a>(v: &View, scene_of: &dyn Fn(u32, u32) -> Option<Scene<'a>>) -> Option<(u32, u32)> {
     'size: for _ in 0..4 {
         let (w, h) = display::with_frame(|f| (f.width, f.height))?;
-        let scene = Scene::new(w, h)?;
+        let scene = scene_of(w, h)?;
         for band in Scene::bands(w, h) {
             let ok = display::with_frame(|f| {
                 if !active() {

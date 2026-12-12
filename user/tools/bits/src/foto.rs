@@ -23,7 +23,7 @@ pub fn run(args: &[String]) -> R {
         None => format!("bits-foto {}", tmp.display()),
     };
     let r = sock::ctl(&line).and_then(|_| convert(&tmp, &file));
-    let _ = std::fs::remove_file(&tmp);
+    crate::remove_tmp(&tmp);
     let (w, h) = r?;
     Ok(Done::new(format!("{file}: {w}x{h}")).with("file", file.as_str()).with("width", w).with("height", h))
 }

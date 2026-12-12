@@ -7,6 +7,10 @@
 #    names Slot/Root Control and the "2" registers),
 # plus the plain machine's AHCI (class 01: every raw write and mapping refused) and the q35 SMBus the test rule
 # holds (untouched: header reads only, every write refused). The QEMU-only tests must pass here.
+# proves: the raw MCP PCI tools write config and MMIO only where allowed, refuse BAR, bus master, AHCI and SMBus writes, and Slot Control is restored after a loss
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

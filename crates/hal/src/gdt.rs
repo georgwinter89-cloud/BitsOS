@@ -54,7 +54,6 @@ pub const IST_GUARD_PAGES: u64 = 1;
 /// The CPU area: the top of vmap, handed out top-down for per-CPU stacks (Linux's cpu_entry_area idea).
 /// `mmio`'s bump grows up from the bottom of vmap and stops at the layout boundary.
 pub const CPU_AREA_BASE: u64 = bootinfo::layout::CPU_AREA_BASE;
-pub const CPU_AREA_SIZE: u64 = bootinfo::layout::VMAP_END - CPU_AREA_BASE;
 
 #[repr(C, packed(4))]
 pub struct Tss {
@@ -138,7 +137,7 @@ impl CpuGdt {
         }
     }
 
-    #[cfg_attr(not(target_os = "none"), allow(dead_code))]
+    #[cfg(any(target_os = "none", test))]
     fn record(&self, k: usize, s: &IstStack) {
         self.ist[k][0].store(s.guard.unwrap_or(0), Ordering::Relaxed);
         self.ist[k][1].store(s.bottom, Ordering::Relaxed);
@@ -313,6 +312,7 @@ pub fn ist_stacks() -> [IstStack; 3] {
 }
 
 /// The IST stacks of `cpu` (`None` if that CPU was never prepared).
+/// Ktest seam: used by the ktests of kexec and platform.
 pub fn ist_stacks_of(cpu: usize) -> Option<[IstStack; 3]> {
     of(cpu).map(|t| t.ist_stacks())
 }
@@ -512,8 +512,6 @@ mod imp {
     pub fn init() {
         BSP.fill([0; 7]);
     }
-    #[allow(dead_code)]
-    pub fn load(_t: &'static CpuGdt) {}
     pub fn ldtr() -> u16 {
         0
     }
@@ -552,7 +550,7 @@ pub use imp::install_guarded_ist;
 /// A GDT and TSS for an AP with three guarded IST stacks (same frame sources as `install_guarded_ist`); never
 /// freed (an AP lives as long as the kernel). Loaded on the AP by `smp`.
 pub use imp::new_ap_tables;
-#[allow(unused_imports)]
+#[cfg(target_os = "none")]
 pub(crate) use imp::load;
 /// This CPU's LDTR selector; 0 (null) on every CPU once its tables are loaded (host builds: 0).
 pub use imp::ldtr;

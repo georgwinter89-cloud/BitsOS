@@ -18,7 +18,7 @@ pub fn early(at: std::time::Duration, now: std::time::Duration) -> bool {
 
 /// The start ticks of `pid` now (None: gone, or ended and not yet reaped).
 fn start_of(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = crate::report::text::read(std::path::Path::new(&format!("/proc/{pid}/stat")), u64::MAX)?;
     if matches!(crate::ending::parse_state(&stat), Some('Z' | 'X')) {
         return None;
     }
@@ -43,7 +43,9 @@ fn setprio(group: bool, who: u32, nice: i32) -> std::io::Result<()> {
 
 /// Every thread of `pid` (its /proc/<pid>/task), the main thread when the list is unreadable.
 fn threads(pid: u32) -> Vec<u32> {
-    let mut v: Vec<u32> = std::fs::read_dir(format!("/proc/{pid}/task")).map(|d| d.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()).unwrap_or_default();
+    let task = format!("/proc/{pid}/task");
+    // A failing entry is a thread that ended while listed.
+    let mut v: Vec<u32> = crate::report::text::found(std::path::Path::new(&task), std::fs::read_dir(&task)).map(|d| d.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect()).unwrap_or_default();
     if v.is_empty() {
         v.push(pid);
     }
@@ -219,7 +221,7 @@ impl App {
                 }
             }
             for w in &wins {
-                let _ = self.end_window(w, "Sofort beenden im Taskmanager");
+                self.end_window_said(w, "Sofort beenden im Taskmanager");
             }
             self.sys.pending.retain(|p| p.pid != r.main());
             return self.page_say(page, format!("„{}“ wird sofort beendet.", r.name), false);
@@ -229,7 +231,12 @@ impl App {
             if let Err(e) = signal(r.main(), libc::SIGTERM) {
                 return self.page_say(page, format!("„{}“ nicht beendet: {}", r.name, errno_words(&e)), true);
             }
-            let _ = signal(r.main(), libc::SIGCONT);
+            // ESRCH: it ended between the two signals.
+            if let Err(e) = signal(r.main(), libc::SIGCONT)
+                && e.raw_os_error() != Some(libc::ESRCH)
+            {
+                crate::report::failed("system.sigcont_failed", &r.name, &e);
+            }
         }
         for w in &wins {
             crate::xwm::close(w);

@@ -11,16 +11,14 @@ use super::ihoff::OffIo;
 use super::sdmaoff::{self, OffRegs, Written};
 use super::sdmaregs::SdmaRegs;
 use crate::devs::{Device, Key};
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use hal::mmio::IoMem;
-use hal::paging::CacheType;
 use ksync::Mutex;
 
 struct SdmaQuiesce {
-    bar5: IoMem,
+    bar5: &'static IoMem,
     regs: OffRegs,
     written: Written,
 }
@@ -44,7 +42,7 @@ impl devmodel::Quiesce for SdmaQuiesce {
         "amdgpu.rdna4.sdma"
     }
     fn quiesce(&self) {
-        let _ = sdmaoff::stop(&mut QuiesceIo(&self.bar5), &self.regs, &self.written);
+        let _ = sdmaoff::stop(&mut QuiesceIo(self.bar5), &self.regs, &self.written);
     }
 }
 
@@ -55,13 +53,12 @@ static ARMED: Mutex<Vec<(Key, Written)>> = Mutex::named("amdgpu.rdna4.sdma_quies
 pub fn arm_quiesce(dev: &Device) -> Result<Written, String> {
     let card = super::live::card_now(dev).ok_or("the card is not attached")?;
     let att = card.state.as_ref().map_err(|_| "the attach stopped")?;
-    let bar5 = card.facts.bar5.ok_or("BAR5 missing")?;
+    let bar5 = super::owner::of(dev)?.bar5();
     let regs = SdmaRegs::from(&att.discovery).and_then(|r| OffRegs::of(&r)).ok_or("the table does not name the engines' registers")?;
     let mut armed = ARMED.lock();
     if let Some((_, written)) = armed.iter().find(|(k, _)| *k == dev.key) {
         return Ok(written.clone());
     }
-    let bar5 = hal::mmio::map_device(bar5.phys, bar5.bytes as usize, CacheType::Uncached).map_err(|e| format!("BAR5: {e:?}"))?;
     let written = Written::default();
     devmodel::register_quiesce(Arc::new(SdmaQuiesce { bar5, regs, written: written.clone() }));
     armed.push((dev.key, written.clone()));

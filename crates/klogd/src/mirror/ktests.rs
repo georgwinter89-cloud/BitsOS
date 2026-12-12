@@ -339,11 +339,13 @@ fn live_or_skip() -> Result<Option<&'static Mirror>, String> {
     }
 }
 
+/// Until the ring has gone to the stack and the stack has handed it to the card (W62 KR, rb/30-mirror: a raw
+/// frame sent while the start datagram still waited for its next hop reached the listener before it).
 fn wait_sent(m: &Mirror, timeout_s: u64) -> TestResult {
     let deadline = time::now_ns() + timeout_s * 1_000_000_000;
-    while m.pending() > 0 || klog::pending() {
+    while m.pending() > 0 || klog::pending() || m.stack_queued() > 0 {
         if time::now_ns() > deadline {
-            return Err(alloc::format!("{} bytes still waiting after {timeout_s} s", m.pending()));
+            return Err(alloc::format!("{} bytes still waiting after {timeout_s} s ({} in the stack)", m.pending(), m.stack_queued()));
         }
         sched::sleep_ms(10);
     }

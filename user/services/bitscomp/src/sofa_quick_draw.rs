@@ -15,7 +15,7 @@ use crate::sofa_layout::{self as lay, QUICK_RUN_H, QUICK_W};
 use crate::sofa_quick::Confirm;
 use crate::sofa_tile_draw::{band, label, warnung};
 use crate::text::{Typeface, Weight};
-use crate::theme::alpha;
+use crate::theme::{Rgba, alpha};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuickLook {
@@ -40,9 +40,28 @@ fn rect_of(items: &[Item], id: &str) -> Option<Rect> {
     items.iter().find(|i| i.id == id).map(|i| i.rect)
 }
 
-/// A button of the board: `fill` (accent) or an outline in `edge`, its word centred (or from the left).
-#[allow(clippy::too_many_arguments)]
-fn button(c: &mut Canvas, f: &Frame, o: Rect, r: Rect, word: &str, fill: Option<crate::theme::Rgba>, edge: crate::theme::Rgba, fg: crate::theme::Rgba, left: bool) {
+/// A board button's colours: `fill` (accent) or an outline in `edge`, the word in `fg`.
+struct Colours {
+    fill: Option<Rgba>,
+    edge: Rgba,
+    fg: Rgba,
+}
+
+impl Colours {
+    fn accent(ink: &Ink) -> Colours {
+        Colours { fill: Some(ink.accent), edge: ink.accent, fg: ink.on_accent }
+    }
+    fn warning() -> Colours {
+        Colours { fill: None, edge: warnung(), fg: warnung() }
+    }
+    fn plain(ink: &Ink) -> Colours {
+        Colours { fill: None, edge: ink.line_strong, fg: ink.text }
+    }
+}
+
+/// A button of the board, its word centred (or from the left).
+fn button(c: &mut Canvas, f: &Frame, o: Rect, r: Rect, word: &str, colours: Colours, left: bool) {
+    let Colours { fill, edge, fg } = colours;
     let k = f.k as f32;
     let b = local(f, o, r);
     match fill {
@@ -72,9 +91,9 @@ pub fn question(c: &mut Canvas, f: &Frame, o: Rect, bw: i32, bh: i32, panel: boo
         let yes = it.id == "c:yes";
         let word = if yes { "Ja" } else { "Nein" };
         match (yes, q) {
-            (true, Confirm::End) => button(c, f, o, it.rect, word, None, warnung(), warnung(), false),
-            (true, _) => button(c, f, o, it.rect, word, Some(ink.accent), ink.accent, ink.on_accent, false),
-            _ => button(c, f, o, it.rect, word, None, ink.line_strong, ink.text, false),
+            (true, Confirm::End) => button(c, f, o, it.rect, word, Colours::warning(), false),
+            (true, _) => button(c, f, o, it.rect, word, Colours::accent(ink), false),
+            _ => button(c, f, o, it.rect, word, Colours::plain(ink), false),
         }
         if focus == Some(it.id.as_str()) {
             token_ring(c, local(f, o, it.rect), 14.0 * k, k, ink);
@@ -105,10 +124,10 @@ pub fn draw(l: &QuickLook, o: Rect, ink: &Ink) -> Canvas {
         c.text_fit(&label(k), band(local(f, o, Rect { x: x + 24, y: well.y + 22, w: w - 48, h: 16 })), "LÄUFT GERADE", ink.muted);
         c.text_fit(&font(Typeface::Figtree, 24.0, Weight::SemiBold, k), band(local(f, o, Rect { x: x + 24, y: well.y + 48, w: w - 48, h: 32 })), name, ink.text);
         if let Some(r) = rect_of(&l.items, "q:resume") {
-            button(&mut c, f, o, r, "Weiterspielen", Some(ink.accent), ink.accent, ink.on_accent, false);
+            button(&mut c, f, o, r, "Weiterspielen", Colours::accent(ink), false);
         }
         if let Some(r) = rect_of(&l.items, "q:end") {
-            button(&mut c, f, o, r, "Spiel beenden", None, warnung(), warnung(), false);
+            button(&mut c, f, o, r, "Spiel beenden", Colours::warning(), false);
         }
         ring(&mut c, "q:resume", 14.0);
         ring(&mut c, "q:end", 14.0);
@@ -161,7 +180,7 @@ pub fn draw(l: &QuickLook, o: Rect, ink: &Ink) -> Canvas {
     }
     for (id, word, left) in [("q:desktop", "Zum normalen Desktop", true), ("q:reboot", "Neu starten", false), ("q:off", "Ausschalten", false)] {
         if let Some(r) = rect_of(&l.items, id) {
-            button(&mut c, f, o, r, word, None, ink.line_strong, ink.text, left);
+            button(&mut c, f, o, r, word, Colours::plain(ink), left);
         }
         ring(&mut c, id, 14.0);
     }

@@ -29,6 +29,7 @@ SECTIONS
     kreg_console_cmd : ALIGN(8) { __start_kreg_console_cmd = .; KEEP(*(kreg_console_cmd)) __stop_kreg_console_cmd = .; }
     kreg_pcidrv   : ALIGN(8) { __start_kreg_pcidrv = .;   KEEP(*(kreg_pcidrv))   __stop_kreg_pcidrv = .; }
     kreg_metric   : ALIGN(8) { __start_kreg_metric = .;   KEEP(*(kreg_metric))   __stop_kreg_metric = .; }
+    kreg_gauge    : ALIGN(8) { __start_kreg_gauge = .;    KEEP(*(kreg_gauge))    __stop_kreg_gauge = .; }
     /* The registries are read-only too. */
     __rodata_end = .;
 

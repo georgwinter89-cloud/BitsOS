@@ -39,8 +39,12 @@ fn stop_child(mut ch: Child) {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let _ = ch.kill();
-    let _ = ch.wait();
+    if let Err(e) = ch.kill() {
+        crate::event!("warn", "embedder.kill_failed", error = e.to_string());
+    }
+    if let Err(e) = ch.wait() {
+        crate::event!("warn", "embedder.wait_failed", error = e.to_string());
+    }
 }
 
 fn model_fingerprint(model: &Path) -> std::io::Result<String> {
@@ -99,6 +103,7 @@ impl LlamaCpu {
     }
 
     fn spawn(&self) -> Result<(), String> {
+        // What these leave undone fails below (the log's open) or as the server's bind, and is said there.
         let _ = std::fs::remove_file(&self.sock);
         if let Some(d) = self.sock.parent() {
             let _ = std::fs::create_dir_all(d);
@@ -155,6 +160,7 @@ impl LlamaCpu {
                 Some(ch) => !matches!(ch.try_wait(), Ok(None)),
                 None => true,
             },
+            // Poisoned only by a panic, which its message reported: taken as exited, so it is started anew.
             Err(_) => true,
         }
     }
@@ -273,6 +279,10 @@ impl Drop for LlamaCpu {
         {
             stop_child(ch);
         }
-        let _ = std::fs::remove_file(&self.sock);
+        if let Err(e) = std::fs::remove_file(&self.sock)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::event!("warn", "embedder.socket_left", error = e.to_string());
+        }
     }
 }

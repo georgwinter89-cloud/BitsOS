@@ -21,7 +21,7 @@ const KEY_TAB: u32 = 15;
 const KEY_ENTER: u32 = 28;
 const KEY_DOWN: u32 = 108;
 
-type Queue = Receiver<(u32, Req, Instant)>;
+type Queue = Receiver<(u32, Req, Instant, bool)>;
 
 struct Case {
     _d: Display<App>,
@@ -110,7 +110,7 @@ fn key(app: &mut App, code: u32, o: crate::input::Origin) {
 }
 
 fn sent(rx: &Queue) -> Vec<(u32, Req)> {
-    rx.try_iter().map(|(p, r, _)| (p, r)).collect()
+    rx.try_iter().map(|(p, r, _, _)| (p, r)).collect()
 }
 
 fn rows(app: &App) -> Vec<String> {

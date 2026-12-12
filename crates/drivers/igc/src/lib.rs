@@ -76,7 +76,7 @@ static WAKE: WaitQueue = WaitQueue::new();
 const WORKER_IDLE_NS: u64 = 1_000_000_000;
 
 /// True for a function this driver drives.
-pub fn is_igc(f: &pci::PciFunction) -> bool {
+pub(crate) fn is_igc(f: &pci::PciFunction) -> bool {
     f.vendor == regs::VENDOR_INTEL && Model::from_device(f.device).is_some()
 }
 
@@ -191,6 +191,8 @@ fn worker() {
     }
 }
 
+// Each chip's `NetDevice` only forwards to its own `Card`, so it stays per crate; rtl8126's also answers `mtu`
+// (seq::MTU), this one keeps the trait's default.
 impl<H: hw::Hw> NetDevice for Card<H> {
     fn name(&self) -> &str {
         Card::name(self)

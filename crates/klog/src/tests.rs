@@ -12,10 +12,12 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 static FIRST: std::sync::OnceLock<Vec<Record>> = std::sync::OnceLock::new();
 
 /// The test lock, with rate limits off (the tests log thousands of records of one event on purpose; the
-/// limiter has its own tests in `trace_tests`, which take `serial_limited`).
-fn serial() -> (MutexGuard<'static, ()>, ratelimit::Suspend) {
+/// limiter has its own tests in `trace_tests`, which take `serial_limited`). The suspension comes first in the
+/// tuple, so it ends before the lock is let go: the other way round the next test (a limiter test) could start
+/// while the limits were still off ("38 kept" of 50).
+fn serial() -> (ratelimit::Suspend, MutexGuard<'static, ()>) {
     let g = serial_limited();
-    (g, ratelimit::suspend())
+    (ratelimit::suspend(), g)
 }
 
 pub(crate) fn serial_limited() -> MutexGuard<'static, ()> {
@@ -540,20 +542,29 @@ fn lock_stats_see_waits_and_timeouts() {
     __with_ring_held(|| std::thread::spawn(|| event!(Warn, "rbstats", "dropped")).join().unwrap());
     let s = lock_stats();
     assert!(s.timeouts >= 1, "{s:?}");
-    let busy = std::sync::Arc::new(AtomicBool::new(false));
-    let b2 = busy.clone();
-    let h = std::thread::spawn(move || {
-        __with_ring_held(|| {
-            b2.store(true, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        })
-    });
-    while !busy.load(Ordering::SeqCst) {
-        std::hint::spin_loop();
+    // A round tests the wait only when this thread reached the lock inside the holder's 2 ms: one the host held
+    // back past them got the free lock at its first attempt and waited for nothing (wait_max_ns 0). Such a round
+    // proves nothing, so another one runs; a wait that is never recorded stays red.
+    let mut s = lock_stats();
+    for _ in 0..100 {
+        let busy = std::sync::Arc::new(AtomicBool::new(false));
+        let b2 = busy.clone();
+        let h = std::thread::spawn(move || {
+            __with_ring_held(|| {
+                b2.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            })
+        });
+        while !busy.load(Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
+        event!(Warn, "rbstats", "waited");
+        h.join().unwrap();
+        s = lock_stats();
+        if s.wait_max_ns > 0 {
+            break;
+        }
     }
-    event!(Warn, "rbstats", "waited");
-    h.join().unwrap();
-    let s = lock_stats();
     assert!(s.wait_max_ns > 0 && s.hold_max_ns >= 1_000_000, "{s:?}");
     assert_eq!(ring_info().lock.timeouts, lock_stats().timeouts);
     reset_lock_stats();

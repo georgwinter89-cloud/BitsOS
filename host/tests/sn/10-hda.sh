@@ -8,6 +8,10 @@
 #  C: ich9-intel-hda (8086:293E): Quiesce with a running stream and the restart, a bring-up over a running
 #     stream (QemuOnly tests).
 #  D: SN-7, the reboot's Quiesce order with the mixer streaming silence (QemuOnly).
+# proves: the HD Audio driver plays sample-exact WAVs on two controllers at once, polled, and through quiesce and restart with a running stream
+# run: fullrun
+# vcpus: 16
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

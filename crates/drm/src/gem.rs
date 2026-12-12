@@ -599,7 +599,7 @@ pub(crate) fn create_bo(gpu: &dyn GpuDevice, file: &FileGem, size: u64, align: u
         let wc = flags & AMDGPU_GEM_CREATE_CPU_GTT_USWC as u64 != 0;
         let mut got = Err(ENOMEM);
         for p in order {
-            got = gpu.bo_memory(p, size / PAGE, page_align, wc && p != BoPlace::Vram, &file.owner).map(|m| (m, Some(p)));
+            got = gpu.bo_memory_flags(p, size / PAGE, page_align, wc && p != BoPlace::Vram, flags, &file.owner).map(|m| (m, Some(p)));
             if got.is_ok() {
                 break;
             }

@@ -350,7 +350,7 @@ fn stat_sizes_on_fat_and_the_redacted_config() {
     assert!(o.status.success(), "mkfs.fat: {}", String::from_utf8_lossy(&o.stderr));
     let dev = std::sync::Arc::new(fs_fat::MemDev::new(std::fs::read(&img).unwrap(), 512));
     let _ = std::fs::remove_dir_all(&dir);
-    let vol = fs_fat::Volume::mount(dev, fs_fat::Options { writable: true, stick: false }, fs_fat::Clock::UTC_EPOCH).unwrap();
+    let vol = fs_fat::Volume::mount(dev, fs_fat::Options { writable: true, stick: false, owner: (0, 0) }, fs_fat::Clock::UTC_EPOCH).unwrap();
     let ns = vfs::root_ns();
     fs_fat::glue::mount(&vol, &ns, "/boot", false).unwrap();
     ns.mkdir_p("/boot/BITSOS2").unwrap();

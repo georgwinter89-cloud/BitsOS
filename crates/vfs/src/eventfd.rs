@@ -25,7 +25,6 @@ pub const EFD_CLOEXEC: u64 = abi::O_CLOEXEC;
 pub const EFD_NONBLOCK: u64 = abi::O_NONBLOCK;
 /// `EFD_FLAGS_SET`: every other bit of eventfd2's flags is EINVAL.
 pub const EFD_FLAGS: u64 = EFD_SEMAPHORE | EFD_CLOEXEC | EFD_NONBLOCK;
-const SLICE_NS: u64 = 50_000_000;
 
 klog::counter!(EVENTFDS, "vfs.eventfds");
 
@@ -79,15 +78,7 @@ impl EventFd {
     }
 
     fn wait(&self, cond: impl Fn() -> bool) -> Result<(), Errno> {
-        loop {
-            if cond() {
-                return Ok(());
-            }
-            if crate::dentry::interrupted() {
-                return Err(EINTR);
-            }
-            self.wq.wait_until_timeout(&cond, SLICE_NS);
-        }
+        crate::poll::wait_event_interruptible(&self.wq, cond)
     }
 
     /// `eventfd_read`: the value taken.

@@ -10,7 +10,7 @@
 //! each only as Linux's change of what the gate saw read there.
 
 use crate::refuse::{self, Verdict};
-use crate::regmap::{self, Reg};
+use crate::regmap::{self, Reg, same};
 use crate::smu14::{self, Resp};
 use crate::smuseq::{Script, Step};
 use crate::thm14;
@@ -60,10 +60,6 @@ pub struct Gate {
     /// (`SMU_FW_INIT`, C:508-511).
     first: bool,
     thermal: Thermal,
-}
-
-fn same(a: Reg, b: Reg) -> bool {
-    a.hw_id == b.hw_id && a.base_index == b.base_index && a.offset == b.offset
 }
 
 impl Gate {

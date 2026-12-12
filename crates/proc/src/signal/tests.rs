@@ -81,10 +81,10 @@ fn round_robin_and_blocking_threads() {
     s.sigaction(SIGRTMIN, Some(a)).unwrap();
     let out = s.send(SigInfo::user(SIGRTMIN, SI_QUEUE, 1, 1), To::Group, false, u64::MAX).unwrap();
     assert_eq!(out.sent, Sent::Pending);
-    assert_eq!(out.wake.0, alloc::vec![1002], "woke thread 2's kthread");
+    assert_eq!(out.wake.kthreads().collect::<alloc::vec::Vec<_>>(), alloc::vec![1002], "woke thread 2's kthread");
     assert!(!flag(&s, 1) && flag(&s, 2));
     let out = s.send(SigInfo::user(SIGRTMIN, SI_QUEUE, 1, 2), To::Group, false, u64::MAX).unwrap();
-    assert_eq!(out.wake.0, alloc::vec![1003]);
+    assert_eq!(out.wake.kthreads().collect::<alloc::vec::Vec<_>>(), alloc::vec![1003]);
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn thread_directed_and_retarget_on_exit() {
     let (wake, _) = s.remove_thread(1);
     assert!(s.shared.has(SIGUSR1), "the shared signal stayed");
     assert!(flag(&s, 2), "thread 2 now carries it");
-    assert_eq!(wake.0, alloc::vec![1002]);
+    assert_eq!(wake.kthreads().collect::<alloc::vec::Vec<_>>(), alloc::vec![1002]);
 }
 
 #[test]
@@ -177,6 +177,19 @@ fn unkillable_init() {
     assert_eq!(s.send(SigInfo::kernel(15), To::Group, false, u64::MAX).unwrap().sent, Sent::Pending);
 }
 
+/// A group stop tells every other thread: the first is kept inline, the rest in the list (Linux's
+/// `signal_wake_up` for each); the caller is not named (it stops on its own way out).
+#[test]
+fn group_stop_names_every_other_thread() {
+    let mut s = group(4);
+    s.send(SigInfo::kernel(SIGTSTP), To::Group, false, u64::MAX).unwrap();
+    let w = s.begin_group_stop(2, SIGTSTP);
+    let mut k: alloc::vec::Vec<u64> = w.kthreads().collect();
+    k.sort_unstable();
+    assert_eq!(k, alloc::vec![1001, 1003, 1004]);
+    assert!(!w.all() && !w.is_empty());
+}
+
 #[test]
 fn group_stop_and_continue() {
     let mut s = group(2);
@@ -184,7 +197,7 @@ fn group_stop_and_continue() {
     s.send(SigInfo::kernel(SIGTSTP), To::Group, false, u64::MAX).unwrap();
     assert!(matches!(s.next_for(1), Some(Next::Stop(_))));
     let w = s.begin_group_stop(1, SIGTSTP);
-    assert_eq!(w.0, alloc::vec![1002], "the other thread is told to stop too");
+    assert_eq!(w.kthreads().collect::<alloc::vec::Vec<_>>(), alloc::vec![1002], "the other thread is told to stop too");
     assert_eq!(s.participate(1), Some(false), "not the last to stop");
     assert_eq!(s.participate(2), Some(true), "last: the parent gets CLD_STOPPED");
     assert!(s.group_stopped());

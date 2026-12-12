@@ -95,12 +95,15 @@ fn the_keyboard_walk_wraps_per_row_on_both_levels_and_reaches_the_second_hit_row
     let (bw, bh) = (1920, 1080);
     let items = lay::search(bw, bh, true, 4, 0, Level::Letters, "Suchen");
     // Up from the digits: the second hit row, the card nearest by x; up again the first row.
-    assert_eq!(go(&items, "key:1", Up).as_deref(), Some("hit:3"));
-    assert_eq!(go(&items, "hit:3", Up).as_deref(), Some("hit:0"));
-    assert_eq!(go(&items, "hit:5", Down).as_deref(), Some("key:⌫ Löschen"), "down to the key nearest by x");
+    assert_eq!(go(&items, "key:1", Up).as_deref(), Some("hit:2"));
+    assert_eq!(go(&items, "hit:2", Up).as_deref(), Some("hit:0"));
+    assert_eq!(go(&items, "hit:4", Down).as_deref(), Some("key:⌫ Löschen"), "down to the key nearest by x");
     // The second row walks on past the three shown and wraps in its row.
-    assert_eq!(go(&items, "hit:5", Right).as_deref(), Some("hit:6"));
-    assert_eq!(go(&items, "hit:6", Right).as_deref(), Some("hit:3"));
+    assert_eq!(go(&items, "hit:4", Right).as_deref(), Some("hit:5"));
+    assert_eq!(go(&items, "hit:5", Right).as_deref(), Some("hit:2"));
+    // The first row holds the best program and Brave's search, no third card (W67-3).
+    assert!(index(&items, "hit:1").is_some_and(|i| items[i].rect.y < items[index(&items, "hit:2").unwrap()].rect.y), "hit:1 is in the first row");
+    assert_eq!(go(&items, "hit:1", Right).as_deref(), Some("hit:0"), "the first row wraps between its two cards");
     let items = lay::search(bw, bh, false, 0, 0, Level::Symbols, "Suchen");
     assert!(index(&items, "hit:0").is_none(), "no cards without a text");
     assert_eq!(go(&items, "key:1", Up), None);

@@ -166,12 +166,18 @@ pub struct Header {
 
 pub const COMMON_BYTES: usize = 32;
 
-fn le32(b: &[u8], at: usize) -> Option<u32> {
+/// A little-endian dword at `at`, `None` past the end (also the DMUB's file and the VFCT table, wave 46).
+pub(crate) fn le32(b: &[u8], at: usize) -> Option<u32> {
     let s = b.get(at..at.checked_add(4)?)?;
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn le16(b: &[u8], at: usize) -> Option<u16> {
+/// `le32` of a field the file must hold: past its end the header is too short for it.
+pub(crate) fn le32_in(b: &[u8], at: usize) -> Result<u32, Why> {
+    le32(b, at).ok_or(Why::HeaderSize { header: b.len() as u32, need: at as u64 + 4 })
+}
+
+pub(crate) fn le16(b: &[u8], at: usize) -> Option<u16> {
     let s = b.get(at..at.checked_add(2)?)?;
     Some(u16::from_le_bytes([s[0], s[1]]))
 }

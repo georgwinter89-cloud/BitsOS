@@ -3,8 +3,14 @@
 #  peers that do not hold fb0's compositor grant are refused (user 1000 from MCP's run, root typed on the keyboard
 #  with plain words), each with an init log line; the grant holder without "input":"physical" is refused too; then `init --power-holder poweroff` typed on the (QEMU USB)
 #  keyboard takes the grant, sends {"op":"poweroff","input":"physical"} and the guest powers off (QEMU ends).
+# proves: init's power socket refuses every peer without the compositor grant or physical input, each with a log line, and powers off for the grant holder's physical request
+# run: fullrun
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/ul-60-power-sock}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -27,7 +33,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image.txt" 2>&1 \
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info" > "$RUN_DIR/image.txt" 2>&1 \
     || fail "the image did not build (see $RUN_DIR/image.txt)"
 rm -f "$LOG" "$QMP"
 cargo xtask qemu --name "$NAME" --net virtio --hostfwd "$FWD:8765" --timeout 400 --serial-log "$LOG" -- \

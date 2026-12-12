@@ -222,7 +222,7 @@ fn feature_version(c: &Ctx, files: &mut dyn FwSource) -> Result<u32, Stop> {
     let (plain, _) = fwlist::FILES.iter().find(|(_, role)| *role == fwlist::Role::Sdma).ok_or_else(|| stop("eine Datei fehlt auf dem Stick", "no SDMA file in the list"))?;
     let b = read_file(files, fwlist::name_for(plain, c.facts.device, c.facts.revision))?;
     let at = sdma7::FEATURE_VERSION_AT;
-    b.get(at..at + 4).and_then(|w| w.try_into().ok()).map(u32::from_le_bytes).ok_or_else(|| stop("eine Datei auf dem Stick passt nicht", "the SDMA file is shorter than its header"))
+    crate::gpucore::ucode::le32(&b, at).ok_or_else(|| stop("eine Datei auf dem Stick passt nicht", "the SDMA file is shorter than its header"))
 }
 
 /// `sdma_v7_0_ring_test_ring` for one engine; the reads of the slot it took.

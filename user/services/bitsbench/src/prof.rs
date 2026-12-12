@@ -56,7 +56,10 @@ impl Prof {
         let mut out = child.stdout.take().ok_or("no pipe")?;
         let reader = std::thread::spawn(move || {
             let mut v = Vec::new();
-            let _ = (&mut out).take(REPORT_MAX).read_to_end(&mut v);
+            // What came before an error is the report or not; `finish` judges it.
+            if let Err(e) = (&mut out).take(REPORT_MAX).read_to_end(&mut v) {
+                crate::events::failed("prof.read_failed", "the profiler's report", e);
+            }
             v
         });
         let end = Instant::now() + REPORT_LIMIT;
@@ -65,6 +68,7 @@ impl Prof {
         }
         let ok = matches!(child.try_wait(), Ok(Some(s)) if s.success());
         g.end(Duration::from_secs(1));
+        // A reader that panicked said so; no text is no report.
         let text = reader.join().unwrap_or_default();
         if !ok || text.is_empty() {
             return Err("Der Profiler gab keinen Bericht.".into());

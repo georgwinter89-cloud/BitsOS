@@ -1,16 +1,19 @@
 //! Hold/wait statistics per lock class and the text of the `locks` MCP tool.
 //!
-//! Counted for every acquisition (release builds too): taken, contended (had to wait), total and longest wait,
+//! RV-15: kept only in the test kernel (feature `lockstat`; the everyday kernel has none, as distribution kernels
+//! build Linux without CONFIG_LOCK_STAT). Counted there for every acquisition (release builds too): taken, contended (had to wait), total and longest wait,
 //! total and longest hold, failed tries, timeouts. Times are TSC ticks, shown in µs once the scheduler gave
 //! the TSC frequency (`set_tsc_hz`). Counters are per class, not per lock (one line per name); each CPU
 //! counts in its own slot of the class and a read sums them (PF-2, `slots.rs`).
 
-use crate::class::{self, LockClass};
-use crate::order;
 use alloc::string::String;
-use alloc::vec::Vec;
-use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(feature = "lockstat")]
+#[path = "stats_read.rs"]
+mod read;
+#[cfg(feature = "lockstat")]
+pub use read::{class, classes, report, spread, Spread};
 
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 
@@ -41,70 +44,6 @@ pub struct ClassStats {
     pub hold_max_ticks: u64,
     pub try_failed: u64,
     pub timeouts: u64,
-}
-
-fn snap(c: &'static LockClass) -> ClassStats {
-    let s = c.stats.sums();
-    ClassStats {
-        name: c.name,
-        level: c.level,
-        acquired: s.acquired,
-        contended: s.contended,
-        wait_ticks: s.wait_ticks,
-        wait_max_ticks: s.wait_max,
-        hold_ticks: s.hold_ticks,
-        hold_max_ticks: s.hold_max,
-        try_failed: s.try_failed,
-        timeouts: s.timeouts,
-    }
-}
-
-/// How one class's acquisitions spread over the CPUs (PF-2 checks): CPUs with a slot, the acquisitions
-/// counted in the shared slot (CPUs without one), and `(cpu, acquired)` for every CPU slot that counted any.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Spread {
-    pub covered: usize,
-    pub shared: u64,
-    pub cpus: Vec<(usize, u64)>,
-}
-
-/// The per-CPU spread of one class (None if no such class).
-pub fn spread(name: &str) -> Option<Spread> {
-    let mut r = None;
-    class::for_each(|c| {
-        if r.is_none() && c.name == name {
-            let mut sp = Spread { covered: c.stats.covered(), shared: 0, cpus: Vec::new() };
-            c.stats.for_each_slot(|cpu, s| {
-                let n = s.acquired.load(Ordering::Relaxed);
-                match cpu {
-                    None => sp.shared = n,
-                    Some(i) if n > 0 => sp.cpus.push((i, n)),
-                    Some(_) => {}
-                }
-            });
-            sp.cpus.sort_unstable();
-            r = Some(sp);
-        }
-    });
-    r
-}
-
-/// Every class with its counters (allocates).
-pub fn classes() -> Vec<ClassStats> {
-    let mut v = Vec::new();
-    class::for_each(|c| v.push(snap(c)));
-    v
-}
-
-/// The counters of one class by name (None if no lock of that name was ever taken or named in the table).
-pub fn class(name: &str) -> Option<ClassStats> {
-    let mut r = None;
-    class::for_each(|c| {
-        if r.is_none() && c.name == name {
-            r = Some(snap(c));
-        }
-    });
-    r
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -142,83 +81,9 @@ pub struct ReportOpts {
     pub all: bool,
 }
 
-fn time(out: &mut String, ticks: u64) {
-    match ticks_to_ns(ticks) {
-        Some(ns) if ns >= 10_000_000 => {
-            let _ = write!(out, "{}ms", ns / 1_000_000);
-        }
-        Some(ns) => {
-            let _ = write!(out, "{}.{}us", ns / 1000, (ns % 1000) / 100);
-        }
-        None => {
-            let _ = write!(out, "{ticks}t");
-        }
-    }
+/// The `locks` tool's answer in the everyday kernel: there are no statistics to show.
+#[cfg(not(feature = "lockstat"))]
+pub fn report(_o: &ReportOpts) -> String {
+    String::from("locks statistics=off: kept only in the test kernel, as Linux's CONFIG_LOCK_STAT is off in distribution kernels\n")
 }
 
-/// The `locks` tool's answer: a head line, one line per class, then the checker's findings.
-pub fn report(o: &ReportOpts) -> String {
-    let mut v: Vec<ClassStats> = classes()
-        .into_iter()
-        .filter(|c| o.all || c.acquired > 0)
-        .filter(|c| o.prefix.as_deref().is_none_or(|p| c.name.starts_with(p)))
-        .collect();
-    match o.sort {
-        SortBy::Wait => v.sort_by(|a, b| b.wait_ticks.cmp(&a.wait_ticks).then(b.acquired.cmp(&a.acquired))),
-        SortBy::Hold => v.sort_by_key(|c| core::cmp::Reverse(c.hold_ticks)),
-        SortBy::Acquired => v.sort_by_key(|c| core::cmp::Reverse(c.acquired)),
-        SortBy::Contended => v.sort_by(|a, b| b.contended.cmp(&a.contended).then(b.wait_ticks.cmp(&a.wait_ticks))),
-        SortBy::Name => v.sort_by(|a, b| a.name.cmp(b.name)),
-    }
-    let total = v.len();
-    if o.max > 0 {
-        v.truncate(o.max);
-    }
-    let cnt = crate::lockdep::counts();
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "locks classes={} shown={} checker={} violations={} unexpected={} injected={} unrecorded={} untracked={} tsc_hz={} irq_depth={}",
-        total,
-        v.len(),
-        if crate::lockdep::enabled() { "on" } else { "off" },
-        cnt.total,
-        cnt.unexpected,
-        cnt.injected,
-        cnt.unrecorded,
-        cnt.untracked,
-        tsc_hz(),
-        crate::cpu::irq_lock_depth(),
-    );
-    let _ = writeln!(out, "class level acquired contended wait_total wait_max hold_avg hold_max try_failed timeouts");
-    for c in &v {
-        let _ = write!(out, "{} {}:{} {} {} ", c.name, order::level_name(c.level), c.level, c.acquired, c.contended);
-        time(&mut out, c.wait_ticks);
-        out.push(' ');
-        time(&mut out, c.wait_max_ticks);
-        out.push(' ');
-        time(&mut out, c.hold_ticks.checked_div(c.acquired).unwrap_or(0));
-        out.push(' ');
-        time(&mut out, c.hold_max_ticks);
-        let _ = writeln!(out, " {} {}", c.try_failed, c.timeouts);
-    }
-    let list = crate::lockdep::list();
-    if !list.is_empty() {
-        let _ = writeln!(out, "violations (kind held -> taking: count, injected, first thread)");
-        for x in list {
-            let _ = writeln!(
-                out,
-                "{} {}:{} -> {}:{}: {} injected={} thread={}",
-                x.kind.name(),
-                x.held,
-                x.held_level,
-                x.taking,
-                x.taking_level,
-                x.count,
-                x.injected,
-                x.first_thread
-            );
-        }
-    }
-    out
-}

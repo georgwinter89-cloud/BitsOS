@@ -24,7 +24,7 @@ const HIGH: u64 = 0x8001_0000_0000;
 fn code_up_high(g: &Arc<crate::hw::HardwareGpu>, m: &Mem, words: &[u32]) -> Arc<dyn Exporter> {
     let code = g.bo_memory(BoPlace::Gtt, 1, 1, false, &PinOwner::new(50)).unwrap();
     let flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE;
-    let map = PtOp::Map { va: HIGH, pages: 1, mem: code.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags };
+    let map = PtOp::Map { va: HIGH, pages: 1, mem: code.clone(), first: 0, place: Some(BoPlace::Gtt), uswc: false, flags, bo_flags: 0 };
     assert!(m.vm.update(&[map]).error.is_none());
     let b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     code.write(0, &b);

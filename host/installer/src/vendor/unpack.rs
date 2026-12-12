@@ -60,6 +60,8 @@ pub fn zip_list(f: &mut std::fs::File) -> io::Result<Vec<ZipEntry>> {
         let (nl, el, cl) = (u16le(&cd, i + 28) as usize, u16le(&cd, i + 30) as usize, u16le(&cd, i + 32) as usize);
         let name = String::from_utf8_lossy(cd.get(i + 46..i + 46 + nl).ok_or_else(|| io::Error::other("zip: name past the end"))?).into_owned();
         let (mut comp, mut size, mut local) = (u32le(&cd, i + 20) as u64, u32le(&cd, i + 24) as u64, u32le(&cd, i + 42) as u64);
+        // decision for Georg, cleanup-survey.md: a cut extra field reads as none (the member's size check then refuses
+        // a Zip64 member); an error as for a cut name would be right.
         let extra = cd.get(i + 46 + nl..i + 46 + nl + el).unwrap_or(&[]);
         let mut j = 0;
         while j + 4 <= extra.len() {

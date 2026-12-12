@@ -1,7 +1,6 @@
 //! One thing broken at a time: the rest still parses, the problem is a note, nothing panics.
 
-#[allow(unused_imports)]
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use crate::testkit::*;
 use crate::parse::parse;
 use crate::{Acpi, RootKind};

@@ -366,9 +366,6 @@ pub(crate) fn now() -> u64 {
     }
 }
 
-/// A blocking call looks at the kill flag at least this often.
-pub(crate) const SLICE_NS: u64 = 50_000_000;
-
 /// How long a blocking call may wait: `None` without end, `Some(0)` not at all.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Deadline(Option<u64>);
@@ -393,7 +390,8 @@ impl Deadline {
 }
 
 /// Waits on `wq` until `ready()`: Ok(true) ready, Ok(false) the deadline passed, Err(EINTR) the program was
-/// killed. Never waits without a slice, so a kill is seen within `SLICE_NS` (B4).
+/// killed or a signal waits for its handler. The interrupt check is part of the sleeper's look and the signal's
+/// sender kicks the sleeper (`sched::kick_thread`, Linux `signal_wake_up`), so no slice is needed.
 pub(crate) fn wait(wq: &WaitQueue, dl: Deadline, mut ready: impl FnMut() -> bool) -> Result<bool, Errno> {
     loop {
         if ready() {
@@ -405,48 +403,10 @@ pub(crate) fn wait(wq: &WaitQueue, dl: Deadline, mut ready: impl FnMut() -> bool
         if interrupted() {
             return Err(EINTR);
         }
-        let slice = match dl.0 {
-            Some(d) => d.saturating_sub(now()).clamp(1, SLICE_NS),
-            None => SLICE_NS,
-        };
-        wq.wait_until_timeout(&mut ready, slice);
+        wq.wait_until_for(|| ready() || interrupted(), dl.0.map(|d| d.saturating_sub(now()).max(1)));
     }
 }
 
-/// NW-7 fixer: a waiter's memory of its connection's change counter (`Conn::change_seq`). Every AF_INET waiter
-/// sleeps on the one `inet::READY` (Linux: on the socket's own wait queue, linux-7.3.1/net/core/sock.c:3659
-/// `sock_def_readable`), so each wake meant for another socket would make every waiter take the card's lock to
-/// look: the thundering herd NW-7 removed for kernel connections. While the counter stands still the look is
-/// skipped, except once per `SLICE_NS` (B4: a change nobody reported is still seen).
-pub(crate) struct Quiet {
-    seen: core::cell::Cell<Option<u64>>,
-    at: core::cell::Cell<u64>,
-}
-
-impl Quiet {
-    pub(crate) fn new() -> Self {
-        Quiet { seen: core::cell::Cell::new(None), at: core::cell::Cell::new(0) }
-    }
-
-    /// `look()` unless nothing can have changed since the last look that said "not ready"; `seq` is read before
-    /// the look it guards. None (loopback, kernel-only objects): always look. A "ready" answer is never reused
-    /// (the wait helpers ask again after a wait that ended ready).
-    pub(crate) fn look(&self, seq: Option<u64>, look: impl FnOnce() -> bool) -> bool {
-        if let Some(seq) = seq {
-            let t = now();
-            if self.seen.get() == Some(seq) && t.saturating_sub(self.at.get()) < SLICE_NS {
-                return false;
-            }
-            self.seen.set(Some(seq));
-            self.at.set(t);
-        }
-        let ready = look();
-        if ready {
-            self.seen.set(None);
-        }
-        ready
-    }
-}
 
 // ---------------------------------------------------------------------------------------------------------
 // SOL_SOCKET options every socket has
@@ -719,12 +679,12 @@ impl File for SockFile {
     /// AF_UNIX stream and seqpacket sockets name their queue (woken on data, hang-up, a connection and the own
     /// charge dropping: every change of IN/OUT/HUP). Datagram sockets also become writable when a peer's queue
     /// drains (Linux's peer_wake relay), which wakes no queue of theirs: they stay looked at every 10 ms, as
-    /// netlink sockets. AF_INET sockets name the shared `inet::READY` (NW-10), which every change of any of
-    /// them wakes (the stack's rounds, loopback, accept queues).
+    /// netlink sockets. AF_INET sockets name their own queue, which only their own changes wake (their
+    /// connection, accept queue or loopback datagrams; Linux `sk->sk_wq`).
     fn poll_wait(&self, add: &mut dyn FnMut(&vfs::poll::PollQueue)) {
         match &self.kind {
             Kind::Unix(u) if u.ty != unix::UType::Dgram => add(&u.wq),
-            Kind::Inet(_) => add(&inet::READY),
+            Kind::Inet(i) => add(i.queue()),
             _ => {}
         }
     }
@@ -768,7 +728,7 @@ impl File for SockFile {
         match &self.kind {
             Kind::Unix(u) => u.send(&mut src, buf.len(), unix::SendArgs::plain(nonblock), None),
             Kind::Inet(i) => i.send(&mut src, buf.len(), 0, nonblock, None),
-            Kind::Netlink(n) => n.send(&mut src, buf.len(), 0, nonblock, None, &current(), None),
+            Kind::Netlink(n) => n.send(&mut src, buf.len(), unix::SendArgs::plain(nonblock)),
         }
     }
     /// `sock_ioctl` and the protocols' ioctls (linux-7.3.1/net/socket.c:1352, net/unix/af_unix.c:3299,
@@ -814,7 +774,7 @@ impl Pollable for SockFile {
     fn wait_queue(&self) -> &WaitQueue {
         match &self.kind {
             Kind::Unix(u) => &u.wq,
-            Kind::Inet(_) => &inet::READY,
+            Kind::Inet(i) => i.queue(),
             Kind::Netlink(n) => &n.wq,
         }
     }
@@ -871,12 +831,7 @@ pub struct Received {
 }
 
 /// A kernel byte buffer that answers ENOMEM instead of aborting when the heap is short (R2).
-pub(crate) fn buffer(n: usize) -> Result<Vec<u8>, Errno> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| ENOMEM)?;
-    v.resize(n, 0);
-    Ok(v)
-}
+pub(crate) use vfs::sys::zeroed as buffer;
 
 /// Sockets alive now (made minus freed): for tests and `net_info`.
 pub fn alive() -> usize {

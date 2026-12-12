@@ -1,6 +1,7 @@
 //! The user ABI numbers of seccomp and classic BPF (linux-7.3.1/include/uapi/linux/seccomp.h:15, filter.h,
 //! bpf_common.h, audit.h). Kept here because `uapi` does not name them yet (change request to the desk: move
-//! them under `uapi::ab` when another crate needs them).
+//! them under `uapi::ab` when another crate needs them). Each list is Linux's whole one, so not every entry has a
+//! user.
 
 /// `__NR_seccomp` on x86-64.
 pub const NR_SECCOMP: usize = 317;

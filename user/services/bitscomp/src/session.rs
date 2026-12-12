@@ -31,6 +31,9 @@ const END: &str = "end";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Space {
     pub name: String,
+    /// Wave 53: a Windows room is saved with the line `kind windows` after its `ws` line; a file without it (made
+    /// before wave 53) reads as BitsOS rooms, so the format keeps its number.
+    pub kind: crate::room::RoomKind,
     /// Per tile its stack, each page the program's argv.
     pub tiles: Vec<Vec<Vec<String>>>,
 }
@@ -72,6 +75,9 @@ pub fn encode(s: &Saved, recent: &[Recent]) -> String {
     }
     for sp in &s.spaces {
         out.push_str(&format!("ws {}\n", clean(&sp.name)));
+        if sp.kind != crate::room::RoomKind::BitsOs {
+            out.push_str(&format!("kind {}\n", sp.kind.word()));
+        }
         for t in &sp.tiles {
             out.push_str("tile\n");
             for argv in t {
@@ -105,7 +111,12 @@ pub fn decode(text: &str) -> Option<(Saved, Vec<Recent>)> {
                     recent.push(Recent { when, addr: a.into() });
                 }
             }
-            "ws" => s.spaces.push(Space { name: v.into(), tiles: Vec::new() }),
+            "ws" => s.spaces.push(Space { name: v.into(), ..Default::default() }),
+            "kind" => match (s.spaces.last_mut(), crate::room::RoomKind::of_word(v)) {
+                (Some(sp), Some(k)) => sp.kind = k,
+                (None, _) => eprintln!("bitscomp: session: line `kind {v}` before any workspace: skipped"),
+                (Some(sp), None) => eprintln!("bitscomp: session: {:?}: unknown kind {v:?}: kept as a BitsOS room", sp.name),
+            },
             "tile" => {
                 if let Some(sp) = s.spaces.last_mut() {
                     sp.tiles.push(Vec::new());
@@ -199,7 +210,8 @@ pub fn start(handle: &LoopHandle<'static, App>, app: &mut App, rundir: &Path) ->
         .map_err(|e| format!("session thread: {e}"))?;
     app.session.path = rundir.join("bitscomp-session.txt");
     app.session.fallback = app.session.path.clone();
-    let _ = jtx.send(Job::Load(app.session.path.clone()));
+    // The store thread ends only when the main loop is gone.
+    crate::report::receiver_may_be_gone(jtx.send(Job::Load(app.session.path.clone())));
     app.session.jobs = Some(jtx);
     Ok(())
 }
@@ -212,7 +224,8 @@ fn store(jobs: &mpsc::Receiver<Job>, tx: &Sender<Done>) {
         for (i, job) in batch.into_iter().enumerate() {
             let done = match job {
                 Job::Load(p) => {
-                    let text = std::fs::read_to_string(&p).ok();
+                    // No file yet (the first start) is None; any other failure is reported and reads the same.
+                    let text = crate::report::text::read(&p, u64::MAX);
                     Done::Loaded(p, text)
                 }
                 // Only the newest save of a batch is written.
@@ -251,11 +264,12 @@ fn write(p: &Path, text: &str) -> std::io::Result<()> {
         std::fs::remove_file(p)?;
         std::fs::rename(&tmp, p)?;
     }
-    // The rename itself on the medium; a directory that cannot be synced (some file systems) is no error.
+    // The rename itself on the medium; a directory that cannot be synced (EINVAL: some file systems) is no error.
     if let Some(d) = p.parent()
-        && let Ok(dir) = std::fs::File::open(d)
+        && let Err(e) = std::fs::File::open(d).and_then(|dir| dir.sync_all())
+        && e.raw_os_error() != Some(libc::EINVAL)
     {
-        let _ = dir.sync_all();
+        crate::report::failed("session.sync_failed", &d.to_string_lossy(), &e);
     }
     Ok(())
 }
@@ -289,7 +303,7 @@ impl App {
         if p != self.session.path {
             self.session.path = p.clone();
             if let Some(j) = &self.session.jobs {
-                let _ = j.send(Job::Load(p));
+                crate::report::receiver_may_be_gone(j.send(Job::Load(p)));
             }
         }
     }
@@ -312,6 +326,8 @@ impl App {
                 }
             }
             Done::Failed(e) => {
+                // Only the journal says it; when the runtime folder fails too, nothing on screen does
+                // (decision for Georg, cleanup-survey.md).
                 eprintln!("bitscomp: session not saved: {e}");
                 // The stick's home refused it (read-only stick): from now on the runtime directory, saved again.
                 if self.session.path != self.session.fallback && !self.session.fallback.as_os_str().is_empty() {
@@ -361,17 +377,17 @@ impl App {
             // WY-12: a minimised window comes back as a tile of its own (a new start shows it again).
             tiles.extend(ws.minimized.iter().filter_map(|m| argv(&m.win)).map(|a| vec![a]));
             tiles.retain(|t: &Vec<Vec<String>>| !t.is_empty());
-            spaces.push(Space { name: self.desk.names[i].clone(), tiles });
+            spaces.push(Space { name: self.desk.names[i].clone(), kind: self.room_kind(i), tiles });
         }
         Saved { when: crate::status::epoch_secs(), active, spaces }
     }
 
     /// What restarts the program of `pid`: the argv bitscomp started it with, else only its program name (another
-    /// client's arguments are not ours to store).
+    /// client's arguments are not ours to store); nothing for a start a restore must not repeat (`room::restartable`).
     fn restart_argv(&self, pid: i32) -> Option<Vec<String>> {
         // LO-1: a launcher's program restarts by the launcher's argv (soffice.bin is in its process group).
         if let Some(k) = self.restart_key(pid) {
-            return self.spawned.get(&k).cloned();
+            return self.spawned.get(&k).filter(|a| crate::room::restartable(a)).cloned();
         }
         crate::ending::cmdline(pid).and_then(|v| v.into_iter().next()).filter(|c| !c.is_empty()).map(|c| vec![c])
     }
@@ -400,7 +416,7 @@ impl App {
             self.session.last_written = text_wo_time;
             now_s.when = crate::status::epoch_secs();
             if let Some(j) = &self.session.jobs {
-                let _ = j.send(Job::Save(self.session.path.clone(), encode(&now_s, &self.session.recent)));
+                crate::report::receiver_may_be_gone(j.send(Job::Save(self.session.path.clone(), encode(&now_s, &self.session.recent))));
             }
         }
         None
@@ -419,17 +435,17 @@ impl App {
     pub fn session_restore(&mut self) {
         let Some(saved) = self.session.saved.take() else { return };
         self.session.take_up();
-        let path = self.spawn_env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| std::env::var("PATH").ok());
+        let path = self.spawn_env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| crate::report::env("PATH"));
+        // No PATH anywhere: the default search path of execvp (confstr _CS_PATH).
         let path = path.unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
         let base = if self.ws_counts(self.desk.active) == (0, 0) && self.ws_count() == 1 { 0 } else { self.ws_count() };
         for (i, sp) in saved.spaces.iter().enumerate() {
             let at = base + i;
             while self.ws_count() <= at {
-                self.desk.names.push(crate::desk::name(self.desk.next_no));
-                self.desk.next_no += 1;
-                self.desk.parked.push(Default::default());
+                self.room_push_new(sp.kind);
             }
             self.desk.names[at] = sp.name.clone();
+            self.desk.kinds[at] = sp.kind;
             for tile in &sp.tiles {
                 let group = self.next_group;
                 self.next_group += 1;
@@ -464,13 +480,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_session_file_that_cannot_be_read_is_no_session_and_is_said() {
+        let c = crate::report::tests::capture();
+        let d = std::env::temp_dir().join(format!("bitscomp-session-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("bitscomp-session.txt")).unwrap();
+        let (jtx, jrx) = mpsc::channel();
+        let (tx, rx) = channel::channel();
+        jtx.send(Job::Load(d.join("none.txt"))).unwrap();
+        jtx.send(Job::Load(d.join("bitscomp-session.txt"))).unwrap();
+        drop(jtx);
+        store(&jrx, &tx);
+        let texts: Vec<Option<String>> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|done| match done {
+                Done::Loaded(_, t) => t,
+                Done::Failed(e) => panic!("no save was asked: {e}"),
+            })
+            .collect();
+        assert_eq!(texts, [None, None], "a missing and an unreadable file both start without a session");
+        let said = crate::report::tests::lines(&c);
+        assert!(said.len() == 1 && said[0].starts_with("bitscomp file.read_failed path=") && said[0].contains("bitscomp-session.txt"), "only the unreadable one is said: {said:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_session_survives_its_file() {
         let s = Saved {
             when: 1_792_593_120,
             active: 1,
             spaces: vec![
-                Space { name: "Arbeitsraum 1".into(), tiles: vec![vec![vec!["foot".into(), "--font=Noto Sans Mono:size=11".into()]]] },
-                Space { name: "Steuer 2026".into(), tiles: vec![vec![vec!["a".into()], vec!["b".into(), "x y".into()]], vec![vec!["c".into()]]] },
+                Space { name: "Arbeitsraum 1".into(), kind: Default::default(), tiles: vec![vec![vec!["foot".into(), "--font=Noto Sans Mono:size=11".into()]]] },
+                Space { name: "Steuer 2026".into(), kind: Default::default(), tiles: vec![vec![vec!["a".into()], vec!["b".into(), "x y".into()]], vec![vec!["c".into()]]] },
             ],
         };
         let recent = vec![Recent { when: 5, addr: "programm/terminal".into() }];
@@ -480,10 +520,45 @@ mod tests {
         assert_eq!(s.counts(), (3, 4));
         assert!(decode("something else").is_none());
         let (odd, _) = decode(&format!("{MAGIC}\nprog lost\nws A\ntile\nactive 9\nrecent bad\nprog \n{END}\n")).unwrap();
-        assert_eq!(odd.spaces, [Space { name: "A".into(), tiles: vec![] }]);
+        assert_eq!(odd.spaces, [Space { name: "A".into(), kind: Default::default(), tiles: vec![] }]);
         assert_eq!(odd.active, 0);
         assert_eq!(kind("programm/terminal"), "PROGRAMM");
         assert_eq!(kind("youtube.com"), "ADRESSE");
+    }
+
+    /// Wave 53: a Windows file opened by its path (often an installer) is no start a restore repeats; others are.
+    #[test]
+    fn a_windows_file_start_is_not_started_again_by_a_restore() {
+        let d = smithay::reexports::wayland_server::Display::<App>::new().expect("display");
+        let mut app = App::new(d.handle(), "wl-session-kind".into(), (2560, 1440));
+        let me = std::process::id();
+        app.spawned.insert(me, crate::room::windows_argv("/data/setup.exe"));
+        assert_eq!(app.restart_argv(me as i32), None, "a restore would install again");
+        app.spawned.insert(me, vec!["foot".into()]);
+        assert_eq!(app.restart_argv(me as i32), Some(vec!["foot".to_string()]));
+    }
+
+    /// Wave 53: a Windows room keeps its kind across a restart; a file of before (no `kind` line) is BitsOS rooms;
+    /// a `kind` line before any workspace and an unknown word change nothing.
+    #[test]
+    fn a_windows_room_keeps_its_kind_and_old_files_are_bitsos_rooms() {
+        use crate::room::RoomKind::{BitsOs, Windows};
+        let s = Saved {
+            when: 7,
+            active: 1,
+            spaces: vec![
+                Space { name: "Arbeitsraum 1".into(), kind: BitsOs, tiles: vec![] },
+                Space { name: "Windows-Raum 2".into(), kind: Windows, tiles: vec![vec![vec!["/bin/bitsrun".into(), "--windows".into(), "/data/setup.exe".into()]]] },
+            ],
+        };
+        let text = encode(&s, &[]);
+        assert!(text.contains("ws Windows-Raum 2\nkind windows\n") && !text.contains("kind bitsos"), "{text}");
+        assert_eq!(decode(&text).unwrap().0, s);
+        let old = format!("{MAGIC}\nsaved 1\nactive 0\nws Arbeitsraum 1\ntile\nprog foot\nws Windows-Raum 2\n{END}\n");
+        assert!(decode(&old).unwrap().0.spaces.iter().all(|sp| sp.kind == BitsOs), "a file of before wave 53");
+        let odd = format!("{MAGIC}\nkind windows\nws A\nkind dos\nws B\nkind windows\n{END}\n");
+        let kinds: Vec<_> = decode(&odd).unwrap().0.spaces.iter().map(|sp| sp.kind).collect();
+        assert_eq!(kinds, [BitsOs, Windows], "the line before any ws and the unknown word are skipped");
     }
 
     #[test]
@@ -491,7 +566,7 @@ mod tests {
         let s = Saved {
             when: 1,
             active: 0,
-            spaces: vec![Space { name: "A".into(), tiles: vec![vec![vec!["foot".into(), "-T".into(), "".into(), "x".into()]]] }],
+            spaces: vec![Space { name: "A".into(), kind: Default::default(), tiles: vec![vec![vec!["foot".into(), "-T".into(), "".into(), "x".into()]]] }],
         };
         let text = encode(&s, &[]);
         assert_eq!(decode(&text).unwrap().0, s, "the empty title argument stays");
@@ -501,7 +576,7 @@ mod tests {
     }
 
     fn one_tile() -> Saved {
-        Saved { when: 1, active: 0, spaces: vec![Space { name: "A".into(), tiles: vec![vec![vec!["foot".into()]]] }] }
+        Saved { when: 1, active: 0, spaces: vec![Space { name: "A".into(), kind: Default::default(), tiles: vec![vec![vec!["foot".into()]]] }] }
     }
 
     #[test]

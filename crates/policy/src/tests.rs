@@ -123,10 +123,17 @@ fn table_fast_path_and_refusal() {
     assert!(e.reason.contains("/secret/x") && e.reason.contains("Programm 9001"), "{}", e.reason);
     assert_eq!(denied()[0].1, before + 1);
     assert!(check(&s, &path("/open/x", false, false)).is_ok());
-    // SYSTEM keeps allow-all even under a strict default for foreign programs.
+    // BitsOS's own programs (SYSTEM, Claude's 1, the console's 2, up to 99) keep allow-all under a strict
+    // default for foreign programs; the first package id follows the default.
     set_default_rules(Some(RuleSet::with_defaults([Decision::Deny; CLASSES])));
     assert!(check(&Subject { program: ProgramId::SYSTEM, pid: 5, uid: 0, tree: 0 }, &path("/x", true, true)).is_ok());
+    for own in [1, 2, ProgramId::FIRST_PACKAGE - 1] {
+        assert!(check(&subj(own), &path("/x", true, true)).is_ok(), "own program {own}");
+        assert_eq!(rules_of(ProgramId(own)), RuleSet::allow_all());
+    }
+    assert!(check(&subj(ProgramId::FIRST_PACKAGE), &path("/x", false, false)).is_err());
     assert!(check(&subj(9003), &path("/x", false, false)).is_err());
+    assert_eq!(default_rules(), Some(RuleSet::with_defaults([Decision::Deny; CLASSES])));
     set_default_rules(None);
     set_rules(p, None);
     assert!(check(&s, &path("/secret/x", false, false)).is_ok());
@@ -149,8 +156,9 @@ fn cache_follows_rule_changes() {
     assert!(check_cached(&c, &s, &Access::Device { class: DeviceClass::Camera, name: "v0" }).is_ok());
 }
 
+/// Georg's answer releases the waiting caller and is for this request only; an unknown request takes none.
 #[test]
-fn ask_answered_and_remembered() {
+fn ask_answered_once() {
     let _g = SERIAL.lock();
     let p = ProgramId(9020);
     let s = subj(9020);
@@ -162,7 +170,7 @@ fn ask_answered_and_remembered() {
         for _ in 0..20_000 {
             if let Some(a) = pending_asks().into_iter().find(|a| a.subject.program == p) {
                 assert!(a.what.contains("Camera"), "{}", a.what);
-                return answer(a.id, Decision::Allow, true);
+                return answer(a.id, Decision::Allow);
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -170,11 +178,10 @@ fn ask_answered_and_remembered() {
     });
     assert!(check(&s, &Access::Device { class: DeviceClass::Camera, name: "video0" }).is_ok());
     assert!(answerer.join().unwrap());
-    // "always": the next access is decided by the learned rule, nothing is asked.
-    assert_eq!(learned_rules(p).matched(&Access::Device { class: DeviceClass::Camera, name: "video0" }), Some(Decision::Allow));
-    assert!(check(&s, &Access::Device { class: DeviceClass::Camera, name: "video0" }).is_ok());
+    // The answer was for this request only: the program's rules still ask (permd keeps "immer" as rules).
+    assert_eq!(rules_of(p).decide(&Access::Device { class: DeviceClass::Camera, name: "video0" }), Decision::Ask);
     assert!(pending_asks().iter().all(|a| a.subject.program != p));
-    assert!(!answer(u64::MAX, Decision::Allow, false), "unknown request");
+    assert!(!answer(u64::MAX, Decision::Allow), "unknown request");
     set_rules(p, None);
 }
 
@@ -227,7 +234,6 @@ fn non_canonical_paths_never_slip_past_a_rule() {
     r.paths.push(PathRule { prefix: "/open".to_string(), modes: modes::ALL, decision: Decision::Allow });
     for p in ["/secret/../etc/x", "//secret", "/secret/./x", "/open/../secret/x", "", "secret/x", "./secret", "/open//x", "/x/.."] {
         assert_eq!(r.decide(&path(p, false, false)), Decision::Deny, "{p:?}");
-        assert_eq!(r.matched(&path(p, false, false)), None, "{p:?}");
     }
     for p in ["/", "/etc/x", "/open/x", "/secretx", "/etc/"] {
         assert!(rules::canonical(p), "{p:?}");
@@ -307,14 +313,12 @@ fn identical_asks_share_one_request() {
     assert_eq!(v.len(), 1);
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert_eq!(pending_asks().iter().filter(|a| a.subject.program == p).count(), 1, "one prompt for three waiters");
-    assert!(answer(v[0].id, Decision::Allow, true));
+    assert!(answer(v[0].id, Decision::Allow));
     for w in waiters {
         assert!(w.join().unwrap(), "every waiter released by the one answer");
     }
-    assert!(!answer(v[0].id, Decision::Deny, false), "a second answer finds nothing");
-    assert_eq!(learned_rules(p).devices.len(), 1, "one learned rule");
+    assert!(!answer(v[0].id, Decision::Deny), "a second answer finds nothing");
     set_rules(p, None);
-    assert!(learned_rules(p).devices.is_empty(), "set_rules replaces the learned rules too");
 }
 
 #[test]
@@ -335,36 +339,25 @@ fn late_answer_after_timeout_is_refused() {
     assert!(check(&subj(9060), &Access::Signal { target_pid: 3, signal: 9 }).is_err(), "timeout -> class default deny");
     spy.join().unwrap();
     let id = ids.lock().unwrap().first().copied().expect("the ask was queued");
-    assert!(!answer(id, Decision::Allow, true), "answer after the deadline");
-    assert!(learned_rules(p).signals.is_empty(), "a refused answer learns nothing");
+    assert!(!answer(id, Decision::Allow), "answer after the deadline");
     set_rules(p, None);
 }
 
+/// A foreign program without rules of its own follows the default set, also after it changed.
 #[test]
-fn learned_rule_keeps_following_the_default() {
+fn a_program_without_rules_follows_the_default_as_it_changes() {
     let _g = SERIAL.lock();
-    let p = ProgramId(9070);
     let mut d = RuleSet::allow_all();
-    d.actions.push(NameRule { pattern: "app.x.*".to_string(), decision: Decision::Ask });
-    d.ask_timeout_ns = Some(20_000_000_000);
+    d.actions.push(NameRule { pattern: "app.x.*".to_string(), decision: Decision::Deny });
     set_default_rules(Some(d));
-    let answerer = std::thread::spawn(move || {
-        let v = wait_pending(ProgramId(9070), 1);
-        v.first().is_some_and(|a| answer(a.id, Decision::Allow, true))
-    });
-    assert!(check(&subj(9070), &Access::McpAction { tool: "app.x.run" }).is_ok());
-    assert!(answerer.join().unwrap());
-    // The default changes afterwards: the program still follows it, except for what Georg answered.
+    assert!(check(&subj(9070), &Access::McpAction { tool: "app.x.run" }).is_err(), "the default's rule applies");
+    assert!(!allows_any(&subj(9070), AccessClass::McpAction));
     let mut strict = RuleSet::allow_all();
     strict.defaults[AccessClass::Device as usize] = Decision::Deny;
-    strict.actions.push(NameRule { pattern: "app.x.*".to_string(), decision: Decision::Deny });
     set_default_rules(Some(strict));
     assert!(check(&subj(9070), &Access::Device { class: DeviceClass::Gpu, name: "card0" }).is_err(), "new default applies");
-    assert!(check(&subj(9070), &Access::McpAction { tool: "app.x.run" }).is_ok(), "the learned answer stays");
-    assert!(check(&subj(9070), &Access::McpAction { tool: "app.x.other" }).is_err());
-    assert!(!allows_any(&subj(9070), AccessClass::McpAction));
+    assert!(check(&subj(9070), &Access::McpAction { tool: "app.x.run" }).is_ok(), "the old default's rule went with it");
     set_default_rules(None);
-    set_rules(p, None);
     assert!(allows_any(&subj(9070), AccessClass::McpAction));
 }
 
@@ -417,4 +410,37 @@ fn connection_ring_grows_and_trims() {
     assert_eq!(r.first().map(|c| c.remote_port), Some(120));
     assert_eq!(r.last().map(|c| c.remote_port), Some(71));
     set_conn_keep(old);
+}
+
+std::thread_local! {
+    static SIGNALLED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+fn signalled() -> bool {
+    SIGNALLED.with(|s| s.get())
+}
+
+/// A caller with a signal to take ends its wait at once: nothing decided, ERESTARTSYS, the ask off the list.
+#[test]
+fn a_signal_ends_the_wait_for_an_answer() {
+    let _g = SERIAL.lock();
+    set_interrupt_check(signalled);
+    let p = ProgramId(9090);
+    let mut r = RuleSet::allow_all();
+    r.devices.push(DeviceRule { class: DeviceClass::Microphone, name: None, decision: Decision::Ask });
+    r.ask_timeout_ns = Some(20_000_000_000);
+    set_rules(p, Some(r));
+    let t0 = std::time::Instant::now();
+    let e = std::thread::spawn(|| {
+        SIGNALLED.with(|s| s.set(true));
+        check(&subj(9090), &Access::Device { class: DeviceClass::Microphone, name: "/dev/snd/pcmC0D0c" })
+    })
+    .join()
+    .unwrap();
+    let d = e.expect_err("an interrupted ask allowed");
+    assert!(d.interrupted, "{d:?}");
+    assert_eq!(d.errno(uapi::errno::EACCES), uapi::ab::siginfo::ERESTARTSYS);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(5), "waited for the deadline");
+    assert!(pending_asks().iter().all(|a| a.subject.program != p), "the interrupted ask stayed queued");
+    set_rules(p, None);
 }

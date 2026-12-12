@@ -50,7 +50,7 @@ fn run(mode: &str, name: &str, count: usize) -> Result<(), mcpreg::Error> {
     };
     let n = s.register(&tools)?.len();
     println!("registered {n}");
-    let _ = std::io::stdout().flush();
+    flush();
     if mode == "fork" {
         // Never returns in the child; the parent leaves at once (the child keeps `s` open).
         fork_and_hold();
@@ -61,7 +61,7 @@ fn run(mode: &str, name: &str, count: usize) -> Result<(), mcpreg::Error> {
         match ev {
             Event::Cancelled { id, reason } => {
                 println!("cancelled {id} {reason}");
-                let _ = std::io::stdout().flush();
+                flush();
             }
             Event::Call(c) => match mode {
                 "hang" => {}
@@ -105,8 +105,17 @@ fn ask(path: &str, lines: &[String]) -> i32 {
         }
     }
     println!("done");
-    let _ = std::io::stdout().flush();
+    flush();
     code
+}
+
+/// A reader that left (BrokenPipe) needs no lines any more; anything else is said on stderr.
+fn flush() {
+    if let Err(e) = std::io::stdout().flush()
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("mcp-fakesvc: stdout: {e}");
+    }
 }
 
 /// fork(2) without libc (the user workspace has none): the child sleeps holding every fd, then exits.
@@ -119,7 +128,7 @@ fn fork_and_hold() {
     }
     if r == 0 {
         println!("child {}", std::process::id());
-        let _ = std::io::stdout().flush();
+        flush();
         std::thread::sleep(std::time::Duration::from_secs(60));
         std::process::exit(0);
     }

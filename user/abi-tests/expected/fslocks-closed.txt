@@ -1,0 +1,9 @@
+child1: F_SETLK F_WRLCK 0..9 = 0
+parent: close(fd) while the thread waits = 0
+child1: F_SETLK F_UNLCK 0..9 = 0
+thread: F_SETLKW F_WRLCK 0..0 (its fd was closed meanwhile) = -EBADF
+child3: F_GETLK at 0 (no lock outlived the close) = 0: none
+child1: F_SETLK F_WRLCK 0..9 = 0
+thread: F_SETLKW F_WRLCK 0..0 (its fd stays open) = 0
+child3: F_GETLK at 0 = 0: type 1 start 0 len 1 pid parent
+fslocks closed: done

@@ -9,6 +9,10 @@
 # scheduler's hrtimers are set up (`sched timers.ready sleep=hrtimer`) and no scheduler error was reported
 # (`E sched`). A `sched timer.fallback` line is printed for information only: during start both CPUs can be
 # busy (start code, klogd drawing the console), and then a busy thread's preemption point ends the sleeps.
+# proves: a normal boot runs the smoke programs, ends the boot thread cleanly, joins the AP, sets up the scheduler's hrtimers, and the lock checker finds nothing
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/sc-10-threads-boot}"

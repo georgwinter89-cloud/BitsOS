@@ -50,7 +50,8 @@ pub fn replays() -> u64 {
 }
 
 /// Log tail moves so far (all volumes; tests and the Mini-PC check list).
-pub fn tail_resets() -> u64 {
+#[cfg(test)]
+pub(crate) fn tail_resets() -> u64 {
     TAIL_RESETS.get()
 }
 
@@ -292,16 +293,15 @@ impl Journal {
 }
 
 impl State {
-    /// The running transaction is big (a quarter of the log), or the volume is about to run out of space while
-    /// blocks freed in it (or in the one in flight) stay busy: then a change commits first, with the volume lock
-    /// released (`Volume::lock_change`), instead of the allocator committing under it (`alloc.commit_for_busy`).
-    pub fn journal_need_commit(&self) -> bool {
-        let Some(j) = self.jnl.as_ref() else { return false };
-        if j.want_commit {
-            return true;
-        }
+    /// Whether a commit is due, and whose it is.
+    pub fn journal_need_commit(&self) -> Option<crate::state::CommitDue> {
+        let j = self.jnl.as_ref()?;
         let busy: u64 = j.run.busy.iter().chain(j.committing.iter().flat_map(|c| c.busy.iter())).map(|(s, e)| e - s).sum();
-        busy > 0 && self.free_now() < self.keep_for(None) + busy
+        if busy > 0 && self.free_now() < self.keep_for(None) + busy {
+            return Some(crate::state::CommitDue::Now);
+        }
+        use crate::state::CommitDue::{Flusher, Now};
+        j.want_commit.then(|| if j.need_run() > (j.capacity() / 2) as u64 { Now } else { Flusher })
     }
 
     /// Joins a finished transaction's blocks to the running journal transaction (see `tx` for the order
@@ -314,10 +314,10 @@ impl State {
             if j.need(blocks.len(), add_revokes) > j.capacity() as u64 {
                 return self.write_around(blocks, freed).map_err(|e| self.failed(e));
             }
-            // Rare: one operation bigger than three quarters of the log. Its earlier transactions are
-            // committed apart from this one: a cut between them can leave blocks or an inode marked used that
-            // nothing references (e2fsck's bitmap differences, never a wrong pointer). A file write is one
-            // transaction (`flight`'s `write_end`) and never splits here.
+            // Rare: one operation bigger than half of the log (a change commits first only past half, W67:
+            // `journal_need_commit`). Its earlier transactions are committed apart from this one: a cut between them
+            // can leave blocks or an inode marked used that nothing references (e2fsck's bitmap differences, never
+            // a wrong pointer). A file write is one transaction (`flight`'s `write_end`) and never splits here.
             klog::event!(Info, "ext4", "journal.full_midop", blocks = blocks.len(), running = j.run.blocks.len());
             self.jcommit_inner()?;
         }
@@ -350,9 +350,10 @@ impl State {
     /// A transaction too big for the log at all (Linux bounds every handle by its credits; V2's operations
     /// are not split yet, see the FS-8b notes): the journal is emptied and the blocks go to their home places
     /// directly in FS-8a's order, as a journal-less volume would. Before they are written the superblock
-    /// records an error (`STATE_ERROR`) and keeps it until the next clean point (`make_clean`: syncfs,
-    /// unmount, freeze): a cut in between makes the next mount read-only and e2fsck check the whole volume
-    /// instead of trusting a half-applied change (one operation may need several such transactions).
+    /// records an error (`STATE_ERROR`) and keeps it until the next clean point (`make_clean`: a syncfs or a
+    /// directory's fsync while it is set (`Ext4Ops::sync`), unmount, freeze): a cut in between makes the next mount
+    /// read-only and e2fsck check the whole volume instead of trusting a half-applied change (one operation may
+    /// need several such transactions).
     fn write_around(&mut self, blocks: Vec<(u64, Vec<u8>)>, freed: Vec<(u64, u64)>) -> Result<(), i64> {
         klog::event!(Warn, "ext4", "journal.too_big", blocks = blocks.len(); "a transaction larger than the log goes to its home blocks unjournaled, the volume marked for e2fsck until the next sync");
         TOO_BIG.inc();

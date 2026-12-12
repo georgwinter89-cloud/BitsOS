@@ -1,14 +1,13 @@
 #!/bin/bash
 # CP-2: the kernel reads q35's ACPI tables plus two QEMU adds a test cannot fake in a host test: an SRAT with
 # two NUMA domains (-numa) and an extra table passed with -acpitable. Runs the cp.acpi ktests on that machine.
-# Needs the kernel hook `acpi::init(&bi)` (desk change request CP-2/1); without it the script says so and passes.
+# proves: the kernel reads q35's ACPI tables with a two-domain SRAT and an extra -acpitable table, and every cp.acpi ktest passes on that machine
+# run: gate
+# vcpus: 2
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"
-if ! grep -q 'acpi::init(&bi)' kernel/src/main.rs; then
-    echo "SKIP: kernel/src/main.rs does not call acpi::init(&bi) yet (desk change request CP-2/1)"
-    exit 0
-fi
 NAME="$BITSOS_LANE-acpi"
 printf 'BitsOS CP-2 test table\0' > "$RUN/bits.bin"
 cargo xtask image --name "$NAME" --ktest --config-extra "ktest=cp.acpi"

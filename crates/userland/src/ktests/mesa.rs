@@ -12,7 +12,7 @@
 //! - `ul.pkg.mesa_sha`: the SHA-256 of the bigger files (libLLVM, libgallium, the drivers; ~280 MB).
 //! - `ul.pkg.deqp`: the same for the deqp tree, and one conformance case (`dEQP-VK.info.build`) on RADV.
 
-use super::pkg::{Line, Sha256, TEST_STICK_ID, entries, list, program_tree, tree_list};
+use super::pkg::{Line, TEST_STICK_ID, entries, list, program_tree, tree_file_ok, tree_list};
 use super::{SEC, finish, read, scratch, start_as, text};
 use alloc::format;
 use alloc::string::String;
@@ -25,7 +25,6 @@ const LAUNCHER: &str = "mesa-run";
 const LOADER: &str = "/boot/BITSOS2/mesa/lib/ld-linux-x86-64.so.2";
 /// Files up to this size are hashed in `ul.pkg.mesa` (a test cost, not a limit).
 const HASH_IN_MAIN: u64 = 1 << 20;
-const PIECE: usize = 1 << 20;
 /// What the Mini-PC's Vulkan run and the desktop's own pieces need of the tree.
 const MESA_FILES: &[&str] = &[
     "run",
@@ -62,31 +61,6 @@ const ON_THIS_LOADER: &[&str] = &["/boot/BITSOS2/bin/bitscomp", "/boot/BITSOS2/x
 /// from the stick.
 const RUN_SECS: u64 = 300;
 
-/// A regular file of the size of `l`; with `hash` also its SHA-256, read in pieces.
-fn file_ok(l: &Line, hash: bool) -> TestResult {
-    let ns = vfs::root_ns();
-    let a = ns.lookup(l.path).map_err(|e| format!("{}: {e:?}", l.path))?.attr();
-    kassert!(a.mode & uapi::S_IFMT == uapi::S_IFREG, "{}: mode {:o}", l.path, a.mode);
-    kassert!(a.size == l.size, "{}: {} bytes, the list says {}", l.path, a.size, l.size);
-    if !hash {
-        return Ok(());
-    }
-    let f = ns.open(l.path).map_err(|e| format!("open {}: {e:?}", l.path))?;
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve_exact(PIECE).map_err(|_| String::from("no memory for the read buffer"))?;
-    buf.resize(PIECE, 0);
-    let (mut h, mut at) = (Sha256::new(), 0u64);
-    while at < l.size {
-        let n = f.read_at(at, &mut buf).map_err(|e| format!("read {} at {at}: {e:?}", l.path))?;
-        kassert!(n > 0, "{}: end of file at {at} of {}", l.path, l.size);
-        h.update(&buf[..n]);
-        at += n as u64;
-    }
-    let got = h.finish();
-    kassert!(got == l.sha, "{}: SHA-256 {got}, the list says {}", l.path, l.sha);
-    Ok(())
-}
-
 /// A shell command that must end with 0; its stdout. Its scratch folder is `d`.
 pub(super) fn sh(cmd: &str, secs: u64) -> Result<String, String> {
     let s = start_as("/bin/sh", &["sh", "-c", cmd], None, false, None)?;
@@ -109,7 +83,7 @@ pub(super) fn tree_ok(tree: &[Line], hash: impl Fn(&Line) -> bool, name: &str) -
     let (mut hashed, mut sized) = (0u64, 0u64);
     for e in tree {
         let h = hash(e);
-        if let Err(err) = file_ok(e, h) {
+        if let Err(err) = tree_file_ok(e, h) {
             return Err(if id == TEST_STICK_ID { err } else { format!("{err} (copy \\BITSOS2\\{name}\\ to this stick again)") });
         }
         if h { hashed += e.size } else { sized += e.size }

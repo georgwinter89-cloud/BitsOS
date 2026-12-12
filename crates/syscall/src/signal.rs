@@ -153,7 +153,7 @@ pub(crate) fn may_send(c: &SysCtx<'_>, target: &Process, sig: i32, info: &SigInf
         && let Err(d) = policy::check(&c.proc.subject(), &policy::Access::Signal { target_pid: target.pid, signal: sig as u32 })
     {
         klog::event!(Info, "syscall", "signal.refused", pid = c.proc.pid, target = target.pid, signal = sig, reason = d.reason.as_str());
-        return Err(-EPERM);
+        return Err(-d.errno(EPERM));
     }
     Ok(())
 }

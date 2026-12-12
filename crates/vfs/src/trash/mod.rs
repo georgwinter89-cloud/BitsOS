@@ -54,7 +54,8 @@ pub fn persistent(sb: &SuperBlock) -> bool {
     sb.ops.is_some() && matches!(sb.fstype, "ext4" | "vfat")
 }
 
-/// What a process of a tree is, for an entry's record: its command name and its chat label.
+/// What a process of a tree is, for an entry's record: its command name (or the origin its tree process gave
+/// itself, proc's `Group::set_origin`) and its chat label.
 pub type Teller = fn(u32) -> Option<(String, Option<String>)>;
 static TELLER: ksync::Once<Teller> = ksync::Once::new();
 

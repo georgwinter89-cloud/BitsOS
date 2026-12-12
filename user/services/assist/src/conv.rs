@@ -76,11 +76,14 @@ impl Message {
     pub fn user(text: &str) -> Message {
         Message { role: Role::User, parts: vec![Part::Text(text.to_string())], raw: None }
     }
-    /// A question with a picture after its text.
-    pub fn user_with(text: &str, image: Option<Image>) -> Message {
+    /// A question with its pictures after its text.
+    pub fn user_with(text: &str, images: impl IntoIterator<Item = Image>) -> Message {
         let mut m = Message::user(text);
-        m.parts.extend(image.map(Part::Image));
+        m.parts.extend(images.into_iter().map(Part::Image));
         m
+    }
+    pub fn images(&self) -> impl Iterator<Item = &Image> {
+        self.parts.iter().filter_map(|p| if let Part::Image(i) = p { Some(i) } else { None })
     }
     pub fn results(results: Vec<ToolResult>) -> Message {
         Message { role: Role::User, parts: results.into_iter().map(Part::Result).collect(), raw: None }
@@ -101,6 +104,8 @@ impl Message {
 pub struct Conversation {
     pub system: String,
     pub messages: Vec<Message>,
+    /// The form every answer must have (`crate::form`, closed objects): a program asked for one JSON value of it.
+    pub schema: Option<Json>,
 }
 
 /// Why the model stopped.

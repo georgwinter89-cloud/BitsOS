@@ -8,8 +8,14 @@
 #  4. nv.window.armed + nv.window.big: a 5 GiB file written, read and checked on that /data; the file from before the
 #     power-off back; every byte outside the window as it was at the start; e2fsck clean.
 # Ports: NV's range (BITSOS_PORT_LO, default 19000).
+# proves: bitsdisk sets the window up only from the real keyboard's code, the next boot has /data on it, data-move copies once, and a 5 GiB file reads back right
+# run: gate
+# vcpus: 4
+# mem: 8G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nv-42-window-setup}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -28,7 +34,7 @@ QMP="$RUN_DIR/qmp.sock"
 rm -f "$QMP"
 LOG="$RUN_DIR/setup.log"
 BASE="token=$TOKEN;mcp_port=8765;loglevel=info;data_img_mb=64"
-cargo xtask image --name "$NAME" --config-extra "$BASE;nvme_write=on" > "$RUN_DIR/image.out" 2>&1 || { tail -20 "$RUN_DIR/image.out"; fail "image"; }
+mcp_image --name "$NAME" --config-extra "$BASE;nvme_write=on" > "$RUN_DIR/image.out" 2>&1 || { tail -20 "$RUN_DIR/image.out"; fail "image"; }
 grow_stick
 NV_TIMEOUT=1200 start "$BIG" "$LOG" -machine i8042=off -device qemu-xhci,id=xb -device usb-kbd,bus=xb.0,port=1,id=kbd1 -qmp "unix:$QMP,server=on,wait=off"
 check() { python3 -I "$NV/window_check.py" "$1" "$MCP_FWD" "$TOKEN" "$QMP" "$LOG" "$SERIAL" 3 "$BIG_FIRST" "$BIG_N"; }
@@ -42,6 +48,8 @@ rm -f "$QMP"
 mcopy -n -i "target/xtask/$NAME.img" ::BITSOS2/data.img "$RUN_DIR/data.img" || fail "the stick has no data.img after the setup"
 sum "$RUN_DIR/data.img" > "$RUN_DIR/data-img.sum"
 rm -f "$RUN_DIR/data.img"
+# Wave 65: /data lies on the window from now on: the test key's full-access grant goes into the pool bitsdisk made.
+mcp_grant_window "$BIG" "$BIG_FIRST" "$BIG_N" || fail "the test grant on the window's pool"
 LOG="$RUN_DIR/moved.log"
 NV_TIMEOUT=1200 start "$BIG" "$LOG" -machine i8042=off -device qemu-xhci,id=xb -device usb-kbd,bus=xb.0,port=1,id=kbd1 -qmp "unix:$QMP,server=on,wait=off"
 check moved || { grep -a "nvme \|ext4 data\|window" "$LOG" | tail -40; fail "moved"; }

@@ -46,8 +46,14 @@ pub fn parse_state(stat: &str) -> Option<char> {
     stat[stat.rfind(')')? + 1..].split_whitespace().next()?.chars().next()
 }
 
+/// Wave 62: the parent of `pid` (None once it ended or for init's children's parent 0).
+pub fn ppid(pid: u32) -> Option<u32> {
+    let p = i32::try_from(pid).ok()?;
+    crate::prog_end::parse_ppid(&stat_of(p)?).filter(|p| *p > 0)
+}
+
 fn stat_of(pid: i32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+    crate::report::text::read(std::path::Path::new(&format!("/proc/{pid}/stat")), u64::MAX)
 }
 
 /// WY-5 (session): the argv of `pid` from /proc/PID/cmdline, `None` without one.
@@ -55,7 +61,7 @@ pub fn cmdline(pid: i32) -> Option<Vec<String>> {
     if pid <= 0 {
         return None;
     }
-    split_cmdline(&std::fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+    split_cmdline(&crate::report::text::read_bytes(std::path::Path::new(&format!("/proc/{pid}/cmdline")), u64::MAX)?)
 }
 
 /// Every argument ends with a NUL (linux-7.3.1/fs/proc/base.c:283 get_mm_cmdline): only that last terminator is
@@ -69,7 +75,7 @@ pub fn split_cmdline(raw: &[u8]) -> Option<Vec<String>> {
 }
 
 pub fn start_time(pid: i32) -> Option<u64> {
-    parse_start_time(&stat_of(pid)?)
+    crate::report::text::shape("/proc/PID/stat", parse_start_time(&stat_of(pid)?))
 }
 
 /// Whether `pid` is still the process that connected: same start time, or no procfs to tell (then the open
@@ -105,7 +111,7 @@ pub fn group_read(pid: u32) -> Option<u32> {
 
 /// The group leader's /proc comm, None when unreadable or empty (the Steam check must not pass on nothing).
 pub fn leader_comm(pgid: u32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{pgid}/comm")).ok().map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
+    crate::report::text::read(std::path::Path::new(&format!("/proc/{pgid}/comm")), u64::MAX).map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
 }
 
 /// Spiel beenden's group to SIGTERM, read before the window's program is signalled: none when the group or its
@@ -192,7 +198,12 @@ impl App {
             return Ok(format!("{what}: SIGTERM failed ({e}); client dropped"));
         }
         // A stopped program acts on the SIGTERM only once it runs; for a running one SIGCONT changes nothing.
-        let _ = signal(pid, libc::SIGCONT);
+        // ESRCH: it ended between the two signals.
+        if let Err(e) = signal(pid, libc::SIGCONT)
+            && e.raw_os_error() != Some(libc::ESRCH)
+        {
+            crate::report::failed("end.sigcont_failed", &what, &e);
+        }
         eprintln!("bitscomp: {what}: SIGTERM ({why}), SIGKILL in {} s if still there", KILL_AFTER.as_secs());
         let due = crate::pacer::now() + KILL_AFTER;
         self.endings.push(Ending { pid, start, due, client, what: what.clone() });

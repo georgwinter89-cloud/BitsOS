@@ -46,7 +46,8 @@ fn expect(what: &str, got: i64, want: i64) -> TestResult {
 ktest!("ab.procvm.data", Safe, data);
 fn data() -> TestResult {
     let mut a = T::new("ab17-reader")?;
-    let b = T::new("ab17-target")?;
+    // RV-2 (Yama scope 1): the target is the reader's child, as a debugger's.
+    let b = T::child_of("ab17-target", &a.p)?;
     let pid = b.p.pid as u64;
     // 12000 bytes from b at an odd offset into two local segments, both crossing page edges.
     let src = pattern(12000, 7);
@@ -81,7 +82,8 @@ fn data() -> TestResult {
 ktest!("ab.procvm.errors", Safe, errors);
 fn errors() -> TestResult {
     let mut a = T::new("ab17-err")?;
-    let b = T::new("ab17-err-target")?;
+    // RV-2 (Yama scope 1): the target is the reader's child, as a debugger's.
+    let b = T::child_of("ab17-err-target", &a.p)?;
     let pid = b.p.pid as u64;
     let l = iov(&a, 0x100, &[(a.a(0x3000), 16)]);
     let r = iov(&a, 0x200, &[(b.a(0x1000), 16)]);
@@ -132,7 +134,8 @@ ktest!("ab.procvm.huge", Safe, huge);
 fn huge() -> TestResult {
     const HUGE: u64 = 0x7fff_f000;
     let mut a = T::new("ab17-huge")?;
-    let b = T::new("ab17-huge-target")?;
+    // RV-2 (Yama scope 1): the target is the reader's child, as a debugger's.
+    let b = T::child_of("ab17-huge-target", &a.p)?;
     let pid = b.p.pid as u64;
     // Three local pages, the third unmapped again: a hole after 8192 bytes.
     let lm = a.p.mm.sys_mmap(0, 3 * 4096, 3, 0x22, 0).map_err(|e| format!("mmap: {e:?}"))?;
@@ -165,7 +168,8 @@ fn huge() -> TestResult {
 ktest!("ab.procvm.perm", Safe, perm);
 fn perm() -> TestResult {
     let mut a = T::new("ab17-perm")?;
-    let mut target = T::new("ab17-perm-target")?;
+    // RV-2 (Yama scope 1): the target is the reader's child, as a debugger's.
+    let mut target = T::child_of("ab17-perm-target", &a.p)?;
     let stranger = T::with("ab17-perm-stranger", 1001, false)?;
     let mut root = T::with("ab17-perm-root", 0, false)?;
     let l = iov(&a, 0x100, &[(a.a(0x3000), 16)]);
@@ -232,7 +236,8 @@ fn unshared_undumpable() -> TestResult {
     use proc::cred::{Cap, ns_capable};
     use proc::ns::user::{MapKind, Opened};
     let mut a = T::new("ab17-unshared-a")?;
-    let mut closed = T::new("ab17-unshared-closed")?;
+    // RV-2 (Yama scope 1): a's child, so the refusal below is the dumpable rule's, not Yama's.
+    let mut closed = T::child_of("ab17-unshared-closed", &a.p)?;
     expect("PR_SET_DUMPABLE 0", closed.call(nr::PRCTL, &[4, 0]), 0)?;
     expect("unshare(CLONE_NEWUSER)", closed.call(crate::ns_sys::NR_UNSHARE, &[uapi::ab::clone::CLONE_NEWUSER]), 0)?;
     let inside = closed.p.cred();
@@ -267,7 +272,8 @@ fn private_file() -> TestResult {
 
 fn private_file_in(path: &str) -> TestResult {
     let mut a = T::new("ab17-pf")?;
-    let mut b = T::new("ab17-pf-target")?;
+    // RV-2 (Yama scope 1): the target is the reader's child, as a debugger's.
+    let mut b = T::child_of("ab17-pf-target", &a.p)?;
     b.put(0x100, path.as_bytes());
     let fd = b.call(nr::OPENAT, &[AT_FDCWD, b.a(0x100), O_RDWR | O_CREAT, 0o600]);
     kassert!(fd >= 0, "open {fd}");
@@ -298,8 +304,9 @@ fn kc(t: &mut T, p1: u32, p2: u32, ty: u64, i1: u64, i2: u64) -> i64 {
 
 ktest!("ab.kcmp.basic", Safe, kcmp_basic);
 fn kcmp_basic() -> TestResult {
-    let mut a = T::new("ab17-kcmp")?;
     let mut b = T::new("ab17-kcmp-b")?;
+    // RV-2 (Yama scope 1): b takes a file of a by pidfd_getfd, so a is b's child.
+    let mut a = T::child_of("ab17-kcmp", &b.p)?;
     let (pa, pb) = (a.p.pid, b.p.pid);
     let e1 = a.call(nr::EVENTFD2, &[0, 0]);
     let e2 = a.call(nr::EVENTFD2, &[0, 0]);

@@ -84,7 +84,10 @@ impl<W> XConn<W> {
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => self.closed = true,
+                Err(e) => {
+                    crate::report::failed("xwm.connection_failed", "X connection", &e);
+                    self.closed = true;
+                }
             }
         }
     }
@@ -101,7 +104,8 @@ impl<W> XConn<W> {
                 Ok(n) => self.inbuf.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => {
+                Err(e) => {
+                    crate::report::failed("xwm.connection_failed", "X connection", &e);
                     self.closed = true;
                     break;
                 }

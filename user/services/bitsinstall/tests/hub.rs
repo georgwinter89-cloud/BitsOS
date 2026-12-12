@@ -5,6 +5,7 @@ use bitsinstall::confirm::{self, Input};
 use bitsinstall::decide::{Confirmer, Outcome, State};
 use bitsinstall::grant::Grants;
 use bitsinstall::hub::{Hub, PeerCheck};
+use bitsinstall::store::FileKeep;
 use mcp_wire::installer::{Asked, Kind};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -24,10 +25,15 @@ fn socket(name: &str) -> PathBuf {
     p
 }
 
+/// A password store in a scratch folder of its own (these tests set none).
+fn no_password(name: &str) -> FileKeep {
+    FileKeep::in_dir(&std::env::temp_dir().join(format!("bitsinstall-hub-{name}-{}", std::process::id()))).named(bitsinstall::auth::NAME)
+}
+
 fn hub(name: &str, check: PeerCheck) -> (Arc<Hub>, Arc<State>, PathBuf) {
     let p = socket(name);
     let state = Arc::new(State::new(Grants::default(), None, Duration::from_millis(800)));
-    let h = Hub::new(state.clone(), check, clock);
+    let h = Hub::new(state.clone(), check, clock, no_password(name));
     h.serve(UnixListener::bind(&p).unwrap()).unwrap();
     (h, state, p)
 }
@@ -224,7 +230,7 @@ fn full_access_over_the_socket() {
     };
     let access = Arc::new(Access::new(Vec::new(), None, Box::new(|| (T, 0)), Box::new(paired)));
     let state = Arc::new(State::new(Grants::default(), None, Duration::from_millis(800)).with_access(access.clone()));
-    let h = Hub::new(state, anyone(), clock);
+    let h = Hub::new(state, anyone(), clock, no_password("access"));
     h.serve(UnixListener::bind(&p).unwrap()).unwrap();
     let mut c = Peer::connect(&p);
     let hello = c.line();
@@ -264,4 +270,43 @@ fn full_access_over_the_socket() {
 
 fn fp_client(c: char) -> String {
     c.to_string().repeat(64)
+}
+
+/// permd's place (`Hub::for_perm`): a program's question answered with einmal, immer or nie, injected input passed
+/// on as such (permd refuses it), Esc refusing this time, and the installer's lines refused there.
+#[test]
+fn permds_place_takes_only_the_answers_to_program_questions() {
+    use bitsinstall::confirm::PermChoice;
+    let p = socket("perm");
+    let h = Hub::for_perm(anyone(), clock, no_password("perm"));
+    h.serve(UnixListener::bind(&p).unwrap()).unwrap();
+    let mut c = Peer::connect(&p);
+    assert!(c.line().contains("hello"));
+    wait_connected(&h, true);
+    let mut ask = |id: u64, reply: String| -> Outcome {
+        let h2 = h.clone();
+        let t = std::thread::spawn(move || h2.ask_perm(id, "Brave möchte auf das Mikrofon zugreifen", "Programm: Brave", Duration::from_secs(5)));
+        let (got, kind, title, ..) = confirm::parse_ask(c.line().trim_end()).expect("the question");
+        assert_eq!((got, kind.as_str(), title.as_str()), (id, confirm::PERM_KIND, "Brave möchte auf das Mikrofon zugreifen"));
+        c.send(&reply);
+        t.join().unwrap()
+    };
+    assert_eq!(ask(11, confirm::perm_answer(11, PermChoice::Always, Input::Physical)), Outcome::Perm { choice: PermChoice::Always, input: Input::Physical });
+    assert_eq!(ask(12, confirm::perm_answer(12, PermChoice::Once, Input::Injected)), Outcome::Perm { choice: PermChoice::Once, input: Input::Injected });
+    assert_eq!(ask(13, confirm::answer(13, false, Input::Physical)), Outcome::Answer { yes: false, input: Input::Physical }, "Esc or the dialog's end");
+    for line in [
+        confirm::grant("install", T + 3600, Input::Physical),
+        confirm::revoke("install"),
+        confirm::access_answer(None, "fp", 1, false, Input::Physical),
+        String::from("{\"type\":\"list\"}\n"),
+        String::from("{\"type\":\"password\",\"password\":\"geheim\",\"input\":\"physical\"}\n"),
+    ] {
+        c.send(&line);
+        let back = c.line();
+        assert!(back.contains("this place takes only the answers to program questions"), "{line:?}: {back}");
+    }
+    assert_eq!(bitsinstall::auth::stored(&no_password("perm")).map(|h| h.is_some()), Ok(false), "permd's place sets no password");
+    c.send(&confirm::perm_answer(99, PermChoice::Never, Input::Physical));
+    assert!(c.line().contains("no question with this id is open"), "an answer to no open question");
+    let _ = std::fs::remove_file(&p);
 }

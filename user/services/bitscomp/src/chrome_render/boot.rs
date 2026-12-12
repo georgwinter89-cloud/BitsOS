@@ -7,6 +7,14 @@
 //! (WY-19c; motion off: at once); it never waits for itself, and `CAP` ends a wait for a window that does not come. A
 //! key skips the wipe: the desktop shows as soon as its own part (settings, status) is ready. Anything odd (no file,
 //! another format, a small screen, a desktop step of an earlier start) means no scene, straight to the desktop.
+//!
+//! AS-4: the start screen is the chosen animation set's (A-3). The kernel's boot screen showed that set's still
+//! picture (`set` in the file); until settingsd answers, the set the kernel showed is the choice (`boot_set`), so the
+//! first frame continues the same set. A set whose start screen stands (`still`: absicht) gets the scene above, the
+//! kernel's picture to the pixel; any other set's boot event draws the start from the first frame, with no scene of
+//! bitscomp's over it; a chosen set with no boot (missing, refused) shows the desktop at once. `u_progress` is the
+//! start's real progress (`boot_model::progress`), never going back. A setting that comes while the start is up moves it into
+//! the new set from that frame on (`restyle`): its scene built or dropped, or the desktop when it has no start screen.
 
 use std::time::{Duration, Instant};
 
@@ -17,7 +25,7 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Size, Transfor
 
 use super::boot_art::{Frame, Rect};
 use super::boot_draw::{Art, Scene, State, View};
-use super::boot_model::{Own, Steps, own};
+use super::boot_model::{Own, Steps, own, progress};
 use crate::render::{CompElement, CompRenderer};
 use crate::state::App;
 use crate::theme::Motion;
@@ -41,6 +49,8 @@ const HANDOVER_SLACK_MS: u64 = 500;
 #[derive(Default)]
 pub struct Boot {
     phase: Phase,
+    /// AS-4: the set the kernel's boot screen showed, read once (None: no file, no line).
+    kernel_set: Option<Option<String>>,
 }
 
 #[derive(Default)]
@@ -52,12 +62,12 @@ enum Phase {
 }
 
 struct Up {
-    art: Art,
-    scene: Scene,
-    buf: MemoryRenderBuffer,
+    /// The scene of a set whose start screen stands; None: the set's boot event draws the start.
+    look: Option<Look>,
     kernel: Steps,
-    view: View,
     own: Own,
+    /// The highest `u_progress` given so far: the start never goes back (a step may flap).
+    progress: f32,
     own_ms: u64,
     program: String,
     since: Duration,
@@ -65,6 +75,14 @@ struct Up {
     keys: u64,
     key: bool,
     read_failed: bool,
+}
+
+/// The scene bitscomp draws itself (DS-5).
+struct Look {
+    art: Art,
+    scene: Scene,
+    buf: MemoryRenderBuffer,
+    view: View,
 }
 
 fn ms(d: Duration) -> u64 {
@@ -100,6 +118,21 @@ impl Boot {
 }
 
 impl App {
+    /// AS-4: the animation set the kernel's boot screen showed, read once from `PATH`; None when there is none.
+    pub fn boot_set(&mut self) -> Option<String> {
+        if self.images.boot.kernel_set.is_none() {
+            let set = match std::fs::read_to_string(PATH) {
+                Ok(t) => Steps::parse(&t).and_then(|s| s.set).map(|(id, _)| id),
+                Err(e) => {
+                    eprintln!("bitscomp: animation set: no kernel's set ({PATH}: {e}); the setting or the default decides");
+                    None
+                }
+            };
+            self.images.boot.kernel_set = Some(set);
+        }
+        self.images.boot.kernel_set.clone().flatten()
+    }
+
     /// A key while the scene is up (input.rs keeps it from the programs and calls this at once).
     pub fn boot_key(&mut self) {
         if let Phase::Up(up) = &mut self.images.boot.phase {
@@ -130,14 +163,15 @@ impl App {
         }
         self.boot_tick(now)?;
         let Phase::Up(up) = &self.images.boot.phase else { return None };
+        let up = up.look.as_ref()?;
         let full = self.area_full();
         let o = crate::header::px_rect(full, self.theme.scale);
         let src: Rectangle<f64, Logical> = Rectangle::from_size(Size::from((up.scene.w as f64, up.scene.h as f64)));
         let at: Point<f64, Physical> = Point::from((o.x as f64, o.y as f64));
         let size: Size<i32, Logical> = (full.w, full.h).into();
-        MemoryRenderBufferRenderElement::from_buffer(renderer, at, &up.buf, None, Some(src), Some(size), Kind::Unspecified)
-            .ok()
-            .map(CompElement::from)
+        static UPLOAD: crate::report::Latch = crate::report::Latch::new();
+        let scene = MemoryRenderBufferRenderElement::from_buffer(renderer, at, &up.buf, None, Some(src), Some(size), Kind::Unspecified);
+        UPLOAD.check("boot.scene_unshown", scene).map(CompElement::from)
     }
 
     fn boot_begin(&mut self, now: Duration) -> Result<Up, String> {
@@ -146,35 +180,35 @@ impl App {
         // GS-1: the kernel's desktop step is this start's.
         eligible(&kernel, crate::bootmark::started_ms())?;
         let (w, h) = super::wallpaper::output_px(self);
-        let scene = Scene::new(w, h).ok_or_else(|| format!("the screen is {w}x{h}, the scene needs 2560x1440"))?;
-        let t0 = Instant::now();
-        let art = Art::new();
-        let t_art = t0.elapsed();
         let program = self.boot_program();
         let own = Own::Services;
         let own_ms = ms(now);
-        let view = kernel.with_desktop(Some(&own.step(&program, own_ms))).view(&art);
-        let px = scene.picture(&view, &art);
-        let opaque: Rectangle<i32, Buffer> = Rectangle::from_size(Size::from((w, h)));
-        let buf = MemoryRenderBuffer::from_slice(&bytes(&px), Fourcc::Argb8888, (w, h), 1, Transform::Normal, Some(vec![opaque]));
+        let set = self.boot_kind();
+        let kernel_set = kernel.set.as_ref().map_or_else(|| "none".to_string(), |(id, state)| format!("{id} {state}"));
+        let scene = start_of(set.as_ref().map(|(id, still)| (id.as_str(), *still)))
+            .map_err(|e| format!("{e} ({} chosen; the kernel showed {kernel_set})", self.sets.chosen()))?;
+        let look = match scene {
+            true => Some(look_of(w, h, &kernel.with_desktop(Some(&own.step(&program, own_ms))))?),
+            false => None,
+        };
         eprintln!(
-            "bitscomp: boot scene: shown ({PATH}: seq {}, the kernel drew {}, screen {}); pieces {} ms, picture {} ms, {} ms after bitscomp's start",
+            "bitscomp: boot scene: shown ({PATH}: seq {}, the kernel drew {}, screen {}, set {kernel_set}); set {} {}, {} ms after bitscomp's start",
             kernel.seq,
             kernel.drawn,
             kernel.screen,
-            t_art.as_millis(),
-            (t0.elapsed() - t_art).as_millis(),
+            self.sets.chosen(),
+            if look.is_some() { "stands (the kernel's scene)" } else { "draws its boot event" },
             self.start.elapsed().as_millis()
         );
         self.anim.hold = true;
         self.status.boot_poll = Some(now + POLL);
+        // AS-1: the set's boot event runs over the scene until the desktop is ready.
+        self.anim_boot_begin();
         Ok(Up {
-            art,
-            scene,
-            buf,
+            look,
             kernel,
-            view,
             own,
+            progress: 0.0,
             own_ms,
             program,
             since: now,
@@ -188,7 +222,13 @@ impl App {
     /// The first program bitscomp started (the window the desktop waits for), "" when none.
     fn boot_program(&self) -> String {
         let argv = self.children.iter().find_map(|(c, _)| self.spawned.get(&c.id()));
-        argv.and_then(|a| a.first()).map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default()
+        argv.and_then(|a| a.first()).map(|p| p.rsplit_once('/').map_or(p.as_str(), |(_, name)| name).to_string()).unwrap_or_default()
+    }
+
+    /// The set that plays now: its id and whether its boot is `still` (None: it has no boot); None: no set plays.
+    fn boot_kind(&self) -> Option<(String, Option<bool>)> {
+        let s = self.sets.current()?;
+        Some((s.id.clone(), s.event(crate::animset::Event::Boot).map(|i| s.progs[i].def.still)))
     }
 
     /// One frame of the scene; None once the desktop shows alone.
@@ -201,19 +241,22 @@ impl App {
         let keys = self.stats.key_presses;
         let start = self.start;
         let program = self.boot_program();
+        let set = self.boot_kind();
+        let (w, h) = super::wallpaper::output_px(self);
         let Phase::Up(up) = &mut self.images.boot.phase else { return None };
         if key_seen(keys, up.keys) {
             up.key = true;
         }
         if now >= up.next_poll {
             up.next_poll = now + POLL;
-            match std::fs::read_to_string(PATH).ok().as_deref().and_then(Steps::parse) {
-                Some(s) => up.kernel = s,
-                None if !up.read_failed => {
+            let read = std::fs::read_to_string(PATH).map_err(|e| e.to_string());
+            match read.and_then(|t| Steps::parse(&t).ok_or_else(|| "not the format bitsos-boot 1".to_string())) {
+                Ok(s) => up.kernel = s,
+                Err(why) if !up.read_failed => {
                     up.read_failed = true;
-                    eprintln!("bitscomp: boot scene: {PATH} unreadable now, the list keeps its last state");
+                    eprintln!("bitscomp: boot scene: {PATH} unreadable now ({why}), the list keeps its last state");
                 }
-                None => {}
+                Err(_) => {}
             }
         }
         let waited = now.saturating_sub(up.since);
@@ -234,13 +277,36 @@ impl App {
             up.own = Own::Ready;
             up.own_ms = ms(now);
         }
-        let steps = up.kernel.with_desktop(Some(&up.own.step(&up.program, up.own_ms)));
-        let view = steps.view(&up.art);
-        if view != up.view {
-            redraw(up, &view);
+        let shown = up.kernel.with_desktop(Some(&up.own.step(&up.program, up.own_ms)));
+        // A late setting moved the start into another set (spec §7.4): its start screen from this frame on.
+        let restyled = match restyle(up.look.is_some(), set.as_ref().map(|(id, still)| (id.as_str(), *still))) {
+            Restyle::Keep => Ok(()),
+            Restyle::BuildScene => look_of(w, h, &shown).map(|l| up.look = Some(l)),
+            Restyle::DropScene => {
+                up.look = None;
+                Ok(())
+            }
+            Restyle::End(why) => Err(why),
+        };
+        if let Err(why) = restyled {
+            eprintln!("bitscomp: boot scene: ends, the set {} plays now: {why}", set.as_ref().map_or("none", |(id, _)| id.as_str()));
+            self.status.boot_poll = None;
+            self.anim.hold = false;
+            self.anim.settle(now);
+            self.anim_boot_cut();
+            return self.boot_end(now, "set without a start screen");
         }
+        if let Some(look) = &mut up.look {
+            let view = shown.view(&look.art);
+            if view != look.view {
+                redraw(look, &view);
+            }
+        }
+        up.progress = progress(up.progress, &up.kernel, up.own);
+        let (next_poll, k) = (up.next_poll, up.progress);
+        self.anim_boot_progress(k);
         if !end {
-            self.status.boot_poll = Some(up.next_poll);
+            self.status.boot_poll = Some(next_poll);
             return Some(());
         }
         eprintln!(
@@ -254,11 +320,13 @@ impl App {
         self.anim.hold = false;
         self.anim.settle(now);
         if !fades(reason, motion_off) {
+            self.anim_boot_cut();
             return self.boot_end(now, reason);
         }
-        // WY-19c: the way into the desktop: the scene is the old picture of the circle wipe.
-        self.fx_play(crate::fx::plan::WIPE);
-        self.boot_end(now, "wipe")
+        // AS-1: the way into the desktop is the set's boot leave (absicht: the scene is the old picture of the
+        // circle wipe).
+        self.anim_boot_leave();
+        self.boot_end(now, "leave")
     }
 
     /// WY-19b: the boot scene is up: nothing moves over it, it shows the kernel's picture to the pixel.
@@ -276,6 +344,61 @@ impl App {
         self.status.boot_poll = None;
         None
     }
+}
+
+/// bitscomp's scene of the kernel's picture showing `steps` (DS-5), for a set whose start screen stands.
+fn look_of(w: i32, h: i32, steps: &Steps) -> Result<Look, String> {
+    let scene = Scene::new(w, h).ok_or_else(|| format!("the screen is {w}x{h}, the scene needs 2560x1440"))?;
+    let t0 = Instant::now();
+    let art = Art::new();
+    let t_art = t0.elapsed();
+    let view = steps.view(&art);
+    let px = scene.picture(&view, &art);
+    let opaque: Rectangle<i32, Buffer> = Rectangle::from_size(Size::from((w, h)));
+    let buf = MemoryRenderBuffer::from_slice(&bytes(&px), Fourcc::Argb8888, (w, h), 1, Transform::Normal, Some(vec![opaque]));
+    eprintln!("bitscomp: boot scene: pieces {} ms, picture {} ms", t_art.as_millis(), (t0.elapsed() - t_art).as_millis());
+    Ok(Look { art, scene, buf, view })
+}
+
+/// AS-4: what the start screen does when the set that plays is another one now (the setting came while it was up,
+/// spec §7.4; the runner moved the boot play into the new set's program).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Restyle {
+    Keep,
+    /// The new set's start screen stands: bitscomp's scene of the kernel's picture.
+    BuildScene,
+    /// The new set's boot event draws the start: no scene of bitscomp's over it.
+    DropScene,
+    /// The new set has no start screen: the desktop shows (never another set's start screen).
+    End(String),
+}
+
+/// `scene`: bitscomp's scene is up; `set`: the set that plays now, as `start_of` takes it.
+pub fn restyle(scene: bool, set: Option<(&str, Option<bool>)>) -> Restyle {
+    match start_of(set) {
+        Ok(still) if still == scene => Restyle::Keep,
+        Ok(true) => Restyle::BuildScene,
+        Ok(false) => Restyle::DropScene,
+        Err(why) => Restyle::End(why),
+    }
+}
+
+/// AS-4: how the start screen goes on in the set that plays (its id and whether its boot is `still`, None: it has no
+/// boot): true, bitscomp's scene (the kernel's picture) stands; false, the set's boot event draws it. Err: no set plays
+/// a start screen, the desktop shows at once (no other set's is taken).
+pub fn start_of(set: Option<(&str, Option<bool>)>) -> Result<bool, String> {
+    match set {
+        Some((_, Some(still))) => Ok(still),
+        Some((id, None)) => Err(format!("the animation set {id} has no start screen")),
+        None => Err("no animation set plays".to_string()),
+    }
+}
+
+/// AS-4: the chosen set: the setting, else (until settingsd answers, `early`) the set the kernel's boot screen
+/// showed, which is the setting as the kernel read it from CONFIG.TXT, else the default.
+pub fn chosen(setting: Option<&str>, early: Option<String>, default: &str) -> String {
+    let setting = setting.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    setting.or(early).unwrap_or_else(|| default.to_string())
 }
 
 /// Whether the scene ends now and why. A key ends it as soon as bitscomp's own part (settings, status) is ready
@@ -301,11 +424,11 @@ pub fn key_seen(key_presses: u64, seen: u64) -> bool {
 }
 
 /// Draws the parts of the picture that changed into the scene's buffer (only those rectangles are damaged).
-fn redraw(up: &mut Up, view: &View) {
+fn redraw(up: &mut Look, view: &View) {
     let rects: Vec<Rect> = up.scene.changes(&up.view, view).into_iter().map(|r| r.cut(up.scene.full())).filter(|r| !r.is_empty()).collect();
     let (scene, art, w) = (&up.scene, &up.art, up.scene.w);
     let mut ctx = up.buf.render();
-    let _ = ctx.draw(|mem: &mut [u8]| {
+    let Ok(()) = ctx.draw(|mem: &mut [u8]| {
         let mut damage = Vec::new();
         for r in &rects {
             let mut f = Frame::new(*r);
@@ -319,7 +442,7 @@ fn redraw(up: &mut Up, view: &View) {
             }
             damage.push(Rectangle::<i32, Buffer>::new((r.x, r.y).into(), (r.w, r.h).into()));
         }
-        Ok::<_, ()>(damage)
+        Ok::<_, std::convert::Infallible>(damage)
     });
     drop(ctx);
     up.view = view.clone();

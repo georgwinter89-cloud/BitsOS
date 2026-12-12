@@ -3,7 +3,7 @@
 //! validly signed manifest replayed is refused), that this BitsOS may install it (`min_previous`), and each file's
 //! size and SHA-256. Pure: the caller hands the bytes.
 
-use crate::manifest::{Manifest, NOTES};
+use crate::manifest::Manifest;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,5 +69,3 @@ pub fn file(m: &Manifest, name: &str, bytes: &[u8]) -> Result<(), Why> {
 pub fn notes(b: &[u8]) -> String {
     String::from_utf8_lossy(b).trim().to_string()
 }
-
-pub const NOTES_FILE: &str = NOTES;

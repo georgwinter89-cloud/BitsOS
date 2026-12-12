@@ -4,14 +4,18 @@
 //! - `BITS_KERNEL` and `BITS_PAGETABLE` (the running kernel's image, boot stack and boot tables) become free:
 //!   nothing runs from them once the stub switched CR3.
 //! - The replaced initramfs (`BITS_MODULE`) becomes free; other modules (firmware blobs) stay.
-//! - The frames Reload took from the running kernel's free memory become `BITS_KERNEL` (image, stack),
-//!   `BITS_MODULE` (initramfs) and `BITS_PAGETABLE` (the new tables).
+//! - The new kernel's ranges are marked: its image and initramfs where the stub copies them (`dest::choose`,
+//!   anywhere in memory that is free after the hand-over) become `BITS_KERNEL` and `BITS_MODULE`; the frames
+//!   Reload took for the new tables (each one, merged where adjacent) `BITS_PAGETABLE` and the boot stack
+//!   `BITS_KERNEL`. The list and the source frames the stub copies from are plain free memory to the new kernel.
 //! - `BITS_KEEP` is never touched. Adjacent equal descriptors are merged, so the map does not grow per Reload.
 
 use alloc::vec::Vec;
 use bootinfo::{MemDesc, memtype};
 
 const PAGE: u64 = 4096;
+/// Nothing of the new kernel goes below 1 MiB, and nothing there counts as free for it (firmware's low memory).
+pub const FLOOR: u64 = 0x10_0000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapError {
@@ -129,7 +133,7 @@ pub fn free_after(map: &[MemDesc]) -> (u64, u64) {
     let mut total = 0;
     let mut largest = 0;
     for d in map.iter().filter(|d| memtype::is_free_after_handover(d.ty)) {
-        let (s, e) = (d.phys.max(0x10_0000), d.end());
+        let (s, e) = (d.phys.max(FLOOR), d.end());
         if e > s {
             total += e - s;
             largest = largest.max(e - s);
@@ -138,14 +142,39 @@ pub fn free_after(map: &[MemDesc]) -> (u64, u64) {
     (total, largest)
 }
 
-/// RAM ranges (merged) for the direct map, like bitsboot's `mem::ram_ranges`.
-pub fn ram_ranges(map: &[MemDesc]) -> Vec<(u64, u64)> {
+/// The ranges free after the hand-over (adjacent free descriptors of any free type merged): where `dest::choose`
+/// may put the new kernel.
+pub fn free_ranges(map: &[MemDesc]) -> Vec<(u64, u64)> {
+    merged(map, memtype::is_free_after_handover)
+}
+
+/// The descriptors whose type `keep` takes, adjacent ones merged into `[start, end)` ranges.
+fn merged(map: &[MemDesc], keep: impl Fn(u32) -> bool) -> Vec<(u64, u64)> {
     let mut v: Vec<(u64, u64)> = Vec::new();
-    for d in map.iter().filter(|d| memtype::is_ram(d.ty) && d.pages > 0) {
+    for d in map.iter().filter(|d| keep(d.ty) && d.pages > 0) {
         match v.last_mut() {
             Some(l) if l.1 == d.phys => l.1 = d.end(),
             _ => v.push((d.phys, d.end())),
         }
     }
     v
+}
+
+/// Marks of type `ty` for single frames (sorted, adjacent ones joined into one mark).
+pub fn frame_marks(frames: &[u64], ty: u32) -> Vec<Mark> {
+    let mut f: Vec<u64> = frames.to_vec();
+    f.sort_unstable();
+    let mut v: Vec<Mark> = Vec::new();
+    for p in f {
+        match v.last_mut() {
+            Some(m) if m.end == p => m.end += PAGE,
+            _ => v.push(Mark { start: p, end: p + PAGE, ty }),
+        }
+    }
+    v
+}
+
+/// RAM ranges (merged) for the direct map, like bitsboot's `mem::ram_ranges`.
+pub fn ram_ranges(map: &[MemDesc]) -> Vec<(u64, u64)> {
+    merged(map, memtype::is_ram)
 }

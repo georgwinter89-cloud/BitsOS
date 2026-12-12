@@ -112,7 +112,7 @@ fn next_space(key: usize, after: usize) -> Option<(usize, Option<Arc<AsCore>>)> 
 }
 
 /// How many spaces the registry lists for file `inode` (ktests).
-pub fn spaces_of(inode: &Arc<Inode>) -> usize {
+pub(crate) fn spaces_of(inode: &Arc<Inode>) -> usize {
     let key = Arc::as_ptr(inode) as usize;
     let g = FILES.lock();
     g.iter().filter(|e| e.key == key).count()

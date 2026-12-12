@@ -4,7 +4,7 @@
 //! `DmaPages`, write-back and snooped by default, write-combined and not snooped for CPU_GTT_USWC
 //! (amdgpu_ttm.c:1084 `amdgpu_ttm_tt_pde_flags`). Each object charges its pool until it drops.
 
-use super::heap::{Heaps, Seg};
+use super::heap::{Heaps, ObjectPages, Seg};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +37,8 @@ pub struct VramBo {
     bytes: u64,
     phys: u64,
     segs: Vec<Seg>,
+    /// What programs map instead of `phys` (a fake card's VRAM in RAM: `CarveIo::object_pages`).
+    pages: Option<Arc<dyn ObjectPages>>,
 }
 
 impl VramBo {
@@ -52,7 +54,9 @@ impl VramBo {
         let align = (u64::from(align_pages).max(1) * PAGE).next_power_of_two().max(natural);
         let r = heaps.alloc_user(bytes, align).ok_or(ENOMEM)?;
         let phys = heaps.carve.phys_of(r.range.start).ok_or(ENOMEM)?;
-        let bo = Arc::new(VramBo { heaps: heaps.clone(), handle: r.handle, bytes, phys, segs: r.segs });
+        // Before the wipe, so it reaches the pages programs map.
+        let pages = heaps.io.object_pages(r.range.clone());
+        let bo = Arc::new(VramBo { heaps: heaps.clone(), handle: r.handle, bytes, phys, segs: r.segs, pages });
         // The pages held another program's data (Linux clears on request with SDMA, CREATE_VRAM_CLEARED; here always:
         // the same price as GTT's zeroed pages, and no process reads another's).
         for s in &bo.segs {
@@ -101,8 +105,10 @@ impl VramBo {
 
 impl Drop for VramBo {
     fn drop(&mut self) {
-        // The windows first: a slab that goes back must lose its window before anyone else gets the range.
+        // The windows first: a slab that goes back must lose its window before anyone else gets the range; so must
+        // the pages programs map, which a fake's windows reach.
         drop(core::mem::take(&mut self.segs));
+        drop(self.pages.take());
         self.heaps.release_user(self.handle);
     }
 }
@@ -115,6 +121,9 @@ impl Exporter for VramBo {
         self.bytes
     }
     fn aperture(&self) -> Option<Aperture> {
+        if let Some(p) = &self.pages {
+            return Some(p.aperture());
+        }
         self.heaps.io.mappable().then_some(Aperture::Mmio { phys: self.phys, len: self.bytes, cache: CacheType::WriteCombining })
     }
     fn page_phys(&self, page: u64) -> Option<u64> {

@@ -4,14 +4,9 @@ use crate::flow::{Fail, Installed, Step, Taken, What};
 use crate::parts::Plan;
 use crate::verify::Why;
 
-pub const TITLE: &str = "Aktualisieren";
 pub const NOTHING: &str = "Nichts installiert.";
-pub const TOKEN_HELP: &str = "Den Schlüssel machst du einmal auf github.com (die Knöpfe heißen dort englisch): Settings › Developer settings › Personal access tokens › Fine-grained tokens › Generate new token. Nur das Archiv bitsos-werkstatt, bei „Contents“ nur „Read-only“. Dann hier einfügen.";
-pub const RESTART: &str = "Jetzt neu starten";
-pub const LATER: &str = "Später";
-pub const BACK: &str = "Zurück zur vorherigen Version";
-pub const FORWARD: &str = "Wieder die neueste Version starten";
-pub const UPDATE: &str = "Aktualisieren";
+/// The button of bitscomp's page "Aktualisieren" that starts the newest version again (its words, said here).
+const FORWARD: &str = "Wieder die neueste Version starten";
 pub const CURRENT: &str = "Du hast die neueste Version.";
 
 pub fn version(n: u32) -> String {
@@ -42,7 +37,6 @@ pub fn program(name: &str) -> String {
         ("libreoffice", "LibreOffice"),
         ("mesa", "Grafiktreiber"),
         ("vkquake", "vkQuake"),
-        ("cobalt", "YouTube"),
         ("xwayland", "Fenster älterer Programme"),
         ("deqp", "Grafikprüfungen"),
         ("firmware", "Gerätedateien"),
@@ -197,8 +191,6 @@ mod tests {
             step(Step::Writing { what: What::Program("brave".into()), bytes: 500_000_000 }), step(Step::Downloading { what: What::Desktop, bytes: 1 }),
             step(Step::Downloading { what: What::Initrd, bytes: 1 }),
         ];
-        // The token's help names GitHub's own (English) buttons on purpose, and nothing else.
-        assert!(TOKEN_HELP.contains("Fine-grained tokens") && TOKEN_HELP.contains("bitsos-werkstatt"));
         for t in all {
             for w in ["KERNEL", "INITRD", "sha256", "SHA", "manifest", "token", "API", "null", "Err(", "HTTP", "EROFS", "status", "stick"] {
                 assert!(!t.contains(w), "{t:?} has {w}");

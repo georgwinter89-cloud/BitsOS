@@ -3,7 +3,9 @@
 //! pruning that keeps the newest, the pinned and the newest `sys_keep` confirmed generations.
 
 use crate::fat;
+use crate::ui::{self, unreadable};
 use fatfs::{Dir, ReadWriteSeek};
+use std::io;
 
 pub const SYS_KEEP_DEFAULT: u32 = 5;
 
@@ -57,11 +59,23 @@ pub fn parse_name(name: &str) -> Option<u32> {
     name.parse().ok()
 }
 
+/// The generation a PIN names. Text that names none is no pin, as bitsboot takes it; so is a PIN too large to hold a
+/// number. A PIN that cannot be read stops: the pinned generation could be pruned.
+fn pin(text: io::Result<Vec<u8>>) -> Result<Option<u32>, String> {
+    match text {
+        Ok(t) => Ok(std::str::from_utf8(&t).ok().and_then(|t| parse_name(t.trim()))),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Ok(None),
+        Err(e) => Err(unreadable("\\BITSOS2\\SYS\\PIN", &e)),
+    }
+}
+
+/// The generations on the stick. No SYS folder (or no BITSOS2) is a stick without any; a folder, entry or PIN that
+/// cannot be read is an error.
 pub fn scan<T: ReadWriteSeek>(root: &Dir<T>) -> Result<Sys, String> {
     let mut st = Sys::default();
-    let Ok(sys) = root.open_dir("BITSOS2/SYS") else { return Ok(st) };
+    let Some(sys) = ui::absent(root.open_dir("BITSOS2/SYS")).map_err(|e| unreadable("\\BITSOS2\\SYS", &e))? else { return Ok(st) };
     for e in sys.iter() {
-        let e = e.map_err(|e| format!("\\BITSOS2\\SYS: {e}"))?;
+        let e = e.map_err(|e| unreadable("\\BITSOS2\\SYS", &e))?;
         let name = e.file_name();
         if name == "." || name == ".." {
             continue;
@@ -71,7 +85,11 @@ pub fn scan<T: ReadWriteSeek>(root: &Dir<T>) -> Result<Sys, String> {
                 return Err(format!("\\BITSOS2\\SYS has two folders for generation {number}; sort that out by hand first"));
             }
             let mut g = Gen { number, name: name.clone(), ..Gen::default() };
-            for f in e.to_dir().iter().flatten().filter(|f| f.is_file()) {
+            for f in e.to_dir().iter() {
+                let f = f.map_err(|x| unreadable(&format!("\\BITSOS2\\SYS\\{name}"), &x))?;
+                if !f.is_file() {
+                    continue;
+                }
                 let n = f.file_name().to_ascii_uppercase();
                 g.kernel |= n == "KERNEL";
                 g.initrd |= n == "INITRD";
@@ -83,8 +101,7 @@ pub fn scan<T: ReadWriteSeek>(root: &Dir<T>) -> Result<Sys, String> {
         } else if e.is_dir() && name.eq_ignore_ascii_case("STAGING") {
             st.staging = true;
         } else if e.is_file() && name.eq_ignore_ascii_case("PIN") {
-            let t = fat::read_small(root, "BITSOS2/SYS/PIN", 4096).unwrap_or_default();
-            st.pin = std::str::from_utf8(&t).ok().and_then(|t| parse_name(t.trim()));
+            st.pin = pin(fat::read_small(root, "BITSOS2/SYS/PIN", 4096))?;
         }
     }
     st.gens.sort_by_key(|g| g.number);
@@ -96,7 +113,7 @@ pub fn sys_keep(config: Option<&[u8]>) -> Option<u32> {
     let Some(text) = config else { return Some(SYS_KEEP_DEFAULT) };
     let mut found: Option<String> = None;
     for l in String::from_utf8_lossy(text).lines() {
-        let l = l.split('#').next().unwrap_or("").trim();
+        let l = l.split_once('#').map_or(l, |(l, _)| l).trim();
         if let Some((k, v)) = l.split_once('=')
             && k.trim() == "sys_keep"
         {

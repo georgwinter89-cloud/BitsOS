@@ -12,10 +12,10 @@ use vfs::abi::{O_APPEND, O_WRONLY};
 use vfs::ops::Ctx;
 use vfs::pagecache::SyncKind;
 
-const CFG: &[u8] = b"/boot/BITSOS2/CONFIG.TXT";
-const CFG_S: &str = "/boot/BITSOS2/CONFIG.TXT";
+pub(super) const CFG: &[u8] = b"/boot/BITSOS2/CONFIG.TXT";
+pub(super) const CFG_S: &str = "/boot/BITSOS2/CONFIG.TXT";
 
-fn stick(tag: &str, config: &[u8]) -> (std::path::PathBuf, Arc<crate::MemDev>) {
+pub(super) fn stick(tag: &str, config: &[u8]) -> (std::path::PathBuf, Arc<crate::MemDev>) {
     let dir = scratch(tag);
     let mut img = super::rules::stick_image(&dir, false);
     if config != b"screen=1024x768\nnvme_write=off\n" {

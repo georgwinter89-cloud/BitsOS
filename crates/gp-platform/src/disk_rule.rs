@@ -37,7 +37,8 @@ pub fn kept_unbound(class: u32, nvme_bind: Option<&str>) -> bool {
 }
 
 /// The full-access grant's NVMe tick (MC-10) opens nothing on a machine whose internal disks have no driver.
-pub fn tick_refused(nvme_bind: Option<&str>) -> bool {
+#[cfg(test)]
+pub(crate) fn tick_refused(nvme_bind: Option<&str>) -> bool {
     bind_off(nvme_bind)
 }
 

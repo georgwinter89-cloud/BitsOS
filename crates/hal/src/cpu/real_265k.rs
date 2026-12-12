@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 /// The dump of one CPU.
 #[derive(Clone)]
-pub struct Dump(BTreeMap<(u32, u32), CpuidResult>);
+pub(crate) struct Dump(BTreeMap<(u32, u32), CpuidResult>);
 
 fn parse(text: &str) -> Dump {
     let hex = |s: &str| u32::from_str_radix(s, 16).expect("hex in the dump");
@@ -21,36 +21,36 @@ fn parse(text: &str) -> Dump {
     Dump(t)
 }
 
-pub fn cpu0() -> Dump {
+pub(crate) fn cpu0() -> Dump {
     parse(include_str!("real_265k/cpuid-cpu0.txt"))
 }
-pub fn cpu3() -> Dump {
+pub(crate) fn cpu3() -> Dump {
     parse(include_str!("real_265k/cpuid-cpu3.txt"))
 }
-pub fn cpu8() -> Dump {
+pub(crate) fn cpu8() -> Dump {
     parse(include_str!("real_265k/cpuid-cpu8.txt"))
 }
-pub fn cpu19() -> Dump {
+pub(crate) fn cpu19() -> Dump {
     parse(include_str!("real_265k/cpuid-cpu19.txt"))
 }
 
 impl Dump {
-    pub fn into_map(self) -> BTreeMap<(u32, u32), CpuidResult> {
+    pub(crate) fn into_map(self) -> BTreeMap<(u32, u32), CpuidResult> {
         self.0
     }
 
-    pub fn getter(&self) -> impl Fn(u32, u32) -> CpuidResult + '_ {
+    pub(crate) fn getter(&self) -> impl Fn(u32, u32) -> CpuidResult + '_ {
         |l, s| self.0.get(&(l, s)).copied().unwrap_or_default()
     }
 
     /// Changes one leaf (a test's own variation of the real CPU).
-    pub fn patch(&mut self, leaf: u32, sub: u32, f: impl FnOnce(&mut CpuidResult)) {
+    pub(crate) fn patch(&mut self, leaf: u32, sub: u32, f: impl FnOnce(&mut CpuidResult)) {
         f(self.0.entry((leaf, sub)).or_default());
     }
 
     /// The same CPU kind with another APIC ID: the fields of CPUID that carry it (leaf 1 EBX[31:24], 0xB and 0x1F EDX
     /// in every sub-leaf). The CPUs that were not dumped differ from their kind's dump only there.
-    pub fn with_apic(&self, apic: u32) -> Dump {
+    pub(crate) fn with_apic(&self, apic: u32) -> Dump {
         let mut d = self.clone();
         for (&(leaf, _), r) in d.0.iter_mut() {
             match leaf {
@@ -65,7 +65,7 @@ impl Dump {
 
 /// One line of `topology.txt`: Linux's view of one CPU.
 #[derive(Clone, Copy, Debug)]
-pub struct LinuxCpu {
+pub(crate) struct LinuxCpu {
     pub cpu: usize,
     pub core: u32,
     pub cap: u16,
@@ -75,7 +75,7 @@ pub struct LinuxCpu {
     pub l2_first: usize,
 }
 
-pub fn linux_view() -> Vec<LinuxCpu> {
+pub(crate) fn linux_view() -> Vec<LinuxCpu> {
     include_str!("real_265k/topology.txt")
         .lines()
         .map(|line| {

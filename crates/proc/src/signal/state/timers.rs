@@ -29,7 +29,7 @@ use sched::cputime::CpuTimes;
 
 /// One tick of CachyOS's HZ=1000 (`TICK_NSEC`): what set/getitimer add or report for CPU itimers.
 pub const TICK_NSEC: u64 = 1_000_000;
-/// Linux's CPUCLOCK kinds.
+/// Linux's CPUCLOCK kinds, all three.
 pub const CPU_PROF: u8 = 0;
 pub const CPU_VIRT: u8 = 1;
 pub const CPU_SCHED: u8 = 2;

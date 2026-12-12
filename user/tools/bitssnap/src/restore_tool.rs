@@ -2,6 +2,7 @@
 //! Claude finds them in one place and Georg's B3 rule for `restore` covers them all.
 
 use crate::dev::Dev;
+use crate::restore::problems::{self, Problem};
 use crate::restore::{self, Report, program, volume};
 use mcpreg::{Json, Reply};
 use std::path::Path;
@@ -18,8 +19,29 @@ fn opt(x: Option<u64>) -> Json {
     x.map_or(Json::Null, n)
 }
 
+/// `v` as the answer of a restore that ran to its end: with problems (way A) it carries `result`, "finished with
+/// problems: ...", at its top, the one field a caller checks; an everyday answer has none.
+pub fn finished(mut v: Vec<(&'static str, Json)>, p: &[Problem]) -> Json {
+    if !p.is_empty() {
+        v.push(("result", Json::str(&problems::head(p))));
+    }
+    Json::obj(v)
+}
+
+/// Whether an answer of [`finished`] says "finished with problems".
+pub fn has_problems(j: &Json) -> bool {
+    j.get("result").is_some()
+}
+
+/// MCP's reply for a restore that ran to its end: "finished with problems" is never a plain success, so it is
+/// an error reply that still carries the whole answer (what was restored and the snapshot that undoes it).
+fn done(j: Json) -> Reply {
+    if has_problems(&j) { Reply::error(j.to_string()) } else { Reply::text(j.to_string()) }
+}
+
+/// The restore's answer; `problems` (only when there are any) names each folder restored but not made safe.
 pub fn report_json(r: &Report) -> Json {
-    Json::obj(vec![
+    let mut v = vec![
         ("restored", Json::str(&r.path)),
         ("from", n(r.from)),
         ("before", n(r.before)),
@@ -31,7 +53,12 @@ pub fn report_json(r: &Report) -> Json {
         ("skipped", n(r.skipped)),
         ("not_restored", Json::Arr(r.special.iter().map(|s| Json::str(s)).collect())),
         ("bytes", n(r.bytes)),
-    ])
+    ];
+    if !r.problems.is_empty() {
+        let p = r.problems.iter().map(|p| Json::obj(vec![("path", Json::str(&p.path)), ("what", Json::str(p.lack.code())), ("why", Json::str(&p.why))]));
+        v.push(("problems", Json::Arr(p.collect())));
+    }
+    finished(v, &r.problems)
 }
 
 fn path(dev: &mut Dev, args: &Json) -> Reply {
@@ -44,7 +71,7 @@ fn path(dev: &mut Dev, args: &Json) -> Reply {
     match restore::restore(dev, id, path) {
         Ok(r) => {
             crate::log(&format!("MCP restore of {} from snapshot {id} (before: {})", r.path, r.before));
-            Reply::text(report_json(&r).to_string())
+            done(report_json(&r))
         }
         Err(e) => Reply::error(e),
     }
@@ -56,8 +83,8 @@ fn program_kind(dev: &mut Dev, args: &Json) -> Reply {
     };
     let root = args.get("root").and_then(Json::as_str).unwrap_or("/");
     match program::restore_program(dev, id, name, Path::new(root)) {
-        Ok(r) => Reply::text(
-            Json::obj(vec![
+        Ok(r) => done(finished(
+            vec![
                 ("kind", Json::str("program")),
                 ("program", Json::str(&r.name)),
                 ("from", n(r.from)),
@@ -67,9 +94,9 @@ fn program_kind(dev: &mut Dev, args: &Json) -> Reply {
                 ("package", Json::str(&r.package)),
                 ("data", r.data.as_ref().map_or(Json::Null, report_json)),
                 ("text", Json::str(&r.text())),
-            ])
-            .to_string(),
-        ),
+            ],
+            r.problems(),
+        )),
         Err(e) => Reply::error(e),
     }
 }
@@ -155,6 +182,22 @@ mod tests {
     fn bad(args: &str) -> bool {
         let mut d = Dev::open_at("/dev/null").unwrap();
         matches!(answer(&mut d, &Json::parse(args).unwrap()), Reply::BadArgument(_))
+    }
+
+    /// Way A: an MCP restore that finished with problems is an error reply with the whole answer, its `result`
+    /// at the top (for a program too); the everyday answer stays a plain text reply.
+    #[test]
+    fn finished_with_problems_is_no_plain_success() {
+        let mut r = Report { path: "/data/home/u/a".into(), before: 9, ..Report::default() };
+        assert!(matches!(done(report_json(&r)), Reply::Ok(_)));
+        r.problems.push(Problem { path: "/data/home/u".into(), lack: problems::Lack::OwnerMode, why: "errno 1".into() });
+        let Reply::Error(t) = done(report_json(&r)) else { panic!("a plain success") };
+        let j = Json::parse(&t).unwrap();
+        assert_eq!(j.get("result").and_then(Json::as_str), Some("finished with problems: 1 folder(s) not safe"));
+        assert_eq!((j.get("restored").and_then(Json::as_str), j.get("before").and_then(Json::as_u64)), (Some("/data/home/u/a"), Some(9)));
+        let pr = program::ProgramReport { data: Some(r), ..Default::default() };
+        assert!(has_problems(&finished(vec![("program", Json::str("brave"))], pr.problems())));
+        assert!(!has_problems(&finished(vec![("program", Json::str("brave"))], &[])));
     }
 
     #[test]

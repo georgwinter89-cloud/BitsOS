@@ -30,8 +30,6 @@ pub struct Status {
     /// Host tests (`Status::fixed`): fixed values, nothing is read, so their results do not follow the machine.
     pub fixed: bool,
     next: Option<Duration>,
-    /// DS-2: the busy ring's step clock (its frames wake through `due`/`tick`, the status bar's wake source).
-    pub ring: crate::anim::RingClock,
     /// DS-5: while the boot scene is up, when it reads `/proc/bitsos/boot` again (its frame sets the next one).
     pub boot_poll: Option<Duration>,
 }
@@ -57,13 +55,14 @@ pub fn parse_stat(s: &str) -> Option<(u64, u64, usize)> {
 pub fn link(dir: &Path) -> Option<String> {
     let mut any = false;
     let mut up: Option<String> = None;
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
+    // A failing entry is an interface that went while listed; a file that is not there reads as empty.
+    for e in crate::report::text::found(dir, std::fs::read_dir(dir))?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if name == "lo" {
             continue;
         }
         any = true;
-        let read = |f: &str| std::fs::read_to_string(e.path().join(f)).unwrap_or_default();
+        let read = |f: &str| crate::report::text::read(&e.path().join(f), u64::MAX).unwrap_or_default();
         // "unknown": the driver tells no operstate (tun, some USB adapters); then the carrier decides.
         let is_up = match read("operstate").trim() {
             "up" => true,
@@ -85,12 +84,13 @@ pub fn link(dir: &Path) -> Option<String> {
 /// The CPU temperature in °C: the k10temp/coretemp sensor first, else the first one with a temp1_input.
 pub fn temperature(dir: &Path) -> Option<i64> {
     let mut best: Option<(bool, i64)> = None;
-    let mut entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+    let mut entries: Vec<_> = crate::report::text::found(dir, std::fs::read_dir(dir))?.flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
-        let name = std::fs::read_to_string(p.join("name")).unwrap_or_default();
+        let name = crate::report::text::read(&p.join("name"), u64::MAX).unwrap_or_default();
         let cpu = matches!(name.trim(), "k10temp" | "coretemp" | "zenpower");
-        let Some(milli) = std::fs::read_to_string(p.join("temp1_input")).ok().and_then(|s| s.trim().parse::<i64>().ok()) else {
+        // A chip without temp1_input is no temperature (fans, power).
+        let Some(milli) = crate::report::text::read(&p.join("temp1_input"), u64::MAX).and_then(|s| s.trim().parse::<i64>().ok()) else {
             continue;
         };
         if best.is_none_or(|(c, _)| cpu && !c) {
@@ -133,7 +133,7 @@ pub fn zone_known(tz: Option<&str>, localtime: &Path, zoneinfo: &Path) -> bool {
 
 /// Broken-down time of `secs` since the epoch: local when a valid time zone is set, else UTC.
 fn now_parts(secs: i64) -> (libc::tm, bool) {
-    let tz = std::env::var("TZ").ok();
+    let tz = crate::report::env("TZ");
     let local = zone_known(tz.as_deref(), Path::new("/etc/localtime"), Path::new("/usr/share/zoneinfo"));
     let t = secs as libc::time_t;
     // SAFETY: an all-zero tm is a valid value; localtime_r/gmtime_r only read `t` and write into `tm`.
@@ -153,7 +153,7 @@ pub fn offset_min() -> i32 {
 
 /// What `ctl clock` adds to the shown text: whether it is local time, what decided it, and the offset libc answers.
 pub fn zone_report() -> String {
-    let tz = std::env::var("TZ").ok();
+    let tz = crate::report::env("TZ");
     let (tm, local) = now_parts(epoch_secs());
     report_text(tz.as_deref(), Path::new("/etc/localtime"), local, tm.tm_gmtoff)
 }
@@ -225,28 +225,19 @@ pub fn epoch_secs() -> i64 {
 pub const FIXED_SECS: i64 = 1_792_593_120; // Wed 2026-10-21 14:32 UTC
 
 impl Status {
-    #[cfg(test)]
-    pub fn fixed() -> Status {
-        let mut s = Status { fixed: true, cpus: 16, ..Default::default() };
-        s.blocks = vec![Block { label: "CPU".into(), value: "12 %".into() }, Block { label: "Netz".into(), value: "Kabel".into() }];
-        s.clock = clock_text(&utc(FIXED_SECS), false);
-        s
-    }
-
     /// When the next sample is due (`pacer` time); `None` in test mode.
     pub fn due(&self) -> Option<Duration> {
         let sample = if self.fixed { None } else { Some(self.next.unwrap_or(Duration::ZERO)) };
-        [sample, self.ring.due(), self.boot_poll].into_iter().flatten().min()
+        [sample, self.boot_poll].into_iter().flatten().min()
     }
 
-    /// Reads the sources when due, and steps the busy ring; true when anything shown changed.
+    /// Reads the sources when due; true when anything shown changed.
     pub fn tick(&mut self, now: Duration) -> bool {
-        let ring = self.ring.tick(now);
         let boot = self.boot_poll.is_some_and(|t| now >= t);
         if boot {
             self.boot_poll = None;
         }
-        self.sample(now) || ring || boot
+        self.sample(now) || boot
     }
 
     fn sample(&mut self, now: Duration) -> bool {
@@ -260,7 +251,7 @@ impl Status {
         let every = if self.cpu_last.is_none() { Duration::from_secs(1) } else { SAMPLE_EVERY };
         self.next = Some(now + every.min(to_minute));
         let mut blocks = Vec::new();
-        if let Some((busy, total, cpus)) = std::fs::read_to_string("/proc/stat").ok().as_deref().and_then(parse_stat) {
+        if let Some((busy, total, cpus)) = crate::report::text::read(Path::new("/proc/stat"), u64::MAX).and_then(|t| crate::report::text::shape("/proc/stat", parse_stat(&t))) {
             self.cpus = cpus;
             if let Some((b0, t0)) = self.cpu_last
                 && total > t0
@@ -293,6 +284,20 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_operstate_counts_as_down_and_is_reported() {
+        let c = crate::report::tests::capture();
+        let d = std::env::temp_dir().join(format!("bitscomp-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // A directory where the file should be: EISDIR, not a missing file; no carrier file is missing quietly.
+        std::fs::create_dir_all(d.join("eth0/operstate")).unwrap();
+        assert_eq!(link(&d).as_deref(), Some("getrennt"), "as before: the interface is there and down");
+        let said = crate::report::tests::lines(&c);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("bitscomp file.read_failed path=") && said[0].contains("operstate"), "{said:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn the_cpu_line_gives_busy_and_total() {

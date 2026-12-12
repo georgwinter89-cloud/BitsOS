@@ -5,4 +5,5 @@ edition = "2024"
 description = "Input devices and their events in evtest's format (UL-4b)"
 
 [dependencies]
+svcevents = { path = "../../lib/svcevents" }
 usys = { path = "../usys" }

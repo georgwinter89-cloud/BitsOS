@@ -74,7 +74,7 @@ impl Client {
         std::thread::Builder::new()
             .name("bitscomp-snap".into())
             .spawn(move || {
-                let _ = tx.send(run(&socket, &job));
+                crate::report::receiver_may_be_gone(tx.send(run(&socket, &job)));
             })
             .is_ok()
     }
@@ -100,7 +100,7 @@ fn ask(socket: &std::path::Path, id: u64, line: &str, wait: Duration) -> Msg {
     // bitssnap may answer "busy" (or turn a stranger away) at accept and close before our line is read: the
     // write then fails, but its answer waits to be read.
     let wrote = s.set_write_timeout(Some(SHORT)).is_ok() && (&s).write_all(format!("{}\n", line.trim()).as_bytes()).is_ok();
-    let _ = s.set_read_timeout(Some(if wrote { wait } else { SHORT }));
+    crate::report::socket_option("bitssnap", s.set_read_timeout(Some(if wrote { wait } else { SHORT })));
     let mut buf = Vec::new();
     match BufReader::new(&s).take(LINE_MAX).read_until(b'\n', &mut buf) {
         Ok(_) if buf.ends_with(b"\n") => {}

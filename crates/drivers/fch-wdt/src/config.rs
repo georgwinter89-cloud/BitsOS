@@ -7,7 +7,8 @@
 //! - `watchdog_alive=<s>`: the liveness window, default 10 s. 2..=600, and at most timeout - 3 s.
 //! - `watchdog_grace=<s>`: the count set before a reboot (`V1:hw/watchdog.asm:18`, WDT_GRACE), default 240 s.
 //!
-//! A Reload always stops it (the brief of RB-3; the new kernel arms it again).
+//! R-6 (Georg 05.12.): a Reload no longer stops it; it runs through the jump and the next kernel serves it from its
+//! Subsys level with its own `watchdog_timeout` (`system::reload`).
 
 pub const DEFAULT_TIMEOUT_S: u32 = 30;
 pub const DEFAULT_ALIVE_S: u32 = 10;
@@ -18,6 +19,14 @@ pub struct Config {
     pub timeout_s: u32,
     pub alive_s: u32,
     pub grace_s: u32,
+}
+
+impl Config {
+    /// The longest count this configuration loads: what a crumb writes when there is no crumb range
+    /// (`crumb::count`).
+    pub fn longest_s(&self) -> u32 {
+        self.timeout_s.max(self.grace_s)
+    }
 }
 
 fn num(v: Option<&str>, lo: u32, hi: u32, default: u32, key: &'static str, problem: &mut Option<&'static str>) -> u32 {

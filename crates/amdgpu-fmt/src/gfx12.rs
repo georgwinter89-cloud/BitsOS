@@ -8,14 +8,24 @@
 //!   no CE bit;
 //! - the cleaner shader is started with RUN_CLEANER_SHADER (0xD2, nvd.h:668; :5169-5174).
 //!
-//! An engine that speaks GFX 12 ([`crate::sim::Engine::speak_gfx12`]) is a gfx or compute queue: it halts at any
-//! packet whose opcode is not in [`OPCODES`] (the KIQ's packets, [`KIQ_OPCODES`], included: on this card the KIQ
-//! is MES's), and at type-0 and type-2 packets, which Linux's GFX 12 code never emits.
+//! An engine that speaks GFX 12 ([`crate::sim::Engine::speak_gfx12`]) is a gfx or a compute queue: it halts at any
+//! packet whose opcode is not in its ring's list ([`OPCODES`], [`COMPUTE_OPCODES`]; the KIQ's packets,
+//! [`KIQ_OPCODES`], are in neither: on this card the KIQ is MES's), and at type-0 and type-2 packets, which Linux's
+//! GFX 12 code never emits. The job frames over these packets are [`frame`]'s (wave 45).
 
 use alloc::vec::Vec;
 
 use crate::encode::EncodeError;
 use crate::pm4::{self, RegSpace, ReleaseMem, WaitRegMem, data_sel, dst_sel, int_sel, op, rm};
+
+pub mod frame;
+
+/// Which of the command processor's kernel rings (`AMDGPU_RING_TYPE_GFX` or `_COMPUTE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gfx12Ring {
+    Gfx,
+    Compute,
+}
 
 /// `PACKET3_RUN_CLEANER_SHADER` (nvd.h:668).
 pub const RUN_CLEANER_SHADER: u8 = 0xD2;
@@ -36,11 +46,30 @@ pub const OPCODES: [u8; 11] = [
     RUN_CLEANER_SHADER,
 ];
 
+/// What a compute ring gets of [`OPCODES`]: `_compute`'s table has no `init_cond_exec` (COND_EXEC) and no
+/// `emit_cntxcntl` (CONTEXT_CONTROL), and `emit_vm_flush` writes PFP_SYNC_ME on the gfx ring only ("compute doesn't
+/// have PFP", :4626).
+pub const COMPUTE_OPCODES: [u8; 8] = [op::NOP, op::WRITE_DATA, op::INDIRECT_BUFFER, op::WAIT_REG_MEM, op::SET_UCONFIG_REG, op::RELEASE_MEM, op::ACQUIRE_MEM, RUN_CLEANER_SHADER];
+
 /// The opcodes `gfx_v12_0.c` emits only on the KIQ ring: `gfx_v12_0_kiq_pm4_funcs` (:412-423) and the KIQ's
 /// `emit_rreg` (COPY_DATA, :4694-4709, only in `gfx_v12_0_ring_funcs_kiq`). GC 12.0.1 runs with `enable_mes_kiq`
 /// and `enable_uni_mes` (amdgpu_discovery.c:2995-3001): the KIQ is MES's pipe, not a queue of the command
-/// processor, so a gfx or compute queue halts at these.
+/// processor, so a gfx or compute queue halts at these; a client's IB may still copy with COPY_DATA
+/// (`sim::Engine::run_client_ibs`).
 pub const KIQ_OPCODES: [u8; 6] = [op::SET_RESOURCES, op::MAP_QUEUES, op::UNMAP_QUEUES, op::QUERY_STATUS, op::INVALIDATE_TLBS, op::COPY_DATA];
+
+/// GFX 12 state packets no Linux header names, by Mesa 26.2.6's packet table: register and value pairs, the
+/// offsets in the same space as SET_CONTEXT_REG's, SET_SH_REG's and SET_UCONFIG_REG's.
+pub const SET_CONTEXT_REG_PAIRS: u8 = 0xB8;
+pub const SET_SH_REG_PAIRS: u8 = 0xBA;
+pub const SET_UCONFIG_REG_PAIRS: u8 = 0xBE;
+/// One dword (0xfff) at the start of each of radeonsi's graphics IBs; the name is Mesa's, matched to the number
+/// only by that place (spec section 7, `pm4-client-state`).
+pub const UPDATE_DB_SUMMARIZER_TIMEOUT: u8 = 0xEF;
+
+/// State for draws that only a client's IB carries (`sim::Engine::run_client_ibs`): the model runs no shader, so
+/// it takes them as no-effect work, as it takes the single-register forms of the same spaces.
+pub const CLIENT_STATE_OPCODES: [u8; 4] = [SET_CONTEXT_REG_PAIRS, SET_SH_REG_PAIRS, SET_UCONFIG_REG_PAIRS, UPDATE_DB_SUMMARIZER_TIMEOUT];
 
 /// The constant engine's packets of nvd.h:543-548, which GFX 12 does not have.
 pub const CE_OPCODES: [u8; 6] = [0x80, 0x81, 0x83, 0x84, 0x85, 0x86];
@@ -49,6 +78,15 @@ pub const CE_OPCODES: [u8; 6] = [0x80, 0x81, 0x83, 0x84, 0x85, 0x86];
 /// with an opcode of [`OPCODES`].
 pub fn emitted(header: u32) -> bool {
     header >> 30 == 3 && OPCODES.contains(&pm4::hdr_opcode(header))
+}
+
+/// The same for one ring kind.
+pub fn emitted_on(ring: Gfx12Ring, header: u32) -> bool {
+    let list: &[u8] = match ring {
+        Gfx12Ring::Gfx => &OPCODES,
+        Gfx12Ring::Compute => &COMPUTE_OPCODES,
+    };
+    header >> 30 == 3 && list.contains(&pm4::hdr_opcode(header))
 }
 
 /// The first body dword of Linux's GFX 12 fence (:4575-4579).

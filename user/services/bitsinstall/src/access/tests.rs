@@ -5,6 +5,7 @@ use crate::decide::{Confirmer, Outcome, State};
 use crate::grant::Grants;
 use crate::store::FileKeep;
 use mcp_wire::Json;
+use mcp_wire::der::element;
 use mcp_wire::installer::{Asked, Kind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicUsize};
@@ -214,18 +215,11 @@ fn request_access_is_decided_by_the_dialogs_choice() {
     assert_eq!(never.asked.load(Ordering::SeqCst), 0);
 }
 
-fn tlv(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
-    let body = parts.concat();
-    let mut v = vec![tag, 0x82, (body.len() >> 8) as u8, body.len() as u8];
-    v.extend_from_slice(&body);
-    v
-}
-
 fn cert(cn: &str) -> Vec<u8> {
-    let name = tlv(0x30, &[&tlv(0x31, &[&tlv(0x30, &[&tlv(0x06, &[&[0x55, 4, 3]]), &tlv(0x0c, &[cn.as_bytes()])])])]);
-    let alg = tlv(0x30, &[&tlv(0x06, &[&[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2]])]);
-    let tbs = tlv(0x30, &[&tlv(0xa0, &[&tlv(0x02, &[&[2]])]), &tlv(0x02, &[&[1; 8]]), &alg, &name, &tlv(0x30, &[]), &name, &tlv(0x30, &[&[0; 64]])]);
-    tlv(0x30, &[&tbs, &alg, &tlv(0x03, &[&[0, 9]])])
+    let name = element(0x30, &[&element(0x31, &[&element(0x30, &[&element(0x06, &[&[0x55, 4, 3]]), &element(0x0c, &[cn.as_bytes()])])])]);
+    let alg = element(0x30, &[&element(0x06, &[&[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2]])]);
+    let tbs = element(0x30, &[&element(0xa0, &[&element(0x02, &[&[2]])]), &element(0x02, &[&[1; 8]]), &alg, &name, &element(0x30, &[]), &name, &element(0x30, &[&[0; 64]])]);
+    element(0x30, &[&tbs, &alg, &element(0x03, &[&[0, 9]])])
 }
 
 #[test]
@@ -238,13 +232,30 @@ fn paired_clients_are_read_from_the_stick() {
     std::fs::write(d.join("first.bad"), cert("cut")).unwrap();
     std::fs::write(d.join("junk.der"), b"not a certificate").unwrap();
     std::fs::write(d.join("big.der"), vec![0u8; 20_000]).unwrap();
-    let c = clients_in(&d);
+    let mut problems = Vec::new();
+    let c = clients_in(&d, &mut problems);
+    assert!(problems.is_empty(), "{problems:?}");
     let names: Vec<&str> = c.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(c.len(), 2, "{names:?}");
     assert!(names.contains(&"bitsos-desk") && names.contains(&"laptop"));
     assert!(c.iter().any(|x| x.fp == sha256_hex(&desk)));
     assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-    assert!(clients_in(&d.join("missing")).is_empty());
+    // No folder: nobody paired, and no problem.
+    assert!(clients_in(&d.join("missing"), &mut problems).is_empty());
+    assert!(problems.is_empty(), "{problems:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_paired_clients_folder_that_cannot_be_read_is_a_problem_and_nobody_is_paired() {
+    let d = dir("paired-unreadable");
+    std::fs::create_dir_all(&d).unwrap();
+    let not_a_folder = d.join("paired");
+    std::fs::write(&not_a_folder, cert("laptop")).unwrap();
+    let mut problems = Vec::new();
+    assert!(clients_in(&not_a_folder, &mut problems).is_empty());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].starts_with(&format!("{}: ", not_a_folder.display())) && problems[0].ends_with("; no paired clients"), "{problems:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -287,18 +298,57 @@ fn a_revoke_the_volume_did_not_take_still_holds() {
     assert!(a.table().is_empty() && a.take_dirty(), "the kernel is told at once");
     assert!(a.unsaved(), "the save is owed");
     let tomb_now = tomb_text.lock().unwrap().clone();
-    assert_eq!(revoked_at(&tomb_now), Some(T + 600), "{tomb_now}");
+    assert_eq!(revoked_at(&tomb_now), Ok(Some(T + 600)), "{tomb_now}");
     // A start now (the old file still holds the grant): the tombstone keeps it out.
     let (old, _) = from_text(&before);
     assert_eq!(old.len(), 1);
-    assert!(restore(old.clone(), high_water(&before), revoked_at(&tomb_now), T + 700).is_empty(), "the revoked grant does not come back");
+    assert!(restore(old.clone(), high_water(&before), revoked_at(&tomb_now).unwrap(), T + 700).is_empty(), "the revoked grant does not come back");
     assert_eq!(restore(old, high_water(&before), None, T + 700).len(), 1, "without the note it would");
     // The volume is back: the next sweep writes the empty table and clears the note.
     down.store(false, Ordering::SeqCst);
     a.sweep();
     assert!(!a.unsaved());
     assert!(from_text(&text.lock().unwrap()).0.is_empty());
-    assert_eq!(revoked_at(&tomb_text.lock().unwrap()), None, "the note is cleared once the volume holds the revoke");
+    assert_eq!(revoked_at(&tomb_text.lock().unwrap()), Ok(None), "the note is cleared once the volume holds the revoke");
+}
+
+/// 38: a start restores the kept grants only when the stick's revoke note is read. A note that cannot be read
+/// (here a folder where the file belongs, EISDIR, as root too) or whose time is no number restores none; no
+/// note (NotFound) restores them; the read waits for the stick only when grants wait on it.
+#[test]
+fn an_unreadable_revoke_note_restores_no_full_access() {
+    let d = dir("tomb");
+    std::fs::create_dir_all(&d).unwrap();
+    let kept = || Ok(Some(format!("hw {T}\n{} {} {} 1\n", fp('a'), T + 3600, T - 60)));
+    assert_eq!(from_text(&kept().unwrap().unwrap()).0.len(), 1);
+    let keep = || FileKeep::in_dir(&d).named(TOMB_NAME);
+    let read = |wanted: bool| {
+        assert!(wanted, "grants wait on the note: its read waits for the stick");
+        keep().load_text(Duration::ZERO)
+    };
+    let (g, set) = start_grants(kept(), read, T + 10);
+    assert_eq!((g.len(), set), (1, false), "no note: the grant comes back");
+    std::fs::create_dir(d.join(TOMB_NAME)).unwrap();
+    assert!(keep().load_text(Duration::ZERO).is_err());
+    assert_eq!(start_grants(kept(), read, T + 10), (Vec::new(), true), "unreadable: no grant, the note cleared at the next save");
+    std::fs::remove_dir(d.join(TOMB_NAME)).unwrap();
+    std::fs::write(d.join(TOMB_NAME), "revoked soon\n").unwrap();
+    assert!(revoked_at("revoked soon\n").unwrap_err().contains("holds no time"));
+    assert_eq!(start_grants(kept(), read, T + 10), (Vec::new(), true), "a time that is no number");
+    std::fs::write(d.join(TOMB_NAME), format!("revoked {}\n", T - 120)).unwrap();
+    assert_eq!(start_grants(kept(), read, T + 10).0.len(), 1, "a revoke before the grant was set keeps it");
+    std::fs::write(d.join(TOMB_NAME), format!("revoked {T}\n")).unwrap();
+    assert_eq!(start_grants(kept(), read, T + 10), (Vec::new(), true), "a revoke after it takes it");
+    // Nothing kept: the note is read without waiting, and an unreadable one changes nothing.
+    std::fs::remove_file(d.join(TOMB_NAME)).unwrap();
+    std::fs::create_dir(d.join(TOMB_NAME)).unwrap();
+    let quick = |wanted: bool| {
+        assert!(!wanted);
+        keep().load_text(Duration::ZERO)
+    };
+    assert_eq!(start_grants(Ok(None), quick, T), (Vec::new(), false));
+    assert_eq!(start_grants(Err("the volume is not there".into()), quick, T), (Vec::new(), false), "no grants read: none waits on the note");
+    std::fs::remove_dir_all(&d).unwrap();
 }
 
 /// The wall clock's high-water mark is written while a grant is live; a start with the clock set back by more

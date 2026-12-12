@@ -3,8 +3,8 @@
 //! repainting, the handover to a confirmer that connects while the console asks, and no console = no session.
 
 use bitsinstall::access::Client;
-use bitsinstall::confirm::Input;
-use bitsinstall::console::{self, Console, Dialog, Fallback, KEY_1, KEY_2, KEY_ESC, KEY_J, KEY_N, KEY_P, Key, Session, Step, CLEAR};
+use bitsinstall::confirm::{Input, PermChoice};
+use bitsinstall::console::{self, Console, Dialog, Fallback, KEY_1, KEY_2, KEY_3, KEY_ESC, KEY_J, KEY_N, KEY_P, Key, Mode, Session, Step, CLEAR};
 use bitsinstall::decide::{Confirmer, Outcome, State};
 use bitsinstall::grant::Grants;
 use mcp_wire::Json;
@@ -90,6 +90,10 @@ impl Confirmer for Primary {
         self.asked.lock().unwrap().push(timeout);
         Outcome::Access { hours: 8, nvme: false, input: Input::Physical }
     }
+    fn ask_perm(&self, _: u64, _: &str, _: &str, timeout: Duration) -> Outcome {
+        self.asked.lock().unwrap().push(timeout);
+        Outcome::Perm { choice: PermChoice::Always, input: Input::Physical }
+    }
 }
 
 fn real(code: u16) -> Key {
@@ -97,17 +101,20 @@ fn real(code: u16) -> Key {
 }
 
 fn setup(keys: &[(u64, Key)]) -> (Arc<World>, Arc<Primary>, Fallback<Primary>) {
+    setup_random(keys, Box::new(|| Some(R)))
+}
+
+fn setup_random(keys: &[(u64, Key)], random: Box<dyn Fn() -> Option<u64> + Send + Sync>) -> (Arc<World>, Arc<Primary>, Fallback<Primary>) {
     let w = Arc::new(World::default());
     w.usable.store(true, Ordering::SeqCst);
     *w.keys.lock().unwrap() = keys.to_vec();
     let p = Arc::new(Primary { w: w.clone(), asked: Mutex::new(Vec::new()) });
     let wc = w.clone();
     let ws = w.clone();
-    let f = Fallback::new(p.clone(), Some(Box::new(FakeConsole(w.clone()))), Box::new(move || Duration::from_millis(wc.now())))
-        .with_sleep(Box::new(move |d| {
-            ws.ms.fetch_add(d.as_millis() as u64, Ordering::SeqCst);
-        }))
-        .with_random(Box::new(|| Some(R)));
+    let sleep = Box::new(move |d: Duration| {
+        ws.ms.fetch_add(d.as_millis() as u64, Ordering::SeqCst);
+    });
+    let f = Fallback::new(p.clone(), Some(Box::new(FakeConsole(w.clone()))), Box::new(move || Duration::from_millis(wc.now())), sleep, random);
     (w, p, f)
 }
 
@@ -131,7 +138,7 @@ fn keys(parts: &[Vec<(u64, Key)>]) -> Vec<(u64, Key)> {
 const MIN: Duration = Duration::from_secs(60);
 
 fn ask(f: &Fallback<Primary>) -> Outcome {
-    f.ask(7, Kind::Pair, "Neuen Gaming-PC koppeln", "Werkzeug: pair_client", MIN)
+    f.ask(7, Kind::Pair, "Neuen Rechner koppeln", "Werkzeug: pair_client", MIN)
 }
 
 #[test]
@@ -143,7 +150,7 @@ fn erlauben_is_the_typed_code_armed_two_seconds_after_the_dialog_and_after_every
     assert_eq!(ask(&f), Outcome::Answer { yes: true, input: Input::Physical });
     assert_eq!(w.now(), 2900);
     let shown = w.shown.lock().unwrap().clone();
-    assert!(shown.contains("BitsOS fragt (Frage 7): Neuen Gaming-PC koppeln") && shown.contains("Werkzeug: pair_client"), "{shown}");
+    assert!(shown.contains("BitsOS fragt (Frage 7): Neuen Rechner koppeln") && shown.contains("Werkzeug: pair_client"), "{shown}");
     assert!(shown.contains("Erlauben: tippe den Code  B C D E") && shown.contains("N oder Esc = Ablehnen") && shown.contains("Ohne Antwort in 60 s"), "{shown}");
     assert!(shown.contains("Getippt: B C _ _") && shown.contains("Noch nicht scharf"), "{shown}");
     // Any other real key before the arm moves it too: 1.9 s -> 3.9 s; the code from 3.8 s is early letter by letter
@@ -177,8 +184,7 @@ fn the_dialog_paints_itself_again_every_second() {
 
 #[test]
 fn without_a_random_code_the_console_does_not_ask() {
-    let (w, _, f) = setup(&code_at(2500));
-    let f = f.with_random(Box::new(|| None));
+    let (w, _, f) = setup_random(&code_at(2500), Box::new(|| None));
     assert_eq!(ask(&f), Outcome::NoSession);
     assert_eq!(w.opened.load(Ordering::SeqCst), 0);
 }
@@ -202,7 +208,7 @@ fn injected_keys_neither_confirm_nor_refuse() {
     assert_eq!(ask(&f), Outcome::Timeout, "only the real keyboard answers");
     assert_eq!(w.now(), 60_000);
     // And through the installer's rule: an injected key never makes a yes.
-    let mut d = Dialog::new(false, Duration::ZERO, vec![B, C, D, E]);
+    let mut d = Dialog::new(Mode::Plain, Duration::ZERO, vec![B, C, D, E]);
     let at = Duration::from_secs(9);
     assert_eq!(d.key(inj(B), at), Step::Ignored);
     assert_eq!((d.key(real(B), at), d.key(real(C), at), d.key(real(D), at)), (Step::Stay(true), Step::Stay(true), Step::Stay(true)));
@@ -214,7 +220,7 @@ fn injected_keys_neither_confirm_nor_refuse() {
 fn the_access_dialog_takes_the_duration_and_the_nvme_box() {
     let (w, _, f) = setup(&keys(&[vec![(300, real(KEY_1)), (600, real(KEY_P))], code_at(2700)]));
     let c = Client { fp: "ab".repeat(32), name: String::from("bitsos-desk test") };
-    assert_eq!(f.ask_access(9, &c, 24, "Vollzugriff für den Gaming-PC", "Der Gaming-PC bittet um Vollzugriff für 24 h.", MIN), Outcome::Access { hours: 1, nvme: true, input: Input::Physical });
+    assert_eq!(f.ask_access(9, &c, 24, "Vollzugriff für diesen Rechner", "Der Rechner bittet um Vollzugriff für 24 h.", MIN), Outcome::Access { hours: 1, nvme: true, input: Input::Physical });
     let shown = w.shown.lock().unwrap().clone();
     assert!(shown.contains("Dauer: 1 h  8 h  [24 h]  7 Tage") && shown.contains("Dauer: [1 h]  8 h  24 h  7 Tage"), "{shown}");
     assert!(shown.contains("(NVMe) beschreiben: ja"), "{shown}");
@@ -266,7 +272,7 @@ fn without_a_usable_console_nothing_changes_and_with_one_the_installer_asks_ther
     assert_eq!((d.yes, d.by.as_str()), (true, "dialog"), "{d:?}");
     // No console configured (mcp_confirmer=test): as before.
     let p = Arc::new(Primary { w: w.clone(), asked: Mutex::new(Vec::new()) });
-    let none = Fallback::new(p, None, Box::new(|| Duration::ZERO));
+    let none = Fallback::new(p, None, Box::new(|| Duration::ZERO), Box::new(std::thread::sleep), Box::new(|| Some(R)));
     assert!(!none.connected());
     assert_eq!(none.ask(1, Kind::Reload, "t", "x", MIN), Outcome::NoSession);
 }
@@ -274,12 +280,54 @@ fn without_a_usable_console_nothing_changes_and_with_one_the_installer_asks_ther
 #[test]
 fn the_text_carries_no_control_characters_and_the_device_rule_is_bitscomps() {
     assert_eq!(console::clean("a\x1b[2Jb\nc\rd\u{9b}e"), "a?[2Jb\nc?d?e");
-    let d = Dialog::new(false, Duration::ZERO, vec![B, C, D, E]);
-    let r = console::render(3, "T\x1b]0;x\x07", "Text vom Gaming-PC: \x1b[31mrot", &d, MIN, "\x1b[2J");
+    let d = Dialog::new(Mode::Plain, Duration::ZERO, vec![B, C, D, E]);
+    let r = console::render(3, "T\x1b]0;x\x07", "Text vom Rechner: \x1b[31mrot", &d, MIN, "\x1b[2J");
     let body = r.strip_prefix(CLEAR).expect("each painting starts from a clear screen");
     assert!(!body.contains('\x1b') && !body.contains('\x07'), "{r:?}");
     assert_eq!(console::injected_why(console::BUS_VIRTUAL, "BitsOS MCP keyboard", "mcp/input0"), Some("MCP device"));
     assert_eq!(console::injected_why(0x03, "QEMU USB Keyboard", "usb-0000:00:04.0-1/input0"), None);
     assert_eq!(console::injected_why(console::BUS_VIRTUAL, "virtio keyboard", ""), Some("virtual bus"));
     assert_eq!(console::injected_why(0x11, "AT Translated Set 2 keyboard", "isa0060/serio0/input0"), None);
+}
+
+fn ask_perm(f: &Fallback<Primary>) -> Outcome {
+    f.ask_perm(9, "Brave möchte auf das Mikrofon zugreifen", "Programm: Brave", Duration::from_secs(30))
+}
+
+/// PM-3: a program's question on the console: the answer chosen with 1, 2, 3 (einmal preselected), confirmed by
+/// the typed code after the arm; injected keys neither choose nor confirm; N or Esc refuse this time.
+#[test]
+fn a_programs_question_takes_the_chosen_answer_with_the_code() {
+    let (w, _, f) = setup(&code_at(2500));
+    assert_eq!(ask_perm(&f), Outcome::Perm { choice: PermChoice::Once, input: Input::Physical });
+    let shown = w.shown.lock().unwrap().clone();
+    assert!(shown.contains("BitsOS fragt (Frage 9): Brave möchte auf das Mikrofon zugreifen"), "{shown}");
+    assert!(shown.contains("Antwort: [einmal]  immer  nie (Tasten 1, 2, 3") && shown.contains("Antwort geben: tippe den Code  B C D E"), "{shown}");
+    for (key, want, word) in [(KEY_2, PermChoice::Always, "[immer]"), (KEY_3, PermChoice::Never, "[nie]")] {
+        let (w, _, f) = setup(&keys(&[vec![(2500, real(key))], code_at(4600)]));
+        assert_eq!(ask_perm(&f), Outcome::Perm { choice: want, input: Input::Physical });
+        assert!(w.shown.lock().unwrap().contains(word));
+    }
+    // Injected keys: the choice stays, the code does not count; the minute runs out.
+    let inj = |code| Key { code, physical: false };
+    let mut k = vec![(2500, inj(KEY_2))];
+    k.extend([B, C, D, E].iter().enumerate().map(|(i, &c)| (2600 + 100 * i as u64, inj(c))));
+    let (w, _, f) = setup(&k);
+    assert_eq!(ask_perm(&f), Outcome::Timeout);
+    assert!(!w.shown.lock().unwrap().contains("[immer]"), "an injected key chose");
+    let (_, _, f) = setup(&[(100, real(KEY_ESC))]);
+    assert_eq!(ask_perm(&f), Outcome::Answer { yes: false, input: Input::Physical });
+    let (_, _, f) = setup(&[(100, real(KEY_N))]);
+    assert_eq!(ask_perm(&f), Outcome::Answer { yes: false, input: Input::Physical });
+}
+
+/// PM-3: with a confirmer connected (bitscomp) the program's question goes there with the whole time.
+#[test]
+fn a_programs_question_goes_to_the_connected_confirmer() {
+    let (w, p, f) = setup(&[]);
+    w.connects_at.store(1, Ordering::SeqCst);
+    w.ms.store(1, Ordering::SeqCst);
+    assert_eq!(ask_perm(&f), Outcome::Perm { choice: PermChoice::Always, input: Input::Physical });
+    assert_eq!(*p.asked.lock().unwrap(), vec![Duration::from_secs(30)]);
+    assert_eq!(w.opened.load(Ordering::SeqCst), 0);
 }

@@ -20,6 +20,9 @@ wayland-protocols = { version = "=0.32.13", features = ["client"] }
 calloop = { version = "=0.14.5", features = ["signals"] }
 # WY-1a: fbdev/evdev/KD/timerfd ioctls (already in the lock through Smithay's dependencies; no new download).
 libc = "=0.2.191"
+# Wave 61: safe poll(2) and fcntl(2) for the file view's loop and the clipboard's pipes (the version Smithay's
+# dependencies lock already, in the cargo cache; no new download).
+rustix = { version = "=1.1.5", features = ["event", "fs"] }
 # WY-4: MC-6's client library (path dependency, no crates): the MCP tools windows and window_kill.
 mcpreg = { path = "../../lib/mcpreg" }
 # GM-6b: Steam's installed games for the library's fourth source (GM-6s; path dependency, no crates).
@@ -28,8 +31,31 @@ steamlib = { path = "../../lib/steamlib" }
 # (pins as uilist's and ctxd's, in the cargo cache already).
 uilist = { path = "../../lib/uilist" }
 serde_json = "=1.0.154"
+# Wave 60: the .desktop reader and launch commands, shared with the file view's engine (path dependency, std only).
+desktopentry = { path = "../../lib/desktopentry" }
+# Wave 60: the file view's engine (listing, watch, jobs), used only by the file view's own process
+# (`bitscomp page dateien`), never by the compositor (path dependency; inotify 0.11.0 from the cargo cache).
+bitsfiles = { path = "../../lib/files" }
+# Wave 60: the drive map (letters both ways, the .exe/.msi check), the same as the engine's (path dependency).
+laufwerke = { path = "../../lib/laufwerke" }
+# Wave 63: the sticks' eject button asks the root service bitseject (its client; path dependency).
+bitseject = { path = "../bitseject" }
+# Wave 61: access(2) for the BitsOS look's folder tree ("nur lesen" by the person's real rights; path dependency,
+# raw syscalls, no crates).
+usys = { path = "../../tools/usys" }
 # EINS-D: whether a control socket peer is in the assistant's tree (PLAN K5; path dependency, std only).
 bitstree = { path = "../../lib/bitstree" }
+# W49: the events of the errors the desktop keeps going after (one line to /dev/kmsg and stderr; path dependency,
+# std only).
+svcevents = { path = "../../lib/svcevents" }
+# Wave 66: the rules of a set's id and names, the same as settingsd's check of the list (path dependency, std only).
+animsetid = { path = "../../lib/animsetid" }
+# Georg 08.12.: the PDF converter's seccomp program (the instruction and the start the services share; path
+# dependency, no crates).
+seccompbpf = { path = "../../lib/seccompbpf" }
+# FP-1: program windows (the parts, the line's messages and the length frame the file view's line shares; path
+# dependency, serde as uilist's).
+progwin = { path = "../../lib/progwin" }
 
 # WY-5: Exo 2 for the interface, grey-level antialiased (plan/spec/rust-ecosystem.md §2.5 names it). std instead of
 # hashbrown (no extra crate); its one dependency ttf-parser 0.25.1 was already in the cargo cache.
@@ -39,6 +65,14 @@ xcursor = "=0.3.11"
 # PK-L1a: the library's PNG icons, inflated by miniz_oxide (in user/Cargo.lock and the root lock already; the decoder
 # itself is bitscomp's icon_png.rs: plan/spec/rust-ecosystem.md names neither png nor resvg).
 miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
+
+# FP-1: the test program's own window, drawn by bitscomp in the host tests (pwin/demo_tests.rs).
+[dev-dependencies]
+progwin-demo = { path = "../../tools/progwin-demo" }
+# Wave 70's join: the top bar's TV item against the real fritzd (its listener, loop and core) and the fake box it
+# is tested with (path dependencies; rustls, ring, md-5 and quick-xml as user/Cargo.lock pins them).
+fritzd = { path = "../fritzd" }
+fritz-fakebox = { path = "../fritzd/fakebox" }
 
 [profile.release]
 opt-level = 3

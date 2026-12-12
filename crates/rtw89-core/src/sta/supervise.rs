@@ -102,7 +102,7 @@ impl Wlan {
         if sta.state == LinkState::Connected {
             let p = match link::poll(bus, chip, sta, env) {
                 Ok(p) => p,
-                Err(err) => return Ok(self.chip_lost(bus, chip, sta, env, now, "link poll", err)),
+                Err(err) => return Ok(self.chip_lost(bus, chip, sta, env, now, err)),
             };
             if p.ended {
                 let why = LinkLoss::EndedByAp {
@@ -197,8 +197,7 @@ impl Wlan {
     // the chip may be what failed), the supervisor joins again by its rhythm (a chip that stays
     // broken fails those joins, which back off), and the error is logged (B6). Not Linux: there
     // a firmware or bus error goes to rtw89_ser (the chip's own recovery), which BitsOS leaves to
-    // the driver thread's health check (WL-4).
-    #[allow(clippy::too_many_arguments)]
+    // the driver thread's health check (WL-4). The link poll is the one access that ends here.
     fn chip_lost<B: Bus + ?Sized>(
         &mut self,
         bus: &mut B,
@@ -206,10 +205,9 @@ impl Wlan {
         sta: &mut Sta,
         env: &mut dyn StaEnv<B>,
         now: u64,
-        during: &'static str,
         err: crate::error::Rtw89Error,
     ) -> Step {
-        sta.push(StaEvent::ChipError { during, err });
+        sta.push(StaEvent::ChipError { during: "link poll", err });
         sta.beacon_loss = false;
         let _ = link::teardown(bus, chip, sta, env, 0);
         self.sup.link_lost(now, LinkLoss::ChipFailed);

@@ -36,10 +36,7 @@ pub fn sign(pkcs8: &[u8], msg: &[u8]) -> Result<String, String> {
 pub fn verify(key: &[u8; 32], msg: &[u8], sig_text: &[u8]) -> bool {
     let Ok(t) = std::str::from_utf8(sig_text) else { return false };
     let t = t.strip_suffix('\n').unwrap_or(t);
-    if t.len() != 128 || !t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return false;
-    }
-    let sig: Vec<u8> = (0..64).filter_map(|i| u8::from_str_radix(&t[2 * i..2 * i + 2], 16).ok()).collect();
+    let Some(sig) = crate::manifest::unhex::<64>(t) else { return false };
     UnparsedPublicKey::new(&ED25519, key).verify(msg, &sig).is_ok()
 }
 

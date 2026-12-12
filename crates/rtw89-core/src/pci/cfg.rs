@@ -16,8 +16,6 @@ pub const PCI_EXP_LNKCTL: u16 = 0x10;
 pub const PCI_EXP_DEVCTL2: u16 = 0x28;
 pub const PCI_EXP_DEVCTL2_COMP_TMOUT_DIS: u32 = 0x0010;
 pub const PCI_EXP_DEVCTL2_LTR_EN: u32 = 0x0400;
-/// Where the Mini-PC's chip has its PCIe capability (js/CONTRACTS.md, spec/wlan.md §2.1)
-pub const EXP_CAP_MEASURED: u16 = 0x70;
 /// __pci_find_next_cap_ttl's bound (PCI_FIND_CAP_TTL): a loop guard against a
 /// capability list that points back at itself, not a count limit
 const CAP_TTL: u32 = 48;

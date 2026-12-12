@@ -10,7 +10,7 @@ use smithay::input::keyboard::{Keycode, Keysym, ModifiersState};
 
 use crate::pad::{Btn, Press};
 use crate::sofa_focus::{self as focus, Screen};
-use crate::sofa_layout as lay;
+use crate::sofa_layout::{self as lay, HitCard};
 use crate::sofa_model::{self as model, Tile};
 use crate::sofa_search::{self as se, Field, Key, KeyHeld, Repeat, Search, Target};
 use crate::state::App;
@@ -96,14 +96,13 @@ impl App {
         lay::search(bw, bh, s.shows_hits(), s.more(), s.first, s.level, s.target.enter())
     }
 
-    /// The tile of hit card `n` (0 the best program, 1 YouTube, 2 Brave, 3.. the further programs).
+    /// The tile of hit card `n` (0 the best program, 1 Brave, 2.. the further programs).
     fn sofa_search_tile(&self, n: usize) -> Option<Tile> {
         let s = &self.sofa.search;
-        match n {
-            1 => Some(self.sofa_with(model::youtube)),
-            2 => Some(self.sofa_with(|i| model::brave_search(i, &s.field.text))),
-            0 => s.hits.first().map(|h| h.tile.clone()),
-            n => s.hits.get(n - 2).map(|h| h.tile.clone()),
+        match lay::hit_card(n) {
+            HitCard::Brave => Some(self.sofa_with(|i| model::brave_search(i, &s.field.text))),
+            HitCard::Best => s.hits.first().map(|h| h.tile.clone()),
+            HitCard::More(i) => s.hits.get(i).map(|h| h.tile.clone()),
         }
     }
 
@@ -113,25 +112,22 @@ impl App {
         if !s.shows_hits() {
             return Vec::new();
         }
-        let yt = self.sofa_with(model::youtube);
         let web = self.sofa_with(|i| model::brave_search(i, &s.field.text));
-        let best = s.hits.first().map_or_else(|| Card { label: "PROGRAMM".into(), name: "Nichts gefunden".into(), colour: None, greyed: true }, card);
-        let yt_label = if yt.greyed { format!("YOUTUBE · {}", yt.meta.to_uppercase()) } else { "YOUTUBE".into() };
-        let mut v = vec![
-            best,
-            Card { label: yt_label, name: format!("»{}«", s.field.text.trim()), colour: None, greyed: yt.greyed },
-            Card { label: "WEB · BRAVE".into(), name: web.name.clone(), colour: None, greyed: web.greyed },
-        ];
-        v.extend(s.hits.iter().skip(1).map(card));
-        v
+        (0..lay::TOP_HITS + s.more())
+            .filter_map(|n| match lay::hit_card(n) {
+                HitCard::Best => Some(s.hits.first().map_or_else(|| Card { label: "PROGRAMM".into(), name: "Nichts gefunden".into(), colour: None, greyed: true }, card)),
+                HitCard::Brave => Some(Card { label: "WEB · BRAVE".into(), name: web.name.clone(), colour: None, greyed: web.greyed }),
+                HitCard::More(i) => s.hits.get(i).map(card),
+            })
+            .collect()
     }
 
     /// The focus moved: a card of the second row comes into view.
     pub(crate) fn sofa_search_follow(&mut self) {
         if let Some(n) = self.sofa.focus.as_deref().and_then(|f| f.strip_prefix("hit:")).and_then(|n| n.parse::<usize>().ok())
-            && n >= 3
+            && n >= lay::TOP_HITS
         {
-            self.sofa.search.follow(n - 3);
+            self.sofa.search.follow(n - lay::TOP_HITS);
             self.needs_frame = true;
         }
     }

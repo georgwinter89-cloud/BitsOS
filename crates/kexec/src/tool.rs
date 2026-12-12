@@ -12,16 +12,12 @@ use mcp::{Json, ToolContext, ToolError, ToolOutput, ToolResult, mcp_tool};
 
 /// One Reload at a time: from the first fetch until the jump (or until it is refused).
 static BUSY: AtomicBool = AtomicBool::new(false);
-/// Set right before the Reload's quiesce: drivers whose Quiesce differs between Reload and reboot read it (the
-/// watchdog stops for a Reload and stays armed for a reboot, RB-3).
+/// Set right before the Reload's quiesce: drivers whose Quiesce differs between Reload and reboot read it (R-6: the
+/// watchdog runs through a Reload's jump, held without kicks, and keeps its grace count for a reboot).
 static JUMPING: AtomicBool = AtomicBool::new(false);
 /// Called (no lock, no allocation) when the jump returned after the quiesce: RB-3's watchdog arms itself again
 /// so the machine, now without network, gets reset.
 static JUMP_FAILED_HOOK: ksync::OnceRef<fn()> = ksync::OnceRef::new();
-
-/// RB-17: called (no lock, no allocation, no log) right after the `reload_jump` crumb, before the jump: the
-/// watchdog stops there, so the count it keeps across the jump is that crumb.
-static BEFORE_JUMP_HOOK: ksync::OnceRef<fn()> = ksync::OnceRef::new();
 
 /// True from the Reload's quiesce on (a Quiesce asks: Reload or reboot?).
 pub fn reload_jumping() -> bool {
@@ -31,11 +27,6 @@ pub fn reload_jumping() -> bool {
 /// Installs the hook a failed jump calls (the first call wins).
 pub fn set_jump_failed_hook(f: &'static fn()) -> bool {
     JUMP_FAILED_HOOK.set(f)
-}
-
-/// Installs the hook the jump calls right after its last crumb (the first call wins).
-pub fn set_before_jump_hook(f: &'static fn()) -> bool {
-    BEFORE_JUMP_HOOK.set(f)
 }
 
 /// One Reload or install at a time (an install's stick writes and a Reload's quiesce never overlap). The private
@@ -81,18 +72,20 @@ pub fn bundle_from(args: &Json) -> Result<Bundle, ToolError> {
 
 pub fn describe(s: &Summary) -> String {
     let initrd = match (s.initrd, s.initrd_kept) {
-        (Some((p, n)), _) => format!("initramfs {n} bytes at {p:#x} (fnv {:#018x})", s.initrd_fnv),
+        (Some((p, n)), _) => format!("initramfs {n} bytes to {p:#x} (fnv {:#018x})", s.initrd_fnv),
         (None, true) => String::from("initramfs: the running one, unchanged"),
         (None, false) => String::from("no initramfs"),
     };
     format!(
-        "kernel {} ({} bytes, image {} bytes at {:#x}, entry {:#x}); {initrd}; page tables {} pages; BootInfo {} of {} bytes; \
+        "kernel {} ({} bytes, image {} bytes to {:#x}, entry {:#x}); {initrd}; staged in {} KiB of single frames, copied into place \
+         in the jump; page tables {} pages; BootInfo {} of {} bytes; \
          TSC {} Hz handed on; Reload counter -> {}; the new kernel has {} MiB free ({} MiB in its largest piece)",
         s.kernel_url,
         s.kernel_file_bytes,
         s.span,
         s.image_phys,
         s.entry,
+        s.frames_bytes / 1024,
         s.table_pages,
         s.bootinfo_bytes,
         s.bootinfo_capacity,
@@ -157,13 +150,31 @@ fn dma_functions() -> alloc::vec::Vec<pci::PciFunction> {
 
 /// What the bus-master sweep after `quiesce_all` did.
 #[derive(Default)]
-struct Sweep {
+pub(crate) struct Sweep {
     /// Bus master was still on (no driver's Quiesce turned it off) and is off now.
-    left_on: usize,
+    pub(crate) left_on: usize,
     /// Untouched (R8d) or mass storage not bound to NVMe (R8a): nothing written.
-    refused: usize,
-    /// A configuration lock stayed busy: an access was skipped.
-    incomplete: usize,
+    pub(crate) refused: usize,
+    /// A lock stayed busy (`pci::Disabled::incomplete`): an access was skipped, so bus master may still be on.
+    pub(crate) incomplete: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AfterSweep {
+    Jump,
+    /// Bus master may still be on somewhere: the machine resets instead of jumping.
+    Reset,
+}
+
+/// R-2: the destinations may lie on a stopped driver's old DMA buffers (a NIC ring, an xHCI event ring), so the
+/// jump goes on only when the sweep left no function's bus master unknown. A skipped access (a PCI lock held by a
+/// CPU parked inside it) may leave a function mastering that writes into the copied kernel after the copy: the
+/// machine resets instead, from the quiesce on there is no way back (Linux clears bus master in
+/// `pci_device_shutdown` with every CPU alive, so it never meets a held lock; V2 parks first, spec §5). The
+/// count also holds a skipped vector release (`pci::Disabled` does not tell them apart): reset as well, never
+/// a jump on a guess. Pure, host-tested.
+pub(crate) fn after_sweep(s: &Sweep) -> AfterSweep {
+    if s.incomplete > 0 { AfterSweep::Reset } else { AfterSweep::Jump }
 }
 
 fn sweep_bus_master(fns: &[pci::PciFunction]) -> Sweep {
@@ -217,6 +228,18 @@ fn go_on_boot_cpu(mut st: Staged) {
     } else {
         klog::event!(Info, "kexec", "reload.synced", reload = counter, flushed = synced.flushed, failed = synced.failed);
     }
+    // W69 DF: programs write on until the CPUs stop; a change after the stop pass above marked /data as needing
+    // recovery again and the next kernel replayed an empty journal. Frozen, not the writers stopped: stopping
+    // programs leaves the kernel's own changes (the flusher's commit, an MCP file tool), the freeze holds every
+    // change and is undone below if the Reload is refused. A writing program sleeps in its call from here on and
+    // never returns in this kernel.
+    let held = vfs::writeback::freeze_for_stop();
+    if held.failed > 0 {
+        klog::event!(Warn, "kexec", "reload.frozen", reload = counter, frozen = held.frozen(), already = held.already, failed = held.failed;
+            "a file system could not be frozen: a change after the write-back makes its next mount replay the journal");
+    } else {
+        klog::event!(Info, "kexec", "reload.frozen", reload = counter, frozen = held.frozen(), already = held.already, failed = held.failed);
+    }
     // RB-14: the storage stop (Linux's kexec runs `kernel_restart_prepare` -> `device_shutdown` too,
     // linux-7.3.1/kernel/kexec_core.c:1192): every disk closed, drained and its cache flushed, usb-msd starts no
     // command and xHCI has no bulk transfer in flight, so the jump never cuts a stick command in half. Bounded;
@@ -243,6 +266,7 @@ fn go_on_boot_cpu(mut st: Staged) {
                 guard_deferred = deferred.wrapping_sub(deferred0), stray_ipis = stray.wrapping_sub(stray0);
                 "the other CPUs could not be stopped; those that were run again and this kernel goes on");
             block::shutdown::resume_all("reload-failed");
+            held.thaw();
             stay_off(counter, &before_park);
             klog::crumb::clear();
             return;
@@ -257,6 +281,7 @@ fn go_on_boot_cpu(mut st: Staged) {
             cpus_stopped = cpus.others, by_irq = cpus.by_irq, by_nmi = cpus.by_nmi, park_ipis = cpus.ipis;
             "the other CPUs were released and this kernel goes on");
         block::shutdown::resume_all("reload-failed");
+        held.thaw();
         stay_off(counter, &before_park);
         klog::crumb::clear();
         return;
@@ -280,14 +305,17 @@ fn go_on_boot_cpu(mut st: Staged) {
     let mirror = devices.iter().any(|d| d == "mirror") as usize;
     klog::crumb::leave(klog::crumb::Stage::ReloadSweep, "reload");
     let sweep = sweep_bus_master(&dma_fns);
+    if after_sweep(&sweep) == AfterSweep::Reset {
+        klog::try_event!(Error, "kexec", "reload.bus_master_incomplete", reload = counter, functions = sweep.incomplete;
+            "a PCI lock stayed busy: a function may still write into memory the new kernel is copied to, so the machine resets instead of jumping");
+        klog::flush_emergency();
+        crate::crash::reset_machine();
+    }
     let lapic = hal::kexec_stub::quiet_local_apic();
     hal::apic::quiet_legacy_pic();
     let extint = hal::kexec_stub::virtual_wire();
     // spec §6.1: 10 ms after INIT, the delay the new kernel's bring-up also gives before its SIPI.
     let init = quiet.send_init(time::now_ns, 10_000_000, &unused);
-    if sweep.incomplete > 0 {
-        klog::try_event!(Warn, "kexec", "reload.bus_master_incomplete", reload = counter, functions = sweep.incomplete; "a PCI configuration lock stayed busy: bus master may still be on");
-    }
     if !lapic.timer_masked {
         klog::try_event!(Warn, "kexec", "reload.lapic_timer_live"; "xAPIC mode with the LAPIC timer unmasked: it cannot be stopped here (change request hal::apic::quiet_local); the new kernel masks it in its LAPIC set-up before it enables interrupts");
     }
@@ -328,20 +356,19 @@ fn go_on_boot_cpu(mut st: Staged) {
         entry = klog::Hex(st.summary.entry)
     );
     klog::drain_deferred(usize::MAX);
-    jump_tail(BEFORE_JUMP_HOOK.get(), JUMP_FAILED_HOOK.get(), || st.jump(), |e| {
+    jump_tail(JUMP_FAILED_HOOK.get(), || st.jump(), |e| {
         klog::try_event!(Error, "kexec", "reload.failed", reload = counter, error = format!("{e:?}"), quiesced = true; "the devices are quiesced and the other CPUs halted: the machine stays without network until it is reset (watchdog, reboot by hand)");
     });
 }
 
-/// RB-17: the Reload's last steps, in this order: the `reload_jump` crumb, the before-jump hook (the watchdog
-/// stops there, so the count it keeps is that crumb), the jump. Only a jump that returns goes on: `failed` says
-/// so, the flag goes down (a later quiesce is a reboot's) and the failed-jump hook runs (the watchdog armed
-/// again). The hooks come in as arguments so the host test can record the order. No lock, no heap of its own.
-pub(crate) fn jump_tail<E>(before: Option<&fn()>, after_failed: Option<&fn()>, jump: impl FnOnce() -> E, failed: impl FnOnce(&E)) -> E {
+/// RB-17: the Reload's last steps, in this order: the `reload_jump` crumb, the jump. R-6 (Georg 05.12.): nothing
+/// stops the watchdog chip here any more; it counts on from that crumb through the jump until the new kernel
+/// serves it (`fch-wdt.early`), so a new kernel that halts or hangs is reset by the chip. Only a jump that returns
+/// goes on: `failed` says so, the flag goes down (a later quiesce is a reboot's) and the failed-jump hook runs
+/// (the watchdog armed again). The hook comes in as an argument so the host test can record the order. No lock,
+/// no heap of its own.
+pub(crate) fn jump_tail<E>(after_failed: Option<&fn()>, jump: impl FnOnce() -> E, failed: impl FnOnce(&E)) -> E {
     klog::crumb::leave(klog::crumb::Stage::ReloadJump, "reload");
-    if let Some(hook) = before {
-        hook();
-    }
     let e = jump();
     failed(&e);
     // Not jumping any more: a later quiesce (a reboot by hand) is a reboot's, not a Reload's.
@@ -401,6 +428,8 @@ fn reload(ctx: &ToolContext, args: &Json) -> ToolResult {
         span = st.summary.span,
         initrd_bytes = st.summary.initrd.map(|i| i.1).unwrap_or(0),
         initrd_fnv = klog::Hex(st.summary.initrd_fnv),
+        image_fnv = klog::Hex(st.summary.image_fnv),
+        staged_kib = st.summary.frames_bytes / 1024,
         tables = st.summary.table_pages,
         bootinfo_bytes = st.summary.bootinfo_bytes,
         dry_run = dry
@@ -463,8 +492,8 @@ fn reload_info(_ctx: &ToolContext, _args: &Json) -> ToolResult {
         t.push_str(&format!(
             "BootInfo at {phys:#x}, KEEP block {} bytes; stub page {stub:#x}: {ready}\nfree for a Reload now: {} MiB (beyond the {} MiB the running kernel keeps)\n",
             crate::handover::capacity(&bi),
-            stage::budget() >> 20,
-            stage::RESERVE >> 20
+            crate::frames::budget() >> 20,
+            crate::frames::RESERVE >> 20
         ));
     }
     Ok(vec![ToolOutput::Text(t)])

@@ -5,6 +5,10 @@
 # `node -e` from the package, remove: the scratch root as before. In the view layout every library the loader
 # names must come from the package. About 250 MB in target/, some seconds. (Too big for MCP's write_file in
 # QEMU; jq covers V2 in 20-foreign-qemu.sh.)
+# proves: Node.js imported as a package in both layouts installs, runs from its package with only its own libraries, and is removed leaving the scratch root as before
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -euo pipefail
 ROOT="${BITSOS_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 RUN="${BITSOS_RUN_DIR:-$ROOT/target/xtask/runs/pk-40-node-package}"

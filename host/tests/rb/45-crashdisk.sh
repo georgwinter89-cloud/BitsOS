@@ -16,6 +16,10 @@
 #  After A and B: every byte outside the ESP and the window unchanged, fsck.fat -n of the ESP clean, the ESP's boot
 #  sector and \EFI\ unchanged.
 # Ports: none (no network).
+# proves: the crash record on the boot ESP survives a cold reset whole for a panic and a hang, and with the disk copy off nothing is written
+# run: gate
+# vcpus: 4
+# mem: 4G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/rb-45-crashdisk}"

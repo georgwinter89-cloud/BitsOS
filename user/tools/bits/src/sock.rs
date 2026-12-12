@@ -13,7 +13,7 @@ use crate::out::{Fail, R};
 pub fn runtime_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         Some(d) => PathBuf::from(d),
-        None => PathBuf::from(format!("/run/user/{}", usys::getuid().unwrap_or(1000))),
+        None => PathBuf::from(format!("/run/user/{}", usys::getuid().expect("getuid cannot fail"))),
     }
 }
 
@@ -34,9 +34,15 @@ pub fn ctl_path() -> R<PathBuf> {
             return Ok(p);
         }
     }
+    // No runtime folder (NotFound) holds no socket; another error is reported, and the answer is the same.
     let mut found: Vec<PathBuf> = std::fs::read_dir(&run)
-        .map(|rd| rd.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ctl")).collect())
-        .unwrap_or_default();
+        .map(|rd| crate::listed(rd, &run).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "ctl")).collect())
+        .unwrap_or_else(|e| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::report_io("runtime_dir.failed", &run, &e);
+            }
+            Vec::new()
+        });
     found.sort();
     match found.len() {
         1 => Ok(found.remove(0)),
@@ -59,8 +65,9 @@ pub fn pkg_path() -> PathBuf {
 
 fn connect(path: &PathBuf, who: &str, wait: Duration) -> R<UnixStream> {
     let s = UnixStream::connect(path).map_err(|e| Fail::unreachable(format!("{who} antwortet nicht ({}: {e}).", path.display())))?;
-    let _ = s.set_read_timeout(Some(wait));
-    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    if let Err(e) = s.set_read_timeout(Some(wait)).and_then(|()| s.set_write_timeout(Some(Duration::from_secs(5)))) {
+        crate::report_io("socket.timeout_failed", path, &e);
+    }
     Ok(s)
 }
 
@@ -115,6 +122,8 @@ pub fn json_line(path: &PathBuf, who: &str, req: &Value, wait: Duration, mut pro
     }
 }
 
+pub const SUDO_HINT: &str = "Mit sudo davor geht es (sudo fragt das Passwort; der Assistent braucht Georgs Erlaubnis, Strg+Alt+G).";
+
 /// The service's own refusal as a Fail (`{"ok":false,"error","message"}`), the answer otherwise.
 pub fn ok_or_fail(v: Value) -> R<Value> {
     if v.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -123,7 +132,9 @@ pub fn ok_or_fail(v: Value) -> R<Value> {
     let msg = v.get("message").and_then(Value::as_str).unwrap_or("abgelehnt").to_string();
     let code = v.get("error").and_then(Value::as_str).unwrap_or("");
     Err(match code {
-        "read_only" | "not_owner" | "needs_confirm" | "not_confirmer" | "refused_r8" | "locked" => Fail::refused(msg),
+        "read_only" | "not_owner" | "needs_confirm" | "not_confirmer" | "refused_r8" | "locked" | "not_desktop" => Fail::refused(msg),
+        // STB: system settings are root's; sudo before the command makes it root's (it asks the password).
+        "needs_root" => Fail::refused(format!("{msg} {SUDO_HINT}")),
         "unknown_key" | "not_found" => Fail::new("not_found", msg),
         _ => Fail::failed(msg),
     })

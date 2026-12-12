@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 pub const SOCKET: &str = "/run/bitsos/settings.sock";
@@ -49,15 +50,22 @@ fn value(sock: &Path) -> Result<Option<bool>, String> {
     Ok(v["value"].as_bool())
 }
 
-/// Whether Durchblick may read foreign programs now. An unreachable settingsd counts as the default (on).
-pub fn enabled(sock: &Path) -> bool {
+/// Whether Durchblick may read foreign programs now. An unreachable settingsd counts as the default (on); the
+/// switch is polled, so it is said once, when `unreachable` turns true, and again only after an answer.
+pub fn enabled(sock: &Path, ev: &svcevents::Events, unreachable: &AtomicBool) -> bool {
     if !sock.exists() {
+        unreachable.store(false, Relaxed);
         return true;
     }
     match value(sock) {
-        Ok(v) => v.unwrap_or(true),
+        Ok(v) => {
+            unreachable.store(false, Relaxed);
+            v.unwrap_or(true)
+        }
         Err(e) => {
-            eprintln!("atspid: settings: {e}; going by the default (on)");
+            if !unreachable.swap(true, Relaxed) {
+                ev.emit(svcevents::Level::Warn, "settings.unreachable", &format!("error={}; going by the default (on)", svcevents::q(&e)));
+            }
             true
         }
     }
@@ -80,6 +88,18 @@ mod tests {
 
     #[test]
     fn no_settingsd_means_on() {
-        assert!(enabled(Path::new("/nonexistent/settings.sock")));
+        let (ev, log) = svcevents::Events::capture("atspid");
+        let unreachable = AtomicBool::new(false);
+        assert!(enabled(Path::new("/nonexistent/settings.sock"), &ev, &unreachable));
+        assert!(log.lock().unwrap().is_empty(), "no socket file is no settingsd: nothing to say");
+        // A path that is there but no socket: unreachable, the default (on) holds and it is said once per outage.
+        let said = || log.lock().unwrap().iter().filter(|l| l.starts_with("atspid settings.unreachable ")).count();
+        assert!(enabled(Path::new("/"), &ev, &unreachable));
+        assert!(enabled(Path::new("/"), &ev, &unreachable));
+        assert_eq!(said(), 1, "the next polls of the same outage say nothing");
+        // Gone and unreachable again: a new outage, said again.
+        assert!(enabled(Path::new("/nonexistent/settings.sock"), &ev, &unreachable));
+        assert!(enabled(Path::new("/"), &ev, &unreachable));
+        assert_eq!(said(), 2);
     }
 }

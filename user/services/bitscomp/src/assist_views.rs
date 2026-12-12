@@ -14,16 +14,17 @@ use crate::ui_reg::Full;
 
 /// What the trash's listing is asked from (wave D's command, PLAN K6).
 pub const BITS: &str = "/bin/bits";
-pub const LOOSEN_REFUSED: &str = "Mehr Freiheit gibt nur deine eigene Hand: klick selbst auf die Stufe.";
+pub const LOOSEN_REFUSED: &str = "Die Stufe stellt nur deine eigene Hand: klick selbst darauf.";
 pub const SEES_REFUSED: &str = "Mitsehen schaltet nur deine eigene Hand ein: klick selbst auf den Schalter.";
 pub const SETTINGS_DOWN: &str = "Der Einstellungsdienst antwortet nicht: nicht geändert.";
 /// Under the level's rows on the page.
 pub const LOOSEN_LINE: &str = "Mehr Freiheit gibt nur deine eigene Hand; weniger geht jederzeit.";
 
 impl App {
-    /// A setting of the views (`confirmed`: Georg's own yes, which settingsd takes from the compositor only).
-    /// Less freedom holds here at once; more only once it went to settingsd (false: it did not, nothing changed).
-    pub(crate) fn assist_set(&mut self, key: &str, value: Json, confirmed: bool) -> bool {
+    /// A setting of the views (`confirmed`: Georg's own yes, which settingsd takes from the compositor only; `real`:
+    /// the click was his own, settings_write's check for the AI's settings). Less freedom holds here at once;
+    /// more only once it went to settingsd (false: it did not, nothing changed).
+    pub(crate) fn assist_set(&mut self, key: &str, value: Json, confirmed: bool, real: bool) -> bool {
         let text = match &value {
             Json::Bool(b) => b.to_string(),
             Json::Str(s) => s.clone(),
@@ -31,7 +32,7 @@ impl App {
         };
         let old = self.settings.text(key).unwrap_or("").to_string();
         let loosens = crate::page_join::loosens(key, &old, &text);
-        let sent = self.settings_live && self.settings_writer.as_ref().is_some_and(|w| w.send(crate::desk::DESK_PID, crate::settings_write::Req::Set { key: key.into(), value, confirmed }));
+        let sent = self.settings_live && self.settings_writer.as_ref().is_some_and(|w| w.send_by_hand(crate::desk::DESK_PID, crate::settings_write::Req::Set { key: key.into(), value, confirmed }, real));
         if loosens && !sent {
             eprintln!("bitscomp: assist: {key} not loosened: settingsd not there");
             self.db.note = Some(SETTINGS_DOWN.into());
@@ -84,14 +85,15 @@ impl App {
             return;
         }
         let loosens = l > now;
-        if loosens && (origin != Origin::Physical || !armed) {
-            eprintln!("bitscomp: assist: the level {} from {} input refused (only Georg's own click gives more freedom)", l.word(), origin.name());
+        // RV-4: the level is Georg's alone, also to a stricter one; more freedom also only once the pill was seen.
+        if origin != Origin::Physical || (loosens && !armed) {
+            eprintln!("bitscomp: assist: the level {} from {} input refused (only Georg's own click changes it)", l.word(), origin.name());
             self.db.note = Some(LOOSEN_REFUSED.into());
             self.assist.note = Some((LOOSEN_REFUSED.into(), true));
             return;
         }
         crate::db_app::journal(&format!("bitscomp assist.level from={} to={} by={}", now.word(), l.word(), origin.name()));
-        if !self.assist_set(lv::LEVEL, Json::str(l.word()), loosens) {
+        if !self.assist_set(lv::LEVEL, Json::str(l.word()), loosens, true) {
             return;
         }
         // Less freedom holds at once: a step that waits is refused under Nur antworten.
@@ -158,15 +160,22 @@ impl App {
     /// "Papierkorb zeigen": `bits papierkorb liste` on a thread; its lines come back into the chat.
     pub(crate) fn assist_trash_list(&mut self) {
         let Some(tx) = self.db.tx.clone() else { return };
-        let _ = std::thread::Builder::new().name("bitscomp-trash".into()).spawn(move || {
+        crate::report::spawn("bitscomp-trash", move || {
             let text = match std::process::Command::new(BITS).args(["papierkorb", "liste"]).stdin(std::process::Stdio::null()).output() {
                 Ok(o) => {
+                    // A failed listing reads as an empty trash today (decision for Georg, cleanup-survey.md).
+                    if !o.status.success() {
+                        crate::report::warn("assist.trash_failed", &format!("path={BITS} status={}", svcevents::q(&o.status.to_string())));
+                    }
                     let out = String::from_utf8_lossy(&o.stdout).chars().take(8000).collect::<String>();
                     if out.trim().is_empty() { "Der Papierkorb ist leer.".to_string() } else { format!("Im Papierkorb:\n{}", out.trim_end()) }
                 }
-                Err(_) => "Den Papierkorb kann BitsOS gerade nicht zeigen (der Befehl „bits“ fehlt). Im Terminal: bits papierkorb liste".to_string(),
+                Err(e) => {
+                    crate::report::failed("assist.trash_failed", BITS, &e);
+                    "Den Papierkorb kann BitsOS gerade nicht zeigen (der Befehl „bits“ fehlt). Im Terminal: bits papierkorb liste".to_string()
+                }
             };
-            let _ = tx.send((crate::db_app::ACT_GEN, crate::db_worker::Msg::Trash(text)));
+            crate::report::receiver_may_be_gone(tx.send((crate::db_app::ACT_GEN, crate::db_worker::Msg::Trash(text))));
         });
     }
 
@@ -185,7 +194,9 @@ fn claim_chat_file(chat: &str) {
         return;
     }
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(std::path::PathBuf::from).filter(|p| p.is_absolute());
-    let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(u32::MAX);
+    // Without procfs no uid is known: the /data path then names nobody's folder.
+    let me = std::path::Path::new("/proc/self");
+    let uid = crate::report::text::found(me, std::fs::metadata(me)).map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
     let homes = [env("HOME").filter(|h| h != std::path::Path::new("/")).map(|h| h.join(".local/share")), Some(std::path::PathBuf::from(format!("/data/home/{uid}/.local/share")))];
     for data in std::iter::once(env("XDG_DATA_HOME")).chain(homes).flatten() {
         if std::fs::File::open(data.join("bitsos/chats").join(format!("{chat}.jsonl"))).is_ok() {

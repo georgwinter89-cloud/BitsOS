@@ -2,6 +2,8 @@
 //! run of bytes (`PageFrames`), and the members of a merged batch one after another (`Concat`). The device reads
 //! straight into them (NVMe by DMA at `phys`); nothing here copies unless a device asks through `read`/`write`.
 //!
+//! `FramePage`: one page from the frame allocator for a caller without page-cache pages (`BlockDevice::io_page`).
+//!
 //! Lookups are by binary search over the segments' end offsets, so a device walking a 1 MiB request piece by
 //! piece costs O(pieces x log segments).
 
@@ -179,4 +181,39 @@ impl Frames for HeapFrames {
             None => false,
         }
     }
+}
+
+/// One page of its own from the frame allocator (`vfs::frame::Frame`, accounted as page cache while it lives), as
+/// a request's memory: the device reads straight into it, as into a page-cache page.
+pub struct FramePage(vfs::frame::Frame);
+
+impl Frames for FramePage {
+    fn len(&self) -> usize {
+        PAGE
+    }
+    fn phys(&self, at: usize) -> Option<(u64, usize)> {
+        if at >= PAGE {
+            return None;
+        }
+        self.0.phys().map(|a| (a + at as u64, PAGE - at))
+    }
+    fn read(&self, at: usize, out: &mut [u8]) -> bool {
+        let fits = at.checked_add(out.len()).is_some_and(|e| e <= PAGE);
+        if fits {
+            self.0.read(at, out);
+        }
+        fits
+    }
+    fn write(&self, at: usize, src: &[u8]) -> bool {
+        let fits = at.checked_add(src.len()).is_some_and(|e| e <= PAGE);
+        if fits {
+            self.0.write(at, src);
+        }
+        fits
+    }
+}
+
+/// A zeroed `FramePage` as an `IoBuf` (None: memory is out).
+pub fn io_page() -> Option<IoBuf> {
+    vfs::frame::Frame::new_zeroed().map(|f| IoBuf::new(Arc::new(FramePage(f))))
 }

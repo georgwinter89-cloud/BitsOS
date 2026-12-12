@@ -57,32 +57,22 @@ impl StatFs {
     }
 }
 
-/// tmpfs (`shmem_statfs`): pages; a mount with its own size reports it, else the system pool (the tmpfs
-/// budget all instances share, V2-PLAN R2) as the size. Inodes (FS-15): `f_files` is Linux's default
-/// `nr_inodes` (`shmem_default_max_inodes`, linux-7.3.1/mm/shmem.c:152-158: RAM pages / 2 on x86-64, no highmem),
-/// `f_ffree` that minus the slots in use. The number is advisory (R1): V2 refuses inodes only when the pool
-/// refuses their metadata (ENOSPC), never at a count.
+/// tmpfs (`shmem_statfs`): pages; a mount reports its size (half of RAM by default), the kernel's own instance
+/// without one reports 0 as Linux's `max_blocks` 0 does. Inodes (FS-15): `f_files` is the mount's `max_inodes`
+/// (`nr_inodes=`, by default `shmem_default_max_inodes`, linux-7.3.1/mm/shmem.c:152-158: RAM pages / 2), the
+/// limit the pool holds new inodes and links to; `f_ffree` that minus the slots in use.
 fn tmpfs(sb: &SuperBlock) -> StatFs {
-    tmpfs_at(sb, crate::pool::ram_pages())
-}
-
-/// `tmpfs` for `ram_pages` of RAM (None: no frame allocator, host tests; inodes then stay 0 as `nr_inodes=0`).
-pub(crate) fn tmpfs_at(sb: &SuperBlock, ram_pages: Option<u64>) -> StatFs {
     let mut s = StatFs::simple(TMPFS_MAGIC);
-    let sys_limit = crate::pool::system_limit();
-    let sys_free = sys_limit.saturating_sub(crate::pool::system_used());
     let (blocks, free) = match sb.pool.size() {
-        Some(size) => (size, size.saturating_sub(sb.pool.used()).min(sys_free)),
-        None if sys_limit != u64::MAX => (sys_limit, sys_free),
+        Some(size) => (size, size.saturating_sub(sb.pool.used())),
         None => (0, 0),
     };
     s.blocks = blocks;
     s.bfree = free;
     s.bavail = free;
     // max_inodes 0 means no limit in Linux: the fields stay 0 like simple_statfs.
-    if let Some(max) = ram_pages.map(|p| p / 2).filter(|&m| m > 0) {
-        // The root inode takes its slot at mount (`shmem_fill_super` -> `shmem_get_inode`); V2 does not charge it.
-        let used = sb.pool.inodes().saturating_add(1);
+    if let Some(max) = sb.pool.max_inodes() {
+        let used = sb.pool.slots_in_use();
         s.files = max;
         s.ffree = max.saturating_sub(used);
     }
@@ -157,7 +147,7 @@ mod tests {
         assert_eq!(of(&xsb, false).unwrap().ftype, 0, "an unknown type is not reported as tmpfs");
     }
 
-    /// FS-15: f_files = RAM pages / 2, f_ffree counts live inodes (root included) and extra hard links of
+    /// FS-15: f_files = the mount's max_inodes, f_ffree counts live inodes (root included) and extra hard links of
     /// non-directories, as `shmem_reserve_inode`/`shmem_free_inode` do.
     #[test]
     fn tmpfs_inodes() {
@@ -165,7 +155,8 @@ mod tests {
         let ns = crate::mount_ns::MountNs::new_empty();
         let c = crate::ops::Ctx::kernel(&ns);
         let m = crate::tmpfs::mount_new(&ns, "/t", 0o1777, None).unwrap();
-        let st = || tmpfs_at(&m.sb, Some(1000));
+        m.sb.pool.set_max_inodes(Some(500));
+        let st = || tmpfs(&m.sb);
         assert_eq!((st().files, st().ffree), (500, 499), "a fresh mount: the root's slot");
         let f = c.open(None, b"/t/a", O_CREAT | O_RDWR, 0o600).unwrap();
         c.mkdir(None, b"/t/d", 0o755).unwrap();
@@ -179,8 +170,11 @@ mod tests {
         assert_eq!(st().ffree, 496, "the open file keeps its inode");
         drop(f);
         assert_eq!(st().ffree, 497, "its last reference gives the inode's slot back");
-        assert_eq!((tmpfs_at(&m.sb, Some(1)).files, tmpfs_at(&m.sb, Some(1)).ffree), (0, 0), "max_inodes 0: none");
-        assert_eq!((tmpfs_at(&m.sb, Some(4)).files, tmpfs_at(&m.sb, Some(4)).ffree), (2, 0), "saturates at 0");
+        m.sb.pool.set_max_inodes(Some(0));
+        assert_eq!((st().files, st().ffree), (0, 0), "max_inodes 0: none");
+        m.sb.pool.set_max_inodes(Some(2));
+        assert_eq!((st().files, st().ffree), (2, 0), "saturates at 0");
+        m.sb.pool.set_max_inodes(Some(500));
         // Fixer FS-15: the paths where f_ffree could drift.
         let g = c.open(None, b"/t/g", O_CREAT | O_RDWR, 0o600).unwrap();
         drop(g);

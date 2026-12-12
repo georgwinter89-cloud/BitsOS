@@ -9,7 +9,7 @@
 
 use super::fwlist::{self, Id};
 use super::pspfiles::{self, SosFile, TaFile};
-use super::ring14::{put, Answer};
+use super::ring14::{put, zero, Answer};
 use super::stage::{Ctx, Session, Stop, TaLoaded, need_pri, need_ring, psp_stop, read_file, stop};
 use crate::bo::PAGE;
 use crate::gpucore::fwload::FwSource;
@@ -37,6 +37,11 @@ fn load_ip_fw(s: &mut Session, hw: &mut dyn Hw, id: Id, at: u64, size: u32, out:
     })?;
     out.push(format!("LOAD_IP_FW {id:?} type {} {size} bytes from mc {at:#x}: placed at {:#x}", id.fw_type(), a.resp.fw_addr));
     s.loaded.push((id, at, size, a.resp.fw_addr));
+    // Wave 46: the DMUB's program loaded anew makes its start due again (a DMUB this boot wrote never gets here:
+    // `dmubstage::before_fw`).
+    if id == Id::Dmcub {
+        s.dmub.reloaded();
+    }
     if id == Id::Smc {
         // The secure processor answered the load of the PMFW's firmware: a new PMFW runs, and what the one
         // before it was told, and owes, is gone. Only here: a load that failed or got no answer leaves it
@@ -53,6 +58,7 @@ fn load_ip_fw(s: &mut Session, hw: &mut dyn Hw, id: Id, at: u64, size: u32, out:
 
 /// `psp_load_non_psp_fw` (amdgpu_psp.c:3515-3593) up to RLC_G. The SMU's firmware goes first, always: Linux reloads
 /// it on a cold start of this card (`fwlist`).
+#[inline(never)]
 pub(super) fn fw(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, files: &mut dyn FwSource, out: &mut Vec<String>) -> Result<(), Stop> {
     if s.fw_done || !s.loaded.is_empty() {
         return Err(stop("Reihenfolge stimmt nicht", "fw ran for this ring (to its end, or it stopped after its first image): once per ring"));
@@ -61,12 +67,14 @@ pub(super) fn fw(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, files: &mut dyn FwSo
     super::sdmastage::before_fw(&s.sdma)?;
     super::messtage::before_fw(&s.mes)?;
     super::cpstage::before_fw(&s.cp)?;
+    super::dmubstage::before_fw(&s.dmub)?;
     let mut bytes = Vec::new();
     for (plain, _) in fwlist::FILES {
         bytes.push(read_file(files, fwlist::name_for(plain, c.facts.device, c.facts.revision))?);
     }
     let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
     let list = fwlist::list(&refs).map_err(|e| stop("eine Datei auf dem Stick passt nicht", format!("{e:?}")))?;
+    s.versions = fwlist::versions(&refs);
     let total: u64 = list.iter().map(|u| u64::from(u.size()).next_multiple_of(PAGE)).sum();
     need_ring(s)?;
     let (Some(bump), Some(l)) = (s.bump.as_mut(), s.layout.as_ref()) else { return Err(stop("zuerst den Befehlskanal anlegen", "no window")) };
@@ -97,6 +105,7 @@ pub(super) fn fw(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, files: &mut dyn FwSo
 /// `psp_rlc_autoload_start` (amdgpu_psp.c:3902-3915), right after RLC_G (:3581-3588). Whether the autoload came
 /// through is GFX's question (`gfx_v12_0_wait_for_rlc_autoload_complete`, the trace's section gc-boot), not this
 /// stage's: Linux's next access here is VCN's frame.
+#[inline(never)]
 pub(super) fn autoload(s: &mut Session, hw: &mut dyn Hw, out: &mut Vec<String>) -> Result<(), Stop> {
     if s.loaded.last().map(|l| l.0) != Some(Id::RlcG) || s.autoload {
         return Err(stop("Reihenfolge stimmt nicht", "autoload follows the image RLC_G, once per ring"));
@@ -108,6 +117,7 @@ pub(super) fn autoload(s: &mut Session, hw: &mut dyn Hw, out: &mut Vec<String>) 
 }
 
 /// The walk's images after RLC_G (their `AMDGPU_UCODE_ID` is higher): VCN, then the display's DMCUB.
+#[inline(never)]
 pub(super) fn fwrest(s: &mut Session, hw: &mut dyn Hw, out: &mut Vec<String>) -> Result<(), Stop> {
     if s.rest_done || s.loaded.last().map(|l| l.0) != Some(Id::RlcG) {
         return Err(stop("Reihenfolge stimmt nicht", "fwrest ran for this ring (to its end, or it stopped after an image): once per ring"));
@@ -175,15 +185,6 @@ impl RasFlags {
     }
 }
 
-fn zero(hw: &mut dyn Hw, mc: u64, bytes: usize) -> Result<(), Stop> {
-    // A `static`: a `const` of this size may be copied to the stack where it is used (as `ring14`'s zeros).
-    static Z: [u8; 4096] = [0; 4096];
-    for at in (0..bytes).step_by(Z.len()) {
-        put(hw, mc + at as u64, &Z[..Z.len().min(bytes - at)]).map_err(psp_stop)?;
-    }
-    Ok(())
-}
-
 /// `psp_ta_load` (amdgpu_psp.c:1836-1866): the application into the firmware buffer, then LOAD_TA or LOAD_ASD with
 /// the buffer, the length and the shared buffer (`psp_prep_ta_load_cmd_buf` :1777-1791).
 fn ta_load(s: &mut Session, hw: &mut dyn Hw, id: u32, app: &[u8], shared: (u64, u32), strict: bool) -> Result<Answer, Stop> {
@@ -201,6 +202,7 @@ fn ta_load(s: &mut Session, hw: &mut dyn Hw, id: u32, app: &[u8], shared: (u64, 
 /// Linux's to log and pass over, and so it is here (the line says so); the ASD and the register list are not
 /// optional. A file that lacks any of the five stops the stage before the first of them (Linux would skip it and
 /// send fewer commands than its own trace shows).
+#[inline(never)]
 pub(super) fn ta(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, files: &mut dyn FwSource, out: &mut Vec<String>) -> Result<(), Stop> {
     if s.ta_done || !s.tas.is_empty() {
         return Err(stop("Reihenfolge stimmt nicht", "ta ran for this ring (to its end, or it stopped after an application): once per ring"));
@@ -236,7 +238,7 @@ pub(super) fn ta(s: &mut Session, c: &Ctx, hw: &mut dyn Hw, files: &mut dyn FwSo
         let (_, range) = bump.alloc(u64::from(TA_SHARED_BYTES), PAGE).map_err(|e| stop("kein Platz im Speicher der Karte", format!("{e:?}")))?;
         let shared = l.mc(range.start);
         // Linux clears only RAS's struct (:2450) and leaves the rest as the memory was; here all of it is zero.
-        zero(hw, shared, TA_SHARED_BYTES as usize)?;
+        zero(hw, shared, u64::from(TA_SHARED_BYTES)).map_err(psp_stop)?;
         if name == "RAS" {
             let flags = RasFlags::of(c);
             put(hw, shared + 16, &flags.bytes()).map_err(psp_stop)?;

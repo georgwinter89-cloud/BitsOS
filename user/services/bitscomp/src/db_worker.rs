@@ -49,9 +49,9 @@ pub fn service(path: &Path, op: &str, args: Value) -> Result<Value, String> {
 
 /// Reads the access log of window `pid`'s program on a thread; it comes back as `Msg::Access`.
 pub fn prep(app: String, pid: i32, generation: u64, out: Sender<(u64, Msg)>) {
-    let _ = std::thread::Builder::new().name("bitscomp-db-prep".into()).spawn(move || {
+    crate::report::spawn("bitscomp-db-prep", move || {
         // Read here, on this machine; it goes into a question only when that is about what a program did.
-        let _ = out.send((generation, Msg::Access(access(&access_socket(), &app, pid))));
+        crate::report::receiver_may_be_gone(out.send((generation, Msg::Access(access(&access_socket(), &app, pid)))));
     });
 }
 
@@ -62,8 +62,11 @@ pub fn access(path: &Path, app: &str, pid: i32) -> Option<String> {
     if !path.exists() {
         return None;
     }
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned()).filter(|_| pid > 0);
-    let r = service(path, "summary", json!({"since_s": 600, "app": exe.as_deref().unwrap_or(app)})).ok()?;
+    let exe = u32::try_from(pid).ok().filter(|p| *p > 0).and_then(crate::report::text::exe_of);
+    // A log that is there but does not answer leaves the question without it, as before; that is said once.
+    let r = service(path, "summary", json!({"since_s": 600, "app": exe.as_deref().unwrap_or(app)}))
+        .map_err(|e| crate::report::failed("db.access_failed", &path.to_string_lossy(), &e))
+        .ok()?;
     access_lines(&r)
 }
 
@@ -113,6 +116,19 @@ mod tests {
 
     #[test]
     fn a_missing_access_log_is_no_access_log() {
+        let c = crate::report::tests::capture();
         assert_eq!(access(Path::new("/nonexistent/access.sock"), "brave", 0), None);
+        assert!(crate::report::tests::lines(&c).is_empty(), "no log: quiet");
+    }
+
+    #[test]
+    fn an_access_log_that_does_not_answer_is_left_out_and_said() {
+        let c = crate::report::tests::capture();
+        let p = std::env::temp_dir().join(format!("bitscomp-db-access-{}", std::process::id()));
+        std::fs::write(&p, "no socket").unwrap();
+        assert_eq!(access(&p, "brave", 0), None, "the question goes without it, as before");
+        let said = crate::report::tests::lines(&c);
+        assert!(said.len() == 1 && said[0].starts_with("bitscomp db.access_failed path="), "{said:?}");
+        let _ = std::fs::remove_file(&p);
     }
 }

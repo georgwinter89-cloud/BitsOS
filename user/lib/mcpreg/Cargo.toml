@@ -6,6 +6,8 @@ description = "MC-6: register MCP tools with the BitsOS kernel over /run/bitsos/
 publish = false
 
 [dependencies]
+# mcp-wire: the JSON string escaper the kernel's MCP answers with (no dependencies).
+mcp-wire = { path = "../../../crates/mcp-wire" }
 
 [[bin]]
 name = "mcp-fakesvc"

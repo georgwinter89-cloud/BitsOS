@@ -2,15 +2,21 @@
 # slow
 # time-limit: 1500
 # NW-4: the MCP lifeline on the real kernel stack, on both QEMU cards (virtio-net, then igb), each driven by MSI-X.
-# Boot A (normal boot, token, -smp 4, QMP): the MCP reserve under pressure (the guest's ktest nw.reserve.pressure
-# holds 1,000 connections to a host sink and refuses all socket memory; MCP still takes 3 side by side and answers
+# One boot per card (normal boot, -smp 4, QMP; MCP is bitsmcp over TLS, the test image's key): bitsmcp's reserve
+# under pressure (W67 MR: the guest's ktest nw.reserve.pressure holds 1,000 connections to a host sink and refuses
+# all socket memory; bitsmcp's listener, which set TCP_BITSOS_RESERVE, still takes 3 side by side and answers
 # `log`, three rounds), a CPU busy 20 s without yielding (ktest nw.busy.spin) while `log` keeps being answered,
 # then the cable out 10 s (QMP set_link off/on): DHCP asks again at link-up and MCP comes back by itself.
-# Boot B (mcp_conns=3): V1's mcp-http-test.mjs transport cases (status codes, 1-byte writes, LF, keep-alive,
-# pipelining, Connection: close, HTTP/1.0, side by side, knock/evict, 408, idle close).
 # Every boot must show the card on MSI-X and the stack in interrupt mode, and no Error line from net.
+# bitsmcp's HTTP transport cases are its host tests (user/services/bitsmcp/tests/wire.rs).
+# proves: bitsmcp keeps answering under socket memory pressure (its listener's reserve, shown in net_info's kept line), while a CPU spins without yielding, and comes back by itself after a pulled cable, on MSI-X on both cards
+# run: gate
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/nw-50-lifeline}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -40,7 +46,7 @@ wait_line() { # $1 = pattern, $2 = file, $3 = seconds
 }
 boot() { # $1 = name, $2 = card, $3 = log, $4 = extra config; one retry after a firmware stall
     NAME="$1"
-    cargo xtask image --name "$1" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;net_test_sink=$SINK$4"
+    mcp_image --name "$1" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;net_test_sink=$SINK$4"
     for attempt in 1 2; do
         rm -f "$RUN_DIR/qmp.sock" "$3"
         cargo xtask qemu --name "$1" --net "$2" --smp 4 --hostfwd "$FWD:8765" --timeout 600 --serial-log "$3" -- \
@@ -76,19 +82,12 @@ for card in $CARDS; do
     grep -a "ktest\.\(reserve\|busy\)\|iface.link\|dhcp\.\(restart\|lease\)\|card.irq_mode\|poll_mode\|msi.alloc\|tcp.listen.*8765" "$LOG" || true
     common_checks "$LOG" "$card"
     grep -aq "ktest.reserve_pressure_ready conns=1000" "$LOG" || red "$card: no reserve pressure"
+    grep -aq "tcp.listen ip=0.0.0.0 port=8765 .*private_only=true reserve=true" "$LOG" || red "$card: bitsmcp's listener not private with the reserve"
     grep -aq "net iface.link_down" "$LOG" || red "$card: link down not seen"
     grep -aq "net dhcp.restart" "$LOG" || red "$card: DHCP did not ask again at link-up"
     # Same network behind the cable: the same address comes back as a renewal of the kept lease.
     sed -n '/net dhcp.restart/,$p' "$LOG" | grep -aq "net dhcp.\(lease\|renewed\)" || red "$card: no lease after the cable came back"
-    grep -aq "tcp.listen ip=0.0.0.0 port=8765 .*private_only=true reserve=true" "$LOG" || red "$card: MCP listener not private with reserve"
-
-    echo "== $card: transport cases"
-    LOG="$RUN_DIR/$card-b.log"
-    boot "nw-trans-$card" "$card" "$LOG" ";mcp_conns=3"
-    python3 -I "$HERE/lifeline.py" transport "$FWD" "$TOKEN"
-    stop_own
-    common_checks "$LOG" "$card"
 done
 # TS-1: this test ends the boot (or answers over MCP), so it prints no `KTEST ok` on the serial line: the ledger reads it here.
 printf 'KTEST ok nw.reserve.pressure (over MCP)\nKTEST ok nw.busy.spin (over MCP)\n' >> "$RUN_DIR/ledger.txt"
-echo "nw lifeline: green ($CARDS: MSI-X, reserve under pressure, busy CPU, cable 10 s, transport cases)"
+echo "nw lifeline: green ($CARDS: MSI-X, reserve under pressure, busy CPU, cable 10 s)"

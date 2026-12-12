@@ -7,7 +7,8 @@
 //! objects and the out-syncobjs come after `GpuDevice::submit` answered Ok.
 
 use crate::ctx::{self, GpuCtx};
-use crate::bo_list::{bo_list_create, bo_list_entries, copy_in, rec};
+use crate::bo_list::{bo_list_create, bo_list_entries, rec};
+use crate::user_alloc::{copy_in, kmalloc_array, reserve, Alloc};
 use crate::dispatch::Ctx;
 use crate::entity::CtxEntity;
 use crate::fence::Fence;
@@ -23,6 +24,9 @@ use alloc::vec::Vec;
 use linux::errno::*;
 use linux::ab::errno_more::ECANCELED;
 use vfs::Errno;
+
+/// Linux's `struct amdgpu_cs_post_dep` on x86-64 (amdgpu_cs.h:43): two pointers and a u64.
+const POST_DEP: u64 = 24;
 
 /// `amdgpu_cs_ib_packet_size_max_dw` (linux-7.3.1/drivers/gpu/drm/amd/amdgpu/amdgpu_cs.c:49-62): the IB packets of
 /// GFX, compute, SDMA and VPE have a 20-bit size field; the multimedia rings take up to 0x7FFFF0 dwords. The IP
@@ -151,13 +155,14 @@ impl Parser<'_> {
     /// `amdgpu_cs_pass1` (:175): the chunk array and every chunk's data from the program, the first look.
     fn pass1(&mut self, a: &drm_amdgpu_cs_in) -> Result<(), Errno> {
         let n = a.num_chunks as u64;
-        let ptrs = copy_in(self.ctx, a.chunks, n * 8)?;
-        self.chunks.try_reserve_exact(n as usize).map_err(|_| ENOMEM)?;
+        // memdup_array_user (:191): kmalloc's 4 MiB, so at most 512 Ki chunks; their data is kvmalloc's (:220).
+        let ptrs = copy_in(self.ctx, a.chunks, n * 8, Alloc::Kmalloc)?;
+        reserve(&mut self.chunks, n as usize)?;
         for i in 0..n as usize {
             let at = u64::from_le_bytes(ptrs[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
-            let h = copy_in(self.ctx, at, drm_amdgpu_cs_chunk::SIZE as u64)?;
+            let h = copy_in(self.ctx, at, drm_amdgpu_cs_chunk::SIZE as u64, Alloc::Kmalloc)?;
             let h = rec::<drm_amdgpu_cs_chunk>(&h, 0);
-            let data = copy_in(self.ctx, h.chunk_data, h.length_dw as u64 * 4)?;
+            let data = copy_in(self.ctx, h.chunk_data, h.length_dw as u64 * 4, Alloc::Kvmalloc)?;
             let size = data.len();
             match h.chunk_id {
                 AMDGPU_CHUNK_ID_IB => {
@@ -322,14 +327,16 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// `amdgpu_cs_p2_syncobj_out`/`_timeline_signal` (:491/:525): one such chunk per CS (EINVAL for a second, even
-    /// after an empty one); every handle must exist (EINVAL).
+    /// `amdgpu_cs_p2_syncobj_out`/`_timeline_signal` (:528/:561): one such chunk per CS (EINVAL for a second, even
+    /// after an empty one); room for all (`kmalloc_objs`, ENOMEM past kmalloc's limit) before any handle is looked
+    /// up; every handle must exist (EINVAL).
     fn post_deps(&mut self, n: usize, at: impl Fn(usize) -> (u32, u64)) -> Result<(), Errno> {
         if self.post.is_some() {
             return Err(EINVAL);
         }
+        kmalloc_array(n as u64, POST_DEP)?;
         let mut v = Vec::new();
-        v.try_reserve_exact(n).map_err(|_| ENOMEM)?;
+        reserve(&mut v, n)?;
         for i in 0..n {
             let (h, point) = at(i);
             let obj = self.ctx.file.syncobj(h).ok_or(EINVAL)?;

@@ -32,13 +32,14 @@ pub enum Class {
     /// Everything else below `\BITSOS2\`.
     Free,
     /// `\BITSOS2\home\` and everything below it: written like `Free`, but owned by the desktop user 1000:1000
-    /// with 0700/0600 (YT-2: Cobalt's profile, bitscomp's session).
+    /// with 0700/0600 (YT-2: Brave's tar profile, bitscomp's session).
     Home,
     /// `\BITSOS2\mcp\` and everything below it (INT-W17, MC-8b CR 3): written like `Free`, but shown root's
     /// with 0700/0600, so only root reads the MCP service's TLS key, its pairings and the installer's grants.
     /// `\BITSOS2\settings\` too (INT-CL3T, CL-S CR 1): settingsd's files hold the AI providers' keys in clear.
     /// `\BITSOS2\data.img` too (GP-START): all of /data, and unwritten clusters of the stick's past.
     /// `\BITSOS2\UPDATE\` too (UPDATE): where the update service looks for versions (SOURCE.TXT, a test CA).
+    /// `\BITSOS2\auth\` too (STB): the sudo password's hash (bitsinstall `auth`), readable by root only.
     Private,
 }
 
@@ -90,7 +91,7 @@ pub fn child_class(parent: Class, name: &[u8], alias: &[u8]) -> Class {
                 Class::Crash
             } else if is(name, alias, b"HOME") {
                 Class::Home
-            } else if is(name, alias, b"MCP") || is(name, alias, b"SETTINGS") || is(name, alias, b"UPDATE") || data_image(name) {
+            } else if is(name, alias, b"MCP") || is(name, alias, b"SETTINGS") || is(name, alias, b"UPDATE") || is(name, alias, b"AUTH") || data_image(name) {
                 Class::Private
             } else if is(name, alias, b"CONFIG.TXT") {
                 Class::Config
@@ -206,9 +207,10 @@ pub fn with_keyboard_line<R>(key: &str, value: &str, f: impl FnOnce() -> R) -> R
     r
 }
 
-/// MC-10: guarded keys whose value may not even go: dropping `mcp=service` would bring back the kernel's
-/// plain-HTTP server (`mcp=kernel`, the token alone opens everything), which is Georg's rescue setting to write
-/// on the stick himself, never a program's.
+/// MC-10, W65-8: guarded keys whose value may not even go: `mcp=service` is the one line that switches remote
+/// access on (bitsmcp with TLS and pairing; the kernel's own plain server is gone since wave 65). Dropping it
+/// from afar would shut the desk out until someone writes it again at the machine: that is Georg's to do on the
+/// stick himself, never a program's.
 pub const FIXED_KEYS: &[&str] = &["mcp"];
 
 /// CONFIG.TXT names whose values the file tools never show (the kernel's `config::is_secret`, WL-4 CR 4).
@@ -285,8 +287,9 @@ pub fn unredact_config(old: &[u8], new: &[u8]) -> Vec<u8> {
 pub const CONFIG_MAX: u64 = 1 << 20;
 
 /// The guarded lines of a CONFIG.TXT text (key lower case, value trimmed), sorted: every line that might be one
-/// of the keys, read more loosely than the parsers do (case, a BOM), so nothing slips past as "not a key".
-fn guarded_lines(text: &[u8]) -> Vec<(String, String)> {
+/// of the keys, read more loosely than the parsers do (case, a BOM), so nothing slips past as "not a key". MCP's
+/// file tools ask it too.
+pub fn guarded_lines(text: &[u8]) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = text
         .split(|&b| b == b'\n')
         .filter_map(|l| {
@@ -419,6 +422,9 @@ mod tests {
         assert_eq!(child_class(Class::Bitsos2, b"UPDATE", b"UPDATE"), Class::Private, "UPDATE: the token's folder");
         assert_eq!(child_class(Class::Bitsos2, b"x", b"UPDATE"), Class::Private, "by alias");
         assert_eq!(child_class(Class::Private, b"TOKEN", b"TOKEN"), Class::Private, "inherited");
+        assert_eq!(child_class(Class::Bitsos2, b"auth", b"AUTH"), Class::Private, "STB: the sudo password's folder");
+        assert_eq!(child_class(Class::Private, b"shadow", b"SHADOW"), Class::Private, "inherited");
+        assert_eq!(child_class(Class::Free, b"auth", b"AUTH"), Class::Free, "only directly below BITSOS2");
         assert_eq!(child_class(Class::Bitsos2, b"updates", b"UPDATES"), Class::Free, "another name");
     }
 
@@ -463,14 +469,15 @@ mod tests {
         assert_eq!(config_guard(b"x=1\n", "\u{feff}stick_write=on\n".as_bytes()), Err(String::from("stick_write")));
     }
 
-    /// MC-10: `mcp` and `mcp_confirmer` are guarded; `mcp` cannot even be dropped (the rescue `mcp=kernel` is
-    /// Georg's to write on the stick), `mcp_confirmer=test` can (the safe side).
+    /// MC-10: `mcp` and `mcp_confirmer` are guarded; `mcp` cannot even be dropped (switching remote access off is
+    /// Georg's to do on the stick), `mcp_confirmer=test` can (the safe side). The retired values `kernel` and
+    /// `both` are a change like any other.
     #[test]
     fn mcp_keys_are_guarded() {
         let k = |s: &str| Err(String::from(s));
         assert_eq!(config_guard(b"screen=1\n", b"mcp=service\n"), k("mcp"));
         assert_eq!(config_guard(b"mcp=service\n", b"mcp=kernel\n"), k("mcp"));
-        assert_eq!(config_guard(b"mcp=service\n", b""), k("mcp"), "dropping it would bring the token-only server back");
+        assert_eq!(config_guard(b"mcp=service\n", b""), k("mcp"), "dropping it would switch remote access off from afar");
         assert_eq!(config_guard(b"mcp=service\n", b"MCP = service\nmcp=both\n"), k("mcp"));
         assert!(config_guard(b"mcp=service\n", b"mcp=service\nscreen=2\n").is_ok());
         assert_eq!(config_guard(b"", b"mcp_confirmer=test\n"), k("mcp_confirmer"));

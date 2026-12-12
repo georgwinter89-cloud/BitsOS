@@ -24,7 +24,7 @@
 use crate::cred::{Cap, capable};
 use crate::group::{Group, Ids};
 use crate::task::{self, Thread};
-use crate::{Process, SpawnError, make_image};
+use crate::{Exe, Process, Resources, SpawnError, make_image};
 use alloc::sync::Arc;
 use hal::entry::UserContext;
 use uapi::ab::clone::*;
@@ -57,6 +57,16 @@ pub struct CloneArgs {
     /// (V2 honours one: the innermost level).
     pub set_tid: Option<i32>,
     pub set_tid_count: u64,
+}
+
+/// A fork past the RLIMIT_NPROC check takes the creator's PF_NPROC_EXCEEDED mark away, whether the rest of it
+/// succeeds or not (kernel/fork.c:2194), after the child copied it (`dup_task_struct` :2143; `TaskPrctl::inherit`).
+struct NprocMarkGoes<'a>(&'a Thread);
+
+impl Drop for NprocMarkGoes<'_> {
+    fn drop(&mut self) {
+        self.0.prctl().set_nproc_exceeded(false);
+    }
 }
 
 fn refuse(p: &Process, flags: u64, what: &'static str) -> Errno {
@@ -152,6 +162,7 @@ pub fn clone(p: &Arc<Process>, t: &Arc<Thread>, ctx: &UserContext, a: &CloneArgs
         klog::event!(Info, "proc", "clone.nproc", pid = p.pid, uid = cred.uid);
         return Err(EAGAIN);
     }
+    let _mark = NprocMarkGoes(t);
     // SX-2 (`copy_creds`, `copy_namespaces`): the child's credentials (a new user namespace first) and set;
     // a thread keeps the group's.
     let (child_cred, child_set) = if a.flags & CLONE_THREAD != 0 {
@@ -170,11 +181,12 @@ pub fn clone(p: &Arc<Process>, t: &Arc<Thread>, ctx: &UserContext, a: &CloneArgs
     // AB-10a (`copy_thread`): the caller's selectors and TLS slots; CLONE_SETTLS from 64-bit code gives FS 0.
     let segs = hal::entry::segs::snapshot(a.flags & CLONE_SETTLS != 0);
     let settid = if a.flags & CLONE_CHILD_SETTID != 0 { a.child_tid } else { 0 };
+    let start = task::Start { ctx: cctx, fpu, segs: Some(segs), child_settid: settid, attrs_from: t.kthread() };
     if a.flags & CLONE_THREAD != 0 {
-        return new_thread(p, t, a, want, cctx, (fpu, segs), settid);
+        return new_thread(p, t, a, want, start);
     }
     let set = child_set.unwrap_or_else(|| p.nsset());
-    new_process(p, t, a, want, cctx, (fpu, segs), settid, child_cred, set)
+    new_process(p, t, a, want, start, child_cred, set)
 }
 
 /// clone3's set_tid as Linux's `alloc_pid` checks it for the child's pid namespace `ns`: no more entries than
@@ -216,10 +228,7 @@ fn child_alt_stack(t: &Thread, flags: u64) -> crate::signal::AltStack {
     if flags & CLONE_VM != 0 && flags & CLONE_VFORK == 0 { crate::signal::AltStack::DISABLED } else { t.alt_stack() }
 }
 
-/// The creator's vector registers and segment state, for the child's first instruction.
-type Inherit = (Option<hal::xsave::RegDump>, hal::entry::segs::Snapshot);
-
-fn new_thread(p: &Arc<Process>, t: &Thread, a: &CloneArgs, want: Option<u32>, cctx: UserContext, (fpu, segs): Inherit, settid: u64) -> Result<u32, Errno> {
+fn new_thread(p: &Arc<Process>, t: &Thread, a: &CloneArgs, want: Option<u32>, start: task::Start) -> Result<u32, Errno> {
     let in_init = p.pid_ns.is_init();
     let tid = match want {
         Some(w) if in_init && (crate::find(w).is_some() || task::find_thread(w).is_some()) => return Err(EEXIST),
@@ -258,7 +267,7 @@ fn new_thread(p: &Arc<Process>, t: &Thread, a: &CloneArgs, want: Option<u32>, cc
         let _ = p.mm.copy_to_user(a.parent_tid, &vtid.to_le_bytes());
     }
     let held = th.clone();
-    if let Err(e) = task::start(p, th, cctx, fpu, Some(segs), settid, t.kthread(), Some(t)) {
+    if let Err(e) = task::start(p, th, start, Some(t)) {
         if let Some(fd) = pidfd {
             p.fds.unreserve(fd);
         }
@@ -288,12 +297,11 @@ fn reserve_pidfd(p: &Process, child: &Process, uaddr: u64) -> Result<usize, Errn
     Ok(fd)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn new_process(p: &Arc<Process>, t: &Arc<Thread>, a: &CloneArgs, want: Option<u32>, cctx: UserContext, (fpu, segs): Inherit, settid: u64, cred: Arc<crate::cred::Cred>, set: Arc<crate::ns::set::NsSet>) -> Result<u32, Errno> {
+fn new_process(p: &Arc<Process>, t: &Arc<Thread>, a: &CloneArgs, want: Option<u32>, start: task::Start, cred: Arc<crate::cred::Cred>, set: Arc<crate::ns::set::NsSet>) -> Result<u32, Errno> {
     let f = a.flags;
     let vm = f & CLONE_VM != 0;
     let vfork = f & CLONE_VFORK != 0;
-    // MM-5b's copy-on-write fork (ENOMEM also when the strict commit refuses the child's memory, as Linux).
+    // MM-5b's copy-on-write fork (ENOMEM also when the overcommit policy refuses a VMA of the child, as Linux's `dup_mmap`).
     let mm = if vm { p.mm.clone() } else { Arc::new(p.mm.fork().map_err(|_| ENOMEM)?) };
     // AB-10a: the LDT belongs to the address space (`ldt_dup_context` copies it on fork).
     let ldt = if vm { p.ldt.clone() } else { p.ldt.fork_copy().ok_or(ENOMEM)? };
@@ -335,13 +343,15 @@ fn new_process(p: &Arc<Process>, t: &Arc<Thread>, a: &CloneArgs, want: Option<u3
             g.set_ctty(ctty);
             // EINS-C: the assistant's tree goes with every child (CLONE_THREAD shares the group already).
             g.inherit_tree(p.group());
-            make_image(pid, name, path, argv, p.program, &cred, mm, fds, fs, ns, g, ldt, p.exec_user_ns.clone())
+            let r = Resources { mm, ldt, fds, fs, ns, exec_user_ns: p.exec_user_ns.clone() };
+            make_image(pid, Exe { name, path, argv, program: p.program, mcp: p.mcp }, &cred, r, g)
         },
         want,
         &child_pid_ns,
     )
     .map_err(|e| e.errno())?;
     child.group().set_image(&child);
+    crate::itimer::watch_cpu_limit(child.group());
     // SX-2: a pid namespace's init is SIGNAL_UNKILLABLE (`copy_process`: `is_child_reaper`).
     if child.is_ns_init() {
         child.signals.raw(|s| s.unkillable = true);
@@ -398,7 +408,7 @@ fn new_process(p: &Arc<Process>, t: &Arc<Thread>, a: &CloneArgs, want: Option<u3
     // (FS-15 AB-1): once running, the child may fault in pages on another CPU, and those belong to the session.
     vfs::preload::forked(p.pid, child.pid);
     vfs::access::forked(p.pid, p.uid, child.pid);
-    if let Err(e) = task::start(&child, th, cctx, fpu, Some(segs), settid, t.kthread(), None) {
+    if let Err(e) = task::start(&child, th, start, None) {
         klog::event!(Warn, "proc", "clone.no_thread", pid = p.pid, child = child.pid);
         if let Some(fd) = pidfd {
             p.fds.unreserve(fd);

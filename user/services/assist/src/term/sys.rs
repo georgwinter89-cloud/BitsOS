@@ -1,7 +1,8 @@
 //! The terminal itself: termios, the window size, waiting for a key; and a few words to the kernel about
-//! this process and the helper program it may start. The crate's only unsafe code (libc calls on file
-//! descriptors 0 and 1 with buffers owned here, and calls without any buffer).
-#![allow(unsafe_code)]
+//! this process and the helper program it may start. The crate's unsafe code besides the O_PATH open in
+//! tools/local/wire.rs (libc calls on file descriptors 0 and 1 with buffers owned here, and calls without any
+//! buffer).
+#![allow(unsafe_code, reason = "the console's libc calls: termios, window size, poll and read on fds 0 and 1, kill and prctl")]
 
 use super::Term;
 use std::io::Write;
@@ -114,16 +115,6 @@ pub fn raw() -> Restore {
     Restore(saved)
 }
 
-/// Lines as usual, but what is typed stays invisible (a key being entered).
-pub fn no_echo() -> Restore {
-    let saved = termios();
-    if let Some(mut t) = saved {
-        t.c_lflag &= !libc::ECHO;
-        apply(&t);
-    }
-    Restore(saved)
-}
-
 /// True when stdin has input within `ms` milliseconds (0: just look).
 pub fn wait_input(ms: i32) -> bool {
     let mut fds = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
@@ -160,6 +151,8 @@ impl Term for Console {
     }
     fn write(&mut self, bytes: &[u8]) {
         let mut out = std::io::stdout().lock();
+        // The screen itself: a terminal that is gone (EIO, EPIPE) ends the chat at its next key read, and there
+        // is no other place to say anything.
         let _ = out.write_all(bytes);
         let _ = out.flush();
     }

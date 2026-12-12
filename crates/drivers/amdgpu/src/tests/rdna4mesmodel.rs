@@ -147,7 +147,7 @@ fn only_the_kernels_queues_are_mapped_once_on_their_pipe_and_on_linuxs_mqd() {
     assert!(m.sys_write(at_bell, &0u32.to_le_bytes()));
     refused_with(send(up, &mut m, Pipe::Sched, api::add_legacy(&legacy)), "not the queue ADD_QUEUE names");
     let wrong_wptr = Legacy { wptr: legacy.wptr + 8, ..legacy };
-    let good = rdna4_core::mqd12::compute(&q0.prop(&up.place, 0));
+    let good = rdna4_core::mqd12::compute(&q0.prop(up, 0));
     let bytes: Vec<u8> = good.iter().flat_map(|w| w.to_le_bytes()).collect();
     assert!(m.sys_write(q0.mqd_sys, &bytes));
     refused_with(send(up, &mut m, Pipe::Sched, api::add_legacy(&wrong_wptr)), "the MQD polls");

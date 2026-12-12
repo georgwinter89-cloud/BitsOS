@@ -107,6 +107,15 @@ pub fn base(timeout_s: u32, grace_s: u32) -> u32 {
     if timeout_s.max(grace_s) + MARGIN > BASE || end(BASE) > crate::regs::MAX_SECONDS { 0 } else { BASE }
 }
 
+/// The count a crumb writes into the counter: its code in the crumb range, or without the range (`base` 0: the
+/// timeout or the grace reaches into it) the configuration's longest count, at least 241 s then (R-6 fixer). So
+/// every crumb of a shutdown or a Reload still bounds the time to the next one, and the jump's crumb the time to the
+/// next kernel's first serve; without the range it names no crumb (the next start reads none). `None`: an id
+/// without a slot (the counter keeps the crumb before).
+pub fn count(id: u16, base: u32, longest_s: u32) -> Option<u32> {
+    if base == 0 { Some(longest_s) } else { code(id, base) }
+}
+
 /// The id of a crumb (a stage's id is its number: 1..15 and the appended `LATE_STAGES`).
 pub fn id(stage: Stage, what: &str) -> u16 {
     if stage != Stage::Device {

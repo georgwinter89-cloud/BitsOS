@@ -151,12 +151,16 @@ fn send(tx: &Sender<Msg>, m: Msg) -> Result<(), Stop> {
     tx.send(m).map_err(|_| Stop::Gone)
 }
 
-/// One more request on an open connection; None: the connection is broken (no answer, not JSON).
-fn exchange(s: &mut UnixStream, rd: &mut BufReader<UnixStream>, req: &str) -> Option<Json> {
-    writeln!(s, "{req}").ok()?;
+/// One more request on an open connection; Err: the connection is broken (why: no answer, not JSON).
+fn exchange(s: &mut UnixStream, rd: &mut BufReader<UnixStream>, req: &str) -> Result<Json, String> {
+    writeln!(s, "{req}").map_err(|e| e.to_string())?;
     let mut line = String::new();
-    rd.read_line(&mut line).ok().filter(|n| *n > 0)?;
-    Json::parse(line.trim()).ok()
+    match rd.read_line(&mut line) {
+        Ok(0) => return Err("closed".into()),
+        Ok(_) => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    Json::parse(line.trim()).map_err(|e| format!("not JSON: {e}"))
 }
 
 /// Every key: the `list`, then (WY-9) one `describe` per key on the same connection for its schema, unless the
@@ -164,8 +168,7 @@ fn exchange(s: &mut UnixStream, rd: &mut BufReader<UnixStream>, req: &str) -> Op
 fn all(socket: &str, tx: &Sender<Msg>) -> Result<(), Stop> {
     let mut s = connect(socket)?;
     let mut rd = BufReader::new(s.try_clone().map_err(|e| Stop::Failed(e.to_string()))?);
-    let j = exchange(&mut s, &mut rd, r#"{"op":"list","prefix":""}"#)
-        .ok_or_else(|| Stop::Failed("list: no answer".into()))?;
+    let j = exchange(&mut s, &mut rd, r#"{"op":"list","prefix":""}"#).map_err(|e| Stop::Failed(format!("list: no answer ({e})")))?;
     if j.get("ok").and_then(Json::as_bool) != Some(true) {
         return Err(Stop::Failed(format!("list refused: {j}")));
     }
@@ -185,8 +188,12 @@ fn all(socket: &str, tx: &Sender<Msg>) -> Result<(), Stop> {
         if spec.is_none() && open {
             let req = Json::obj(vec![("op", Json::str("describe")), ("key", Json::str(key))]).to_string();
             match exchange(&mut s, &mut rd, &req) {
-                Some(d) => spec = d.get("key").and_then(page_schema::spec_of).filter(|d| d.key == key),
-                None => open = false,
+                Ok(d) => spec = d.get("key").and_then(page_schema::spec_of).filter(|d| d.key == key),
+                // The keys left get the rows that only show their value (counted below).
+                Err(e) => {
+                    crate::report::warn("settings.describe_failed", &format!("key={key} err={}", svcevents::q(&e)));
+                    open = false;
+                }
             }
         }
         if spec.is_none() {
@@ -219,6 +226,7 @@ fn session(socket: &str, tx: &Sender<Msg>) -> Result<(), Stop> {
         .then(|| status.get("dir").and_then(Json::as_str).map(String::from))
         .flatten();
     send(tx, Msg::Place(place))?;
+    let not_json = crate::report::Latch::new();
     loop {
         line.clear();
         match rd.read_line(&mut line) {
@@ -226,7 +234,7 @@ fn session(socket: &str, tx: &Sender<Msg>) -> Result<(), Stop> {
             Err(e) => return Err(Stop::Failed(format!("watch: {e}"))),
             Ok(_) => {}
         }
-        match event(&line) {
+        match event(&line, &not_json) {
             Event::Changed(k, v) => {
                 if let Some(own) = stored(&line) {
                     send(tx, Msg::Stored(k.clone(), own))?;
@@ -250,9 +258,17 @@ enum Event {
     Other,
 }
 
-/// One line of the watch stream.
-fn event(line: &str) -> Event {
-    let Ok(j) = Json::parse(line.trim()) else { return Event::Other };
+/// One line of the watch stream. Lines that are no JSON are said once through `not_json`, the watch's own, until
+/// one is JSON again (every line of the stream comes here).
+fn event(line: &str, not_json: &crate::report::Latch) -> Event {
+    let j = match Json::parse(line.trim()) {
+        Ok(j) => j,
+        Err(e) => {
+            not_json.fail("", "settings.watch_not_json", || format!("err={}", svcevents::q(&e.to_string())));
+            return Event::Other;
+        }
+    };
+    not_json.works("");
     match j.get("event").and_then(Json::as_str) {
         Some("changed") => match j.get("key").and_then(Json::as_str) {
             Some(k) if !k.is_empty() => Event::Changed(k.into(), j.get("value").and_then(shown)),
@@ -303,8 +319,18 @@ mod tests {
 
     #[test]
     fn garbled_watch_lines_are_skipped() {
+        let c = crate::report::tests::capture();
+        let latch = crate::report::Latch::new();
+        let event = |l: &str| event(l, &latch);
         assert_eq!(event("not json at all"), Event::Other);
         assert_eq!(event(""), Event::Other);
+        let said = crate::report::tests::lines(&c);
+        assert_eq!(said.len(), 1, "lines that are no JSON are said once: {said:?}");
+        assert_eq!(event("{\"event\":\"other\"}"), Event::Other, "JSON again");
+        assert_eq!(event("garbled again"), Event::Other);
+        let said = crate::report::tests::lines(&c);
+        assert_eq!(said.len(), 2, "and again after a line that was JSON: {said:?}");
+        assert!(said.iter().all(|l| l.starts_with("bitscomp settings.watch_not_json err=")), "{said:?}");
         assert_eq!(event("{\"event\":\"changed\"}"), Event::Other, "no key");
         assert_eq!(event("{\"event\":\"changed\",\"key\":7,\"value\":\"x\"}"), Event::Other, "a key that is no string");
         assert_eq!(event("{\"event\":\"changed\",\"key\":\"\",\"value\":\"x\"}"), Event::Other);
@@ -450,6 +476,6 @@ mod tests {
         let (mut a, _b) = UnixStream::pair().unwrap();
         a.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
         let mut rd = BufReader::new(a.try_clone().unwrap());
-        assert!(exchange(&mut a, &mut rd, r#"{"op":"describe","key":"zz.a"}"#).is_none());
+        assert!(exchange(&mut a, &mut rd, r#"{"op":"describe","key":"zz.a"}"#).is_err());
     }
 }

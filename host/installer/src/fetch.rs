@@ -5,7 +5,7 @@
 //! matched.
 
 use crate::manifest::{self, Asset};
-use crate::sha;
+use crate::{sha, ui};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -81,7 +81,8 @@ pub fn download(url: &str, to: &Path) -> Result<(), String> {
     let mut st = run(part.exists())?;
     // 33: the server will not resume; 416 arrives as 22 when the part is already longer than the file.
     if !st.success() && part.exists() && matches!(st.code(), Some(33 | 22)) {
-        let _ = std::fs::remove_file(&part);
+        // curl without -C writes the file whole anyway.
+        ui::discard(&part);
         st = run(false)?;
     }
     if !st.success() {
@@ -91,8 +92,9 @@ pub fn download(url: &str, to: &Path) -> Result<(), String> {
 }
 
 /// A file with this size (None: any) and SHA-256 (None: any).
+/// A file that is not there, or cannot be looked at (noted), does not match: it is fetched again.
 fn matches(p: &Path, size: Option<u64>, sha256: Option<&str>) -> Result<bool, String> {
-    let Ok(m) = std::fs::metadata(p) else { return Ok(false) };
+    let Some(m) = ui::report_absent(std::fs::metadata(p), || format!("cannot look at {}", p.display())) else { return Ok(false) };
     if size.is_some_and(|s| s != m.len()) {
         return Ok(false);
     }
@@ -119,7 +121,7 @@ impl Fetcher {
                 if !(self.offline && p.is_file()) {
                     self.refuse_offline(manifest::FILE)?;
                     // Always fresh: a cached manifest of a release that was replaced would only be refused.
-                    let _ = std::fs::remove_file(&p);
+                    ui::discard(&p);
                     download(url, &p)?;
                 }
                 p
@@ -142,13 +144,13 @@ impl Fetcher {
         let p = self.cache.join(&a.name);
         if !matches(&p, Some(a.size), Some(&a.sha256))? {
             self.refuse_offline(&a.name)?;
-            let _ = std::fs::remove_file(&p);
+            ui::discard(&p);
             println!("downloading {} ({} MB)", a.name, a.size >> 20);
             download(url, &p)?;
         }
         if let Err(e) = manifest::verify_asset(&p, a) {
             // A damaged download is not resumed next time; the next run fetches it whole.
-            let _ = std::fs::remove_file(&p);
+            ui::discard(&p);
             return Err(e);
         }
         Ok(p)
@@ -171,7 +173,7 @@ impl Fetcher {
         println!("downloading {url}");
         download(url, &p)?;
         if !matches(&p, size, sha256)? {
-            let _ = std::fs::remove_file(&p);
+            ui::discard(&p);
             return Err(format!("{url}: the download is not the pinned file (size or SHA-256 differ)"));
         }
         Ok(p)
@@ -205,6 +207,24 @@ mod tests {
         // A cached file that does not match is not used.
         std::fs::write(f.cache.join(&a.name), b"syz").unwrap();
         assert!(f.asset(&a, url).unwrap_err().contains("offline"));
+        let _ = std::fs::remove_dir_all(&f.cache);
+    }
+
+    /// Outcome 3: an old manifest that cannot be taken away is noted; the download then fails as it always did.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_file_that_stays_is_noted() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(std::process::Command::new("curl").arg("--version").output().is_ok_and(|o| o.status.success()), "curl is not on PATH (install curl)");
+        let mut f = fetcher("stale");
+        f.offline = false;
+        std::fs::write(f.cache.join(manifest::FILE), b"{}").unwrap();
+        std::fs::set_permissions(&f.cache, std::fs::Permissions::from_mode(0o500)).unwrap();
+        crate::ui::take_notes();
+        // Port 1 of this host: refused at once, no network reached.
+        assert!(f.manifest("https://127.0.0.1:1/m.json").unwrap_err().starts_with("download failed"));
+        assert!(crate::ui::take_notes().iter().any(|n| n.contains("cannot remove") && n.contains(manifest::FILE)));
+        std::fs::set_permissions(&f.cache, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&f.cache);
     }
 

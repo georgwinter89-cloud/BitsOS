@@ -3,6 +3,10 @@
 # (test CAs made with the openssl CLI, HTTPS on 127.0.0.1:28540, HTTP on 28541), runs every line of
 # user/tools/fetch/tests/cases.txt and checks the exit code and what is left on disk, then stdout output, the
 # system CA bundle refusing the test server, and progress lines. The ul.fetch.cases ktest runs the same table on V2.
+# proves: fetch on Linux passes every case of its table (exit code, files left, output), refuses the test server with the system CA bundle, and prints progress
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -eu
 BITSOS_ROOT="${BITSOS_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 cd "$BITSOS_ROOT"

@@ -1,6 +1,6 @@
 //! In-kernel test of UPDATE's install node (Safe: only `status`, nothing written; the Mini-PC runs it over MCP):
 //! - `rb.install.update_node_access`: root in the kernel reads `status`; a root process MCP's run started
-//!   (`proc::MCP_PROGRAM`, here `/bin/bitsupdate status`) is refused at open, as bitsdisk's node refuses it.
+//!   (`Process::mcp`, set by a start with `proc::MCP_PROGRAM`; here `/bin/bitsupdate status`) is refused at open, as bitsdisk's node refuses it.
 
 use super::update_node::OPEN_REFUSED;
 use alloc::format;

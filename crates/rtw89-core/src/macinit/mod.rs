@@ -179,20 +179,12 @@ impl MacState {
         }
     }
     /// What happened since the last call, oldest first (WL-4 drains this into klog after
-    /// every call; past the log's cap the oldest go, see `events_dropped`)
+    /// every call; past the log's cap the oldest go, counted in `EventLog::dropped`)
     pub fn take_events(&mut self) -> Vec<MacEvent> {
         self.events.take()
     }
     pub fn events(&self) -> &[MacEvent] {
         self.events.as_slice()
-    }
-    /// Events lost to the cap so far (never reset)
-    pub fn events_dropped(&self) -> u64 {
-        self.events.dropped()
-    }
-    /// How many undrained events are kept (default [`crate::events::DEFAULT_EVENT_CAP`])
-    pub fn set_event_cap(&mut self, cap: usize) {
-        self.events.set_cap(cap);
     }
     /// The events as the JS driver's log lines
     pub fn event_lines(&self) -> Vec<String> {

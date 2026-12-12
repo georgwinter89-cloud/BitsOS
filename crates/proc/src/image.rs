@@ -8,8 +8,11 @@
 //! into anonymous memory, event `proc image.copied`); an image in memory (ktests, MCP `run` with `elf_b64`) is
 //! copied. A dynamic program's interpreter (PT_INTERP) is loaded the same way, top-down below the mmap base;
 //! the thread starts at the interpreter's entry, AT_BASE is its load bias.
+//!
+//! W53 AS: the mmap base, the stack top, a dynamic PIE's base, the break and the strings' alignment are
+//! Linux's random ones (`aslr`), or Linux's fixed ones under ADDR_NO_RANDOMIZE or randomize_va_space 0.
 
-use crate::{SpawnError, STACK_TOP, elf, load, stack};
+use crate::{SpawnError, aslr, elf, load, stack};
 use alloc::vec::Vec;
 use mm::linux::{MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE};
 use mm::{AddressSpace, Prot, VmaKind};
@@ -97,22 +100,32 @@ pub(crate) struct Loaded {
     pub info: crate::procinfo::ImageInfo,
 }
 
+/// The strings a new program's stack carries: AT_EXECFN's name, the arguments and the environment.
+pub(crate) struct Strings<'a> {
+    pub(crate) execfn: &'a [u8],
+    pub(crate) argv: &'a [&'a [u8]],
+    pub(crate) envp: &'a [&'a [u8]],
+}
+
 /// Maps the program (and its interpreter) and builds a stack of `stack_size` bytes in `mm` (empty, not yet
-/// used by anyone).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn load(mm: &AddressSpace, prog: &Image<'_>, interp: Option<&Image<'_>>, stack_size: u64, execfn: &[u8], argv: &[&[u8]], envp: &[&[u8]], cred: &crate::cred::Cred) -> Result<Loaded, SpawnError> {
+/// used by anyone), with the layout `ex` decided.
+pub(crate) fn load(mm: &AddressSpace, prog: &Image<'_>, interp: Option<&Image<'_>>, stack_size: u64, strings: &Strings<'_>, cred: &crate::cred::Cred, secure: bool, ex: &aslr::Exec) -> Result<Loaded, SpawnError> {
     let nomem = |_| SpawnError::NoMemory;
-    let limit = STACK_TOP - stack_size - STACK_GAP;
-    let plan = load::plan(prog.elf, mm::MMAP_TOP, limit).map_err(SpawnError::NotExecutable)?;
+    let mut draw = aslr::Pool::new();
+    let lay = aslr::layout(ex, &mut draw);
+    // Before the first mapping: the program, its interpreter and the vDSO all go below it.
+    mm.set_mmap_top(lay.mmap_top);
+    let limit = lay.stack_end - stack_size - STACK_GAP;
+    let plan = load::plan(prog.elf, lay.mmap_top, limit, lay.dyn_base).map_err(SpawnError::NotExecutable)?;
     place(mm, &prog.src, &plan)?;
     let iplan = match interp {
         None => None,
         Some(i) => {
             // An interpreter is a static-PIE for the planner: top-down below the mmap base, or below the program
             // when the program sits up there itself (`load_elf_interp` maps it where mmap finds room).
-            let mut ip = load::plan(i.elf, mm::MMAP_TOP, limit).map_err(SpawnError::NotExecutable)?;
+            let mut ip = load::plan(i.elf, lay.mmap_top, limit, lay.dyn_base).map_err(SpawnError::NotExecutable)?;
             if ip.start < plan.end && plan.start < ip.end {
-                ip = load::plan(i.elf, plan.start, limit).map_err(SpawnError::NotExecutable)?;
+                ip = load::plan(i.elf, plan.start, limit, lay.dyn_base).map_err(SpawnError::NotExecutable)?;
                 if ip.start < plan.end && plan.start < ip.end {
                     return Err(SpawnError::NotExecutable("interpreter overlaps the program"));
                 }
@@ -121,17 +134,18 @@ pub(crate) fn load(mm: &AddressSpace, prog: &Image<'_>, interp: Option<&Image<'_
             Some(ip)
         }
     };
-    mm.init_brk(plan.brk);
+    mm.init_brk(aslr::brk_start(ex, plan.brk, load::moves_brk(prog.elf), &mut draw));
     let stack_prot = Prot { read: true, write: true, exec: prog.elf.exec_stack };
-    mm.map_fixed(STACK_TOP - stack_size, stack_size, stack_prot, VmaKind::Stack).map_err(nomem)?;
+    mm.map_fixed(lay.stack_end - stack_size, stack_size, stack_prot, VmaKind::Stack).map_err(nomem)?;
 
     let mut rnd = [0u8; 16];
     crate::random_bytes(&mut rnd);
     let interp_base = iplan.as_ref().map_or(0, |p| p.bias);
     // AB-14: [vvar] and [vdso] after the program and its interpreter (Linux's ARCH_SETUP_ADDITIONAL_PAGES).
     let vdso = crate::vdso::map_into(mm);
-    let aux = auxv(prog.elf, &plan, interp_base, vdso, cred);
-    let img = stack::build(STACK_TOP, stack_size, argv, envp, execfn, rnd, &aux).map_err(|e| match e {
+    let aux = auxv(prog.elf, &plan, interp_base, vdso, cred, secure);
+    let align = |sp: u64| aslr::align_stack(sp, ex.randomize, &mut draw);
+    let img = stack::build(lay.stack_end, stack_size, strings.argv, strings.envp, strings.execfn, align, rnd, &aux).map_err(|e| match e {
         stack::StackError::TooBig => SpawnError::TooBig,
         stack::StackError::NoMemory => SpawnError::NoMemory,
     })?;
@@ -231,7 +245,7 @@ pub fn min_sigstack_size() -> u64 {
 /// AT_MINSIGSTKSZ; then `create_elf_tables`). Not there: AT_RSEQ_* (rseq is ENOSYS, AB-8's decision),
 /// AT_BASE_PLATFORM (x86 has none). `interp_base` is AT_BASE (0 without an interpreter), `vdso` the image's
 /// address.
-pub(crate) fn auxv(elf: &elf::Elf, plan: &load::Plan, interp_base: u64, vdso: Option<u64>, cred: &crate::cred::Cred) -> Vec<(u64, stack::AuxVal)> {
+pub(crate) fn auxv(elf: &elf::Elf, plan: &load::Plan, interp_base: u64, vdso: Option<u64>, cred: &crate::cred::Cred, secure: bool) -> Vec<(u64, stack::AuxVal)> {
     use stack::AuxVal::*;
     use uapi::auxv::*;
     let mut v = Vec::new();
@@ -249,13 +263,13 @@ pub(crate) fn auxv(elf: &elf::Elf, plan: &load::Plan, interp_base: u64, vdso: Op
         (AT_BASE, Value(interp_base)),
         (AT_FLAGS, Value(0)),
         (AT_ENTRY, Value(plan.entry)),
-        // AB-13: the ids after execve (`create_elf_tables`); AT_SECURE as `cap_bprm_creds_from_file` sets
-        // `secureexec` without set-id files: the effective ids differ from the real ones.
+        // AB-13: the ids after execve (`create_elf_tables`); AT_SECURE is `bprm->secureexec`
+        // (`cap_bprm_creds_from_file`, `Cred::for_exec`).
         (AT_UID, Value(cred.uid as u64)),
         (AT_EUID, Value(cred.euid as u64)),
         (AT_GID, Value(cred.gid as u64)),
         (AT_EGID, Value(cred.egid as u64)),
-        (AT_SECURE, Value((cred.euid != cred.uid || cred.egid != cred.gid) as u64)),
+        (AT_SECURE, Value(secure as u64)),
         (AT_RANDOM, Random),
         // HWCAP2_FSGSBASE only when the entry code keeps what wrfsbase/wrgsbase write (AB-1).
         (AT_HWCAP2, Value(if hal::entry::user_fsgsbase() { HWCAP2_FSGSBASE } else { 0 })),

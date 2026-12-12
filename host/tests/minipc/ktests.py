@@ -37,8 +37,9 @@ RAN = os.path.join(HERE, "ran.txt")
 LEVEL_KEY = "kernel.loglevel"
 TEST_LEVEL = "info"
 NORMAL_LEVEL = "error"  # Georg 27.10.: the Mini-PC normally runs at "Nur Fehler"
-# dp.*, in.*, the screen tools: the tests that want the screen and the input; the bare run needs no other.
-BARE_FILTER = "contract.console_ramframe,dp.,in.,ul.tools.,gx.flip.,gx.mode."
+# dp.*, in.*, the screen tools: the tests that want the screen and the input; waiter_first, whose time is judged on
+# real hardware with the desktop stopped (Georg 27.11.2026); the bare run needs no other.
+BARE_FILTER = "contract.console_ramframe,dp.,in.,ul.tools.,gx.flip.,gx.mode.,mm.migrate.waiter_first"
 ENV = {"PATH": "/bin:/usr/bin:/boot/BITSOS2/bin", "XDG_RUNTIME_DIR": "/run/user/1000"}
 BARE_PROBE = "dp.display.handover"
 REFUSED_OK = ("Audible:", "WithGeorg:", "wlan:", "changes the picture:")

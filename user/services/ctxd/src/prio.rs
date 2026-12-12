@@ -81,14 +81,14 @@ impl Quiet {
     }
 }
 
-/// The scheduling policy of a thread of this process as /proc shows it (field 41 of `stat`), for tests.
-pub fn policy_of(tid: u32) -> Option<u32> {
-    let s = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
-    s.get(s.rfind(')')? + 2..)?.split(' ').nth(38)?.parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
+    /// The scheduling policy of a thread of this process as /proc shows it (field 41 of `stat`).
+    fn policy_of(tid: u32) -> Option<u32> {
+        let s = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
+        s.get(s.rfind(')')? + 2..)?.split(' ').nth(38)?.parse().ok()
+    }
+
     #[test]
     fn the_machine_s_idle_share_is_readable() {
         assert!(super::idle_share().is_some_and(|s| (0.0..=1.0).contains(&s)));
@@ -99,7 +99,7 @@ mod tests {
         let child_policy = super::in_background(|| {
             std::thread::spawn(|| {
                 let tid = std::fs::read_link("/proc/thread-self").ok()?;
-                super::policy_of(tid.file_name()?.to_str()?.parse().ok()?)
+                policy_of(tid.file_name()?.to_str()?.parse().ok()?)
             })
             .join()
             .ok()
@@ -107,6 +107,6 @@ mod tests {
         });
         assert_eq!(child_policy, Some(usys::SCHED_IDLE as u32));
         let tid: u32 = std::fs::read_link("/proc/thread-self").unwrap().file_name().unwrap().to_str().unwrap().parse().unwrap();
-        assert_eq!(super::policy_of(tid), Some(0), "the caller's own thread stays normal");
+        assert_eq!(policy_of(tid), Some(0), "the caller's own thread stays normal");
     }
 }

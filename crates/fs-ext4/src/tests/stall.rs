@@ -3,12 +3,11 @@
 //! everything else must finish before it opens. Before FS-STALL the commit flushed under `ext4.vol` and all of
 //! them waited for the gate.
 
+use super::gate::*;
 use super::util::*;
 use crate::dev::{Dev, MemDev};
 use crate::mount;
-use std::string::String;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{format, vec};
@@ -58,32 +57,13 @@ impl Dev for Gate {
     }
 }
 
-/// Opens the gate when the test ends, also on a failed assert (the blocked threads would hang the run).
-struct Opener(Arc<Gate>);
-
-impl Drop for Opener {
-    fn drop(&mut self) {
-        self.0.shut.store(false, Ordering::Release);
+impl Gated for Gate {
+    fn shut(&self) -> &AtomicBool {
+        &self.shut
     }
-}
-
-fn wait_inside(g: &Gate, n: u32) {
-    for _ in 0..10_000 {
-        if g.inside.load(Ordering::Acquire) >= n {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
+    fn inside(&self) -> &AtomicU32 {
+        &self.inside
     }
-    panic!("no fsync reached the device flush");
-}
-
-/// Runs `f` on a thread of its own; its answer within `limit`, or the name of what is stuck.
-fn bounded<T: Send + 'static>(what: &str, limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    rx.recv_timeout(limit).map_err(|_| format!("{what} waited for the fsync's device flush"))
 }
 
 fn gated(s: &Scratch) -> (Arc<Gate>, Arc<vfs::MountNs>, Arc<crate::Volume>) {

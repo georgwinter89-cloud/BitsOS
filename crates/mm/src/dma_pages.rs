@@ -18,17 +18,17 @@
 //! under the address-space mutex "mm.as" is fine (it sleeps, its waiters answer shootdowns).
 //!
 //! Limits (Georg's rule: dynamic, no fixed number): all pinned pages together may take `share` percent of the
-//! managed RAM (default 50 %, Linux's TTM default `ttm_pages_limit` = half of RAM,
+//! managed RAM (50 %, Linux's TTM default `ttm_pages_limit` = half of RAM,
 //! linux-7.3.1/drivers/gpu/drm/ttm/ttm_device.c:90-91, which amdgpu uses as GTT size, amdgpu_ttm.c:2188), measured
 //! again when a request is refused (managed memory grows after boot). A `PinOwner` (a GPU client, a udmabuf
-//! creator) can bind its own share on top, so one program cannot pin all of it. Every pinned page is charged
-//! to the strict commit as well (V2-PLAN R2): it is RAM the system can no longer promise to programs. A refusal
+//! creator) can bind its own share on top, so one program cannot pin all of it. Pinned pages are not counted in
+//! `Committed_AS` (Linux never charges TTM's pool pages, and GEM's shmem objects are VM_NORESERVE). A refusal
 //! is ENOMEM (Linux `ttm_global_swapout` / `account_locked_vm`, mm/util.c:517).
 //!
 //! Counters: `stats()` (pinned pages, limit, objects, device pins) for meminfo-like reports; the `mm.dmapages.*`
 //! metrics; per program the device pages mapped show as device memory in its stats (aspace `Class::Device`).
 
-use crate::commit::{self, Budget};
+use crate::commit::Budget;
 use crate::dma::DmaCache;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -46,12 +46,11 @@ klog::counter!(RETYPED, "mm.dmapages.retyped_pages");
 klog::counter!(LIMIT_REFUSED, "mm.dmapages.limit_refused");
 klog::counter!(PINS, "mm.dmapages.device_pins");
 
-/// Default share of the managed RAM all pinned pages may take, in percent (TTM's half of RAM).
-pub const DEFAULT_SHARE: u64 = 50;
+/// The share of the managed RAM all pinned pages may take, in percent (TTM's half of RAM).
+const SHARE: u64 = 50;
 
 /// Pinned pages system-wide.
 static PINNED: Budget = Budget::new();
-static SHARE: AtomicU64 = AtomicU64::new(DEFAULT_SHARE);
 /// Managed RAM in bytes last measured (0: not yet).
 static TOTAL: AtomicU64 = AtomicU64::new(0);
 /// A limit in pages a test set (0: none); wins over the share.
@@ -86,23 +85,14 @@ pub fn limit() -> u64 {
     match TEST_LIMIT.load(Ordering::Relaxed) {
         0 => match total() {
             0 => u64::MAX,
-            t => limit_for(t, SHARE.load(Ordering::Relaxed)),
+            t => limit_for(t, SHARE),
         },
         l => l,
     }
 }
 
-/// Sets the system's share in percent (1..=100; a later CONFIG key). False: out of range, nothing changed.
-pub fn set_share(percent: u64) -> bool {
-    if !(1..=100).contains(&percent) {
-        return false;
-    }
-    SHARE.store(percent, Ordering::Relaxed);
-    klog::event!(Info, "mm", "dmapages.share", percent = percent, limit_pages = limit(); "pin limit for DMA pages changed");
-    true
-}
-
 /// Tests (QemuOnly): a pin limit in pages, None = the share again.
+/// Ktest seam: used by the ktests of proc and drm.
 pub fn set_test_limit(pages: Option<u64>) {
     TEST_LIMIT.store(pages.unwrap_or(0), Ordering::Relaxed);
 }
@@ -148,13 +138,13 @@ fn charge_system(n: u64) -> bool {
 /// the system's limit.
 pub struct PinOwner {
     pinned: Budget,
-    share: AtomicU64,
+    share: u64,
 }
 
 impl PinOwner {
     /// An owner that may pin `share` percent (1..=100, clamped) of the managed RAM.
     pub fn new(share: u64) -> Arc<PinOwner> {
-        Arc::new(PinOwner { pinned: Budget::new(), share: AtomicU64::new(share.clamp(1, 100)) })
+        Arc::new(PinOwner { pinned: Budget::new(), share: share.clamp(1, 100) })
     }
     pub fn pinned(&self) -> u64 {
         self.pinned.committed()
@@ -163,11 +153,8 @@ impl PinOwner {
     pub fn limit(&self) -> u64 {
         match total() {
             0 => u64::MAX,
-            t => limit_for(t, self.share.load(Ordering::Relaxed)),
+            t => limit_for(t, self.share),
         }
-    }
-    pub fn set_share(&self, share: u64) {
-        self.share.store(share.clamp(1, 100), Ordering::Relaxed);
     }
     fn charge(&self, n: u64) -> bool {
         self.pinned.charge(n, self.limit()) || (measure() > 0 && self.pinned.charge(n, self.limit()))
@@ -182,8 +169,6 @@ pub enum DmaPagesError {
     PinLimit,
     /// The owner's own share is used up.
     OwnerLimit,
-    /// The strict commit has no room for the pages.
-    Commit,
     /// No frames.
     NoMemory,
     /// The direct map could not take the WC/UC type.
@@ -223,7 +208,7 @@ impl DmaPagesOptions {
     pub fn dma32(self) -> Self {
         DmaPagesOptions { dma32: true, ..self }
     }
-    pub fn with_max_order(self, max_order: u32) -> Self {
+    pub(crate) fn with_max_order(self, max_order: u32) -> Self {
         DmaPagesOptions { max_order, ..self }
     }
 }
@@ -316,13 +301,8 @@ impl DmaPages {
                 w.pinned.uncharge(pages);
             }
         };
-        if !commit::charge(pages) {
-            undo(owner);
-            return Err(DmaPagesError::Commit);
-        }
         let zone = if o.dma32 { Zone::Dma32 } else { Zone::Normal };
         let runs = mm_core::dma_pages::alloc_runs(pages, o.max_order, zone, cache_type(o.cache)).map_err(|e| {
-            commit::uncharge(pages);
             undo(owner);
             match e {
                 DmaAllocError::BadRequest => DmaPagesError::Invalid,
@@ -441,7 +421,7 @@ impl DmaPages {
 impl Drop for DmaPages {
     fn drop(&mut self) {
         let retyped = self.runs().is_some_and(|r| r.retype_stats().pages > 0);
-        // Frames first (back to WB, to the allocator), then the charges: the commit never counts frames free
+        // Frames first (back to WB, to the allocator), then the charges: the pin budget never counts frames free
         // that are still taken.
         drop(self.runs.take());
         PAGES_OUT.add(self.pages);
@@ -449,7 +429,6 @@ impl Drop for DmaPages {
         if retyped {
             LIVE_RETYPED.fetch_sub(self.pages, Ordering::Relaxed);
         }
-        commit::uncharge(self.pages);
         if !PINNED.uncharge(self.pages) {
             klog::event!(Error, "mm", "dmapages.underflow", pages = self.pages; "pin budget went below zero (bug in MM)");
         }
@@ -511,7 +490,7 @@ mod tests {
     #[test]
     fn errors_map_to_linux_errno() {
         assert_eq!(DmaPagesError::Invalid.errno(), uapi::errno::EINVAL);
-        for e in [DmaPagesError::PinLimit, DmaPagesError::OwnerLimit, DmaPagesError::Commit, DmaPagesError::NoMemory, DmaPagesError::Unsupported] {
+        for e in [DmaPagesError::PinLimit, DmaPagesError::OwnerLimit, DmaPagesError::NoMemory, DmaPagesError::Unsupported] {
             assert_eq!(e.errno(), uapi::errno::ENOMEM);
         }
     }
@@ -519,9 +498,9 @@ mod tests {
     #[test]
     fn host_alloc_has_no_frames() {
         // Without a frame allocator nothing is taken and every charge is undone.
-        let before = (PINNED.committed(), commit::committed());
+        let before = (PINNED.committed(), crate::commit::committed());
         assert_eq!(DmaPages::alloc(0, DmaPagesOptions::default()).err(), Some(DmaPagesError::Invalid));
         assert_eq!(DmaPages::alloc(4, DmaPagesOptions::default()).err(), Some(DmaPagesError::NoMemory));
-        assert_eq!((PINNED.committed(), commit::committed()), before);
+        assert_eq!((PINNED.committed(), crate::commit::committed()), before);
     }
 }

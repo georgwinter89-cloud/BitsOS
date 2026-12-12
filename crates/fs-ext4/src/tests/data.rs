@@ -10,33 +10,11 @@ use crate::mount;
 use bitsvol::{Config, Pool, PoolHandle};
 use devmodel::block::{BlockDevice, BlockInfo, IoPriority};
 use devmodel::DevError;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::vec::Vec;
 use std::{format, vec};
 use vfs::abi::{O_CREAT, O_RDWR};
 use vfs::ops::Ctx;
-
-/// A pool image file on the host, read only.
-struct HostFile(std::fs::File, u64);
-
-impl BlockDevice for HostFile {
-    fn name(&self) -> &str {
-        "host"
-    }
-    fn info(&self) -> BlockInfo {
-        BlockInfo { block_size: 4096, blocks: self.1 / 4096, read_only: true, max_blocks_per_request: 256, supports_discard: false, has_volatile_cache: false }
-    }
-    fn read_blocks(&self, lba: u64, buf: &mut [u8], _p: IoPriority) -> Result<(), DevError> {
-        self.0.read_exact_at(buf, lba * 4096).map_err(|_| DevError::Io)
-    }
-    fn write_blocks(&self, _: u64, _: &[u8], _: bool, _: IoPriority) -> Result<(), DevError> {
-        Err(DevError::Refused)
-    }
-    fn flush(&self) -> Result<(), DevError> {
-        Ok(())
-    }
-}
 
 /// The bytes of volume "data" in the pool on `dev`.
 fn volume_bytes(dev: Arc<dyn BlockDevice>) -> Vec<u8> {
@@ -62,7 +40,7 @@ fn extract_volume() {
     let out = std::env::var("BITSVOL_OUT").expect("BITSVOL_OUT");
     let f = std::fs::File::open(&src).unwrap();
     let len = f.metadata().unwrap().len();
-    let bytes = volume_bytes(Arc::new(HostFile(f, len)));
+    let bytes = volume_bytes(Arc::new(HostFile { file: f, len, bs: 4096 }));
     std::fs::write(&out, &bytes).unwrap();
     std::println!("extracted {} bytes of volume data from {src}", bytes.len());
 }
@@ -115,8 +93,11 @@ fn pool_image_on_another_file_system_through_the_vfs() {
         let st = Ctx::kernel(&ns).stat(None, b"/data/home/1000", true).unwrap();
         assert_eq!((st.uid, st.gid, st.mode & 0o7777), (data::UID, data::UID, 0o700));
         assert_eq!(Ctx::kernel(&ns).stat(None, b"/data/appdata", true).unwrap().uid, data::UID);
+        person_writes_in_the_home_folders(&ns, "/data");
         let l = Ctx::kernel(&ns).stat(None, b"/data/leistung", true).unwrap();
         assert_eq!((l.uid, l.mode & 0o7777), (data::UID, 0o755), "the benchmark's folder is the desktop user's");
+        let w = Ctx::kernel(&ns).stat(None, b"/data/windows", true).unwrap();
+        assert_eq!((w.uid, w.mode & 0o7777), (data::UID, 0o700), "Wine's folder is the desktop user's, made by the kernel");
         profile_work(&ns);
         let sf = vfs::statfs::of(&ns.lookup("/data").unwrap().sb, false).unwrap();
         assert_eq!(sf.ftype, 0xEF53);
@@ -359,6 +340,23 @@ fn a_plain_ext4_image_mounts_as_a_loop_image() {
     assert!(m.disk.is_none() && m.handle.is_none());
     assert_eq!(ns.lookup_path(b"/d", true).unwrap().dentry.sb.source(), "/dev/loop0");
     assert_eq!(Ctx::kernel(&ns).stat(None, b"/d/home/1000", true).unwrap().uid, data::UID);
+}
+
+/// Build rule 11: the six folders the file view pins are the person's (uid 1000, 0755) and the person, not the
+/// kernel, makes and removes a file in each.
+fn person_writes_in_the_home_folders(ns: &vfs::MountNs, at: &str) {
+    let mut me = Ctx::kernel(ns);
+    me.cred = vfs::Cred { uid: data::UID, gid: data::UID };
+    me.umask = 0o022;
+    for rel in data::HOME_DIRS {
+        let dir = format!("{at}/{rel}");
+        let st = Ctx::kernel(ns).stat(None, dir.as_bytes(), true).unwrap();
+        assert_eq!((st.uid, st.gid, st.mode & 0o7777), (data::UID, data::UID, 0o755), "{dir}");
+        let f = format!("{dir}/probe.txt");
+        me.open(None, f.as_bytes(), O_RDWR | O_CREAT, 0o644).unwrap_or_else(|e| panic!("uid 1000 cannot write in {dir}: {e}"));
+        assert_eq!(Ctx::kernel(ns).stat(None, f.as_bytes(), true).unwrap().uid, data::UID);
+        me.unlink(None, f.as_bytes()).unwrap();
+    }
 }
 
 #[test]

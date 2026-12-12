@@ -10,7 +10,13 @@ for pixel (cargo test ... screendump_matches_model); an injected `poweroff` line
 machine stays up; a mouse move draws the pointer; at console_log info the request lines show and a half-typed
 command stays whole below them.
 monitor (test key ktest_init=off: no session holds the console, so the kernel monitor `bits>` reads it): `log level off` +
-clear leaves only the prompt; an injected `reboot` line is refused (R8c).
+clear leaves only the prompt. Wave 65: a boot without user space has no MCP (bitsmcp is a user program), so this half
+reads the kernel's events on the serial line and the screen as QEMU's screendump against the Rust model; that an
+injected `reboot` line is refused at the monitor (R8c) is the ktest in.console.injected_reboot_refused (the whole
+path: injected keys through the VT and the monitor thread, then the monitor.refused event).
+The shell half reaches bitsmcp over TLS (host/tests/lib/mcp_tls.py); MCP's own request lines are its `svc.call`.
+STB: before the root shell, the user's shell (uid 1000) checks sudo's time stamp per session and passwd
+(sudo_console.user_checks).
 Exit status 0 = green."""
 import http.client
 import json
@@ -19,6 +25,9 @@ import socket
 import subprocess
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 MODE, PORT, TOKEN, QMP_PATH, RUN_DIR, ROOT = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6]
 next_id = 0
@@ -72,7 +81,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=90)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=90)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "in3", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -200,11 +209,16 @@ def quiet_by_default(c, prompt, what):
     wait_screen(c, prompt.rstrip(), what, timeout=60)
     for _ in range(3):
         t = screen_text(c)
-    need("http.request" not in t, "no Info request lines on the quiet console", t)
-    need("http.request" in tool(c, "log", {"name": "http.request", "max": 5})[0], "the request lines are in the log")
+    need("svc.call" not in t, "no Info request lines on the quiet console", t)
+    need("svc.call" in tool(c, "log", {"name": "svc.call", "max": 5})[0], "the request lines are in the log")
 
 
 def shell(c, q):
+    screen, type_line = lambda: screen_text(c), lambda t: tool(c, "send_keys", {"text": t + "\n"})
+    alt_up = lambda: tool(c, "send_keys", {"keys": ["alt+up"]})  # noqa: E731
+    sudo_console.first_start(screen, type_line)
+    sudo_console.user_checks(screen, type_line, alt_up)
+    sudo_console.to_root(screen, type_line, alt_up)
     quiet_by_default(c, SHELL_PROMPT, "the console shell's prompt")
     # 1. A quiet, empty console: the shell sets the console's level through /sys/bitsos (the monitor's
     # `log level` is not reachable while the shell holds the console).
@@ -258,32 +272,56 @@ def shell(c, q):
         t = screen_text(c)
         lines = [l for l in t.split("\n") if l.strip()]
         last = lines[-1] if lines else ""
-        if "http.request" in t and last.rstrip() == SHELL_PROMPT + "echo half":
+        if "svc.call" in t and last.rstrip() == SHELL_PROMPT + "echo half":
             break
         time.sleep(0.3)
-    need("http.request" in t, "request lines show at console_log info", t)
+    need("svc.call" in t, "request lines show at console_log info", t)
     need(last.rstrip() == SHELL_PROMPT + "echo half", "the half-typed command stays whole below the log lines", t)
     q.type(" done\n")
     wait_screen(c, "\nhalf done", "the command typed on after the log lines runs whole")
     print("in console (shell): green")
 
 
-def monitor(c, q):
-    quiet_by_default(c, MONITOR_PROMPT, "the monitor's prompt (ktest_init=off)")
+def serial_wait(fixed, what, timeout):
+    log = os.path.join(RUN_DIR, "serial-monitor.log")
+    end = time.time() + timeout
+    while time.time() < end:
+        with open(log, "rb") as f:
+            if fixed.encode() in f.read():
+                print(f"ok: {what}")
+                return
+        time.sleep(0.3)
+    raise SystemExit(f"RED: {what}: no {fixed!r} in the serial log")
+
+
+def monitor(q):
+    serial_wait("console bootscreen.end reason=no-init", "no init: the boot screen gave the console to the monitor", 240)
+    time.sleep(2)
     q.type("log level off\n")
+    serial_wait("console log.level level=off was=warn source=monitor", "the monitor took `log level off` from the keyboard", 20)
     q.type("clear\n")
-    only_prompt(c, MONITOR_PROMPT, ["clear", "log level"])
-    # Injected input: the monitor's reboot is for the physical keyboard only (R8c).
-    tool(c, "send_keys", {"text": "reboot\n"})
-    wait_screen(c, "reboot: refused", "an injected reboot line is refused")
+    time.sleep(1)
+    # Only the prompt (the monitor's colour, monitor.rs PROMPT_ATTR) with the cursor after it, as the model draws it.
+    dump = screendump(q, "monitor.ppm")
+    expect = os.path.join(RUN_DIR, "monitor.expect")
+    with open(expect, "w", encoding="utf-8") as f:
+        f.write(f"noto {len(MONITOR_PROMPT)} 0\n")
+        f.write("10\t" + MONITOR_PROMPT + "\n")
+    env = dict(os.environ, BITSOS_SCREENDUMP=dump, BITSOS_SCREEN_EXPECT=expect)
+    r = subprocess.run(["cargo", "test", "-q", "-p", "console", "--lib", "screendump_matches_model", "--", "--ignored", "--nocapture"],
+                       cwd=ROOT, env=env, capture_output=True, text=True)
+    need(r.returncode == 0, "after clear the screen holds only the monitor's prompt (screendump = model)", r.stdout[-3000:] + r.stderr[-3000:])
     print("in console (monitor): green")
 
 
 def main():
+    if MODE == "monitor":
+        monitor(Qmp(QMP_PATH))
+        return
     c = connect(240)
     q = Qmp(QMP_PATH)
     time.sleep(2)
-    {"shell": shell, "monitor": monitor}[MODE](c, q)
+    shell(c, q)
 
 
 main()

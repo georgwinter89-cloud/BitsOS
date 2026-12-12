@@ -11,6 +11,9 @@
 //! - they share [`state::State`], locked for a few instructions at a time and never across a wait, and the
 //!   chats' files ([`chats`]).
 //!
+//! A program with its own window asks over its line, through bitscomp ([`program`]): the engine `assist --once`
+//! runs, no chat, no tools, nothing of the provider back.
+//!
 //! `answer` with yes lets a tool run, so only the session's compositor is served: everybody else gets
 //! `not_allowed` whatever they send. This mode never says yes to a tool by itself.
 //!
@@ -30,10 +33,12 @@ pub mod lines;
 pub mod ops;
 pub mod out;
 pub mod peer;
+pub mod program;
 pub mod proto;
 pub mod state;
 pub mod status;
 pub mod stream;
+pub mod unnamed;
 pub mod worker;
 
 use crate::settings::Settings;
@@ -95,6 +100,8 @@ pub struct Ctx {
     pub parts: Parts,
     pub state: state::State,
     pub store: chats::Store,
+    /// The questions of programs (`program`).
+    pub programs: program::Programs,
     /// Chat files that could not be read at the start.
     pub skipped: usize,
     clients: AtomicU64,
@@ -106,18 +113,18 @@ pub fn start(parts: Parts) -> std::io::Result<Arc<Ctx>> {
     let state = state::State::default();
     let (loaded, skipped) = store.load_all();
     for s in &skipped {
-        parts.events.emit(Level::Warn, "chat.skipped", &format!("file={} reason={}", events::q(&s.file), events::q(&s.why)));
+        parts.events.emit(Level::Warn, "serve.chat.skipped", &format!("file={} reason={}", events::q(&s.file), events::q(&s.why)));
     }
     // The newest sidebar chat is what a view of before K1 means.
     let newest = loaded.iter().filter(|l| l.meta.origin == crate::prompt::Origin::Sidebar).max_by_key(|l| l.meta.updated).map(|l| l.meta.id.clone());
-    parts.events.emit(Level::Info, "chats", &format!("loaded={} skipped={}", loaded.len(), skipped.len()));
+    parts.events.emit(Level::Info, "serve.chats", &format!("loaded={} skipped={}", loaded.len(), skipped.len()));
     for l in loaded {
         state.add(l.meta);
     }
     if let Some(n) = newest {
         state.set_default(&n);
     }
-    Ok(Arc::new(Ctx { parts, state, store, skipped: skipped.len(), clients: AtomicU64::new(0) }))
+    Ok(Arc::new(Ctx { parts, state, store, programs: program::Programs::default(), skipped: skipped.len(), clients: AtomicU64::new(0) }))
 }
 
 /// Serves `l` until the process ends: a thread per client (R1: as many as come).
@@ -128,11 +135,11 @@ pub fn serve(ctx: &Arc<Ctx>, l: &UnixListener) {
                 let n = ctx.clients.fetch_add(1, Ordering::Relaxed) + 1;
                 let c = ctx.clone();
                 if let Err(e) = std::thread::Builder::new().name("assist-client".into()).spawn(move || conn::client(&c, s, n)) {
-                    ctx.parts.events.emit(Level::Error, "client.thread", &format!("reason={}", events::q(&e.to_string())));
+                    ctx.parts.events.emit(Level::Error, "serve.client.thread", &format!("reason={}", events::q(&e.to_string())));
                 }
             }
             Err(e) => {
-                ctx.parts.events.emit(Level::Error, "accept.failed", &format!("reason={}", events::q(&e.to_string())));
+                ctx.parts.events.emit(Level::Error, "serve.accept.failed", &format!("reason={}", events::q(&e.to_string())));
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
@@ -144,13 +151,7 @@ pub fn serve(ctx: &Arc<Ctx>, l: &UnixListener) {
 /// assistant never causes it, its socket file is replaced); 2: the socket could not be made, or the world was
 /// named from outside on BitsOS.
 pub fn main(settings: Arc<dyn Settings + Send + Sync>, place: Place, listen: Option<&str>) -> i32 {
-    let uid = match usys::geteuid().ok().and_then(|u| u32::try_from(u).ok()) {
-        Some(u) => u,
-        None => {
-            eprintln!("assist serve: Der eigene Benutzer ließ sich nicht feststellen.");
-            return 2;
-        }
-    };
+    let uid = usys::geteuid().map(|u| u as u32).expect("geteuid cannot fail");
     if !peer::may_listen(&place) {
         eprintln!("assist serve: Auf BitsOS arbeitet dieser Dienst nur mit den Einstellungen, Zertifikaten und Werkzeugen des Systems (--socket, SETTINGS_SOCKET, SSL_CERT_FILE und TOOLS_SOCKET gelten hier nicht). Beendet.");
         return 2;
@@ -171,17 +172,18 @@ pub fn main(settings: Arc<dyn Settings + Send + Sync>, place: Place, listen: Opt
             return 2;
         }
     };
-    let events = Events::system();
-    events.emit(Level::Info, "start", &format!("socket={} uid={uid}", events::q(&path.to_string_lossy())));
+    let events = Events::system("assist");
+    crate::report::set(events.clone());
+    events.emit(Level::Info, "serve.start", &format!("socket={} uid={uid}", events::q(&path.to_string_lossy())));
     if let Some(p) = replaced {
-        events.emit(Level::Warn, "replaced", &format!("socket={} listener: {}", events::q(&path.to_string_lossy()), p.show()));
+        events.emit(Level::Warn, "serve.replaced", &format!("socket={} listener: {}", events::q(&path.to_string_lossy()), p.show()));
     }
     // A panic's own words can quote the text it tripped over (a provider's answer): the journal gets the
     // place alone.
     let ev = events.clone();
     std::panic::set_hook(Box::new(move |info| {
         let at = info.location().map_or_else(|| "?".to_string(), |l| format!("{}:{}", l.file(), l.line()));
-        ev.emit(Level::Error, "panic", &format!("at={}", events::q(&at)));
+        ev.emit(Level::Error, "serve.panic", &format!("at={}", events::q(&at)));
     }));
     let parts = Parts {
         settings,

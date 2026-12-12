@@ -101,9 +101,12 @@ fn frames_that_stay_keep_their_blocks_skipped_and_compaction_deferred() {
     assert_eq!(b.skip_hints(), 2);
     let s = b.compact_stats();
     assert_eq!((s.stall, s.fail, s.success), (1, 1, 0));
+    assert_eq!(s.deferred, 0);
     // Deferred once (Linux defer_shift 1: one attempt skipped), then the skip hints keep the scanner off.
     assert!(!b.compact_direct(9));
+    assert_eq!(b.compact_stats().deferred, 1, "the asker the deferral turned away is counted");
     assert!(!b.compact_direct(9));
+    assert_eq!(b.compact_stats().deferred, 1, "the next one ran");
     assert_eq!(c.calls(), 2, "deferred, then both pageblocks skipped");
     c.pinned.lock().unwrap().clear();
     b.reset_skip_hints();
@@ -253,6 +256,36 @@ fn kcompactd_work_makes_the_block_and_counts_as_daemon() {
     assert_eq!(s.daemon_migrate_scanned, s.migrate_scanned);
     assert!(s.migrate_scanned >= 4 * 512);
     assert_eq!(b.alloc(9, Zone::Normal, Kind::Other), Some(BASE + 3 * PB));
+}
+
+/// W63-7: kcompactd's success is no allocation (Linux `compaction_defer_reset(zone, order, false)`): it lets the
+/// order through again but keeps the shift, so the next failure turns three askers away (shift 2), not one.
+#[test]
+fn an_order_that_keeps_failing_steps_back_longer_after_a_daemon_success() {
+    let (b, c) = cached(4);
+    for i in 0..1024 {
+        c.pin(BASE + i * PAGE);
+    }
+    assert!(!b.kcompactd_work(9, &mut || {}), "every frame pinned");
+    assert!(!b.compact_direct(9));
+    assert_eq!(b.compact_stats().deferred, 1, "shift 1: one asker turned away");
+    c.pinned.lock().unwrap().clear();
+    b.reset_skip_hints();
+    assert!(b.kcompactd_work(9, &mut || {}), "the pins gone: kcompactd makes the block");
+    assert_eq!(b.alloc(9, Zone::Normal, Kind::Other), Some(BASE), "the block taken");
+    for i in 512..1024 {
+        c.pin(BASE + i * PAGE);
+    }
+    b.reset_skip_hints();
+    assert!(!b.kcompactd_work(9, &mut || {}), "no block again");
+    let d = b.compact_stats().deferred;
+    for _ in 0..3 {
+        assert!(!b.compact_direct(9));
+    }
+    assert_eq!(b.compact_stats().deferred, d + 3, "shift 2 after the second failure: three askers turned away");
+    assert!(!b.compact_direct(9));
+    assert_eq!(b.compact_stats().deferred, d + 3, "the fourth runs");
+    b.check().unwrap();
 }
 
 #[test]
@@ -409,4 +442,44 @@ fn compaction_racing_allocations_frees_and_kcompactd_keeps_the_frames_exact() {
     let s = b.compact_stats();
     assert!(direct > 0 && runs > 0 && s.migrate_scanned > 0, "direct {direct}, daemon {runs}, {s:?}");
     std::println!("racing compaction: {direct} direct runs, {runs} daemon rounds, {} dropped by compaction, {s:?}", c.dropped.load(Relaxed));
+}
+
+/// W63-7 (Linux defers after a run whose scanners met, `defer_compaction`): the lowest 32 pageblocks hold kernel
+/// frames with free frames between them (a heap that grew and shrank), the 168 above them clean cache. A run's
+/// scanners meet in the cache without a block (its targets would lie below the migrate scanner); BitsOS's last try
+/// from the zone's ends then reads the cache from the top until the free scanner's budget (`FREE_SCAN`, 128
+/// pageblocks) ends it, without a block either. The order is deferred all the same, for a direct asker and for
+/// kcompactd, so the next asker is turned away instead of reading the zone again.
+fn a_stopped_last_try_defers(daemon: bool, mib: u64) {
+    let (b, _c) = cached(mib);
+    for i in 0..32 * 512 {
+        retake(b, BASE + i * PAGE, 0, Kind::Heap);
+    }
+    for i in (0..32 * 512).step_by(2) {
+        b.free(BASE + i * PAGE, 0, Kind::Heap);
+    }
+    b.drain_all();
+    assert!(b.set_migrator(Box::leak(Box::new(super::compact_hints::Mover(b)))));
+    let mut tries = 0;
+    while b.compact_stats().deferred == 0 {
+        assert!(tries < 16, "the order was never deferred after {tries} runs: {:?}", b.compact_stats());
+        let made = if daemon { b.kcompactd_work(9, &mut || {}) } else { b.compact_direct(9) };
+        assert!(!made, "no target in reach: no block");
+        tries += 1;
+    }
+    assert!(b.compact_stats().moved == 0 && !b.has_free_block(9), "{:?}", b.compact_stats());
+    b.check().unwrap();
+}
+
+/// Direct compaction whose last try runs out of its scan budget without a free block still defers the next asker.
+#[test]
+fn a_direct_last_try_stopped_by_its_budget_defers() {
+    a_stopped_last_try_defers(false, 400);
+}
+
+/// kcompactd's last try that runs out of its scan budget without a free block still defers the next asker.
+#[test]
+fn a_kcompactd_last_try_stopped_by_its_budget_defers() {
+    // kcompactd's last try may read two passes (`PASS_SLICES` x `FREE_SCAN` frames each): the cache is larger.
+    a_stopped_last_try_defers(true, 4400);
 }

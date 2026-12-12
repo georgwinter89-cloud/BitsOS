@@ -2,8 +2,8 @@
 //! modes and the screen hand-over, the evdev nodes (MCP's injected keyboard: Safe, it is grabbed while the test
 //! types; fake devices: QemuOnly). All restore what they change, so they can run again in the same boot.
 
-use crate::evdev::{self, Caps, DeviceInfo, EV_KEY, EV_SYN, InputEvent, SYN_REPORT};
-use crate::evdevfs::{self, EVENT_SIZE, Handle, INJECT_KEYBOARD, ioc};
+use crate::evdev::{self, Caps, DeviceInfo, EV_KEY, EV_REL, EV_SYN, InputEvent, SYN_REPORT};
+use crate::evdevfs::{self, EVENT_SIZE, Handle, INJECT_KEYBOARD, INJECT_POINTER, ioc};
 use crate::keymap::code;
 use crate::termios::{Termios, cc, flag, ioc as tio};
 use crate::{Console, tty, vt};
@@ -84,15 +84,38 @@ pub fn stroke(mods: &[u16], key: u16) {
         inject(m, 0);
     }
 }
-/// Waits until the VT took everything pushed so far, and a little longer.
+/// Waits until the VT handled everything pushed so far. An empty queue is not enough (the input thread pops an
+/// event before it handles it), and a fixed time after it is no proof under a loaded host: one pointer step is
+/// pushed behind the events, and the VT takes its events in order and moves its pointer in every mode (K_OFF and
+/// KD_GRAPHICS too), so the step seen means everything before it was handled. The pointer is then stepped back
+/// and waited for, so a later test that reads it finds it where it was. Red only when the VT takes nothing for
+/// 5 s (`WAIT_NS`).
 pub fn settle() -> TestResult {
-    let end = time::now_ns() + WAIT_NS;
-    while vt::input_pending() > 0 {
-        kassert!(time::now_ns() < end, "the VT did not take the events within 5 s");
-        sched::sleep_ns(5_000_000);
+    let (x0, _, _) = vt::pointer().ok_or("no pointer")?;
+    let dx: i32 = if x0 == 0 { 1 } else { -1 };
+    pointer_step(dx, x0.wrapping_add_signed(dx))?;
+    pointer_step(-dx, x0)
+}
+
+/// Pushes one relative pointer step and waits until the VT's pointer is at x `want`.
+fn pointer_step(dx: i32, want: u32) -> TestResult {
+    let s = evdev::sink();
+    let t = time::now_ns();
+    s.push(InputEvent { time_ns: t, kind: EV_REL, code: 0, value: dx, device: INJECT_POINTER, injected: true });
+    s.push(InputEvent { time_ns: t, kind: EV_SYN, code: SYN_REPORT, value: 0, device: INJECT_POINTER, injected: true });
+    let (mut left, mut end) = (vt::input_pending(), time::now_ns() + WAIT_NS);
+    loop {
+        let (x, y, _) = vt::pointer().ok_or("no pointer")?;
+        if x == want {
+            return Ok(());
+        }
+        let now = vt::input_pending();
+        if now != left {
+            (left, end) = (now, time::now_ns() + WAIT_NS);
+        }
+        kassert!(time::now_ns() < end, "the VT took nothing for 5 s: {left} events wait, the pointer at {x},{y} (want x {want})");
+        sched::sleep_ns(1_000_000);
     }
-    sched::sleep_ns(50_000_000);
-    Ok(())
 }
 
 fn drain_tty() -> Vec<u8> {
@@ -341,10 +364,12 @@ fn paced_burst() -> TestResult {
         let mut dropped = 0;
         let mut reads = 0u64;
         let t0 = time::now_ns();
-        let end = t0 + 6 * WAIT_NS;
+        // Under a loaded host the whole burst may take long; red is only a reader that got nothing new for 5 s.
+        let mut end = t0 + WAIT_NS;
         let mut b = [0u8; EVENT_SIZE * 16];
         while got.len() < 2 * N {
-            kassert!(time::now_ns() < end, "only {} of {} key events within 30 s ({reads} reads)", got.len(), 2 * N);
+            kassert!(time::now_ns() < end, "only {} of {} key events, none new for 5 s ({reads} reads)", got.len(), 2 * N);
+            let had = got.len();
             let n = h.read(&mut b, true, &|| false).unwrap_or(0);
             for e in b[..n].chunks(EVENT_SIZE) {
                 let (kind, code, value) = (u16::from_le_bytes([e[16], e[17]]), u16::from_le_bytes([e[18], e[19]]), i32::from_le_bytes([e[20], e[21], e[22], e[23]]));
@@ -356,6 +381,9 @@ fn paced_burst() -> TestResult {
                 }
             }
             reads += 1;
+            if got.len() > had {
+                end = time::now_ns() + WAIT_NS;
+            }
             sched::sleep_ns(1_000_000);
         }
         let took = time::now_ns() - t0;
@@ -430,7 +458,27 @@ fn fake_device() -> TestResult {
         }
         let got = events(&h);
         kassert!(got.first().map(|e| (e.0, e.1)) == Some((EV_SYN, evdevfs::SYN_DROPPED)), "no SYN_DROPPED first: {:?}", got.first());
+        // A reader blocked in read (no slice looks again for it) is woken when its device goes (evdev_hangup).
+        let h = Arc::new(h);
+        let ended = Arc::new(core::sync::atomic::AtomicI64::new(0));
+        let (hr, e2) = (h.clone(), ended.clone());
+        let reader = sched::spawn("in4-evdev-gone", sched::Class::Normal, move || {
+            let r = hr.read(&mut [0u8; 24], false, &|| false);
+            // An error as its negative, a count plus one: 0 stays "not returned yet".
+            e2.store(r.map_or_else(|x| -x, |n| n as i64 + 1), core::sync::atomic::Ordering::Release);
+        })
+        .map_err(|e| format!("spawn: {e:?}"))?;
+        let end = time::now_ns() + WAIT_NS;
+        while sched::thread_stat(reader.id()).map_or(0, |s| s.nvcsw) == 0 {
+            kassert!(time::now_ns() < end, "the reader never blocked");
+            sched::sleep_ns(1_000_000);
+        }
+        sched::sleep_ns(50_000_000);
+        kassert!(ended.load(core::sync::atomic::Ordering::Acquire) == 0, "the reader returned before the device went");
         k.unregister(time::now_ns());
+        kassert!(reader.join_timeout(1_000_000_000), "a reader blocked in read was not woken when its device went");
+        let r = ended.load(core::sync::atomic::Ordering::Acquire);
+        kassert!(r == -ENODEV, "the blocked read answered {r}, not -ENODEV");
         evdevfs::sync();
         kassert!(vfs::root_ns().lookup(&path).is_err(), "{path} still there");
         kassert!(h.read(&mut [0u8; 24], true, &|| false) == Err(ENODEV));

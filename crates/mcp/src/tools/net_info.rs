@@ -144,6 +144,7 @@ mod tests {
             addr: Some((Ipv4([192, 168, 100, 113]), 24)),
             router: Some(Ipv4([192, 168, 100, 1])),
             dns: alloc::vec![Ipv4([192, 168, 100, 1])],
+            domain: None,
             lease_seq: Some(0),
             lease_expires_ns: Some(864_000_000_000_000),
             dhcp: true,

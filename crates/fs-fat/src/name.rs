@@ -73,6 +73,17 @@ const CP437: [char; 128] = [
     '≡', '±', '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
 ];
 
+/// One byte of an on-disk 8.3 name or label: ASCII as it is, bytes above it through code page 437.
+pub fn oem_char(b: u8) -> char {
+    if b < 0x80 { char::from(b) } else { CP437[(b - 0x80) as usize] }
+}
+
+/// `oem_char` as UTF-8.
+pub fn push_oem(out: &mut Vec<u8>, b: u8) {
+    let mut t = [0u8; 4];
+    out.extend_from_slice(oem_char(b).encode_utf8(&mut t).as_bytes());
+}
+
 /// NTRes bits Windows NT sets for an 8.3 name shown in lower case.
 pub const LOWER_BASE: u8 = 0x08;
 pub const LOWER_EXT: u8 = 0x10;
@@ -81,14 +92,7 @@ pub const LOWER_EXT: u8 = 0x10;
 /// above ASCII through code page 437.
 pub fn short_display(s: &Short, ntres: u8) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut push = |b: u8, lower: bool| {
-        if b < 0x80 {
-            out.push(if lower { b.to_ascii_lowercase() } else { b });
-        } else {
-            let mut t = [0u8; 4];
-            out.extend_from_slice(CP437[(b - 0x80) as usize].encode_utf8(&mut t).as_bytes());
-        }
-    };
+    let mut push = |b: u8, lower: bool| push_oem(&mut out, if lower { b.to_ascii_lowercase() } else { b });
     let base_len = s[..8].iter().rposition(|&b| b != b' ').map_or(0, |p| p + 1);
     for (i, &b) in s[..base_len].iter().enumerate() {
         push(if i == 0 && b == 0x05 { 0xE5 } else { b }, ntres & LOWER_BASE != 0);

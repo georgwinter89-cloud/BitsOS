@@ -11,6 +11,9 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 sys.dont_write_bytecode = True
 PORT, TOKEN, QMP_PATH, LOG, HTTP = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
@@ -67,7 +70,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=300)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=300)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "eins-d", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -202,9 +205,10 @@ def main():
     st, out, err = run(c, ["/bin/python3", "-c", "1"], ENV)
     need(not ok(st) and "nicht installiert" in out + err and "bits programm satz skripte" in out + err, "before the install: python3 says how it comes", f"{st}\n{out}{err}")
 
-    wait_serial(r"init: started the console shell", "the console shell", 120)
+    wait_serial(r"init: (started the console shell|first start: asking)", "the console shell", 120)
     q = Qmp(QMP_PATH)
-    q.type("\n")
+    # STB: the first start's answer, then root's console shell through Alt+Up and sudo (as before wave 64).
+    sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[1])
     q.type(f"sh {W}/go\n")
     end = time.time() + 1500
     while time.time() < end and read(c, f"{W}/out/done") is None:

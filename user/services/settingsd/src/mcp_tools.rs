@@ -14,9 +14,10 @@ pub const NAMES: [&str; 6] =
     ["settings_list", "settings_describe", "settings_get", "settings_set", "settings_undo", "settings_history"];
 
 const CONFIRM: &str = "Keys of safety class confirm need \"confirmed\": true; set it only after Georg agreed to \
-this change in the conversation. A secret (a provider's key) and the removal of an AI provider from ai.providers \
-are not changed through this tool, confirmed or not (not_confirmer): Georg does that himself on the settings \
-page \"KI\" or at the root console.";
+this change in the conversation. The AI's settings (ai.*) are never changed through this tool (not_desktop): only \
+Georg himself changes them on the settings page \"KI\". A stored secret is not changed through it either \
+(not_confirmer). The system settings (kernel.*, settings.history_keep, access.*, journal.*) change only with the \
+desk's full access (needs_root).";
 
 pub fn tools() -> Vec<Tool> {
     let t = |name: &str, desc: String, schema: &str, safety| {
@@ -86,12 +87,15 @@ pub fn is_change(name: &str) -> bool {
     matches!(name, "settings_set" | "settings_undo")
 }
 
-fn text_arg<'a>(args: &'a Json, name: &str, required: bool) -> Result<Option<&'a str>, String> {
+fn text_arg<'a>(args: &'a Json, name: &str) -> Result<Option<&'a str>, String> {
     match args.get(name) {
-        None | Some(Json::Null) if !required => Ok(None),
-        None | Some(Json::Null) => Err(format!("{name} missing")),
+        None | Some(Json::Null) => Ok(None),
         Some(v) => v.as_str().map(Some).ok_or_else(|| format!("{name}: want text")),
     }
+}
+
+fn need_text<'a>(args: &'a Json, name: &str) -> Result<&'a str, String> {
+    text_arg(args, name)?.ok_or_else(|| format!("{name} missing"))
 }
 
 fn count_arg(args: &Json, name: &str) -> Result<Option<u64>, String> {
@@ -116,14 +120,14 @@ pub fn request(name: &str, args: &Json) -> Result<SJson, String> {
     Ok(match name {
         "settings_list" => {
             count_arg(args, "limit")?;
-            with_opt(SJson::obj().with("op", "list"), "prefix", text_arg(args, "prefix", false)?)
+            with_opt(SJson::obj().with("op", "list"), "prefix", text_arg(args, "prefix")?)
         }
         "settings_describe" | "settings_get" => {
             let op = if name == "settings_get" { "get" } else { "describe" };
-            SJson::obj().with("op", op).with("key", text_arg(args, "key", true)?.unwrap_or_default())
+            SJson::obj().with("op", op).with("key", need_text(args, "key")?)
         }
         "settings_set" => {
-            let key = text_arg(args, "key", true)?.unwrap_or_default();
+            let key = need_text(args, "key")?;
             let value = match args.get("value") {
                 None | Some(Json::Null) => return Err("value missing".into()),
                 // mcpreg numbers are f64: beyond 2^53 a different integer than the one sent would be stored.
@@ -148,7 +152,7 @@ pub fn request(name: &str, args: &Json) -> Result<SJson, String> {
         "settings_history" => with_opt(
             with_n(SJson::obj().with("op", "history"), count_arg(args, "n")?),
             "prefix",
-            text_arg(args, "prefix", false)?,
+            text_arg(args, "prefix")?,
         ),
         other => return Err(format!("{other}: not a settingsd tool")),
     })
@@ -157,8 +161,10 @@ pub fn request(name: &str, args: &Json) -> Result<SJson, String> {
 /// Runs one call against the registry and turns settingsd's answer into the tool's answer. `local`: the call
 /// came from a program on this machine through the kernel's local tools socket (`mcpreg::Call::caller`), not
 /// from the network side; the journal says so (source `local` instead of `mcp`; MC-L change request 5b). The
-/// rules are the same for both: neither is a program settingsd can tell, so neither owns a secret.
-pub fn call(shared: &Shared, name: &str, args: &Json, local: bool) -> Reply {
+/// rules are the same for both: neither is a program settingsd can tell, so neither owns a secret. `full`: the
+/// kernel marked the call as the desk's full access (`mcpreg::Call::full_access`, MC-10), which counts as
+/// root's for the system settings (`rules.rs`).
+pub fn call(shared: &Shared, name: &str, args: &Json, local: bool, full: bool) -> Reply {
     let mut req = match request(name, args) {
         Ok(r) => r,
         Err(e) => return Reply::bad_argument(e),
@@ -168,7 +174,8 @@ pub fn call(shared: &Shared, name: &str, args: &Json, local: bool) -> Reply {
             *v = SJson::from("local");
         }
     }
-    let out = match proto::handle(shared, &crate::peer::INSIDE, &req.to_text()) {
+    let asker = if full { &crate::peer::GRANTED } else { &crate::peer::INSIDE };
+    let out = match proto::handle(shared, asker, &req.to_text()) {
         PReply::Line(l) => l,
         PReply::Watch(_) => return Reply::error("internal: a watch is not a tool"),
     };

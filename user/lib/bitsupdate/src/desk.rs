@@ -51,7 +51,9 @@ pub fn manifest2(version: &str, dir: &str, date: &str, min: Option<&str>) -> Res
             return Err(format!("tree {name}: its pieces are not 1 to {}", pieces.len()));
         }
         let paths: Vec<PathBuf> = pieces.into_values().collect();
-        let (hash, nfiles, dirs, bytes) = partsio::scan(&paths).map_err(|e| format!("tree {name}: {e}"))?;
+        // The desk's own pieces, made by update-release a step before: their size is what this scan finds out, and
+        // no stranger's bytes are in them.
+        let (hash, nfiles, dirs, bytes) = partsio::scan(&paths, u64::MAX).map_err(|e| format!("tree {name}: {e}"))?;
         let mut entries = Vec::new();
         for (i, p) in paths.iter().enumerate() {
             let asset = manifest::piece_asset(&name, &hash, i + 1);
@@ -94,7 +96,7 @@ pub fn verify2(key: &[u8; 32], d: &Path, m1: &Manifest) -> Result<String, String
         for e in &t.pieces {
             check(e, &e.name)?;
         }
-        let got = partsio::scan(&t.pieces.iter().map(|e| d.join(&e.name)).collect::<Vec<_>>())?;
+        let got = partsio::scan(&t.pieces.iter().map(|e| d.join(&e.name)).collect::<Vec<_>>(), bitspkg::repo::unpack::bound(t.bytes))?;
         if got != (t.hash.clone(), t.files, t.dirs, t.bytes) {
             return Err(format!("tree {}: its pieces unpack to something else than MANIFEST2 says", t.name));
         }

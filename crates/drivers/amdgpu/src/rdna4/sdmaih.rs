@@ -90,6 +90,13 @@ pub fn read(ih: &mut IhUp, card: &mut dyn Card, n: &NbRegs) -> [Pass; 2] {
     ih.reader.process(&mut StageIh { card, n, sys })
 }
 
+/// `read` with every entry the reader took handed to `hook` (wave 46: the fake card's stand-in for the IH thread,
+/// `jobfake`).
+pub fn read_with(ih: &mut IhUp, card: &mut dyn Card, n: &NbRegs, hook: &mut super::ihring::Hook<'_>) -> [Pass; 2] {
+    let sys = ih.place.sys;
+    ih.reader.process_with(&mut StageIh { card, n, sys }, hook)
+}
+
 /// Traps of engine `i`'s queue 0 that arrived through the reader (`sdma_v7_0_process_trap_irq` :1544-1571).
 pub fn traps(ih: &IhUp, i: u32) -> u64 {
     ih.reader.taken(sdma7::CLIENT_GFX, sdma7::SRC_TRAP, sdma7::trap_ring_id(i))

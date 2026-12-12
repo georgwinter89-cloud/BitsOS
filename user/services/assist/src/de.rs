@@ -3,10 +3,22 @@
 
 use crate::provider::{ApiError, ErrKind, Kind};
 
+/// Why an address is none, for the settings page (`config::provider_url`).
+pub fn url_error(e: httpc::UrlError) -> &'static str {
+    use httpc::UrlError as U;
+    match e {
+        U::Scheme => "die Adresse muss mit http:// oder https:// beginnen",
+        U::UserPart | U::Blanks => "die Adresse darf kein ?, #, @ und keine Leerzeichen enthalten",
+        U::Bracket => "eckige Klammer der IPv6-Adresse nicht geschlossen",
+        U::NoHost => "in der Adresse fehlt der Rechnername",
+        U::Port => "der Port in der Adresse ist keine Zahl von 1 bis 65535",
+    }
+}
+
 /// What went wrong with provider `id` (model `model`), in one or two sentences.
 pub fn sentence(e: &ApiError, id: &str, model: &str) -> String {
     match e.kind {
-        ErrKind::Key => format!("Der Anbieter „{id}“ lehnt den Schlüssel ab. Trag ihn neu ein: assist --key {id}"),
+        ErrKind::Key => format!("Der Anbieter „{id}“ lehnt den Schlüssel ab. Trag ihn auf der Seite „KI“ der Einstellungen neu ein."),
         ErrKind::Forbidden => format!("Der Anbieter „{id}“ erlaubt diese Anfrage mit deinem Zugang nicht."),
         ErrKind::Billing => format!("Beim Anbieter „{id}“ ist das Guthaben aufgebraucht oder die Abrechnung gesperrt."),
         ErrKind::RateLimit => match e.retry_after {
@@ -59,46 +71,37 @@ pub fn howto() -> String {
     "Es ist noch kein KI-Anbieter eingerichtet. BitsOS bringt keinen mit:\n\
 du bestimmst, wer antwortet.\n\
 \n\
-So richtest du einen ein. Der Name ist frei, zum Beispiel claude,\n\
-chatgpt, gemini oder strata:\n\
+Du richtest ihn in den Einstellungen auf der Seite „KI“ ein: einen\n\
+Namen (frei, zum Beispiel claude, chatgpt, gemini oder strata), seine\n\
+Art, die Adresse, das Modell, ob er in der Cloud oder lokal läuft\n\
+(das legst du fest, BitsOS rät es nicht), seinen Schlüssel, und dass\n\
+er im Gespräch antwortet. Die Einstellungen der KI ändert nur du auf\n\
+dieser Seite, kein Programm und kein Befehl.\n\
 \n\
-  assist --add NAME\n\
-  settings set ai.provider.NAME.kind ART\n\
-  settings set ai.provider.NAME.address ADRESSE\n\
-  settings set ai.provider.NAME.model MODELL\n\
-  settings set ai.provider.NAME.place ORT\n\
-  assist --key NAME\n\
-  settings set ai.role.chat NAME\n\
+Der Schlüssel gilt nur für Art, Adresse und Ort, wie sie dann\n\
+eingetragen sind: wer die später ändern will, löscht ihn vorher und\n\
+trägt ihn danach neu ein.\n\
 \n\
-ART ist anthropic, openai, gemini oder openai_compatible.\n\
-Art program: ein Hilfsprogramm antwortet, ADRESSE ist sein voller Pfad.\n\
-ORT ist cloud oder local; das legst du fest, BitsOS rät es nicht.\n\
-assist --key fragt nach dem Schlüssel, ohne ihn anzuzeigen. Er gilt nur\n\
-für Art, Adresse und Ort, wie sie dann eingetragen sind: wer die später\n\
-ändern will, löscht den Schlüssel vorher und trägt ihn danach neu ein:\n\
-in den Einstellungen auf der Seite „KI“, oder als root an der Konsole mit\n\
-settings reset --confirm ai.provider.NAME.key (als anderer Benutzer lehnt\n\
-BitsOS das ab; ebenso das Entfernen eines Anbieters aus ai.providers).\n\
-ai.role.chat bestimmt, wer im Gespräch antwortet.\n\
-\n\
-Die ADRESSE je Art:\n\
+Die Adresse je Art:\n\
   anthropic          https://api.anthropic.com\n\
   openai             https://api.openai.com/v1\n\
   gemini             https://generativelanguage.googleapis.com/v1beta\n\
   openai_compatible  http://192.168.100.20:8080/v1 (Beispiel im Heimnetz)\n\
+  program            der volle Pfad eines Hilfsprogramms\n\
 \n\
 Lokale Programme (llama-server, Ollama, Strata) sind openai_compatible,\n\
 brauchen meist keinen Schlüssel und dürfen im Heimnetz http:// benutzen.\n\
-„settings set ai.local_only true“: kein Anbieter in der Cloud wird mehr\n\
-angesprochen. „assist --providers“ zeigt, was eingerichtet ist.\n"
+„Nur lokal“: kein Anbieter in der Cloud wird mehr angesprochen.\n\
+„assist --providers“ zeigt, was eingerichtet ist.\n"
         .to_string()
 }
 
 pub const USAGE: &str = "assist                      Gespräch im ganzen Bildschirm (Esc oder Strg-D beendet)\n\
 assist --once \"TEXT\"        eine Frage, die Antwort auf die Standardausgabe\n\
+  --json-schema DATEI       die Antwort ist genau ein JSON-Wert nach diesem Schema (sonst Ende mit 4)\n\
+  --image DATEI             ein PNG- oder JPEG-Bild zur Frage, bis zu 8-mal\n\
+  --role ROLLE              der Anbieter der Rolle ai.role.ROLLE statt des Gesprächs (chat)\n\
 assist --providers          zeigt die eingerichteten Anbieter (ohne Schlüssel)\n\
-assist --add NAME           legt die Einstellungen für einen neuen Anbieter an\n\
-assist --key NAME           trägt den Schlüssel eines Anbieters ein (wird nicht angezeigt)\n\
 assist --test NAME          prüft einen Anbieter mit einer einzigen kleinen Anfrage (eine Zeile Antwort)\n\
 assist --mcp                BitsOS-Werkzeuge für ein anderes Programm (MCP über Ein- und Ausgabe)\n\
 assist --ask --bell PFAD    Fragen eines Helfers an den Assistenten (eine Zeile je Frage, HELPER.md)\n\
@@ -107,6 +110,7 @@ assist serve                der Assistent als Dienst für Seitenleiste und Durch
 assist --help               diese Hilfe\n\
 \n\
 Anbieter gibt es in fünf Arten; bei der Art „program“ antwortet ein Hilfsprogramm auf diesem Rechner.\n\
+Anbieter und Schlüssel richtest du in den Einstellungen auf der Seite „KI“ ein.\n\
 \n\
 Zusätze: --socket PFAD (settingsd), --log DATEI (technische Meldungen im Gespräch),\n\
 --read-only (mit --mcp: nur Werkzeuge, die lesen), --listen PFAD (mit serve: ein anderer Socket),\n\

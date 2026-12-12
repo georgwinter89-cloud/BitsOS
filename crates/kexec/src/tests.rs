@@ -235,7 +235,7 @@ fn keep_coverage_for_the_stub_page_and_the_bootinfo_block() {
 
 fn build_tables(ram: &[(u64, u64)]) -> (Tables, u64) {
     let est = estimate(ram, 0x6000, 0x40_0000);
-    let mut t = Tables::new(0x5000_0000, est as usize, true);
+    let mut t = Tables::new(0x5000_0000, (1..est).map(|i| 0x5000_0000 + i * 4096).collect(), true);
     let img = 0x4000_0000;
     t.map_range(KERNEL_BASE, img, 0x2000, Perm { write: false, exec: true, pat1: false }).unwrap();
     t.map_range(KERNEL_BASE + 0x2000, img + 0x2000, 0x1000, Perm { write: false, exec: false, pat1: false }).unwrap();
@@ -287,7 +287,7 @@ fn page_table_estimate_holds_for_a_big_fragmented_machine() {
     }
     let (t, _) = build_tables(&ram);
     assert!(t.used() > 1);
-    let full = Tables::new(0, 1, true).map_direct(&ram);
+    let full = Tables::new(0x5000_0000, Vec::new(), true).map_direct(&ram);
     assert!(full.is_err(), "a one-page pool is reported full, not overrun");
 }
 
@@ -409,16 +409,6 @@ fn fnv1a_64_known_values() {
     assert_eq!(h(b""), 0xcbf2_9ce4_8422_2325);
     assert_eq!(h(b"a"), 0xaf63_dc4c_8601_ec8c);
     assert_eq!(h(b"foobar"), 0x8594_4171_f739_67e8);
-}
-
-#[test]
-fn order_for_blocks() {
-    use crate::stage::order_for;
-    assert_eq!(order_for(0), 0);
-    assert_eq!(order_for(4096), 0);
-    assert_eq!(order_for(4097), 1);
-    assert_eq!(order_for(0x6000), 3);
-    assert_eq!(order_for(1 << 20), 8);
 }
 
 #[test]
@@ -656,41 +646,35 @@ impl klog::crumb::Store for RecordingKeep {
 }
 static KEEP: RecordingKeep = RecordingKeep;
 
-fn tail_before() {
-    let last = klog::crumb::last().map(|(_, st, _)| st);
-    tail_note(std::format!("before jumping={} last={:?}", crate::tool::reload_jumping(), last));
-}
 fn tail_after_failed() {
     tail_note(std::format!("after_failed jumping={}", crate::tool::reload_jumping()));
 }
 
-/// The before-jump hook (the watchdog's stop) runs once, right after the `reload_jump` crumb and before the jump;
-/// a jump that returns reports, takes the flag down and then runs the failed-jump hook (the watchdog armed again),
-/// with no second before-jump hook. A Reload refused before the jump returns earlier in `reload_now` and never
-/// reaches this tail.
+/// R-6: the jump comes right after the `reload_jump` crumb with nothing in between (no hook stops the watchdog
+/// chip any more: it counts on from that crumb through the jump); a jump that returns reports, takes the flag down
+/// and then runs the failed-jump hook (the watchdog armed again). A Reload refused before the jump returns earlier
+/// in `reload_now` and never reaches this tail.
 #[test]
-fn the_jump_tail_stops_the_watchdog_after_the_last_crumb_and_rearms_only_after_a_failed_jump() {
+fn the_jump_tail_leaves_the_watchdog_counting_after_the_last_crumb_and_rearms_only_after_a_failed_jump() {
     assert!(klog::crumb::set_keep(&KEEP), "no other kexec host test installs a keep store");
-    static BEFORE: fn() = tail_before;
     static AFTER: fn() = tail_after_failed;
     crate::tool::set_jumping(true);
-    let e = crate::tool::jump_tail(Some(&BEFORE), Some(&AFTER), || {
-        tail_note("jump".into());
+    let e = crate::tool::jump_tail(Some(&AFTER), || {
+        tail_note(std::format!("jump jumping={} last={:?}", crate::tool::reload_jumping(), klog::crumb::last().map(|(_, st, _)| st)));
         "stub refused"
     }, |e| tail_note(std::format!("failed {e}")));
     assert_eq!(e, "stub refused");
     let got = core::mem::take(&mut *TAIL.lock().unwrap());
     assert_eq!(got, [
         "crumb reload_jump reload",
-        "before jumping=true last=Some(ReloadJump)",
-        "jump",
+        "jump jumping=true last=Some(ReloadJump)",
         "failed stub refused",
         "after_failed jumping=false",
     ]);
     assert!(!crate::tool::reload_jumping(), "a later quiesce is a reboot's");
-    // Without hooks (no watchdog): the crumb and the jump only.
+    // Without the hook (no watchdog): the crumb and the jump only.
     crate::tool::set_jumping(true);
-    crate::tool::jump_tail(None, None, || tail_note("jump".into()), |_| tail_note("failed".into()));
+    crate::tool::jump_tail(None, || tail_note("jump".into()), |_| tail_note("failed".into()));
     let got = core::mem::take(&mut *TAIL.lock().unwrap());
     assert_eq!(got, ["crumb reload_jump reload", "jump", "failed"]);
     assert!(!crate::tool::reload_jumping());

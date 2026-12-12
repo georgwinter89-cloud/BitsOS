@@ -1,7 +1,8 @@
 //! SC-7a (B4 "the desktop never freezes"): the Interactive class for user threads, granted by policy.
 //!
 //! A user thread belongs to a **group** (its process's tgid, `spawn_in_group`). A group can hold grants:
-//! `Compositor` and `Input` (the compositor and the input path, set by whoever starts them) and `Focus` (the
+//! `Compositor` and `Input` (the compositor and the input path, set by whoever starts them), `Remote` (bitsmcp,
+//! the remote access, set by MCP's gate when the boot's own /bin/bitsmcp says hello, W67-1) and `Focus` (the
 //! program in front; exactly one group, `set_focus`, called by the compositor through its kernel interface:
 //! fb0's `FBIO_BITSOS_COMPOSITOR`, tied to the screen's holder (gopfb fbdev/compositor.rs, INT-W4), also by the
 //! MCP tool `sched_focus` and the ktests). Every Normal thread of a granted group runs in the
@@ -38,6 +39,9 @@ pub enum Grant {
     Compositor = 1,
     Input = 2,
     Focus = 4,
+    /// The remote access (W67-1): bitsmcp, given by MCP's gate when the boot's /bin/bitsmcp says hello, so stop
+    /// and reboot get through under a game or a full desktop.
+    Remote = 8,
 }
 
 impl Grant {
@@ -46,16 +50,19 @@ impl Grant {
             Grant::Compositor => "compositor",
             Grant::Input => "input",
             Grant::Focus => "focus",
+            Grant::Remote => "remote",
         }
     }
     pub fn from_name(s: &str) -> Option<Grant> {
-        [Grant::Compositor, Grant::Input, Grant::Focus].into_iter().find(|g| g.name() == s)
+        ALL.into_iter().find(|g| g.name() == s)
     }
 }
 
+const ALL: [Grant; 4] = [Grant::Compositor, Grant::Input, Grant::Focus, Grant::Remote];
+
 /// The names of the grants in `bits`, comma-separated ("-" for none).
 pub fn bits_names(bits: u8) -> alloc::string::String {
-    let v: Vec<&str> = [Grant::Compositor, Grant::Input, Grant::Focus].into_iter().filter(|g| bits & *g as u8 != 0).map(|g| g.name()).collect();
+    let v: Vec<&str> = ALL.into_iter().filter(|g| bits & *g as u8 != 0).map(|g| g.name()).collect();
     if v.is_empty() { alloc::string::String::from("-") } else { v.join(",") }
 }
 
@@ -399,5 +406,7 @@ mod tests {
         assert_eq!(bits_names(0), "-");
         assert_eq!(Grant::from_name("compositor"), Some(Grant::Compositor));
         assert_eq!(Grant::from_name("x"), None);
+        assert_eq!(Grant::from_name("remote"), Some(Grant::Remote));
+        assert_eq!(bits_names(Grant::Remote as u8 | Grant::Input as u8), "input,remote");
     }
 }

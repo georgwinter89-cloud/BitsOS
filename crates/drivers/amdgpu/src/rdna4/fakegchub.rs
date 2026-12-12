@@ -62,7 +62,8 @@ impl Model {
     pub(super) fn gchub_ack(&mut self) -> u32 {
         let v = u32::from(self.gc.acked && !self.gc.ack_never);
         self.gc.acked &= v == 0;
-        v
+        // Wave 45: a client VMID's request answers with its own bit.
+        v | self.gc.vm.take_ack17(Kind::Gc)
     }
 
     /// A write to a register of GFXHUB (the block is awake and pipe 0 is selected).
@@ -99,8 +100,9 @@ impl Model {
             if !self.gc.context0 {
                 return self.refuse(String::from("an invalidation request on GFXHUB before its context 0 is on"));
             }
-            if v != hub41::invalidate_req(0) {
-                return self.refuse(format!("GFXHUB invalidation request {v:#x}: Linux flushes VMID 0 with {:#x}", hub41::invalidate_req(0)));
+            // Wave 45: a client VMID's flush by the CPU (`fakevm12`).
+            if let Some(reached) = self.vm_cpu_request(Kind::Gc, v) {
+                return reached;
             }
             (self.gc.acked, self.gc.tlb_flushes) = (true, self.gc.tlb_flushes + 1);
             self.gc.tlb_emptied();
@@ -155,6 +157,8 @@ impl Model {
             src_id: fault12::SRC_FAULT,
             vmid_src: hub == Kind::Mm,
             vmid: st::VMID.get(status) as u8,
+            // Wave 45: the PASID the IH's table holds for the VMID (`fakevm12`).
+            pasid: self.vm_pasid(hub, st::VMID.get(status) as u8),
             src_data: [(addr >> 12) as u32, (addr >> 44) as u32 & 0xF | flags, 0, 0],
             ..Iv::default()
         };

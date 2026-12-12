@@ -77,6 +77,10 @@ pub fn entries(root: &Path, launcher: &[String], s: &mut Scan) -> Vec<Entry> {
             source: Source::Steam(Steam { appid: g.appid, proton: g.proton, last_played: g.last_played, size: g.size_on_disk, loading }),
             wm_class: format!("steam_app_{}", g.appid),
             name: g.name,
+            mime_types: Vec::new(),
+            desktop_ids: Vec::new(),
+            file_exec: None,
+            window: None,
         });
     }
     out

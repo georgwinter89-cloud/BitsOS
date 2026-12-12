@@ -8,8 +8,8 @@
 //! - what changes runs with `ai.mcp.ask_tools` (on by default, DECISIONS 18.11.: the client then asks its own
 //!   user); while Georg has it off, it answers how to allow it again;
 //! - a change of `ai.*`, the safety switches, guarded keys and kernel secrets: never, whatever is set and
-//!   whoever could be asked; `loeschen`, a settings key that asks first and an undo without the journal's
-//!   number are asked at every level, also through the bell (F3, F4: `Verdict::must`);
+//!   whoever could be asked (F3, `permit::judge` refuses them); `loeschen`, a settings key that asks first and an
+//!   undo without the journal's number are asked at every level, also through the bell (F4: `Verdict::must`);
 //! - `--read-only`: only what reads. No setting and no bell widens that.
 //!
 //! The settings are read anew for every list and every call, as the chat does for every question.
@@ -48,13 +48,8 @@ fn unreachable(e: &crate::settings::Refused) -> String {
 }
 
 fn how_to_allow(tool: &str) -> String {
-    format!("Das Werkzeug „{tool}“ ändert etwas und läuft über „assist --mcp“ erst wieder, wenn du es erlaubst: settings --confirm set ai.mcp.ask_tools true als root an der Konsole")
+    format!("Das Werkzeug „{tool}“ ändert etwas und läuft über „assist --mcp“ erst wieder, wenn du es auf der Seite „KI“ der Einstellungen erlaubst (ai.mcp.ask_tools).")
 }
-
-const OWN_LEASH: &str = "Die KI-Einstellungen (alles unter „ai.“: Anbieter, Schlüssel, Erlaubnisse) lassen sich über „assist --mcp“ nie ändern. \
-Das geht nur im Gespräch mit dem Assistenten oder mit dem Befehl „settings“.";
-
-const OWN_LEASH_UNDO: &str = "Die letzte Änderung lässt sich über „assist --mcp“ nicht zurücknehmen: sie betrifft die KI-Einstellungen (unter „ai.“), die sich über diesen Weg nie ändern lassen, oder sie war gerade nicht zu lesen. Das geht nur im Gespräch mit dem Assistenten oder mit dem Befehl „settings“.";
 
 impl Gate<'_> {
     /// The level this server works under: the chat's beside an assistant's bell, else a remote caller's.
@@ -97,9 +92,6 @@ impl Gate<'_> {
         // What the chat would ask Georg: asked through the assistant above when there is one, else answered
         // by rule.
         let asked = |question: &str, must: bool| -> Result<(), Deny> {
-            if verdict.leash {
-                return Err(Deny::Told(if name == "settings_undo" { OWN_LEASH_UNDO } else { OWN_LEASH }.into()));
-            }
             if self.read_only {
                 return Err(Deny::Told(format!("Das Werkzeug „{name}“ ändert etwas; hier wird nur gelesen (assist --mcp --read-only).")));
             }

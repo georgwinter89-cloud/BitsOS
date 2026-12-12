@@ -30,6 +30,14 @@ pub const LOCK_WAIT_NS: u64 = 30_000_000_000;
 const IO_WAIT_ROUNDS: u32 = 10;
 /// The same in full, for the waits below the pool lock (`Barriers::flush`).
 pub(crate) const IO_WAIT_NS: u64 = LOCK_WAIT_NS * IO_WAIT_ROUNDS as u64;
+/// How the volume's own work takes the pool lock: ahead of `lock_behind` (`lock_io`, each round `lock_ahead`), or
+/// behind everyone on the way to it (`lock_behind`, its rounds plain bounded waits).
+#[derive(Clone, Copy)]
+enum Take {
+    Ahead,
+    Behind,
+}
+
 /// How long `lock_behind` lets those ahead go first before it queues with them, so a steady stream of foreground
 /// I/O slows a delete but does not stop it.
 const BEHIND_WAIT_NS: u64 = 1_000_000_000;
@@ -229,12 +237,15 @@ impl PoolHandle {
     /// device before each metadata commit too (linux-7.3.1/drivers/md/dm-thin.c:3212, called from
     /// dm-thin-metadata.c:902), under its metadata lock; here the pool lock also holds up the reads' mapping step (BL-2:
     /// their data no longer waits for it).
+    #[track_caller]
     fn timed(&self, why: &'static str, f: impl FnOnce(&mut Pool) -> crate::error::Result<()>) -> Result<(), DevError> {
-        self.timed_by(why, Self::lock_io, 0, f)
+        self.timed_by(why, Take::Ahead, 0, f)
     }
 
-    /// `waited`: ns this commit already waited for the pool lock.
-    fn timed_by(&self, why: &'static str, take: for<'a> fn(&'a Self) -> Result<MutexGuard<'a, Pool>, DevError>, waited: u64, f: impl FnOnce(&mut Pool) -> crate::error::Result<()>) -> Result<(), DevError> {
+    /// `waited`: ns this commit already waited for the pool lock; `take`: how it takes it (`lock_io`, or
+    /// `lock_behind`). W67: the caller is the pool lock's site a waiter names (`#[track_caller]`).
+    #[track_caller]
+    fn timed_by(&self, why: &'static str, take: Take, waited: u64, f: impl FnOnce(&mut Pool) -> crate::error::Result<()>) -> Result<(), DevError> {
         let d = |a: Option<u64>, b: Option<u64>| a.zip(b).map_or(0, |(a, b)| b.saturating_sub(a));
         let pre_bytes = self.owed.load(Ordering::Acquire);
         let (mut pre_ns, mut pre) = (0, 0);
@@ -249,7 +260,10 @@ impl PoolHandle {
         // A flush under way (`flush_volume`) would make this commit's barrier wait for it with the pool lock held.
         self.io.wait_flush();
         let asked = timing::now();
-        let mut p = take(self)?;
+        let mut p = match take {
+            Take::Ahead => self.lock_io()?,
+            Take::Behind => self.lock_behind()?,
+        };
         let t0 = timing::now();
         p.flushed_outside(pre);
         let before = p.io_stats();
@@ -316,7 +330,7 @@ impl PoolHandle {
         let t0 = timing::now();
         if p.meta_dirty() {
             drop(p);
-            return self.timed_by("flush", Self::lock_io, d(asked, t0), |p| p.commit());
+            return self.timed_by("flush", Take::Ahead, d(asked, t0), |p| p.commit());
         }
         let deferred = self.deferred.load(Ordering::Acquire);
         drop(p);
@@ -385,6 +399,7 @@ impl PoolHandle {
     }
 
     /// One bounded wait for the pool lock, ahead of `lock_behind`.
+    #[track_caller]
     fn lock_ahead(&self) -> Option<MutexGuard<'_, Pool>> {
         self.ahead.fetch_add(1, Ordering::SeqCst);
         let g = self.pool.lock_timeout(self.wait_ns);
@@ -399,6 +414,7 @@ impl PoolHandle {
         DevError::Timeout
     }
 
+    #[track_caller]
     pub fn lock(&self) -> Result<MutexGuard<'_, Pool>, DevError> {
         let mut g = self.lock_ahead().ok_or_else(|| self.timed_out())?;
         self.apply_releases(&mut g);
@@ -412,33 +428,47 @@ impl PoolHandle {
         self.pool.try_lock().is_none()
     }
 
+    #[track_caller]
     fn lock_io(&self) -> Result<MutexGuard<'_, Pool>, DevError> {
-        self.lock_rounds(Self::lock_ahead)
+        self.lock_rounds(Take::Ahead)
     }
 
-    fn lock_rounds<'a>(&'a self, take: fn(&'a Self) -> Option<MutexGuard<'a, Pool>>) -> Result<MutexGuard<'a, Pool>, DevError> {
+    /// Each round as `take` says. Direct calls, no function pointer: the caller's site goes through to the lock
+    /// (`#[track_caller]`, W67).
+    #[track_caller]
+    fn lock_rounds(&self, take: Take) -> Result<MutexGuard<'_, Pool>, DevError> {
         for round in 1..IO_WAIT_ROUNDS {
-            if let Some(mut g) = take(self) {
+            if let Some(mut g) = self.take_round(take) {
                 self.apply_releases(&mut g);
                 return Ok(g);
             }
             klog::event!(Warn, "bitsvol", "pool.lock_slow", pool = self.name.clone(), round = round, of = IO_WAIT_ROUNDS, wait_ns = self.wait_ns,
                 waiters = self.pool.waiters() as u64, owner = self.pool.owner().unwrap_or(0); "the volume's I/O waits on");
         }
-        let mut g = take(self).ok_or_else(|| self.timed_out())?;
+        let mut g = self.take_round(take).ok_or_else(|| self.timed_out())?;
         self.apply_releases(&mut g);
         Ok(g)
     }
 
+    /// One bounded wait of `lock_rounds`.
+    #[track_caller]
+    fn take_round(&self, take: Take) -> Option<MutexGuard<'_, Pool>> {
+        match take {
+            Take::Ahead => self.lock_ahead(),
+            Take::Behind => self.pool.lock_timeout(self.wait_ns),
+        }
+    }
+
     /// The pool lock for background work that takes it again and again: everyone on the way to `lock` goes first.
     /// Bounded twice: `BEHIND_WAIT_NS` of giving way, then the wait of the volume's I/O.
+    #[track_caller]
     pub fn lock_behind(&self) -> Result<MutexGuard<'_, Pool>, DevError> {
         self.behind.fetch_add(1, Ordering::Relaxed);
         if self.ahead.load(Ordering::SeqCst) != 0 {
             self.gave_way.fetch_add(1, Ordering::Relaxed);
             self.no_one_ahead.wait_until_timeout(|| self.ahead.load(Ordering::SeqCst) == 0, BEHIND_WAIT_NS);
         }
-        self.lock_rounds(|h| h.pool.lock_timeout(h.wait_ns))
+        self.lock_rounds(Take::Behind)
     }
 
     #[cfg(test)]
@@ -447,7 +477,8 @@ impl PoolHandle {
     }
 
     /// (holds taken by `lock_behind`, how many of them gave way to someone first), all time.
-    pub fn behind_counts(&self) -> (u64, u64) {
+    #[cfg(test)]
+    pub(crate) fn behind_counts(&self) -> (u64, u64) {
         (self.behind.load(Ordering::Relaxed), self.gave_way.load(Ordering::Relaxed))
     }
 
@@ -468,7 +499,7 @@ impl PoolHandle {
         }
         drop(p);
         let mut owed = 0;
-        self.timed_by("delete", Self::lock_behind, 0, |p| {
+        self.timed_by("delete", Take::Behind, 0, |p| {
             p.commit()?;
             owed = p.trim_len();
             Ok(())

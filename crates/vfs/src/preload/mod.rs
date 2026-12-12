@@ -371,7 +371,7 @@ pub fn take_finished(all: bool) -> Vec<Finished> {
         match t.into_finished() {
             Ok(Some(f)) => out.push(f),
             Ok(None) => {}
-            Err(()) => LOST.inc(),
+            Err(_) => LOST.inc(),
         }
     }
     out

@@ -123,17 +123,6 @@ pub fn get_secret(s: &dyn Settings, key: &str) -> Result<String, Refused> {
     Ok(a.str("value").unwrap_or("").to_string())
 }
 
-pub fn set(s: &dyn Settings, key: &str, value: impl Into<Json>, source: &str) -> Result<Json, Refused> {
-    ok(s.request(&op("set").with("key", key).with("value", value).with("source", source))?)
-}
-
-/// `set`, but only while the settings in `seen` still have these values (settingsd checks and stores in one
-/// step; `changed_meanwhile` otherwise).
-pub fn set_while(s: &dyn Settings, key: &str, value: impl Into<Json>, source: &str, seen: &BTreeMap<String, Json>) -> Result<Json, Refused> {
-    let cond = seen.iter().fold(Json::obj(), |j, (k, v)| j.with(k.as_str(), v.clone()));
-    ok(s.request(&op("set").with("key", key).with("value", value).with("source", source).with("while", cond))?)
-}
-
 pub fn register(s: &dyn Settings, keys: Vec<Json>) -> Result<(), Refused> {
     if keys.is_empty() {
         return Ok(());

@@ -154,6 +154,15 @@ procs() {
     [ "$b" != "$1" ] || printf '%s ' "${d##*/}"
   done
 }
+# Whether Steam's web helper runs (its file check is over), by the comm of each process read with the shell's own `read`: no
+# program is started per process. Its name fits comm's 15 characters, and no other program of Steam's is called so.
+webhelper_runs() {
+  for d in "$PROC"/[0-9]*; do
+    read -r c_ 2>/dev/null <"$d/comm" || continue
+    [ "$c_" != steamwebhelper ] || return 0
+  done
+  return 1
+}
 STEAM_PROGRAMS="steam srt-client-container pressure-vessel-wrap srt-bwrap pv-adverb steamwebhelper reaper"
 steam_left() { left=; for p in $STEAM_PROGRAMS; do left="$left$(procs "$p")"; done; }
 # Waits until they are gone, half a second a tick: TERM at tick $1, KILL ten seconds later, gives up five seconds after that.
@@ -270,13 +279,26 @@ install_provider() {
   printf 'pcm.!default { type null }\n' >"$BITS/asound.conf" || fail provider "cannot write $BITS/asound.conf"
 }
 # The session bus: a dbus-daemon for this start, its socket where pressure-vessel looks ($XDG/bus), gone with the launcher. A daemon
-# left by a launcher that was killed goes first. Mesa's glibc, as Xwayland's run has it.
+# (and its portald) left by a launcher that was killed goes first. Mesa's glibc, as Xwayland's run has it.
 BUS_PID=
+# `end_left FILE`: the pid a killed launcher left in FILE is ended only while $PROC still names this bus's address in its command
+# line (the dbus-daemon's --address, portald's --on); after a reboot or a long time the pid can be another program's, which stays.
+end_left() {
+  [ -f "$1" ] || return 0
+  left_pid=$(cat "$1" 2>/dev/null)
+  case $left_pid in
+    '' | *[!0-9]*) ;;
+    *) case "$(tr '\0' ' ' 2>/dev/null <"$PROC/$left_pid/cmdline")" in
+         *"unix:path=$XDG/bus"*) kill "$left_pid" 2>/dev/null ;;
+       esac ;;
+  esac
+  rm -f "$1"
+}
 start_bus() {
   D=$T/dbus
   M=${SB_MESA:-$(dirname "$T")/mesa}
   [ -f "$D/dbus-daemon" ] && [ -f "$M/lib/ld-linux-x86-64.so.2" ] || fail bus "no $D/dbus-daemon or no Mesa tree next to it"
-  [ ! -f "$RUN/bus.pid" ] || kill "$(cat "$RUN/bus.pid")" 2>/dev/null
+  end_left "$RUN/bus.pid"
   rm -f "$XDG/bus"
   "$M/lib/ld-linux-x86-64.so.2" --inhibit-cache --library-path "$D:$M/lib" --argv0 dbus-daemon "$D/dbus-daemon" --nofork --nosyslog \
     --config-file="$D/session.conf" --address="unix:path=$XDG/bus" 9>&- >>"$LOG" 2>&1 </dev/null &
@@ -290,16 +312,36 @@ start_bus() {
     sleep 0.1
   done
   stage bus "$XDG/bus, pid $BUS_PID"
+  start_portal
+}
+# Wave 62: the file dialog's portal on this bus. Steam's client asks the session bus it was given for
+# org.freedesktop.portal.Desktop; Valve's container tools need Steam's own dbus-daemon, so portald joins that bus (serve --on)
+# instead of Steam taking the person's. The dialog shows in the look of Steam's room. Without portald: Steam's own dialog, said.
+PORTALD=${SB_PORTALD:-/bin/portald}
+PORTAL_PID=
+start_portal() {
+  end_left "$RUN/portal.pid"
+  if [ ! -x "$PORTALD" ]; then
+    stage portal "no $PORTALD: Steam shows its own file dialog"
+    return 0
+  fi
+  "$PORTALD" serve --on "unix:path=$XDG/bus" --desk "$XDG/${WAYLAND_DISPLAY:-wayland-bits-0}.dialog" 9>&- >>"$LOG" 2>&1 </dev/null &
+  PORTAL_PID=$!
+  echo $PORTAL_PID >"$RUN/portal.pid"
+  stage portal "on $XDG/bus, pid $PORTAL_PID"
 }
 stop_bus() {
+  [ -z "$PORTAL_PID" ] || kill $PORTAL_PID 2>/dev/null
   [ -z "$BUS_PID" ] || kill $BUS_PID 2>/dev/null
-  rm -f "$RUN/bus.pid" "$XDG/bus"
+  rm -f "$RUN/bus.pid" "$RUN/portal.pid" "$XDG/bus"
 }
 
+# Whether the stand-in is in Steam's tree (false while there is none). One cmp: the watcher's whole tick while it is.
+stand_in_there() { cmp -s "$REAPER_SRC" "$REAPER"; }
 # Which reaper Steam's tree holds. Sets REAPER_IS. Reads only.
 reaper_is() {
   if [ ! -e "$REAPER" ]; then REAPER_IS="none yet"
-  elif cmp -s "$REAPER_SRC" "$REAPER"; then REAPER_IS=stand-in
+  elif stand_in_there; then REAPER_IS=stand-in
   # Byte 4 of an ELF header: 1 is 32-bit.
   elif [ "$(od -An -tu1 -j4 -N1 "$REAPER" 2>/dev/null | tr -d ' ')" = 1 ]; then REAPER_IS="original (i386)"
   else REAPER_IS="another file"
@@ -497,11 +539,15 @@ cd "$STEAMROOT" || fail steam "cannot enter $STEAMROOT"
 CHILD=$!
 # Steam's file check at its start compares sizes: a stand-in there means a repair and a new start, again and again. So the stand-in
 # comes only once the check is over (the web helper runs), and returns whenever an update has put Valve's back.
+# W67-4: a tick costs one cmp while the stand-in is in place, and /proc is looked at only while it is not, through the shell's own
+# reads (webhelper_runs), never a program per process: in the Steam jam of 03.12. this loop started one readlink per /proc entry
+# every 5 s. The wait for Steam itself is `wait $CHILD` below, which blocks; BitsOS also offers pidfds and inotify, but BusyBox's
+# sh reaches neither (no inotifyd in our BusyBox), so what is left is this tick on the file.
 (while kill -0 $CHILD 2>/dev/null; do
   sleep "${SB_REAPER_WAIT:-5}"
-  [ -n "$(procs steamwebhelper)" ] || continue
-  reaper_is
-  [ "$REAPER_IS" = stand-in ] || put_reaper
+  ! stand_in_there || continue
+  webhelper_runs || continue
+  put_reaper
 done) 9>&- >/dev/null 2>&1 &
 KEEP=$!
 [ -z "$sig" ] || kill -TERM $CHILD 2>/dev/null

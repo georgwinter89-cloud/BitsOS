@@ -17,9 +17,21 @@
 //!
 //! AB-8: dynamic glibc programs (`user/abi-tests/dyn`, CachyOS's `ls` and `cat`) and their library set, see
 //! `abi_dyn.rs`; the libraries never run as cases.
+//!
+//! WZ (wave 61): both sides are proved to run as uid 1000, and the corpus runs a second time in the normal user's
+//! own home (`<case>@user`); see `abi_diff/uid.rs`.
 
 #[path = "abi_dyn.rs"]
 mod abi_dyn;
+mod json;
+mod mcp;
+mod tls;
+mod uid;
+
+pub use json::{Json, jstr};
+use json::jarr;
+use mcp::{Mcp, Target};
+use uid::Room;
 
 use crate::image::{self, BuildOpts, ImageOpts};
 use crate::qemu::{self, QemuOpts};
@@ -36,11 +48,10 @@ const USAGE: &str = "usage: cargo xtask abi-diff [FILTER] [--host-only] [--port 
   --port P     host port for the QEMU forward to V2's MCP port (default: lane range start + 110)
   --timeout S  QEMU lifetime limit in seconds (default 900)
   --smp N      CPUs of the V2 guest (default 2)
-  --remote HOST:PORT --token T
-               no QEMU: diff against a running V2 whose image holds the programs in /bin";
+  --remote HOST:PORT --token T [--tls DIR|auto]
+               no QEMU: diff against a running V2 whose image holds the programs in /bin, over mutual TLS with the
+               key store pair.mjs made (default auto: BITSOS_MCP_STORE, else ~/.config/bitsos-mcp)";
 
-/// Fixed environment on both sides (the host run clears its own).
-const ENV: [&str; 3] = ["PATH=/bin", "HOME=/", "ABI_TEST=1"];
 const GUEST_MCP_PORT: u16 = 8765;
 const TOKEN: &str = "abi-diff-token-7f3a91";
 const NAME: &str = "abi-diff";
@@ -128,6 +139,9 @@ pub fn parse_cases(text: &str, programs: &[String]) -> Result<Vec<Case>, String>
         }
         let mut w = words(line).map_err(|e| format!("cases.txt:{}: {e}", i + 1))?;
         let program = w.remove(0);
+        if uid::is_guard(&program) {
+            return Err(format!("cases.txt:{}: {program} is the uid guard, not a case", i + 1));
+        }
         if !programs.contains(&program) {
             if program.starts_with("dyn-") {
                 // AB-8: the dynamic programs need the host's gcc; without them their lines are left out.
@@ -150,7 +164,7 @@ pub fn parse_cases(text: &str, programs: &[String]) -> Result<Vec<Case>, String>
         v.push(Case { name, program, argv, stdin });
     }
     for p in programs {
-        if !abi_dyn::is_lib(p) && !v.iter().any(|c| &c.program == p) {
+        if !abi_dyn::is_lib(p) && !uid::is_guard(p) && !v.iter().any(|c| &c.program == p) {
             v.push(Case { name: p.clone(), program: p.clone(), argv: vec![p.clone()], stdin: Vec::new() });
         }
     }
@@ -159,15 +173,17 @@ pub fn parse_cases(text: &str, programs: &[String]) -> Result<Vec<Case>, String>
 }
 
 /// The known differences of whole cases: `<program> [args]: <owner>: <why>` lines of
-/// `user/abi-tests/expected/*.known` (other lines there are line prefixes the ktests use; they name no case).
+/// `user/abi-tests/expected/*.known` (other lines there are line prefixes the ktests use; they name no case). No
+/// folder lists nothing; what cannot be read is reported and lists nothing, so its cases show as DIFF (red).
 fn known_cases(root: &Path) -> Vec<(String, String)> {
     let mut v = Vec::new();
-    let Ok(dir) = std::fs::read_dir(root.join("user/abi-tests/expected")) else { return v };
-    for e in dir.flatten() {
+    let dir = root.join("user/abi-tests/expected");
+    for e in entries_reported(&dir) {
         if e.path().extension().is_none_or(|x| x != "known") {
             continue;
         }
-        for line in std::fs::read_to_string(e.path()).unwrap_or_default().lines() {
+        let text = report(std::fs::read_to_string(e.path()), || format!("cannot read {}", e.path().display()));
+        for line in text.unwrap_or_default().lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || !(line.starts_with("abi-") || line.starts_with("dyn-")) {
                 continue;
@@ -214,20 +230,20 @@ pub fn build_programs(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut progs = Vec::new();
     let cdir = dir.join("c");
-    let mut srcs: Vec<PathBuf> = std::fs::read_dir(&cdir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c")).collect()).unwrap_or_default();
+    // No C folder: only the Rust half (no programs at all is an error below). One that cannot be read would leave
+    // its cases out of the diff without a word.
+    let mut srcs: Vec<PathBuf> = list_dir_if_there(&cdir)?.unwrap_or_default().into_iter().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c")).collect();
     srcs.sort();
     if !srcs.is_empty() {
         let sysroot = sysroot(root)?;
         for s in srcs {
-            let name = format!("abi-{}", s.file_stem().unwrap_or_default().to_string_lossy());
+            let name = format!("abi-{}", s.file_stem().expect("a listed .c file has a name").to_string_lossy());
             let exe = out.join(&name);
-            // By a rename: another xtask of a parallel scenario may be reading the last build (TS-1: the gate's
-            // scenario boots build images side by side; "abi-unixwake: No such file").
-            let tmp = out.join(format!(".{name}.{}", std::process::id()));
+            // By a rename (stamp::compile): another xtask of a parallel scenario may be reading the last build
+            // (TS-1: the gate's scenario boots build images side by side; "abi-unixwake: No such file").
             let mut c = Command::new(root.join("user/sysroot/bin/v2-cc"));
-            c.env("V2_SYSROOT", &sysroot).args(["-O2", "-Wall", "-Werror", "-std=gnu11"]).arg(format!("-I{}", cdir.display())).arg("-o").arg(&tmp).arg(&s);
-            run_status(&mut c, &format!("building {name}"))?;
-            std::fs::rename(&tmp, &exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+            c.env("V2_SYSROOT", &sysroot).args(["-O2", "-Wall", "-Werror", "-std=gnu11"]).arg(format!("-I{}", cdir.display())).arg(&s);
+            crate::image::stamp::compile(&mut c, &exe, &format!("building {name}"))?;
             progs.push((name, exe));
         }
     }
@@ -243,9 +259,8 @@ pub fn build_programs(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
             .arg(&tdir);
         run_status(&mut c, "building user/abi-tests/rust")?;
         let rel = tdir.join("x86_64-unknown-linux-musl/release");
-        let mut names: Vec<String> = std::fs::read_dir(rdir.join("src/bin"))
-            .map(|rd| rd.flatten().filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().to_string())).collect())
-            .unwrap_or_default();
+        // The package's programs: no src/bin has none; one that cannot be read would build none of them without a word.
+        let mut names: Vec<String> = list_dir_if_there(&rdir.join("src/bin"))?.unwrap_or_default().into_iter().filter_map(|e| e.path().file_stem().map(|s| s.to_string_lossy().to_string())).collect();
         names.sort();
         for n in names {
             let p = rel.join(&n);
@@ -273,7 +288,21 @@ fn describe(st: std::process::ExitStatus) -> String {
     }
 }
 
-fn run_host(exe: &Path, c: &Case) -> Result<Transcript, String> {
+/// Reads all of a child's pipe on a thread of its own. A transcript cut by a failed read would be compared as if
+/// whole: the read's error is the answer.
+fn drain(mut r: impl Read + Send + 'static, which: &'static str) -> std::thread::JoinHandle<Result<Vec<u8>, String>> {
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        r.read_to_end(&mut v).map(|_| v).map_err(|e| format!("{which}: {e}"))
+    })
+}
+
+/// What [`drain`] read for case `name`; its error, or a reader that panicked, is an error of the case.
+fn drained(h: std::thread::JoinHandle<Result<Vec<u8>, String>>, name: &str) -> Result<Vec<u8>, String> {
+    h.join().map_err(|_| "its reader panicked".to_string())?.map_err(|e| format!("{name}: {e}"))
+}
+
+fn run_host(exe: &Path, c: &Case, room: &Room) -> Result<Transcript, String> {
     use std::os::unix::process::CommandExt;
     // stdin as V2's `run` gives it: a pipe that already holds every byte and whose writer has closed (written
     // before the start, so the program never sees a half-written pipe; cases keep their input small).
@@ -284,347 +313,33 @@ fn run_host(exe: &Path, c: &Case) -> Result<Transcript, String> {
     wr.write_all(&c.stdin).map_err(|e| format!("stdin pipe: {e}"))?;
     drop(wr);
     let mut cmd = Command::new(exe);
-    cmd.arg0(&c.argv[0]).args(&c.argv[1..]).env_clear().current_dir("/").stdin(rd).stdout(Stdio::piped()).stderr(Stdio::piped());
-    for e in ENV {
+    cmd.arg0(&c.argv[0]).args(&c.argv[1..]).env_clear().current_dir(&room.cwd).stdin(rd).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for e in &room.env {
         let (k, v) = e.split_once('=').unwrap_or((e, ""));
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", exe.display()))?;
-    let mut so = child.stdout.take().ok_or("no stdout pipe")?;
-    let mut se = child.stderr.take().ok_or("no stderr pipe")?;
-    let ro = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = so.read_to_end(&mut v);
-        v
-    });
-    let re = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = se.read_to_end(&mut v);
-        v
-    });
+    let so = child.stdout.take().ok_or("no stdout pipe")?;
+    let se = child.stderr.take().ok_or("no stderr pipe")?;
+    let ro = drain(so, "its stdout");
+    let re = drain(se, "its stderr");
     let start = Instant::now();
     let st = loop {
         if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
             break st;
         }
         if start.elapsed() > RUN_LIMIT {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_child(&mut child, &c.name);
             return Err(format!("{} did not end within {} s on the host", c.name, RUN_LIMIT.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    let out = ro.join().unwrap_or_default();
-    let err = re.join().unwrap_or_default();
+    let out = drained(ro, &c.name)?;
+    let err = drained(re, &c.name)?;
     Ok(Transcript { end: describe(st), stdout: String::from_utf8_lossy(&out).into_owned(), stderr: String::from_utf8_lossy(&err).into_owned() })
 }
 
-// ------------------------------------------------------------------------------------------------- JSON
-
-/// The JSON this client needs: values of MCP answers, and strings for requests.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    pub fn get(&self, k: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(v) => v.iter().find(|(n, _)| n == k).map(|(_, x)| x),
-            _ => None,
-        }
-    }
-    pub fn as_str(&self) -> Option<&str> {
-        if let Json::Str(s) = self { Some(s) } else { None }
-    }
-    pub fn parse(s: &str) -> Result<Json, String> {
-        let b = s.as_bytes();
-        let mut i = 0;
-        let v = value(b, &mut i, 0)?;
-        skip_ws(b, &mut i);
-        if i != b.len() {
-            return Err(format!("trailing bytes at {i}"));
-        }
-        Ok(v)
-    }
-}
-
-fn skip_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && b[*i].is_ascii_whitespace() {
-        *i += 1;
-    }
-}
-
-fn value(b: &[u8], i: &mut usize, depth: usize) -> Result<Json, String> {
-    if depth > 64 {
-        return Err("nested too deep".into());
-    }
-    skip_ws(b, i);
-    match b.get(*i) {
-        None => Err("unexpected end".into()),
-        Some(b'{') => {
-            *i += 1;
-            let mut v = Vec::new();
-            skip_ws(b, i);
-            if b.get(*i) == Some(&b'}') {
-                *i += 1;
-                return Ok(Json::Obj(v));
-            }
-            loop {
-                skip_ws(b, i);
-                let Json::Str(k) = value(b, i, depth + 1)? else { return Err("object key".into()) };
-                skip_ws(b, i);
-                if b.get(*i) != Some(&b':') {
-                    return Err(format!("':' expected at {i}"));
-                }
-                *i += 1;
-                v.push((k, value(b, i, depth + 1)?));
-                skip_ws(b, i);
-                match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b'}') => {
-                        *i += 1;
-                        return Ok(Json::Obj(v));
-                    }
-                    _ => return Err(format!("',' or '}}' expected at {i}")),
-                }
-            }
-        }
-        Some(b'[') => {
-            *i += 1;
-            let mut v = Vec::new();
-            skip_ws(b, i);
-            if b.get(*i) == Some(&b']') {
-                *i += 1;
-                return Ok(Json::Arr(v));
-            }
-            loop {
-                v.push(value(b, i, depth + 1)?);
-                skip_ws(b, i);
-                match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b']') => {
-                        *i += 1;
-                        return Ok(Json::Arr(v));
-                    }
-                    _ => return Err(format!("',' or ']' expected at {i}")),
-                }
-            }
-        }
-        Some(b'"') => {
-            *i += 1;
-            let mut s: Vec<u8> = Vec::new();
-            loop {
-                match b.get(*i) {
-                    None => return Err("unterminated string".into()),
-                    Some(b'"') => {
-                        *i += 1;
-                        return String::from_utf8(s).map(Json::Str).map_err(|_| "string is not UTF-8".into());
-                    }
-                    Some(b'\\') => {
-                        *i += 1;
-                        let e = *b.get(*i).ok_or("escape at the end")?;
-                        *i += 1;
-                        let c = match e {
-                            b'"' => '"',
-                            b'\\' => '\\',
-                            b'/' => '/',
-                            b'b' => '\u{8}',
-                            b'f' => '\u{c}',
-                            b'n' => '\n',
-                            b'r' => '\r',
-                            b't' => '\t',
-                            b'u' => {
-                                let hex = |i: &mut usize| -> Result<u32, String> {
-                                    let h = b.get(*i..*i + 4).ok_or("short \\u")?;
-                                    *i += 4;
-                                    u32::from_str_radix(std::str::from_utf8(h).map_err(|_| "bad \\u")?, 16).map_err(|_| "bad \\u".to_string())
-                                };
-                                let mut cp = hex(i)?;
-                                if (0xD800..0xDC00).contains(&cp) && b.get(*i..*i + 2) == Some(b"\\u") {
-                                    *i += 2;
-                                    let lo = hex(i)?;
-                                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF);
-                                }
-                                char::from_u32(cp).unwrap_or('\u{FFFD}')
-                            }
-                            _ => return Err(format!("bad escape at {i}")),
-                        };
-                        let mut buf = [0u8; 4];
-                        s.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                    }
-                    Some(&c) => {
-                        s.push(c);
-                        *i += 1;
-                    }
-                }
-            }
-        }
-        Some(b't') if b[*i..].starts_with(b"true") => {
-            *i += 4;
-            Ok(Json::Bool(true))
-        }
-        Some(b'f') if b[*i..].starts_with(b"false") => {
-            *i += 5;
-            Ok(Json::Bool(false))
-        }
-        Some(b'n') if b[*i..].starts_with(b"null") => {
-            *i += 4;
-            Ok(Json::Null)
-        }
-        Some(_) => {
-            let st = *i;
-            while *i < b.len() && matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                *i += 1;
-            }
-            std::str::from_utf8(&b[st..*i]).ok().and_then(|t| t.parse().ok()).map(Json::Num).ok_or_else(|| format!("bad value at {st}"))
-        }
-    }
-}
-
-/// A JSON string literal.
-pub fn jstr(s: &str) -> String {
-    let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
-    o
-}
-
-fn jarr(v: &[String]) -> String {
-    format!("[{}]", v.iter().map(|s| jstr(s)).collect::<Vec<_>>().join(","))
-}
-
 // ------------------------------------------------------------------------------------------------- MCP
-
-/// Where V2's MCP server is: the QEMU forward on 127.0.0.1, or `--remote`.
-#[derive(Clone)]
-struct Target {
-    host: String,
-    port: u16,
-    token: String,
-}
-
-struct Mcp {
-    t: Target,
-    conn: Option<TcpStream>,
-    id: u64,
-}
-
-impl Mcp {
-    fn post(&mut self, body: &str) -> Result<String, String> {
-        for attempt in 0..2 {
-            if self.conn.is_none() {
-                let s = TcpStream::connect((self.t.host.as_str(), self.t.port)).map_err(|e| format!("connect: {e}"))?;
-                s.set_read_timeout(Some(Duration::from_secs(120))).map_err(|e| e.to_string())?;
-                self.conn = Some(s);
-            }
-            let s = self.conn.as_mut().ok_or("no connection")?;
-            let req = format!(
-                "POST /mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
-                self.t.host,
-                self.t.token,
-                body.len()
-            );
-            match s.write_all(req.as_bytes()).map_err(|e| e.to_string()).and_then(|_| read_response(s)) {
-                Ok((status, close, text)) => {
-                    if close {
-                        self.conn = None;
-                    }
-                    if status != 200 {
-                        return Err(format!("HTTP {status}: {text}"));
-                    }
-                    return Ok(text);
-                }
-                Err(e) => {
-                    self.conn = None;
-                    if attempt == 1 {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        Err("unreachable".into())
-    }
-
-    fn rpc(&mut self, method: &str, params: &str) -> Result<Json, String> {
-        self.id += 1;
-        let body = format!(r#"{{"jsonrpc":"2.0","id":{},"method":{},"params":{params}}}"#, self.id, jstr(method));
-        let t = self.post(&body)?;
-        let j = Json::parse(&t).map_err(|e| format!("{method}: bad JSON ({e}): {t}"))?;
-        if let Some(e) = j.get("error") {
-            return Err(format!("{method}: {e:?}"));
-        }
-        j.get("result").cloned().ok_or_else(|| format!("{method}: no result: {t}"))
-    }
-
-    /// tools/call: (isError, the text items joined).
-    fn tool(&mut self, name: &str, args: &str) -> Result<(bool, String), String> {
-        let r = self.rpc("tools/call", &format!(r#"{{"name":{},"arguments":{args}}}"#, jstr(name)))?;
-        let text = match r.get("content") {
-            Some(Json::Arr(items)) => items.iter().filter_map(|i| i.get("text").and_then(Json::as_str)).collect::<Vec<_>>().join("\n"),
-            _ => String::new(),
-        };
-        Ok((r.get("isError") == Some(&Json::Bool(true)), text))
-    }
-}
-
-/// Reads one HTTP/1.1 response with Content-Length: (status, server closes, body).
-fn read_response(s: &mut TcpStream) -> Result<(u16, bool, String), String> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let head_end = loop {
-        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break p;
-        }
-        if buf.len() > 1 << 20 {
-            return Err("HTTP head too long".into());
-        }
-        let n = s.read(&mut chunk).map_err(|e| format!("read: {e}"))?;
-        if n == 0 {
-            return Err("connection closed".into());
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    };
-    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-    let status: u16 = head.split_whitespace().nth(1).and_then(|x| x.parse().ok()).ok_or_else(|| format!("bad status line: {head}"))?;
-    let mut len = 0usize;
-    let mut close = false;
-    for l in head.lines().skip(1) {
-        if let Some((k, v)) = l.split_once(':') {
-            match k.trim().to_ascii_lowercase().as_str() {
-                "content-length" => len = v.trim().parse().map_err(|_| "bad Content-Length")?,
-                "connection" => close = v.trim().eq_ignore_ascii_case("close"),
-                _ => {}
-            }
-        }
-    }
-    let mut body = buf[head_end + 4..].to_vec();
-    while body.len() < len {
-        let n = s.read(&mut chunk).map_err(|e| format!("read body: {e}"))?;
-        if n == 0 {
-            return Err("connection closed in the body".into());
-        }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(len);
-    Ok((status, close, String::from_utf8_lossy(&body).into_owned()))
-}
 
 /// The `run` tool's answer: "pid N ended: exit 0" / "... signal 6 (SIGABRT), code 134", an optional message
 /// line, then "--- stdout (<n> bytes...) ---" and "--- stderr (...) ---" sections.
@@ -649,10 +364,9 @@ pub fn parse_run_answer(text: &str) -> Result<Transcript, String> {
     Ok(Transcript { end, stdout, stderr })
 }
 
-fn run_v2(m: &mut Mcp, c: &Case) -> Result<Transcript, String> {
+fn run_v2(m: &mut Mcp, c: &Case, room: &Room) -> Result<Transcript, String> {
     let stdin = String::from_utf8_lossy(&c.stdin).into_owned();
-    let env: Vec<String> = ENV.iter().map(|s| s.to_string()).collect();
-    let args = format!(r#"{{"path":{},"argv":{},"env":{},"stdin":{},"timeout_ms":{}}}"#, jstr(&format!("/bin/{}", c.program)), jarr(&c.argv), jarr(&env), jstr(&stdin), RUN_LIMIT.as_millis());
+    let args = format!(r#"{{"path":{},"argv":{},"env":{},"cwd":{},"stdin":{},"timeout_ms":{}}}"#, jstr(&format!("/bin/{}", c.program)), jarr(&c.argv), jarr(&room.env), jstr(&room.cwd), jstr(&stdin), RUN_LIMIT.as_millis());
     let (err, text) = m.tool("run", &args)?;
     if err {
         return Err(format!("run {}: {text}", c.name));
@@ -692,19 +406,29 @@ struct Vm {
 }
 
 impl Vm {
-    /// Stops only the QEMU this run started (its pid file and its `-name`).
+    /// Stops only the QEMU this run started (its pid file and its `-name`). No pid file, or no such process, is a
+    /// QEMU that ended already; anything else that goes wrong is reported (that VM may still run).
     fn stop(&mut self) {
         let pidfile = xdir(&self.root).join(format!("qemu-{NAME}.pid"));
-        if let Ok(p) = std::fs::read_to_string(&pidfile) {
+        if let Some(p) = report_absent(std::fs::read_to_string(&pidfile), || format!("abi-diff: stopping the VM: {}", pidfile.display())) {
             let pid = p.trim().to_string();
-            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let proc = PathBuf::from(format!("/proc/{pid}/cmdline"));
+            let cmdline = report_absent(std::fs::read(&proc), || format!("abi-diff: cannot read {}", proc.display())).unwrap_or_default();
             let ours = String::from_utf8_lossy(&cmdline).replace('\0', " ").contains(&format!("-name v2-{}-{NAME} ", self.lane));
             if ours {
-                let _ = Command::new("kill").arg(&pid).status();
+                match Command::new("kill").arg(&pid).status() {
+                    Ok(st) if !st.success() => warn(&format!("abi-diff: kill {pid}"), &st),
+                    Ok(_) => {}
+                    Err(e) => warn("abi-diff: cannot start kill", &e),
+                }
             }
         }
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            match t.join() {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn("abi-diff: QEMU", &e),
+                Err(_) => warn("abi-diff: QEMU", &"its thread panicked"),
+            }
         }
     }
 }
@@ -729,8 +453,10 @@ fn boot(root: &Path, progs: &[(String, PathBuf)], port: u16, timeout: u64, smp: 
     let io = ImageOpts {
         name: NAME.into(),
         generation: 1,
-        config_extra: vec![format!("token={TOKEN}"), format!("mcp_port={GUEST_MCP_PORT}"), "loglevel=info".into(), "drm=fake".into()],
+        config_extra: vec![format!("token={TOKEN}"), format!("mcp_port={GUEST_MCP_PORT}"), "loglevel=info".into(), "drm=fake".into(), "data_img_mb=256".into()],
         build: BuildOpts::default(),
+        // Wave 65: abi-diff reaches its VM through bitsmcp over TLS with the build tree's test key.
+        test_pairing: true,
     };
     image::make_image_from(root, &io, &art)?;
     let log = xdir(root).join("abi-diff/serial.log");
@@ -758,8 +484,11 @@ fn connect(t: &Target, mut vm: Option<&mut Vm>, wait: Duration) -> Result<Mcp, S
             return Err(format!("QEMU ended before MCP answered ({:?}); last error: {last}", r.map(|x| x.map(|y| y.map(|z| (z.exit, z.timed_out))))));
         }
         let mut m = Mcp { t: t.clone(), conn: None, id: 0 };
-        match m.rpc("initialize", r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"xtask-abi-diff","version":"1"}}"#) {
-            Ok(_) => return Ok(m),
+        // Wave 65: after a start bitsmcp answers before the installer handed the kernel the grants; the programs
+        // need full access (`run`), so the wait ends once access_status says anything else.
+        match m.rpc("initialize", r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"xtask-abi-diff","version":"1"}}"#).and_then(|_| m.tool("access_status", "{}")) {
+            Ok((false, s)) if !s.starts_with(mcp_wire::access::NOT_LOADED) => return Ok(m),
+            Ok((_, s)) => last = s,
             Err(e) => last = e,
         }
         if start.elapsed() > wait {
@@ -771,102 +500,162 @@ fn connect(t: &Target, mut vm: Option<&mut Vm>, wait: Duration) -> Result<Mcp, S
 
 // ------------------------------------------------------------------------------------------------- command
 
+/// What `abi-diff` was asked for.
+struct AbiOpts {
+    host_only: bool,
+    /// An already running V2 (the desk's Mini-PC round; its image must hold the programs in /bin).
+    remote: Option<Target>,
+    port: u16,
+    timeout: u64,
+    smp: u32,
+    filter: String,
+}
+
+impl AbiOpts {
+    fn parse(root: &Path, a: &mut Args) -> Result<AbiOpts, String> {
+        let host_only = a.flag("--host-only");
+        let remote = a.value("--remote")?;
+        let token = a.value("--token")?;
+        let store = a.value("--tls")?;
+        let remote = match remote {
+            None => None,
+            Some(r) => {
+                let (h, p) = r.rsplit_once(':').ok_or("--remote wants HOST:PORT")?;
+                let port: u16 = p.parse().map_err(|_| format!("--remote {r}: bad port"))?;
+                let token = token.ok_or("--remote needs --token (the MCP token of that V2)")?;
+                let tls = tls::config(&tls::store_of(store.as_deref().unwrap_or("auto"))?, h)?;
+                Some(Target { host: h.to_string(), port, token, tls })
+            }
+        };
+        let lane = lane(root);
+        let (lo, hi) = known_lane_range(&lane)?;
+        let port = a.num::<u16>("--port")?.unwrap_or(lo + 110);
+        if !(lo..=hi).contains(&port) {
+            return Err(format!("--port {port} is outside lane {lane}'s range {lo}-{hi}"));
+        }
+        let timeout = a.num::<u64>("--timeout")?.unwrap_or(900);
+        let smp = a.num::<u32>("--smp")?.unwrap_or(2);
+        let filter = a.positionals()?.first().cloned().unwrap_or_default();
+        Ok(AbiOpts { host_only, remote, port, timeout, smp, filter })
+    }
+}
+
 pub fn cmd_abi_diff(root: &Path, mut a: Args) -> Result<(), String> {
     if a.flag("--help") || a.flag("-h") {
         println!("{USAGE}");
         return Ok(());
     }
-    let host_only = a.flag("--host-only");
-    // An already running V2 (the desk's Mini-PC round; its image must hold the programs in /bin).
-    let remote = a.value("--remote")?;
-    let token = a.value("--token")?;
-    let remote = match remote {
-        None => None,
-        Some(r) => {
-            let (h, p) = r.rsplit_once(':').ok_or("--remote wants HOST:PORT")?;
-            let port: u16 = p.parse().map_err(|_| format!("--remote {r}: bad port"))?;
-            let token = token.ok_or("--remote needs --token (the MCP token of that V2)")?;
-            Some(Target { host: h.to_string(), port, token })
-        }
-    };
-    let lane = lane(root);
-    let (lo, hi) = lane_range(&lane).ok_or_else(|| format!("lane '{lane}' has no port range"))?;
-    let port = a.num::<u16>("--port")?.unwrap_or(lo + 110);
-    if !(lo..=hi).contains(&port) {
-        return Err(format!("--port {port} is outside lane {lane}'s range {lo}-{hi}"));
-    }
-    let timeout = a.num::<u64>("--timeout")?.unwrap_or(900);
-    let smp = a.num::<u32>("--smp")?.unwrap_or(2);
-    let filter = a.positionals()?.first().cloned().unwrap_or_default();
-
+    let o = AbiOpts::parse(root, &mut a)?;
     let progs = build_programs(root)?;
     let names: Vec<String> = progs.iter().map(|(n, _)| n.clone()).collect();
-    let text = std::fs::read_to_string(root.join("user/abi-tests/cases.txt")).unwrap_or_default();
-    let cases: Vec<Case> = parse_cases(&text, &names)?.into_iter().filter(|c| c.name.starts_with(&filter)).collect();
+    let file = root.join("user/abi-tests/cases.txt");
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let cases: Vec<Case> = parse_cases(&text, &names)?.into_iter().filter(|c| c.name.starts_with(&o.filter)).collect();
     if cases.is_empty() {
-        return Err(format!("no case matches '{filter}'"));
+        return Err(format!("no case matches '{}'", o.filter));
     }
-    let exe = |p: &str| progs.iter().find(|(n, _)| n == p).map(|(_, f)| f.clone()).ok_or_else(|| format!("no program {p}"));
     let outdir = xdir(root).join("abi-diff");
     std::fs::create_dir_all(&outdir).map_err(|e| e.to_string())?;
-
-    let mut host = Vec::new();
-    for c in &cases {
-        let t = run_host(&exe(&c.program)?, c)?;
-        std::fs::write(outdir.join(format!("{}.linux.txt", c.name)), t.text()).map_err(|e| e.to_string())?;
-        if host_only {
-            println!("=== {} ({})\n{}", c.name, c.argv.join(" "), t.text());
-        }
-        host.push(t);
-    }
-    if host_only {
-        println!("abi-diff: {} cases run on the host only", cases.len());
+    let home = uid::host(&exe_of(&progs, uid::GUARD)?, &outdir)?;
+    let rooms = [Room::plain(), Room::user(&home.to_string_lossy())];
+    let host: Vec<Vec<Transcript>> = rooms.iter().map(|r| run_host_cases(&progs, &cases, &outdir, o.host_only, r)).collect::<Result<_, _>>()?;
+    if o.host_only {
+        println!("abi-diff: {} cases run twice on the host only", cases.len());
         return Ok(());
     }
-
-    let (mut vm, log, mut m) = match remote {
-        Some(t) => {
-            println!("abi-diff: V2 at {}:{} (the programs must be in its /bin)", t.host, t.port);
-            (None, None, connect(&t, None, Duration::from_secs(30))?)
-        }
-        None => {
-            if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).is_ok() {
-                return Err(format!("port {port} already has a listener (a VM left from an earlier run?); stop it by its pid first"));
-            }
-            let (mut vm, log) = boot(root, &progs, port, timeout, smp)?;
-            let t = Target { host: "127.0.0.1".into(), port, token: TOKEN.into() };
-            let m = connect(&t, Some(&mut vm), Duration::from_secs(240))?;
-            (Some(vm), Some(log), m)
-        }
-    };
+    let (mut vm, log, mut m) = reach_v2(root, &o, &progs)?;
     if cases.iter().any(|c| c.program.starts_with("dyn-")) {
         abi_dyn::install_libs(&mut m, &progs)?;
     }
+    uid::v2(&mut m)?;
+    let (mut diffs, mut known_diffs) = compare_cases(root, &mut m, &cases, &host[0], &outdir, &rooms[0])?;
+    let (d, k) = compare_cases(root, &mut m, &cases, &host[1], &outdir, &Room::user(uid::V2_HOME))?;
+    (diffs, known_diffs) = ([diffs, d].concat(), known_diffs + k);
+    print_enosys(&mut m);
+    if let Some(vm) = vm.as_mut() {
+        vm.stop();
+    }
+    println!("transcripts: {}{}", outdir.display(), log.map(|l| format!("  serial log: {}", l.display())).unwrap_or_default());
+    if diffs.is_empty() {
+        println!("abi-diff: green ({} runs the same on CachyOS and V2, {known_diffs} known differences)", 2 * cases.len() - known_diffs);
+        Ok(())
+    } else {
+        Err(format!("abi-diff: {} of {} runs differ: {}", diffs.len(), 2 * cases.len(), diffs.join(", ")))
+    }
+}
+
+fn exe_of(progs: &[(String, PathBuf)], p: &str) -> Result<PathBuf, String> {
+    progs.iter().find(|(n, _)| n == p).map(|(_, f)| f.clone()).ok_or_else(|| format!("no program {p}"))
+}
+
+/// Every case on the host in `room`, its transcript written beside the V2 one (and shown with `--host-only`).
+fn run_host_cases(progs: &[(String, PathBuf)], cases: &[Case], outdir: &Path, host_only: bool, room: &Room) -> Result<Vec<Transcript>, String> {
+    let mut host = Vec::new();
+    for c in cases {
+        let t = run_host(&exe_of(progs, &c.program)?, c, room)?;
+        std::fs::write(outdir.join(format!("{}.linux.txt", room.name(c))), t.text()).map_err(|e| e.to_string())?;
+        if host_only {
+            println!("=== {} ({})\n{}", room.name(c), c.argv.join(" "), t.text());
+        }
+        host.push(t);
+    }
+    Ok(host)
+}
+
+/// The V2 to compare with: `--remote`, or this lane's own VM booted with the programs (and its serial log).
+fn reach_v2(root: &Path, o: &AbiOpts, progs: &[(String, PathBuf)]) -> Result<(Option<Vm>, Option<PathBuf>, Mcp), String> {
+    Ok(match &o.remote {
+        Some(t) => {
+            println!("abi-diff: V2 at {}:{} (the programs must be in its /bin)", t.host, t.port);
+            (None, None, connect(t, None, Duration::from_secs(30))?)
+        }
+        None => {
+            let port = o.port;
+            if TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(300)).is_ok() {
+                return Err(format!("port {port} already has a listener (a VM left from an earlier run?); stop it by its pid first"));
+            }
+            let (mut vm, log) = boot(root, progs, port, o.timeout, o.smp)?;
+            let tls = tls::config(&crate::test_pairing::store(root), "127.0.0.1")?;
+            let t = Target { host: "127.0.0.1".into(), port, token: TOKEN.into(), tls };
+            let m = connect(&t, Some(&mut vm), Duration::from_secs(240))?;
+            (Some(vm), Some(log), m)
+        }
+    })
+}
+
+/// Each case on V2 against its host transcript: same, KNOWN (listed in `*.known`) or DIFF. The DIFF names and the
+/// count of known differences.
+fn compare_cases(root: &Path, m: &mut Mcp, cases: &[Case], host: &[Transcript], outdir: &Path, room: &Room) -> Result<(Vec<String>, usize), String> {
     let known = known_cases(root);
     let mut diffs = Vec::new();
     let mut known_diffs = 0;
-    for (c, h) in cases.iter().zip(&host) {
-        let v = match run_v2(&mut m, c) {
+    for (c, h) in cases.iter().zip(host) {
+        let name = room.name(c);
+        let v = match run_v2(m, c, room) {
             Ok(v) => v,
             Err(e) => Transcript { end: format!("run failed: {e}"), stdout: String::new(), stderr: String::new() },
         };
-        std::fs::write(outdir.join(format!("{}.v2.txt", c.name)), v.text()).map_err(|e| e.to_string())?;
-        let listed = known.iter().find(|(k, _)| *k == c.argv.join(" "));
+        std::fs::write(outdir.join(format!("{name}.v2.txt")), v.text()).map_err(|e| e.to_string())?;
+        let listed = known.iter().find(|(k, _)| room.known_key(k, c));
         match (first_diff(&h.text(), &v.text()), listed) {
-            (None, None) => println!("same  {} ({})", c.name, h.end),
-            (None, Some((k, _))) => println!("same  {} ({}; listed as known '{k}': the line can go)", c.name, h.end),
+            (None, None) => println!("same  {name} ({})", h.end),
+            (None, Some((k, _))) => println!("same  {name} ({}; listed as known '{k}': the line can go)", h.end),
             (Some(d), Some((_, why))) => {
-                println!("KNOWN {} ({why})\n{d}", c.name);
+                println!("KNOWN {name} ({why})\n{d}");
                 known_diffs += 1;
             }
             (Some(d), None) => {
-                println!("DIFF  {} (linux: {}, v2: {})\n{d}", c.name, h.end, v.end);
-                diffs.push(c.name.clone());
+                println!("DIFF  {name} (linux: {}, v2: {})\n{d}", h.end, v.end);
+                diffs.push(name);
             }
         }
     }
-    // What V2 did not implement that the programs called (the to-do list of R6).
-    if let Ok((_, t)) = m.tool("log", r#"{"subsystem":"syscall","name":"enosys","max":500}"#) {
+    Ok((diffs, known_diffs))
+}
+
+/// What V2 did not implement that the programs called (the to-do list of R6).
+fn print_enosys(m: &mut Mcp) {
+    if let Some((_, t)) = report(m.tool("log", r#"{"subsystem":"syscall","name":"enosys","max":500}"#), || "abi-diff: the ENOSYS list".into()) {
         let lines: Vec<&str> = t.lines().filter(|l| l.contains("enosys")).collect();
         if lines.is_empty() {
             println!("v2: no syscall answered ENOSYS");
@@ -876,16 +665,6 @@ pub fn cmd_abi_diff(root: &Path, mut a: Args) -> Result<(), String> {
                 println!("  {l}");
             }
         }
-    }
-    if let Some(vm) = vm.as_mut() {
-        vm.stop();
-    }
-    println!("transcripts: {}{}", outdir.display(), log.map(|l| format!("  serial log: {}", l.display())).unwrap_or_default());
-    if diffs.is_empty() {
-        println!("abi-diff: green ({} cases the same on CachyOS and V2, {known_diffs} known differences)", cases.len() - known_diffs);
-        Ok(())
-    } else {
-        Err(format!("abi-diff: {} of {} cases differ: {}", diffs.len(), cases.len(), diffs.join(", ")))
     }
 }
 
@@ -937,5 +716,34 @@ mod tests {
         assert!(d.contains("linux >   2: b") && d.contains("v2    >   2: X"), "{d}");
         let d = first_diff("a\n", "a\nb\n").unwrap();
         assert!(d.contains("(no line)"), "{d}");
+    }
+
+    /// Made honest: a program folder that cannot be read is an error, not fewer cases; one that is not there has none.
+    #[test]
+    fn an_unreadable_program_folder_is_an_error() {
+        let root = std::env::temp_dir().join(format!("xt-abi-honest-{}", std::process::id()));
+        crate::util::unstick(&root);
+        let c = root.join("user/abi-tests/c");
+        crate::util::unreadable_dir(&c);
+        assert!(build_programs(&root).unwrap_err().contains("user/abi-tests/c"));
+        std::fs::set_permissions(&c, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // Readable and empty: the plain "no programs", not the folder's error.
+        assert!(build_programs(&root).unwrap_err().starts_with("no programs in"));
+        crate::util::unstick(&root);
+    }
+
+    /// Made honest: a transcript whose read failed, or whose reader panicked, is an error of the case.
+    #[test]
+    fn a_cut_transcript_is_an_error() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("pipe broke"))
+            }
+        }
+        assert_eq!(drained(drain(&b"out"[..], "its stdout"), "abi-x"), Ok(b"out".to_vec()));
+        assert_eq!(drained(drain(Broken, "its stdout"), "abi-x"), Err("abi-x: its stdout: pipe broke".into()));
+        let h = std::thread::spawn(|| -> Result<Vec<u8>, String> { panic!("reader") });
+        assert_eq!(drained(h, "abi-x"), Err("its reader panicked".into()));
     }
 }

@@ -9,6 +9,9 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import sudo_console  # noqa: E402  (STB: the first start's answer and sudo, host/tests/lib)
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, QMP_PATH, LOG, HTTP = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
 BP = "/bin/bitspkg"
@@ -39,7 +42,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "pk6a", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -178,9 +181,10 @@ def main():
     st, out, err = run(c, [BP, "vercmp", "1:1.0", "2.0"])
     need(ok(st) and out.strip() == "1", "bitspkg vercmp 1:1.0 2.0 = 1 (epoch wins)", f"{st}\n{out}{err}")
 
-    wait_serial(r"init: started the console shell", "the console shell", 120)
+    wait_serial(r"init: (started the console shell|first start: asking)", "the console shell", 120)
     q = Qmp(QMP_PATH)
-    q.type("\n")
+    # STB: the first start's answer, then root's console shell through Alt+Up and sudo (as before wave 64).
+    sudo_console.to_root_mcp(lambda n, a: call(c, n, a)[1])
     q.type(f"sh {W}/go\n")
     end = time.time() + 240
     while time.time() < end and read(c, W + "/out/done") is None:
@@ -189,7 +193,7 @@ def main():
     o = {n: read(c, f"{W}/out/{n}.txt") or "" for n in ["refresh1", "search", "info", "refresh2", "search2", "refresh3", "snap", "id"]}
     need("uid=0" in o["id"], "the run was root's", o["id"])
     r1 = o["refresh1"]
-    need(re.search(r"^fixture: aktualisiert, 38 Pakete, von " + re.escape(M) + "/main/fixture$", r1, re.M), "refresh loads fixture (38 packages, unsigned database allowed)", r1)
+    need(re.search(r"^fixture: aktualisiert, 44 Pakete, von " + re.escape(M) + "/main/fixture$", r1, re.M), "refresh loads fixture (44 packages, unsigned database allowed)", r1)
     need(re.search(r"^bad: abgelehnt: Signatur der Datenbank abgelehnt: ", r1, re.M), "bad is refused with its reason (signature)", r1)
     need(re.search(r"^nosig: abgelehnt: Signatur der Datenbank fehlt", r1, re.M), "nosig is refused: its required signature is missing", r1)
     need(r1.rstrip().endswith("exit 1"), "refresh says by its exit code that a source was refused", r1)
@@ -201,13 +205,15 @@ def main():
          "an older database from the second mirror path is refused (pkg.db.older)", r2)
     need(re.search(r"^fixture/oniguruma ", o["search2"], re.M), "the database from before stays in use", o["search2"])
     r3 = o["refresh3"]
-    need(re.search(r"^fixture: unverändert, 38 Pakete, von " + re.escape(M) + "/main/fixture$", r3, re.M) and "/old/fixture: Datenbank älter" in r3,
+    need(re.search(r"^fixture: unverändert, 44 Pakete, von " + re.escape(M) + "/main/fixture$", r3, re.M) and "/old/fixture: Datenbank älter" in r3,
          "with both paths the older is refused and the next mirror's database taken (unchanged)", r3)
     snap = [l for l in o["snap"].splitlines() if l and not l.startswith("exit ")]
     bad = [l for l in snap if not re.match(r"^data(/bitspkg(/sync(/\S+)?)?)? (dir|file) \d+ 0:0( |$)", l)]
     need(snap and not bad and not any("download-" in l or ".part " in l for l in snap),
          "refresh wrote only root's files below data/bitspkg/sync and left no download folder (B2)", "\n".join(bad or snap))
     need("fixture.db file 644 0:0" in o["snap"], "the database was handed over to root (0644, uid 0)", o["snap"])
+    need(M + "/main/fixture: Dateilisten für 44 von 44 Paketen (" in r1 and "fixture.files file 644 0:0" in o["snap"] and "fixture.fidx file 644 0:0" in o["snap"],
+         "the file lists (pacman's fixture.files) came with the database and stay beside it with their index", r1 + o["snap"])
 
 
 main()

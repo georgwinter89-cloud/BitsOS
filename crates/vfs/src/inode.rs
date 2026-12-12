@@ -143,6 +143,10 @@ impl Meta {
     pub fn nlink(&self) -> u32 {
         self.nlink.load(Ordering::Relaxed)
     }
+    /// 0 -> 1 (an O_TMPFILE inode's first name); false when the count was not 0.
+    pub fn first_link(&self) -> bool {
+        self.nlink.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
     /// Returns the count before.
     pub fn inc_nlink(&self) -> u32 {
         self.nlink.fetch_add(1, Ordering::Relaxed)
@@ -298,6 +302,10 @@ pub trait InodeOps: Send + Sync {
     fn fallocate(&self, _mode: u32, _offset: u64, _len: u64) -> Result<bool, Errno> {
         Err(EOPNOTSUPP)
     }
+    /// The modes `fallocate` takes (the others are its first EOPNOTSUPP). Default: none.
+    fn fallocate_takes(&self, _mode: u32) -> bool {
+        false
+    }
 }
 
 pub enum Data {
@@ -385,18 +393,21 @@ impl Inode {
         Arc::new(Inode { meta: Meta::new(ino, mode, cred), data, linkable: AtomicBool::new(false), immutable: AtomicBool::new(false), born_tree: core::sync::atomic::AtomicU32::new(0), _charge: charge, magic: None, write_count: AtomicI64::new(0), marks: Default::default() })
     }
     /// FS-15: one more link (`shmem_link` + `inc_nlink`): a tmpfs non-directory that had a name already takes
-    /// one more inode slot (statfs `f_ffree`). The slot is decided by this call's own link-count step, and it is
-    /// taken before the count grows, so a racing `drop_link` always finds it (slots >= max(nlink, 1)).
-    pub fn add_link(&self) {
-        let c = self._charge.as_ref().filter(|_| !self.meta.is_dir());
-        if let Some(c) = c {
-            c.add_slot();
+    /// one more inode slot (statfs `f_ffree`; ENOSPC when the mount's slots are used up, nothing changed then).
+    /// An O_TMPFILE inode's first name keeps its own slot only (`shmem_link` skips the reserve at i_nlink 0);
+    /// otherwise the slot is taken before the count grows, so a racing `drop_link` always finds it
+    /// (slots >= max(nlink, 1)).
+    pub fn add_link(&self) -> Result<(), Errno> {
+        let Some(c) = self._charge.as_ref().filter(|_| !self.meta.is_dir()) else {
+            self.meta.inc_nlink();
+            return Ok(());
+        };
+        if self.meta.first_link() {
+            return Ok(());
         }
-        if self.meta.inc_nlink() == 0
-            && let Some(c) = c
-        {
-            c.drop_slot(); // an O_TMPFILE inode getting its first name keeps its own slot only
-        }
+        c.add_slot()?;
+        self.meta.inc_nlink();
+        Ok(())
     }
     /// FS-15: one link fewer (`shmem_unlink` + `drop_nlink`): a tmpfs non-directory that had more than one link
     /// gives one inode slot back, after the count dropped.
@@ -649,6 +660,14 @@ impl Inode {
         }
         self.meta.touch_mtime();
         Ok(())
+    }
+    /// Whether this file's fallocate takes `mode` at all (what it refuses first, before any size check).
+    pub fn fallocate_takes(&self, mode: u32) -> bool {
+        match &self.data {
+            Data::Reg(c) => c.fallocate_takes(mode),
+            Data::External(o) => o.fallocate_takes(mode),
+            _ => false,
+        }
     }
     pub fn seek_data(&self, pos: u64, hole: bool) -> Option<u64> {
         match &self.data {

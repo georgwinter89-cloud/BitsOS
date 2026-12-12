@@ -77,7 +77,7 @@ pub(crate) fn start() -> ktest::TestResult {
     let deep = top.saturating_sub(m.deepest);
     kassert!(deep <= STAGE_STACK, "pmfw reached the card {deep} bytes deep in the stack, over {STAGE_STACK}");
     kassert!(m.messages.len() == 125 && d.totals.writes == 1 + 3 * 125 + 4, "{} messages, {} writes", m.messages.len(), d.totals.writes);
-    kassert!(m.gc_powered() && s.pmfw.gc_powered() && s.passed(Stage::Pmfw) && s.next() == Some(Stage::GcBoot), "the graphics block's power: card {} session {}", m.gc_powered(), s.pmfw.gc_powered());
+    kassert!(m.gc_powered() && s.pmfw.gc_powered() && s.passed(Stage::Pmfw) && s.next() == Some(Stage::Dmub), "the graphics block's power: card {} session {}", m.gc_powered(), s.pmfw.gc_powered());
     kassert!(s.pmfw.facts.supported == Some(FEATURES) && s.pmfw.facts.dpm.len() == 7, "{:x?}", s.pmfw.facts.supported);
     let mhz = |clock: &str| s.pmfw.facts.dpm.iter().find(|t| t.clock == clock).map(|t| t.mhz.clone());
     let uclk = mhz("UCLK");

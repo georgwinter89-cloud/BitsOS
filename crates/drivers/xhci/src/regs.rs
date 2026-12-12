@@ -41,6 +41,7 @@ pub mod sts {
     pub const HCE: u32 = 1 << 12;
 }
 
+/// CRCR's four low bits (xHCI 1.2 §5.4.5), the register's whole field list.
 pub mod crcr {
     pub const RCS: u32 = 1 << 0;
     pub const CS: u32 = 1 << 1;

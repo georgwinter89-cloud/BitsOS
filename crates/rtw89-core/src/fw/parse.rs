@@ -572,12 +572,7 @@ impl Firmware {
         self.elements.iter().find(|e| e.id == id)
     }
 
-    /// Linux: RTW89_CHK_FW_FEATURE (core.h:6125) by the RTW89_FW_FEATURE_* bit
-    pub fn has_feat(&self, bit: u32) -> bool {
-        self.feat.contains(&bit)
-    }
-
-    /// The same by the name after RTW89_FW_FEATURE_ (JS `hasFeat(d, name)`)
+    /// Linux: RTW89_CHK_FW_FEATURE (core.h:6125), by the name after RTW89_FW_FEATURE_ (JS `hasFeat(d, name)`)
     pub fn has_feat_name(&self, name: &str) -> bool {
         FEAT_TBL
             .iter()

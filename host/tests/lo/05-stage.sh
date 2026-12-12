@@ -6,6 +6,10 @@
 # LibreOffice the tree's environment; a headless conversion through the launcher makes a PDF (the restart of a new
 # profile included); German menus and spell checking (libreoffice-fresh-de, hunspell-de) when installed, else the way a
 # dictionary takes with a test dictionary. RED without a stage: a test that cannot run is not green (CONTRACTS §4).
+# proves: the staged LibreOffice tree matches the package, holds no link, and its launcher sets the right home and environment and converts a document to PDF headless
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -uo pipefail
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
 S=${LO_STAGE:-/var/tmp/claude-v2/stage/libreoffice}
@@ -16,7 +20,7 @@ mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
 [ -x "$S/program/soffice.bin" ] || { echo "RED: no stage at $S (bash user/ports/libreoffice-launcher/scripts/stage-v2.sh makes it)"; exit 1; }
 fails=0
-check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
+check() { if (eval "$2"); then echo "ok   $1"; else echo "FAIL $1"; fails=$((fails + 1)); fi; }
 
 ver=$(LC_ALL=C pacman -Q libreoffice-fresh 2>/dev/null | cut -d' ' -f2)
 check "VERSION.txt names the installed libreoffice-fresh ($ver)" 'grep -q "^libreoffice-fresh $ver " "$S/VERSION.txt"'

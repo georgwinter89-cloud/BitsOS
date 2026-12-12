@@ -51,6 +51,10 @@ fn once_under_a_scratch_root() {
     assert_eq!(mode("etc/resolv.conf"), 0o644);
     assert!(rd("etc/passwd").starts_with("root:x:0:0:root:/root:/bin/sh\n"), "{}", rd("etc/passwd"));
     assert!(rd("etc/group").starts_with("root:x:0:\n"), "{}", rd("etc/group"));
+    // STB: the user is in wheel, and sudoers (root's, 0440, Arch's rules) lets wheel use sudo.
+    assert!(rd("etc/group").contains("\nwheel:x:998:user\n"), "{}", rd("etc/group"));
+    assert_eq!(rd("etc/sudoers").lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["root ALL=(ALL:ALL) ALL", "%wheel ALL=(ALL:ALL) ALL"]);
+    assert_eq!(mode("etc/sudoers"), 0o440);
     // No temporary file left behind (named `<file>.init-new.<pid>`).
     let leftovers: Vec<_> = std::fs::read_dir(root.join("etc"))
         .unwrap()

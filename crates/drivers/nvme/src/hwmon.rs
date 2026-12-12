@@ -57,6 +57,8 @@ fn refresh() {
     DONE.wake_all();
 }
 
+// drm's `sysfs_pm` samples with the same `active`/`run` pair; a shared sampler waits until the graphics side
+// may change again.
 /// Somebody read in the last `ACTIVE_NS` (0: nobody ever did).
 fn active() -> bool {
     let last = LAST_READ.load(Ordering::Acquire);

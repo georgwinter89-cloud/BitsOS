@@ -42,7 +42,9 @@ impl Browser {
                 loop {
                     let mut msg = Vec::new();
                     match (&mut r).take(MAX_MSG).read_until(0, &mut msg) {
-                        Ok(0) | Err(_) => return,
+                        Ok(0) => return,
+                        // The reader ends either way; the calls waiting on it time out.
+                        Err(e) => return crate::events::failed("cdp.read_failed", "the browser's pipe", e),
                         Ok(_) => {}
                     }
                     if msg.last() == Some(&0) {
@@ -125,7 +127,10 @@ impl Browser {
 
     /// Asks Brave to close, then ends its process group if it does not within `grace`.
     pub fn close(mut self, grace: Duration) {
-        let _ = self.call("Browser.close", Json::obj(vec![]), None, Instant::now() + Duration::from_secs(2), &|| false);
+        // Ended below in any case; an answer that does not come is said.
+        if let Err(e) = self.call("Browser.close", Json::obj(vec![]), None, Instant::now() + Duration::from_secs(2), &|| false) {
+            crate::events::failed("cdp.close_failed", "Browser.close", e);
+        }
         drop(self.w);
         self.child.end(grace);
     }

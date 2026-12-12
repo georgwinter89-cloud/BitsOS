@@ -91,13 +91,13 @@ fn grey_until_bitssnap_lists_snapshots_then_win_z_opens_and_closes() {
     let (_d, mut app) = new_app();
     win_z(&mut app);
     assert!(!app.rewind.open, "nothing asked yet: grey");
-    assert_eq!(app.desk.notice.as_ref().map(|n| n.0.as_str()), app.rewind.avail.reason());
+    assert_eq!(app.desk.notice.as_ref().map(|n| n.text.as_str()), app.rewind.avail.reason());
     let l = sent(&mut app);
     assert_eq!(l.len(), 1, "Win+Z on the grey button asks again");
     answer(&mut app, l[0].0, r#"{"ok":true,"data":"ready","snapshots":[]}"#);
     assert_eq!(app.rewind.avail, Avail::Empty);
     win_z(&mut app);
-    assert!(!app.rewind.open && app.desk.notice.as_ref().unwrap().0.contains("noch kein Stand"));
+    assert!(!app.rewind.open && app.desk.notice.as_ref().unwrap().text.contains("noch kein Stand"));
     let l = sent(&mut app);
     app.rewind_msg(Msg::Failed(l[0].0, "absent".into()));
     assert_eq!(app.rewind.avail, Avail::Absent);

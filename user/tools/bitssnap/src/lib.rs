@@ -16,23 +16,33 @@ pub mod serve;
 pub mod settings;
 pub mod space;
 
-use std::io::Write;
 
 /// One line to the kernel log (`/dev/kmsg`: MCP `log` and the mirror see it, level Info), else to stderr.
 pub fn log(msg: &str) {
-    kmsg("", msg);
+    svcevents::line("bitssnap", None, msg);
 }
 
 /// `log` at level Warn: the `<4>` priority prefix as Linux's `devkmsg_emit` reads it (crates/vfs-sys/src/kmsg.rs).
 pub fn log_warn(msg: &str) {
-    kmsg("<4>", msg);
+    svcevents::line("bitssnap", Some(svcevents::Level::Warn), msg);
 }
 
-fn kmsg(prio: &str, msg: &str) {
-    let line = format!("bitssnap: {msg}\n");
-    let sent = std::fs::OpenOptions::new().write(true).open("/dev/kmsg").and_then(|mut f| f.write_all(format!("{prio}{line}").as_bytes())).is_ok();
-    if !sent {
-        eprint!("{line}");
+/// A client of the sockets that hung up (BrokenPipe, ConnectionReset, NotConnected) needs nothing more.
+pub fn peer_gone(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, NotConnected};
+    matches!(e.kind(), BrokenPipe | ConnectionReset | NotConnected)
+}
+
+/// The text of a state file init or the kernel writes (`/run/bitsos/data-state`): `None` when it is not there
+/// (yet); another failed read is said and reads as not there.
+pub fn state_text(path: &str) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            log_warn(&format!("{path}: {e}; read as not there"));
+            None
+        }
     }
 }
 

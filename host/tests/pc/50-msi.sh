@@ -11,6 +11,10 @@
 #    affinity.
 # The QEMU-only tests must pass here, not skip. The MSI trace part of V1's msi-test.mjs (MSI on, INTx off,
 # deliveries) is checked from the log lines.
+# proves: MSI and MSI-X deliver on their own vectors, mask, keep pending bits, move affinity and survive storms and lost state, with the polled fallback for a device without MSI
+# run: gate
+# vcpus: 4
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"

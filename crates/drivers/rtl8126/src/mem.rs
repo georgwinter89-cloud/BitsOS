@@ -1,6 +1,9 @@
 //! Ring and buffer memory as the ring code sees it: `mm::dma::DmaBuffer` in the kernel, `VecMem` in host tests (which
 //! the fake card reads and writes as its DMA). Every access is checked; `None` or `false` means the offset was
 //! outside the buffer, which the ring code treats as an error, never as a panic.
+//!
+//! igc, virtio-net, xhci and nvme carry the same trait for their own rings (igc with `rd16`, which this chip's
+//! dword descriptors do not need). One shared trait would live beside `mm::dma::DmaBuffer`, outside the drivers.
 
 pub trait DmaMem {
     /// The address the card uses.

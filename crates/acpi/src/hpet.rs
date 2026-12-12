@@ -28,7 +28,8 @@ impl Hpet {
     pub fn counter_64bit(&self) -> bool {
         self.block_id & (1 << 13) != 0
     }
-    pub fn legacy_capable(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn legacy_capable(&self) -> bool {
         self.block_id & (1 << 15) != 0
     }
     /// The register block's physical address, if it is in memory space (the only valid one).

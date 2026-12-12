@@ -10,7 +10,12 @@ use crate::parts::{self, Kind, Part, Plan, Room};
 use crate::node::Node;
 use crate::verify::{self, Why};
 use mcp_wire::json::Json;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
+
+/// The fetch user's folder inside a session's folder, and root's folder for the parts taken from it.
+const FETCH: &str = "fetch";
+const HAVE: &str = "have";
 
 /// Every way an update stops, each with Georg's line (`text`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,6 +107,8 @@ pub struct Installed {
     /// Georg's "Ja" is with the kernel and not written yet (it may still fail: the question comes back then).
     pub answered: bool,
     pub by: String,
+    /// The boot medium is read-only only for now: its write decision is still to come (`asks` may turn true).
+    pub medium_deciding: bool,
 }
 
 pub fn parse_status(j: &Json) -> Installed {
@@ -130,6 +137,7 @@ pub fn parse_status(j: &Json) -> Installed {
         asks: c.and_then(|c| c.get("asks")).and_then(Json::as_bool).unwrap_or(false),
         answered: c.and_then(|c| c.get("answered")).and_then(Json::as_bool).unwrap_or(false),
         by: c.and_then(|c| c.get("by")).and_then(Json::as_str).unwrap_or("").to_string(),
+        medium_deciding: c.and_then(|c| c.get("medium_deciding")).and_then(Json::as_bool).unwrap_or(false),
     }
 }
 
@@ -195,13 +203,16 @@ pub struct Bundle {
 impl Drop for Bundle {
     fn drop(&mut self) {
         if let Some(d) = &self.dir {
-            let _ = std::fs::remove_dir_all(d);
+            crate::remove_work(d);
         }
     }
 }
 
-struct Session<'a> {
-    cx: &'a Ctx,
+/// A session's folder `dl` is root's (0711): the fetch user's own folder `fetch/` inside it is the only place it
+/// writes; what root takes from there is read through one open descriptor (never a link, never a FIFO) and the
+/// parts are copied into root's `have/` while they are hashed (audit B4), so a fetch process that lives on cannot
+/// change a file after its check.
+struct Session {
     src: crate::source::Source,
     token: String,
     f: Fetcher,
@@ -210,8 +221,8 @@ struct Session<'a> {
     keep: bool,
 }
 
-impl<'a> Session<'a> {
-    fn new(cx: &'a Ctx) -> Result<Session<'a>, Fail> {
+impl Session {
+    fn new(cx: &Ctx) -> Result<Session, Fail> {
         let src = crate::source::source(&cx.dir);
         let token = crate::source::read_token(&cx.token_dir).ok_or(Fail::NoToken)?;
         let mut f = Fetcher::standard(cx.fetch.clone(), src.ca.clone());
@@ -221,25 +232,34 @@ impl<'a> Session<'a> {
         let dl = cx.work.join(format!("dl-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&cx.work).map_err(|e| Fail::Local(format!("{}: {e}", cx.work.display())))?;
         sweep(&cx.work, &|pid| std::path::Path::new(&format!("/proc/{pid}")).exists());
-        f.folder(&dl).map_err(Fail::Local)?;
-        // A CA of SOURCE.TXT sits in the root-only UPDATE folder: fetch (nobody) gets its own copy.
+        let local = |p: &std::path::Path, e: std::io::Error| Fail::Local(format!("{}: {e}", p.display()));
+        crate::remove_work(&dl);
+        // Others may pass through (fetch reaches its own folder and the CA), not list or write.
+        std::fs::DirBuilder::new().mode(0o711).create(&dl).map_err(|e| local(&dl, e))?;
+        std::fs::set_permissions(&dl, std::fs::Permissions::from_mode(0o711)).map_err(|e| local(&dl, e))?;
+        let have = dl.join(HAVE);
+        std::fs::DirBuilder::new().mode(0o700).create(&have).map_err(|e| local(&have, e))?;
+        // A CA of SOURCE.TXT sits in the root-only UPDATE folder: fetch (nobody) reads root's copy, made before the
+        // fetch user has any folder.
         if let Some(ca) = &src.ca {
             let mine = dl.join("ca.pem");
             std::fs::copy(ca, &mine).map_err(|e| Fail::Local(format!("{ca}: {e}")))?;
-            if let Some((u, g)) = f.drop_to {
-                std::os::unix::fs::chown(&mine, Some(u), Some(g)).map_err(|e| Fail::Local(format!("{}: {e}", mine.display())))?;
-            }
+            std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o644)).map_err(|e| local(&mine, e))?;
             f.ca = Some(mine.display().to_string());
         }
-        Ok(Session { cx, src, token, f, dl, keep: false })
+        f.folder(&dl.join(FETCH)).map_err(Fail::Local)?;
+        Ok(Session { src, token, f, dl, keep: false })
     }
 
     fn get(&self, url: &str, name: &str, accept: &str, max: u64) -> Result<Vec<u8>, Fail> {
-        let out = self.dl.join(name);
+        let out = self.dl.join(FETCH).join(name);
         self.f.get(url, &out, accept, Some(&self.token), max).map_err(got)?;
-        let b = std::fs::read(&out).map_err(|e| Fail::Local(format!("{}: {e}", out.display())))?;
-        let _ = std::fs::remove_file(&out);
-        Ok(b)
+        let b = crate::partsio::read_plain(&out, max);
+        // The session's folder goes as a whole at its end; this only frees the RAM sooner.
+        if let Err(e) = std::fs::remove_file(&out) {
+            crate::report_io("download.remove_failed", &out, &e);
+        }
+        b
     }
 
     fn asset(&self, r: &Release, name: &str, max: u64) -> Result<Vec<u8>, Fail> {
@@ -256,32 +276,51 @@ impl<'a> Session<'a> {
         if a.size != e.size {
             return Err(Fail::Check(Why::File { name: name.into(), what: format!("{} bytes in the release, the manifest says {}", a.size, e.size) }));
         }
-        let out = self.dl.join(name);
+        let out = self.dl.join(FETCH).join(name);
         self.f.get(&github::asset_url(&self.src.api, &self.src.repo, a.id), &out, github::ASSET_ACCEPT, Some(&self.token), e.size).map_err(got)?;
-        crate::partsio::check_file(e, &out)?;
-        Ok(out)
+        let mine = self.dl.join(HAVE).join(name);
+        let r = crate::partsio::take_file(e, &out, &mine);
+        if let Err(x) = std::fs::remove_file(&out) {
+            crate::report_io("download.remove_failed", &out, &x);
+        }
+        r.map(|()| mine)
     }
 }
 
 /// Removes the work folders of processes that are gone (killed between download and install): they lie in RAM.
 pub fn sweep(work: &std::path::Path, alive: &dyn Fn(u32) -> bool) {
-    let Ok(d) = std::fs::read_dir(work) else { return };
-    for e in d.flatten() {
+    let d = match std::fs::read_dir(work) {
+        Ok(d) => d,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::report_io("sweep.failed", work, &e);
+            }
+            return;
+        }
+    };
+    for e in d {
+        let e = match e {
+            Ok(e) => e,
+            Err(e) => {
+                crate::report_io("sweep.failed", work, &e);
+                continue;
+            }
+        };
         let name = e.file_name();
         let pid = name.to_str().and_then(|n| n.strip_prefix("dl-")).and_then(|r| r.split_once('-')).and_then(|(p, _)| p.parse::<u32>().ok());
         if let Some(pid) = pid
             && pid != std::process::id()
             && !alive(pid)
         {
-            let _ = std::fs::remove_dir_all(e.path());
+            crate::remove_work(&e.path());
         }
     }
 }
 
-impl Drop for Session<'_> {
+impl Drop for Session {
     fn drop(&mut self) {
         if !self.keep {
-            let _ = std::fs::remove_dir_all(&self.dl);
+            crate::remove_work(&self.dl);
         }
     }
 }
@@ -304,7 +343,9 @@ pub fn check(cx: &Ctx, have: &Installed) -> Result<Option<Offer>, Fail> {
     // UPD-4: form 2 when the release has it (the parts); MANIFEST is the form the versions before UPD-4 read.
     let form2 = r.asset(MANIFEST2).is_some();
     if !form2 {
-        withheld(&r.assets.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), &|| room(r.version).ok())?;
+        // The kernel's plan only adds "in use" to the asset names; a node that cannot say is reported.
+        let room_now = || room(r.version).map_err(|f| crate::report("room.failed", &format!("why={}", svcevents::q(&f.text())))).ok();
+        withheld(&r.assets.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), &room_now)?;
     }
     let (mb, sig) = if form2 {
         (s.asset(&r, MANIFEST2, MANIFEST2_MAX as u64)?, s.asset(&r, SIGNATURE2, 1024)?)
@@ -323,7 +364,6 @@ pub fn check(cx: &Ctx, have: &Installed) -> Result<Option<Offer>, Fail> {
         }
         None => String::new(),
     };
-    let _ = s.cx;
     let plan = if m.has_parts() { Some(parts::plan(&m, &room(m.version)?)) } else { None };
     Ok(Some(Offer { release: r, manifest: m, manifest_bytes: mb, sig, notes, plan }))
 }
@@ -440,8 +480,7 @@ pub fn download(cx: &Ctx, have: &Installed, o: &Offer, step: &mut dyn FnMut(Step
         verify::file(&m, name, &b).map_err(Fail::Check)?;
         files.push(b);
     }
-    let initrd = files.pop().unwrap_or_default();
-    let kernel = files.pop().unwrap_or_default();
+    let [kernel, initrd] = <[Vec<u8>; 2]>::try_from(files).expect("the loop above read both files");
     let mut got = Vec::new();
     if let Some(p) = &plan {
         for (part, present) in p.parts.iter().zip(&p.present) {

@@ -19,13 +19,26 @@ pub enum PageKind {
     System,
     /// UPDATE: "Aktualisieren" (update_page, update_app), a settings window like "KI".
     Update,
+    /// Wave 60: the file view (`dateien`), a window of its own whose process owns its state (files_proc); bitscomp
+    /// draws what it sends (files_page) and its clicks and keys go to that process.
+    Files,
+    /// FP-1: a program's own window (pw): `bitscomp page program ID APP_ID TITLE`, its app id the library entry's.
+    Program,
+    /// Wave 70 (TB): "Fernseher-Sperre" (tv_page, tv_page_app), a settings window like "KI".
+    TvBlock,
 }
 
 /// The address of the page "KI"; a provider's name may follow (`einstellungen/ki/<name>` shows its section).
 pub const KI: &str = "einstellungen/ki";
 
+/// The file view's address; its start (`pc`, a path) follows in its argv, not in the address (an address is
+/// lowercased, a path keeps its case).
+pub const FILES: &str = "dateien";
+
 pub const SETTINGS_ID: &str = "bitscomp.einstellungen";
+pub const FILES_ID: &str = "bitscomp.dateien";
 pub const PROGRAMME_ID: &str = "bitscomp.programme";
+pub const PROGRAM_ID: &str = "bitscomp.programm";
 
 impl PageKind {
     /// The kind of a (normalised) address: `programme` and below it is the program page, `einstellungen/ki`
@@ -33,7 +46,11 @@ impl PageKind {
     pub fn of_address(a: &str) -> PageKind {
         let a = crate::address::normalise(a);
         let a = a.trim_end_matches('/');
-        if a == "programme" || a.starts_with("programme/") {
+        if a == FILES || a == "datei-explorer" {
+            PageKind::Files
+        } else if a == crate::pwin::WORD {
+            PageKind::Program
+        } else if a == "programme" || a.starts_with("programme/") {
             PageKind::Programme
         } else if a == KI || a.starts_with("einstellungen/ki/") {
             PageKind::Ki
@@ -41,6 +58,8 @@ impl PageKind {
             PageKind::WerHatWas
         } else if a == crate::update_page::ADDRESS {
             PageKind::Update
+        } else if a == crate::tv_page::ADDRESS || a == crate::tv_page::ADDRESS_LONG {
+            PageKind::TvBlock
         } else if crate::sys_view::tab_of(a).is_some() {
             PageKind::System
         } else {
@@ -54,23 +73,29 @@ impl PageKind {
             SETTINGS_ID => Some(PageKind::Settings),
             PROGRAMME_ID => Some(PageKind::Programme),
             crate::sys_view::APP_ID => Some(PageKind::System),
+            FILES_ID => Some(PageKind::Files),
             _ => None,
         }
     }
 
     pub fn app_id(self) -> &'static str {
         match self {
-            PageKind::Settings | PageKind::Ki | PageKind::WerHatWas | PageKind::Update => SETTINGS_ID,
+            PageKind::Settings | PageKind::Ki | PageKind::WerHatWas | PageKind::Update | PageKind::TvBlock => SETTINGS_ID,
             PageKind::Programme => PROGRAMME_ID,
             PageKind::System => crate::sys_view::APP_ID,
+            PageKind::Files => FILES_ID,
+            // A program window's own is its library entry's id (PageState::app_id); this is never a window's.
+            PageKind::Program => PROGRAM_ID,
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            PageKind::Settings | PageKind::Ki | PageKind::WerHatWas | PageKind::Update => "Einstellungen",
+            PageKind::Settings | PageKind::Ki | PageKind::WerHatWas | PageKind::Update | PageKind::TvBlock => "Einstellungen",
             PageKind::Programme => "Programme",
             PageKind::System => crate::sys_view::TITLE,
+            PageKind::Files => crate::files_text::EXPLORER,
+            PageKind::Program => "Programm",
         }
     }
 
@@ -136,6 +161,9 @@ mod tests {
             assert_eq!(PageKind::of_address(a), PageKind::WerHatWas, "{a}");
         }
         assert_eq!(PageKind::WerHatWas.app_id(), SETTINGS_ID);
+        assert_eq!(PageKind::of_address("program"), PageKind::Program);
+        assert_eq!(PageKind::of_address("programm/notizen"), PageKind::Settings, "a program's address is no window's");
+        assert_eq!(PageKind::of_app_id(PageKind::Program.app_id()), None, "no window carries the kind's own app id");
     }
 
     #[test]

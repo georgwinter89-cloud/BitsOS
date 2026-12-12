@@ -5,7 +5,7 @@ use super::confirm_ask::{REAL_WITHIN_NS, answer_lost, answered, judge, real_rece
 use alloc::string::String;
 
 fn pending(generation: u32) -> Status {
-    Status::Pending { generation, covered_s: 0, need_s: 120, counter: "mcp.answered" }
+    Status::Pending { generation, covered_s: 0, need_s: 120 }
 }
 
 #[test]

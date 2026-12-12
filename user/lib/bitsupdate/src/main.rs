@@ -26,7 +26,21 @@ use std::time::Duration;
 
 fn out(t: &str) {
     println!("{t}");
-    let _ = std::io::stdout().flush();
+    if let Err(e) = std::io::stdout().flush()
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        bitsupdate::report("stdout.failed", &format!("err={e}"));
+    }
+}
+
+/// The public key of a key file (release.pub, `keyfile`), or the end of the program.
+fn public_key(path: &str) -> [u8; 32] {
+    let t = std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+    match bitsupdate::keyfile::parse(&t) {
+        Ok(Some(k)) => k,
+        Ok(None) => die(&format!("{path}: not a public key file (it says none)")),
+        Err(e) => die(&format!("{path}: not a public key file: {e}")),
+    }
 }
 
 fn die(t: &str) -> ! {
@@ -108,13 +122,7 @@ fn main() {
             std::fs::write(format!("{file}.SIG"), s).unwrap_or_else(|e| die(&format!("{file}.SIG: {e}")));
             out(&format!("signed {file} with {}", sig::fingerprint(&sig::public_of(&k).unwrap_or_else(|t| die(&t)))));
         }
-        ["fingerprint", file] => {
-            let t = std::fs::read_to_string(file).unwrap_or_else(|e| die(&format!("{file}: {e}")));
-            let hex = t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
-            let b: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect();
-            let k: [u8; 32] = b.try_into().unwrap_or_else(|_| die("not a public key file"));
-            out(&sig::fingerprint(&k));
-        }
+        ["fingerprint", file] => out(&sig::fingerprint(&public_key(file))),
         _ => die("usage: bitsupdate status | check | install | frage | back | forward | token | keygen DIR | sign KEY FILE | fingerprint FILE | manifest N DIR DATE [MIN] | manifest2 N DIR DATE [MIN] | verify PUB DIR"),
     }
 }
@@ -199,7 +207,10 @@ fn keygen(dir: &str) {
     }
     std::fs::create_dir_all(d).unwrap_or_else(|e| die(&format!("{dir}: {e}")));
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+    // The private key file itself is made 0600 below; the folder's 0700 only adds to it.
+    if let Err(e) = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)) {
+        bitsupdate::report_io("key_dir.chmod_failed", d, &e);
+    }
     let (pkcs8, public) = sig::keygen().unwrap_or_else(|t| die(&t));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&key).unwrap_or_else(|e| die(&format!("{}: {e}", key.display())));
     f.write_all(&pkcs8).and_then(|_| f.sync_all()).unwrap_or_else(|e| die(&format!("{}: {e}", key.display())));
@@ -231,10 +242,7 @@ fn manifest(version: &str, dir: &str, date: &str, min: Option<&str>) {
 /// `verify PUBFILE DIR`: the whole set as BitsOS checks it (desk host, before anything is uploaded).
 fn verify_dir(pubfile: &str, dir: &str) {
     use bitsupdate::manifest::{MANIFEST, Manifest, SIGNATURE};
-    let t = std::fs::read_to_string(pubfile).unwrap_or_else(|e| die(&format!("{pubfile}: {e}")));
-    let hex = t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("");
-    let b: Vec<u8> = (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()).collect();
-    let key: [u8; 32] = b.try_into().unwrap_or_else(|_| die("not a public key file"));
+    let key = public_key(pubfile);
     let d = std::path::Path::new(dir);
     let read = |n: &str| std::fs::read(d.join(n)).unwrap_or_else(|e| die(&format!("{n}: {e}")));
     let mb = read(MANIFEST);

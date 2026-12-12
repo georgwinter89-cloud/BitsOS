@@ -158,12 +158,8 @@ pub fn storage_kept_off_at(class: u32, nvme_bind: Option<&str>, gp_nvme: Option<
 }
 
 /// The key that keeps a function untouched, if any: the Gaming-PC profile's rules (`gp`), the disk guard, or the
-/// test function (`optin::TEST_HELD`).
-pub fn untouched_key(vendor: u16, device: u16, class: u32) -> Option<&'static str> {
-    untouched_key_at(None, vendor, device, class)
-}
-
-/// [`untouched_key`] for a function whose place the scan knows (GP-DISK: `gp_nvme=` names a place).
+/// test function (`optin::TEST_HELD`). `place`: where the scan found the function (GP-DISK: `gp_nvme=` names a
+/// place).
 pub fn untouched_key_at(place: Option<(u8, u8, u8)>, vendor: u16, device: u16, class: u32) -> Option<&'static str> {
     // B4: the Gaming-PC's never-touch list comes first, then the profile's network rule (WLAN never, the cable
     // only with Georg's `gp_net=on`). Without `profile=gaming-pc` both are `None`.

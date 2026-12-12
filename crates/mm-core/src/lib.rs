@@ -65,7 +65,7 @@ pub enum Zone {
     Normal,
 }
 
-/// Who owns an allocation (accounting, `hw_info memory`, the POOL_KEEP rule of R2).
+/// Who owns an allocation (accounting, `hw_info memory`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum Kind {
@@ -194,6 +194,7 @@ pub fn alloc_zeroed_huge_light(kind: Kind) -> Option<u64> {
 
 /// What holds the aligned blocks of `order` of the boot allocator now (`Buddy::census`; None before it exists): the
 /// message of a test or event that found no free block of the order.
+/// Ktest seam: used by mm's ktests.
 pub fn block_census(order: u32) -> Option<BlockCensus> {
     boot_buddy().map(|b| b.census(order))
 }
@@ -260,6 +261,14 @@ pub fn alloc_copy(src: u64, kind: Kind) -> Option<u64> {
         core::ptr::copy_nonoverlapping(hal::phys_to_virt(src) as *const u8, hal::phys_to_virt(dst) as *mut u8, PAGE as usize)
     };
     Some(dst)
+}
+
+/// Wave 46 (GD): is `phys` a frame of RAM the allocator handed out for data a device may be given (a DMA
+/// buffer's, a program's, the page cache's), in a block of any order? A lock-free look at the allocator's own
+/// state, safe for any address: MMIO, a BAR, a hole or the kernel's own heap and tables answer false. The
+/// RX 9070 XT's client VM maps a system page only when this says yes (`rdna4::vm12::backing_of`).
+pub fn is_data_frame(phys: u64) -> bool {
+    boot_buddy().is_some_and(|b| [Kind::Dma, Kind::User, Kind::PageCache].into_iter().any(|k| b.frame_allocated(phys, k)))
 }
 
 /// MM-5b (COW): is `phys` an allocated order-0 frame of `Kind::User` right now? A lock-free look at the

@@ -1,10 +1,10 @@
-//! MC-6 ktests: fake services as kernel threads on real AF_UNIX sockets (`link::connect_kernel`), the server and
-//! the registry of the test's own (`testclient::with_services`, loopback, ktest token). The same checks with a
+//! MC-6 ktests: fake services as kernel threads on real AF_UNIX sockets (`link::connect_kernel`), the call
+//! machinery and the registry of the test's own (`testclient::with_services`). The same checks with a
 //! real user program (`mcp-fakesvc`, the client library) are proc's `mc.svc.user_*`.
 
 use super::link::{self, Link};
 use crate::kernel::SEC;
-use crate::testclient::{Client, Services, with_services};
+use crate::testclient::{Services, with_services};
 use crate::{Json, TOOLS};
 use alloc::boxed::Box;
 use alloc::format;
@@ -117,8 +117,8 @@ fn register(id: u64, service: &str, tools: &[String]) -> String {
     format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"register\",\"params\":{{\"service\":\"{service}\",\"tools\":[{}]}}}}\n", tools.join(","))
 }
 
-/// Waits (bounded) until `cond`.
-fn until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) -> TestResult {
+/// Waits (bounded) until `cond` (the gate's ktests wait with it too).
+pub(crate) fn until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) -> TestResult {
     let end = time::now_ns() + secs * SEC;
     while !cond() {
         if time::now_ns() >= end {
@@ -129,28 +129,17 @@ fn until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) -> TestResult {
     Ok(())
 }
 
-fn listed(c: &mut Client) -> Result<Vec<Json>, String> {
-    let body = r#"{"jsonrpc":"2.0","id":99,"method":"tools/list"}"#;
-    let to = net::SockAddr { ip: net::Ipv4::LOCALHOST, port: c.port() };
-    let sock = net::stack().ok_or("no stack")?;
-    let s = sock.tcp_connect(to, Some(SEC)).map_err(|e| format!("connect: {e:?}"))?;
-    let r = crate::kernel::post(&*s, crate::kernel::KTEST_TOKEN, body);
-    s.close();
-    let (_, _, j) = r?;
-    Ok(j.get("result").and_then(|r| r.get("tools")).and_then(Json::as_array).ok_or("tools/list: no tools")?.to_vec())
-}
-
 fn names(tools: &[Json]) -> Vec<String> {
     tools.iter().filter_map(|t| t.get("name").and_then(Json::as_str).map(String::from)).collect()
 }
 
 fn register_call() -> TestResult {
-    with_services(25150, TOOLS.entries(), |_| {}, |c, s: &Services| {
+    with_services("register", TOOLS.entries(), |_| {}, |c, s: &Services| {
         let f = fake(&s.path, alloc::vec![register(1, "ktfake", &[tool("kt_echo", "read"), tool("kt_wipe", "delete_overwrite")])], Mode::Echo)?;
         until("registered", 5, || s.reg.tool_count() == 2)?;
         // The count moves before the fake service has read its answer: wait for that too.
         until("register answer", 5, || f.saw(r#""registered":["kt_echo","kt_wipe"]"#)).map_err(|e| format!("{e}: {:?}", f.seen()))?;
-        let list = listed(c)?;
+        let list = c.tools_list()?;
         let n = names(&list);
         let mut sorted = n.clone();
         sorted.sort();
@@ -171,7 +160,7 @@ fn register_call() -> TestResult {
 ktest::ktest!("mc.svc.register_call", Safe, register_call);
 
 fn schema_errors() -> TestResult {
-    with_services(25170, TOOLS.entries(), |_| {}, |_c, s: &Services| {
+    with_services("schema", TOOLS.entries(), |_| {}, |_c, s: &Services| {
         let bad = [
             (2, format!(r#"{{"jsonrpc":"2.0","id":2,"method":"register","params":{{"service":"ktbad","tools":[{{"name":"x","inputSchema":{{"type":"string"}},"safety":"read"}}]}}}}"#), "type must be"),
             (3, register(3, "ktbad", &[tool("version", "read")]), "is a kernel tool"),
@@ -205,35 +194,34 @@ fn schema_errors() -> TestResult {
 ktest::ktest!("mc.svc.schema_errors", Safe, schema_errors);
 
 fn hung() -> TestResult {
-    with_services(25190, TOOLS.entries(), |cfg| cfg.conns = 3, |c, s: &Services| {
+    with_services("hung", TOOLS.entries(), |cfg| cfg.conns = 5, |c, s: &Services| {
         let f = fake(&s.path, alloc::vec![register(1, "kthang", &[tool("kt_hang", "read")])], Mode::Hang)?;
         until("registered", 5, || s.reg.tool_count() == 1)?;
         // One call times out at its deadline; the service is told to cancel it.
         let r = c.call("kt_hang", r#"{"timeout_ms":300}"#)?;
         kassert!(r.error && r.text.contains("did not answer") && !r.text.contains("Still running"), "timeout answer: {}", r.text);
         until("cancel seen", 5, || f.saw("notifications/cancelled"))?;
-        // mcp_conns (3) calls wait on the hung service at once, each on its own connection ...
+        // mcp_conns - 2 (3) calls wait on the hung service at once, each a caller of its own ...
         let done = Arc::new(AtomicUsize::new(0));
         for i in 0..3 {
-            let mut c2 = c.second();
+            let mut c2 = c.second()?;
             let d = done.clone();
             sched::spawn("mc-svc-hangcall", sched::Class::Normal, Box::new(move || {
                 let _ = c2.call("kt_hang", r#"{"timeout_ms":3000}"#);
-                c2.close();
                 d.fetch_add(1, Ordering::AcqRel);
             }))
             .map_err(|_| format!("no thread {i}"))?;
         }
         until("three calls waiting", 5, || f.seen().iter().filter(|l| l.contains("tools/call")).count() >= 4)?;
-        // ... and the lifeline still answers on a further connection: its places are apart.
-        let mut c3 = c.second();
+        // ... and the kernel's own tools still answer a further caller (this client has no connections; that two
+        // of bitsmcp's stay free for them is mcp/30-echt's svc.places_kept).
+        let mut c3 = c.second()?;
         let v = c3.ok("version", "{}");
         // A fourth service call is refused at once instead of waiting.
         let busy = c3.call("kt_hang", r#"{"timeout_ms":3000}"#);
-        c3.close();
         kassert!(v.is_ok_and(|t| t.starts_with("BitsOS V2")), "version while the service hangs");
         let busy = busy?;
-        kassert!(busy.error && busy.text.contains("waiting already"), "fourth call: {}", busy.text);
+        kassert!(busy.error && busy.text.contains("3 calls to user-space services are waiting already"), "fourth call: {}", busy.text);
         until("hung calls ended", 10, || done.load(Ordering::Acquire) == 3)?;
         kassert!(s.reg.tool_count() == 1 && !f.ended.load(Ordering::Acquire), "a hung (not dead) service keeps its tools");
         Ok(())
@@ -242,13 +230,13 @@ fn hung() -> TestResult {
 ktest::ktest!("mc.svc.hung", Safe, hung);
 
 fn crash() -> TestResult {
-    with_services(25210, TOOLS.entries(), |_| {}, |c, s: &Services| {
+    with_services("crash", TOOLS.entries(), |_| {}, |c, s: &Services| {
         let f = fake(&s.path, alloc::vec![register(1, "ktdie", &[tool("kt_die", "change"), tool("kt_die2", "read")])], Mode::Die)?;
         until("registered", 5, || s.reg.tool_count() == 2)?;
         let r = c.call("kt_die", r#"{"timeout_ms":5000}"#)?;
         kassert!(r.error && r.text.contains("ended before it answered"), "answer: {}", r.text);
         until("tools gone", 5, || s.reg.tool_count() == 0 && s.reg.services().is_empty())?;
-        kassert!(!names(&listed(c)?).iter().any(|n| n.starts_with("kt_die")), "tools/list still has the dead service's tools");
+        kassert!(!names(&c.tools_list()?).iter().any(|n| n.starts_with("kt_die")), "tools/list still has the dead service's tools");
         let r = c.call("kt_die2", "{}")?;
         kassert!(r.rpc_error == Some(-32602) && r.text.is_empty(), "a vanished tool is unknown");
         until("fake ended", 5, || f.ended.load(Ordering::Acquire))?;
@@ -258,11 +246,11 @@ fn crash() -> TestResult {
 ktest::ktest!("mc.svc.crash", Safe, crash);
 
 fn hundred() -> TestResult {
-    with_services(25230, TOOLS.entries(), |_| {}, |c, s: &Services| {
+    with_services("hundred", TOOLS.entries(), |_| {}, |c, s: &Services| {
         let tools: Vec<String> = (0..100).map(|i| tool(&format!("kt_t{i:03}"), "read")).collect();
         let _f = fake(&s.path, alloc::vec![register(1, "kthundred", &tools)], Mode::Echo)?;
         until("registered", 5, || s.reg.tool_count() == 100)?;
-        let n = names(&listed(c)?);
+        let n = names(&c.tools_list()?);
         kassert!(n.iter().filter(|n| n.starts_with("kt_t")).count() == 100 && n.iter().any(|n| n == "version"), "listed {}", n.len());
         let t = c.ok("kt_t099", r#"{"n":1}"#)?;
         kassert!(t.contains("echo kt_t099"), "answer {t}");
@@ -272,15 +260,14 @@ fn hundred() -> TestResult {
 ktest::ktest!("mc.svc.hundred", Safe, hundred);
 
 fn stop_ends_all() -> TestResult {
-    with_services(25250, TOOLS.entries(), |_| {}, |c, s: &Services| {
+    with_services("stop", TOOLS.entries(), |_| {}, |c, s: &Services| {
         let f = fake(&s.path, alloc::vec![register(1, "ktstop", &[tool("kt_wait", "read")])], Mode::Hang)?;
         until("registered", 5, || s.reg.tool_count() == 1)?;
-        let mut c2 = c.second();
+        let mut c2 = c.second()?;
         let got = Arc::new(SpinLock::named("mc.svc.got", None::<String>));
         let g = got.clone();
         sched::spawn("mc-svc-stopcall", sched::Class::Normal, Box::new(move || {
             let r = c2.call("kt_wait", r#"{"timeout_ms":8000}"#).map(|r| r.text).unwrap_or_else(|e| e);
-            c2.close();
             *g.lock() = Some(r);
         }))
         .map_err(|_| "no thread")?;

@@ -10,8 +10,12 @@ const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 /// 16 random bytes from the kernel, Crockford base32 → 26 characters. Never derived from a path.
 pub fn new_id(prefix: &str) -> String {
     let mut b = [0u8; 16];
-    if File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
-        // Fallback only if /dev/urandom is missing: time + pid + counter, still unique per process.
+    if let Err(e) = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)) {
+        // Fallback only if /dev/urandom is missing: time + pid + counter, still unique per process. Said once.
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::event!("warn", "id.no_urandom", error = e.to_string(), fallback = "time_pid_counter");
+        }
         let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u128;
         let v = t ^ ((std::process::id() as u128) << 64) ^ (n << 96);
@@ -74,6 +78,63 @@ pub fn sync_tree(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The JSON of ctxd's own types (derived `Serialize`, text keys only) or of a `Value`: it cannot fail.
+pub fn json_of(x: &impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(x).expect("ctxd's own types serialize")
+}
+
+/// The entries of one of ctxd's folders: no folder (yet) is none; a folder or an entry that cannot be read is
+/// left out as before, said.
+pub fn entries(dir: &Path) -> Vec<fs::DirEntry> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            crate::event!("warn", "dir.unreadable", dir = dir.display().to_string(), error = e.to_string());
+            return Vec::new();
+        }
+    };
+    rd.filter_map(|e| {
+        e.map_err(|err| crate::event!("warn", "dir.entry_unreadable", dir = dir.display().to_string(), error = err.to_string()))
+            .ok()
+    })
+    .collect()
+}
+
+/// ctxd's own types as one line of JSON, the keys in the order of the struct (a `Value` would sort them).
+pub fn json_line(x: &impl serde::Serialize) -> String {
+    serde_json::to_string(x).expect("ctxd's own types serialize")
+}
+
+/// `json_of` as indented text.
+pub fn pretty(x: &impl serde::Serialize) -> String {
+    serde_json::to_string_pretty(x).expect("ctxd's own types serialize")
+}
+
+/// The other end went (reset, hung up) or stayed idle past a timeout: no news.
+pub fn peer_gone(e: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, TimedOut, UnexpectedEof, WouldBlock};
+    matches!(e.kind(), BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected | TimedOut | UnexpectedEof | WouldBlock)
+}
+
+/// Opens the append file `events-<n>.jsonl` in `dir` (the usage log's and the habits' own) with its size. None
+/// when it cannot be opened: then nothing is kept until the next file is begun, and that is said (`what` names
+/// the log).
+pub fn open_events(dir: &Path, n: u32, what: &str) -> Option<(File, u64, u32)> {
+    let p = dir.join(format!("events-{n:06}.jsonl"));
+    let f = match OpenOptions::new().create(true).append(true).open(&p) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::event!("warn", "log.unopened", log = what, error = e.to_string());
+            return None;
+        }
+    };
+    // A size that cannot be read starts at 0: the file then grows one bound past its limit once.
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    Some((f, size, n))
+}
+
+/// A clock before 1970 is no wall clock: 0.
 pub fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -152,6 +213,42 @@ pub fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
         crate::event!("warn", "policy.narrowed", what = "data_folder", mode_before = format!("{mode:o}"));
     }
     Ok(())
+}
+
+/// What an accept loop says once per change of state: accepts that fail, connection threads that cannot start
+/// (the connection is dropped). Under exhaustion every pass fails, so each is said when it begins.
+#[derive(Default)]
+pub struct Failing {
+    accept: bool,
+    spawn: bool,
+}
+
+impl Failing {
+    pub fn accepted<T>(&mut self, r: std::io::Result<T>, what: &str) -> Option<T> {
+        match r {
+            Ok(s) => {
+                self.accept = false;
+                Some(s)
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.accept, true) {
+                    crate::event!("warn", "accept.failed", socket = what, error = e.to_string());
+                }
+                None
+            }
+        }
+    }
+
+    pub fn spawned<T>(&mut self, r: std::io::Result<T>, what: &str) {
+        match r {
+            Ok(_) => self.spawn = false,
+            Err(e) => {
+                if !std::mem::replace(&mut self.spawn, true) {
+                    crate::event!("warn", "thread_failed", socket = what, error = e.to_string(), fallback = "connection dropped");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

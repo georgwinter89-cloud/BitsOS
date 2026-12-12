@@ -267,13 +267,13 @@ fn take_fault(s: &mut State, pred: impl Fn(&Fault) -> bool) -> Option<Fault> {
     s.faults.remove(i)
 }
 
-/// The SCSI answer to a command: data-in bytes, or data-out expected, or a check condition.
-#[allow(dead_code)]
+/// The SCSI answer to a command: data-in bytes, or data-out expected, or a check condition (its sense, where the
+/// unit keeps one, is in the LUN's `sense` for the REQUEST SENSE that follows).
 enum Answer {
     In(Vec<u8>),
     Out(usize),
     None,
-    Check(Sense),
+    Check,
 }
 
 fn sense_bytes(s: Sense) -> Vec<u8> {
@@ -294,7 +294,7 @@ impl State {
         self.cdbs.push(*cdb);
         let opc = cdb[0];
         let Some(l) = self.luns.get_mut(lun as usize) else {
-            return Answer::Check(Sense { key: 5, asc: 0x25, ascq: 0 });
+            return Answer::Check; // no such LUN (5/25/00): no unit to keep the sense
         };
         if opc == op::REQUEST_SENSE {
             let s = core::mem::take(&mut l.sense);
@@ -314,7 +314,7 @@ impl State {
                         b[24..28].copy_from_slice(&desc.to_be_bytes());
                         Answer::In(b)
                     }
-                    _ => Answer::Check(Sense { key: 5, asc: 0x24, ascq: 0 }),
+                    _ => Answer::Check, // unknown VPD page (5/24/00), not kept as the sense
                 };
             }
             let mut b = vec![0u8; 36];
@@ -330,17 +330,17 @@ impl State {
         // Media commands from here on.
         if let Some(s) = l.pending.pop_front() {
             l.sense = s;
-            return Answer::Check(s);
+            return Answer::Check;
         }
         if let Some(Fault::Check(s)) = take_fault(self, |f| matches!(f, Fault::Check(_))) {
             self.luns[lun as usize].sense = s;
-            return Answer::Check(s);
+            return Answer::Check;
         }
         let l = &mut self.luns[lun as usize];
         let no_medium = Sense { key: 2, asc: 0x3A, ascq: 0 };
         if !l.medium && opc != op::MODE_SENSE_6 {
             l.sense = no_medium;
-            return Answer::Check(no_medium);
+            return Answer::Check;
         }
         let bs = l.block_size;
         match opc {
@@ -348,7 +348,7 @@ impl State {
                 if l.becoming_ready > 0 {
                     l.becoming_ready -= 1;
                     l.sense = Sense { key: 2, asc: 0x04, ascq: 0x01 };
-                    return Answer::Check(l.sense);
+                    return Answer::Check;
                 }
                 Answer::None
             }
@@ -361,7 +361,7 @@ impl State {
             op::SERVICE_ACTION_IN_16 if cdb[1] & 0x1F == op::SAI_READ_CAPACITY_16 => {
                 if l.version < 5 && l.blocks <= 0xFFFF_FFFF {
                     l.sense = ILLEGAL_OPCODE;
-                    return Answer::Check(ILLEGAL_OPCODE);
+                    return Answer::Check;
                 }
                 let mut b = vec![0u8; 32];
                 b[0..8].copy_from_slice(&(l.blocks - 1).to_be_bytes());
@@ -381,7 +381,7 @@ impl State {
                 };
                 if lba.checked_add(n).is_none_or(|e| e > l.blocks) {
                     l.sense = LBA_RANGE;
-                    return Answer::Check(LBA_RANGE);
+                    return Answer::Check;
                 }
                 let bytes = n as usize * bs;
                 if self.max_xfer.is_some_and(|m| bytes > m) {
@@ -389,7 +389,7 @@ impl State {
                     let l = &mut self.luns[lun as usize];
                     l.sense = Sense { key: 4, asc: 0x44, ascq: 0 };
                     self.log.push(alloc::format!("too big {bytes}"));
-                    return Answer::Check(Sense { key: 4, asc: 0x44, ascq: 0 });
+                    return Answer::Check;
                 }
                 if opc == op::READ_10 || opc == op::READ_16 {
                     let mut v = Vec::with_capacity(bytes);
@@ -403,7 +403,7 @@ impl State {
                     Answer::In(v)
                 } else if l.write_protected {
                     l.sense = Sense { key: 7, asc: 0x27, ascq: 0 };
-                    Answer::Check(l.sense)
+                    Answer::Check
                 } else {
                     Answer::Out(bytes)
                 }
@@ -413,13 +413,13 @@ impl State {
                     Answer::None
                 } else {
                     l.sense = ILLEGAL_OPCODE;
-                    Answer::Check(ILLEGAL_OPCODE)
+                    Answer::Check
                 }
             }
             op::UNMAP if l.unmap.is_some() => Answer::Out(u16::from_be_bytes([cdb[7], cdb[8]]) as usize),
             _ => {
                 l.sense = ILLEGAL_OPCODE;
-                Answer::Check(ILLEGAL_OPCODE)
+                Answer::Check
             }
         }
     }
@@ -492,7 +492,7 @@ impl State {
             }
             Answer::In(_) | Answer::None if len == 0 => Phase::Csw(csw(tag_out, 0, status_ok)),
             Answer::Out(n) if !dir_in && len > 0 => Phase::DataOut { expect: n.min(len), got: Vec::new(), tag: tag_out, lun, cdb },
-            Answer::Check(_) => {
+            Answer::Check => {
                 // Failed command: an IN data phase stalls, an OUT one too (BOT 6.7.2/6.7.3), CSW status 1.
                 if len > 0 {
                     if dir_in {

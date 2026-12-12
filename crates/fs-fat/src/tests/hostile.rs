@@ -15,7 +15,7 @@ use vfs::abi::{O_CREAT, O_WRONLY};
 use vfs::ops::Ctx;
 use vfs::pagecache::SyncKind;
 
-fn base(dir: &std::path::Path) -> Vec<u8> {
+pub(super) fn base(dir: &std::path::Path) -> Vec<u8> {
     let img = mkfs(dir, 40, 1, "HOSTILE");
     mkdir(&img, "/D");
     put_bytes(&img, dir, "/D/FILE.BIN", &pattern(5000, 1));
@@ -35,10 +35,10 @@ fn put32(b: &mut [u8], o: usize, v: u32) {
 }
 
 /// The byte offset of the short entry named `short` (11 bytes, as on disk).
-fn entry(b: &[u8], short: &[u8; 11]) -> usize {
+pub(super) fn entry(b: &[u8], short: &[u8; 11]) -> usize {
     b.windows(11).position(|w| w == short).unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(short)))
 }
-fn first_cluster(b: &[u8], e: usize) -> u32 {
+pub(super) fn first_cluster(b: &[u8], e: usize) -> u32 {
     ((u16_at(b, e + 20) << 16) | u16_at(b, e + 26)) as u32
 }
 fn set_first(b: &mut [u8], e: usize, c: u32) {
@@ -46,7 +46,7 @@ fn set_first(b: &mut [u8], e: usize, c: u32) {
     b[e + 26..e + 28].copy_from_slice(&(c as u16).to_le_bytes());
 }
 /// Sets cluster `c`'s entry in every FAT copy.
-fn set_fat(b: &mut [u8], c: u32, v: u32) {
+pub(super) fn set_fat(b: &mut [u8], c: u32, v: u32) {
     let (reserved, fats, size) = (u16_at(b, 14), b[16] as u64, u32_at(b, 36));
     for k in 0..fats {
         put32(b, ((reserved + k * size) * 512 + 4 * c as u64) as usize, v);
@@ -54,7 +54,7 @@ fn set_fat(b: &mut [u8], c: u32, v: u32) {
 }
 
 fn mount(b: Vec<u8>) -> Result<Arc<Volume>, &'static str> {
-    Volume::mount(Arc::new(crate::MemDev::new(b, 512)), Options { writable: true, stick: false }, Clock::UTC_EPOCH)
+    Volume::mount(Arc::new(crate::MemDev::new(b, 512)), Options { writable: true, stick: false, owner: (0, 0) }, Clock::UTC_EPOCH)
 }
 
 /// Walks the tree (at most `depth` levels: a directory may contain itself), reads every file, writes one

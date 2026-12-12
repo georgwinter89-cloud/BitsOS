@@ -32,6 +32,7 @@
 
 extern crate alloc;
 
+pub mod aslr;
 mod clone;
 pub mod cred;
 pub mod deliver;
@@ -42,11 +43,14 @@ mod group;
 mod image;
 pub mod vdso;
 pub mod procinfo;
+mod program_id;
+mod program_id_ktest;
 pub mod itimer;
 pub mod job;
 mod ktests;
 mod ktests_ab4;
 mod ktests_ab8;
+mod ktests_aslr;
 mod ktests_ab14;
 pub mod load;
 pub mod locks;
@@ -62,11 +66,18 @@ pub mod status;
 pub mod stdio;
 mod task;
 mod tree;
+pub mod yama;
+mod cpu_limit;
+mod nproc;
 #[cfg(not(bitsos_no_ktests))]
 mod tree_ktest;
 pub mod wait;
 pub mod ns;
 mod oom;
+#[cfg(not(bitsos_no_ktests))]
+mod commit_admin_ktest;
+#[cfg(not(bitsos_no_ktests))]
+mod oom_fault_ktest;
 #[cfg(not(bitsos_no_ktests))]
 mod oom_ktest;
 pub mod perf_hook;
@@ -79,7 +90,7 @@ pub use exit::{MmPin, Reaped, WaitEvent, WaitOpts, pin_mm, wait_child, wait_for}
 pub use group::Group;
 pub use image::min_sigstack_size;
 pub use status::ExitStatus;
-pub use deliver::{current_signal_pending, kill_pgrp, signal_current_thread};
+pub use deliver::{current_interrupted, current_killed, current_signal_pending, kill_pgrp, signal_current_thread};
 pub use task::{ExitRelease, Restart, Thread, ThreadFs, current_thread, find_thread, set_exit_release};
 
 use alloc::string::String;
@@ -94,8 +105,6 @@ use vfs::{Errno, FdTable, File, MountNs, OpenFile, OpenFlags};
 
 /// Size of the main thread's stack: Linux's default RLIMIT_STACK (8 MiB). Lazy fill: only touched pages cost.
 pub const STACK_SIZE: u64 = uapi::ab::exec::STACK_RLIMIT;
-/// The stack ends where user space ends (Linux's STACK_TOP without randomisation).
-pub const STACK_TOP: u64 = hal::USER_TOP;
 /// Linux's default `pid_max` on 64-bit; pids wrap to 300 like Linux (`RESERVED_PIDS`). A namespace size, not a
 /// count of things (R1): the table itself grows as needed.
 pub(crate) const PID_MAX: u32 = 4_194_304;
@@ -116,7 +125,11 @@ pub struct Process {
     pub name: String,
     pub path: String,
     pub argv: Vec<String>,
+    /// Whose rules apply (B2): a package's id once it runs that package's file (`program_id`).
     pub program: ProgramId,
+    /// Started by MCP's `run` or descended from such a process: kept over fork and every exec, also when
+    /// `program` becomes a package's id, so a package Claude starts stays "from MCP" (`from_mcp`).
+    pub mcp: bool,
     /// AB-13: the effective uid and gid when this image was made (spawn, fork, execve). Kept for readers outside
     /// AB (vfs-sys, console-cmds, MC's ps); they go stale when the image calls set*id before its next execve:
     /// checks use `cred()` / `fs_cred()` / `capable()` (`cred.rs`).
@@ -219,6 +232,13 @@ pub fn init() {
     itimer::start();
     // MEMCRASH: the OOM killer for allocations that must not fail (`mm_core::oom`).
     oom::start();
+    // Overcommit mode 2's admin reserve asks for CAP_SYS_ADMIN of the caller (`cap_vm_enough_memory`).
+    mm::limits::set_admin_check(current_sys_admin);
+}
+
+/// `capable(CAP_SYS_ADMIN)` of the calling thread; a kernel thread holds every capability, as on Linux.
+fn current_sys_admin() -> bool {
+    current().is_none_or(|p| p.capable(cred::Cap::SysAdmin))
 }
 
 fn user_irq() -> bool {
@@ -278,6 +298,31 @@ pub fn find(pid: u32) -> Option<Arc<Process>> {
 /// The image of the process whose thread is running this code (None in kernel threads).
 pub fn current() -> Option<Arc<Process>> {
     task::current_thread()?.group().image()
+}
+
+/// Whether the running process is one MCP's `run` started, or descends from one (`Process::mcp`, inherited over
+/// fork and exec).
+pub fn from_mcp() -> bool {
+    current().is_some_and(|p| p.mcp)
+}
+
+/// Why `root_at_machine` refused an open; `mcp`: the caller is a process MCP's `run` started.
+#[derive(Clone, Copy, Debug)]
+pub struct NotAtMachine {
+    pub mcp: bool,
+    pub errno: Errno,
+}
+
+/// The gate of a node that is for root at the machine (`open_node` with the opener's `uid`): refused for a
+/// process MCP's `run` started (EPERM, `from_mcp`: a shell it started is refused too) and for anyone but root
+/// (EACCES). The node counts and logs the refusal itself.
+pub fn root_at_machine(uid: u32) -> Result<(), NotAtMachine> {
+    let mcp = from_mcp();
+    match (mcp, uid) {
+        (true, _) => Err(NotAtMachine { mcp, errno: uapi::errno::EPERM }),
+        (false, 0) => Ok(()),
+        (false, _) => Err(NotAtMachine { mcp, errno: uapi::errno::EACCES }),
+    }
 }
 
 /// Whether `id` is taken in the one space pids and tids share (Linux: both are `struct pid`s): a process, a
@@ -452,11 +497,14 @@ pub struct SpawnOptions<'a> {
     /// Take pid 1 (the system's init; orphans are given to it while it lives). `SpawnError::Io(EBUSY)` when pid
     /// 1 is in the table.
     pub pid1: bool,
+    /// The first thread's personality(2), as if its parent had set it before execve (ADDR_NO_RANDOMIZE: a fixed
+    /// layout, `setarch -R`); default 0.
+    pub personality: u32,
 }
 
 impl<'a> SpawnOptions<'a> {
     pub fn new(argv: &'a [&'a str], envp: &'a [&'a str], program: ProgramId) -> Self {
-        SpawnOptions { argv, envp, program, parent: None, stdin: None, stdout: None, stderr: None, class: sched::Class::Normal, held: false, uid: 1000, pid1: false }
+        SpawnOptions { argv, envp, program, parent: None, stdin: None, stdout: None, stderr: None, class: sched::Class::Normal, held: false, uid: 1000, pid1: false, personality: 0 }
     }
 }
 
@@ -515,6 +563,7 @@ fn open_program(ns: &MountNs, path: &[u8]) -> Result<(vfs::Path, Arc<dyn File>),
 
 /// Starts a program from an ELF image in memory (`path` names it in logs, AT_EXECFN and `/proc`); `spawn`
 /// reads the file and calls this. Used directly by ktests that build small programs.
+/// Ktest seam: used by syscall's ktests.
 pub fn spawn_image(path: &str, image: &[u8], argv: &[&str], envp: &[&str], program: ProgramId) -> Result<Arc<Process>, SpawnError> {
     spawn_image_with(path, image, &SpawnOptions::new(argv, envp, program))
 }
@@ -550,7 +599,9 @@ fn spawn_inner(path: &str, src: image::Source<'_>, o: &SpawnOptions<'_>, exe: Op
     let argv: Vec<&[u8]> = o.argv.iter().map(|s| s.as_bytes()).collect();
     let envp: Vec<&[u8]> = o.envp.iter().map(|s| s.as_bytes()).collect();
     let cred = Arc::new(cred::Cred::new(o.uid, o.uid));
-    let l = image::load(&mm, &image::Image { src, elf: &elf }, iimg.as_ref(), STACK_SIZE, path.as_bytes(), &argv, &envp, &cred)?;
+    // The kernel's own starts run with Linux's default RLIMIT_STACK and are no set-id exec.
+    let ex = aslr::Exec::new(o.personality, STACK_SIZE);
+    let l = image::load(&mm, &image::Image { src, elf: &elf }, iimg.as_ref(), STACK_SIZE, &image::Strings { execfn: path.as_bytes(), argv: &argv, envp: &envp }, &cred, cred.euid != cred.uid || cred.egid != cred.gid, &ex)?;
     drop(iimg);
     // FS-13: the program and its interpreter for the start-up preload's record.
     let preload = (exe.clone(), interp.as_ref().map(|(ip, ..)| ip.clone()));
@@ -573,6 +624,10 @@ fn spawn_inner(path: &str, src: image::Source<'_>, o: &SpawnOptions<'_>, exe: Op
     args.extend(o.argv.iter().map(|s| String::from(*s)));
     let ram_pages = mm_core::frames().map_or(0, |f| f.stats().total_bytes / 4096);
     let parent = o.parent.cloned();
+    // A package's file started directly gets the package's id as execve gives it (before the table lock: it
+    // reads `/apps/<name>/id`). MCP's starts name MCP_PROGRAM; from here the origin lives in its own flag.
+    let program = exe.as_ref().map_or(o.program, |e| program_id::at_exec(path, o.program, e));
+    let mcp = o.program == MCP_PROGRAM;
     let (mm, fds) = (Arc::new(mm), Arc::new(fds));
     let p = insert_new(
         |pid, _| {
@@ -586,7 +641,9 @@ fn spawn_inner(path: &str, src: image::Source<'_>, o: &SpawnOptions<'_>, exe: Op
             let sigs = signal::SignalState::default();
             sigs.raw(|s| s.unkillable = pid == 1);
             let g = Group::new(ids, uapi::ab::signal::SIGCHLD, o.class, sigs, rlimit::Limits::new_system(ram_pages), time::now_ns());
-            make_image(pid, base_name(path), String::from(path), args, o.program, &cred, mm, fds, Arc::new(vfs::FsState::new()), ns, g, hal::entry::segs::LdtSlot::new(), cred.user_ns.clone())
+            let exe = Exe { name: base_name(path), path: String::from(path), argv: args, program, mcp };
+            let r = Resources { mm, ldt: hal::entry::segs::LdtSlot::new(), fds, fs: Arc::new(vfs::FsState::new()), ns, exec_user_ns: cred.user_ns.clone() };
+            make_image(pid, exe, &cred, r, g)
         },
         o.pid1.then_some(1),
         ns::pid::init_pid_ns(),
@@ -604,11 +661,12 @@ fn spawn_inner(path: &str, src: image::Source<'_>, o: &SpawnOptions<'_>, exe: Op
     if let Some(x) = &preload.0 {
         vfs::preload::exec_started(p.pid, &p.ns, &p.ns.root_path(), x, preload.1.as_ref());
     }
-    klog::event!(Info, "proc", "spawn", pid = p.pid, ppid = p.ppid(), path = path, entry = klog::Hex(l.entry), pie = elf.is_pie, bias = klog::Hex(l.bias), interp_base = klog::Hex(l.interp_base), program = o.program.0);
+    klog::event!(Info, "proc", "spawn", pid = p.pid, ppid = p.ppid(), path = path, entry = klog::Hex(l.entry), pie = elf.is_pie, bias = klog::Hex(l.bias), interp_base = klog::Hex(l.interp_base), program = program.0, mcp = mcp);
     let t = Thread::new(p.pid, &p.group);
     t.prctl().set_comm(prctl_state::comm_of(p.name.as_bytes()));
+    t.prctl().set_personality(o.personality);
     perf_hook::image(&p, p.pid);
-    if let Err(e) = task::start(&p, t, UserContext::new(l.entry, l.rsp), None, None, 0, 0, None) {
+    if let Err(e) = task::start(&p, t, task::Start { ctx: UserContext::new(l.entry, l.rsp), fpu: None, segs: None, child_settid: 0, attrs_from: 0 }, None) {
         klog::event!(Warn, "proc", "spawn.no_thread", pid = p.pid, path = path);
         drop(remove(p.pid));
         return Err(e);
@@ -622,24 +680,31 @@ pub(crate) fn base_name(path: &str) -> String {
     String::from(path.rsplit('/').next().unwrap_or(path))
 }
 
+/// What an image runs: its short name, the path, the arguments, the program they belong to and whether MCP's
+/// `run` started its line.
+pub(crate) struct Exe {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) argv: Vec<String>,
+    pub(crate) program: ProgramId,
+    pub(crate) mcp: bool,
+}
+
+/// What an image runs in: its memory with the LDT that belongs to it, its fd table, filesystem state and mount
+/// namespace, and the user namespace of its execve.
+pub(crate) struct Resources {
+    pub(crate) mm: Arc<AddressSpace>,
+    pub(crate) ldt: Arc<hal::entry::segs::LdtSlot>,
+    pub(crate) fds: Arc<FdTable>,
+    pub(crate) fs: Arc<vfs::FsState>,
+    pub(crate) ns: Arc<MountNs>,
+    pub(crate) exec_user_ns: Arc<ns::user::UserNs>,
+}
+
 /// Builds the image struct of a group (spawn and fork/clone: a new group; execve: the same group).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn make_image(
-    pid: u32,
-    name: String,
-    path: String,
-    argv: Vec<String>,
-    program: ProgramId,
-    cred: &cred::Cred,
-    mm: Arc<AddressSpace>,
-    fds: Arc<FdTable>,
-    fs: Arc<vfs::FsState>,
-    ns: Arc<MountNs>,
-    group: Arc<Group>,
-    ldt: Arc<hal::entry::segs::LdtSlot>,
-    exec_user_ns: Arc<ns::user::UserNs>,
-) -> Arc<Process> {
-    Arc::new(Process { pid, name, path, argv, program, uid: cred.euid, gid: cred.egid, mm, fds, ns, mm_flags: prctl_state::MmFlags::new(), exec_user_ns, saved_auxv: SpinLock::named("proc.auxv", Vec::new()), image_info: SpinLock::named("proc.image", procinfo::ImageInfo::default()), fs: SpinLock::named("proc.fs", fs), group, ldt })
+pub(crate) fn make_image(pid: u32, exe: Exe, cred: &cred::Cred, r: Resources, group: Arc<Group>) -> Arc<Process> {
+    let (Exe { name, path, argv, program, mcp }, Resources { mm, ldt, fds, fs, ns, exec_user_ns }) = (exe, r);
+    Arc::new(Process { pid, name, path, argv, program, mcp, uid: cred.euid, gid: cred.egid, mm, fds, ns, mm_flags: prctl_state::MmFlags::new(), exec_user_ns, saved_auxv: SpinLock::named("proc.auxv", Vec::new()), image_info: SpinLock::named("proc.image", procinfo::ImageInfo::default()), fs: SpinLock::named("proc.fs", fs), group, ldt })
 }
 
 /// Random bytes for AT_RANDOM and getrandom: FS-2's ChaCha20 generator (seeded from RDSEED/RDRAND, never

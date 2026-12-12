@@ -9,6 +9,7 @@ use crate::phy::efuse::Efuse;
 use crate::phy::{Band, Chan};
 use crate::rfk1::fake::RfFake;
 use crate::rfk1::tests_hostile::{BUDGET, CHANS, Hostile, sources};
+use crate::testutil::stream as rng;
 
 /// Neighbours that do nothing but read the scheduler's TX enables (from the hostile chip)
 struct Quiet;
@@ -25,15 +26,6 @@ impl<B: Bus + ?Sized> Rfk2Hooks<B> for Quiet {
     }
 }
 
-fn rng(seed: u64) -> impl FnMut() -> u64 {
-    let mut r = seed | 1;
-    move || {
-        r ^= r << 13;
-        r ^= r >> 7;
-        r ^= r << 17;
-        r
-    }
-}
 
 /// An efuse with every value drawn from `next` (s8 extremes included)
 fn wild_efuse(next: &mut impl FnMut() -> u64) -> Efuse {

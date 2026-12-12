@@ -314,3 +314,11 @@ impl<R: Hw> Hw for Timed<'_, R> {
         self.regs.pci_off()
     }
 }
+
+#[cfg(test)]
+impl<H: Hw> Controller<H> {
+    /// Buffers held for a stuck engine.
+    pub(crate) fn kept_buffers(&self) -> usize {
+        self.kept.lock().len()
+    }
+}

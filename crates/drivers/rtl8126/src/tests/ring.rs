@@ -1,5 +1,6 @@
 //! The rings on memory: layout checks at `new`, ownership order, and that nothing the chip writes is trusted.
 
+use super::desc::RX_MEMORY;
 use super::fake::{Fake, Op};
 use crate::desc::*;
 use crate::mem::{DmaMem, VecMem};
@@ -132,6 +133,25 @@ fn the_last_descriptor_keeps_its_ring_end_whatever_the_chip_wrote_back() {
     assert_eq!(desc_at(&desc, 255).opts1, DESC_OWN | RING_END | RX_BUF_SIZE);
     fill(&desc, &chunks, 0, FIRST_FRAG | LAST_FRAG | 64, &[0x77; 64]);
     assert_eq!(rx.take(&mut buf), Ok(RxOut::Frame(60)), "wrapped to the first descriptor");
+}
+
+#[test]
+fn a_rearmed_descriptor_keeps_nothing_the_chip_wrote_back() {
+    let (mut rx, desc, chunks) = rx_ring();
+    rx.arm_all().unwrap();
+    let mut buf = vec![0u8; 2048];
+    let done = FIRST_FRAG | LAST_FRAG | 64;
+    fill(&desc, &chunks, 0, done, &[0; 64]);
+    assert_eq!(rx.take(&mut buf), Ok(RxOut::Frame(60)));
+    assert_eq!(desc_at(&desc, 0).opts1, DESC_OWN | RX_BUF_SIZE);
+    // A stray ring-end bit on an entry that is not the last one does not survive.
+    fill(&desc, &chunks, 1, done | RING_END, &[0; 64]);
+    assert_eq!(rx.take(&mut buf), Ok(RxOut::Frame(60)));
+    assert_eq!(desc_at(&desc, 1).opts1, DESC_OWN | RX_BUF_SIZE);
+    // Every bit but the ownership one set: an error, handed back as fresh.
+    fill(&desc, &chunks, 2, u32::MAX & !DESC_OWN, &[0; 64]);
+    assert!(matches!(rx.take(&mut buf), Ok(RxOut::Dropped(_))));
+    assert_eq!(desc_at(&desc, 2).opts1, DESC_OWN | RX_BUF_SIZE);
 }
 
 #[test]

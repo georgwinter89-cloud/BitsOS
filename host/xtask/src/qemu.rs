@@ -23,7 +23,11 @@ pub struct QemuOpts {
     pub hostfwd: Vec<(u16, u16)>,
     pub res: Option<(u32, u32)>,
     pub display: String,
+    /// The ceiling of the whole run in seconds.
     pub timeout: u64,
+    /// End the run when the serial log has not grown for this many seconds: a hang ends there, and a run that keeps
+    /// making progress is not cut by a budget (ktest boots; None for the other runs).
+    pub quiet: Option<u64>,
     pub serial_log: Option<PathBuf>,
     pub extra: Vec<String>,
     /// Echo the serial log to stdout while the guest runs.
@@ -41,7 +45,7 @@ impl QemuOpts {
     pub fn new(name: &str) -> QemuOpts {
         QemuOpts {
             name: name.into(), smp: 2, mem: "2G".into(), net: "none".into(), hostfwd: vec![], res: None,
-            display: "none".into(), timeout: 60, serial_log: None, extra: vec![], echo: true, boot_retries: 3,
+            display: "none".into(), timeout: 60, quiet: None, serial_log: None, extra: vec![], echo: true, boot_retries: 3,
             boot_nvme: false, no_stick: false,
         }
     }
@@ -61,6 +65,8 @@ impl QemuOpts {
         }
         if let Some(v) = a.value("--display")? { o.display = v; }
         if let Some(v) = a.num("--timeout")? { o.timeout = v; }
+        // A scenario's boots that end on progress (rb/60, cp/60: a reboot and the next boot under host load).
+        if let Some(v) = a.num("--quiet")? { o.quiet = Some(v); }
         if let Some(v) = a.num("--boot-retries")? { o.boot_retries = v; }
         o.serial_log = a.value("--serial-log")?.map(PathBuf::from);
         match a.value("--boot")?.as_deref() {
@@ -75,7 +81,7 @@ impl QemuOpts {
 }
 
 /// The complete argument list (without the program name).
-pub fn assemble(root: &Path, lane: &str, o: &QemuOpts, vars: &Path, img: &Path, log: &Path) -> Result<Vec<String>, String> {
+pub fn assemble(lane: &str, o: &QemuOpts, vars: &Path, img: &Path, log: &Path) -> Result<Vec<String>, String> {
     let s = |x: &str| x.to_string();
     let mut v: Vec<String> = Vec::new();
     let mut add = |xs: &[&str]| v.extend(xs.iter().map(|x| s(x)));
@@ -131,7 +137,6 @@ pub fn assemble(root: &Path, lane: &str, o: &QemuOpts, vars: &Path, img: &Path, 
         other => return Err(format!("--net {other}: want none|user|igb|virtio")),
     }
     v.extend(o.extra.iter().cloned());
-    let _ = root;
     Ok(v)
 }
 
@@ -152,7 +157,8 @@ pub fn run(root: &Path, o: &QemuOpts) -> Result<RunResult, String> {
         return Err(format!("{} does not exist; run `cargo xtask image --name {}` first", img.display(), o.name));
     }
     let log = match &o.serial_log {
-        Some(p) => if p.is_absolute() { p.clone() } else { std::env::current_dir().unwrap_or_default().join(p) },
+        Some(p) if p.is_absolute() => p.clone(),
+        Some(p) => report(std::env::current_dir(), || "cannot read the current folder".into()).unwrap_or_default().join(p),
         None => x.join(format!("{}.log", o.name)),
     };
     let mut attempt = 0;
@@ -163,7 +169,8 @@ pub fn run(root: &Path, o: &QemuOpts) -> Result<RunResult, String> {
                 eprintln!("xtask: firmware stall on every try ({} boots): no `bitsboot:` line in {}", attempt + 1, log.display());
             }
             // TS-1: whoever started this boot, the gate's ledger gets to see which tests it ran.
-            crate::ledger::record_boot(root, &o.name, &String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()));
+            let text = report(std::fs::read(&log), || format!("cannot read {} for the ledger", log.display())).unwrap_or_default();
+            crate::ledger::record_boot(root, &o.name, &String::from_utf8_lossy(&text));
             return Ok(RunResult { exit: r.exit, timed_out: r.timed_out, log });
         }
         attempt += 1;
@@ -199,10 +206,10 @@ fn stall_secs(smp: u32, load_per_cpu: f64) -> u64 {
     (base as f64 * factor).ceil() as u64
 }
 
-/// The host's 1-minute load average per CPU (0 when /proc/loadavg cannot be read).
+/// The host's 1-minute load average per CPU (0 without /proc/loadavg; a read error is reported and counts the same).
 fn host_load_per_cpu() -> f64 {
-    let load = std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()));
-    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64;
+    let load = crate::testreg::record::loadavg().map(|l| l[0]);
+    let cpus = report(std::thread::available_parallelism(), || "the host's CPU count (1 assumed)".into()).map_or(1, |n| n.get()) as f64;
     load.map_or(0.0, |l| l / cpus)
 }
 
@@ -220,10 +227,74 @@ struct Once {
     gave_up: bool,
 }
 
-/// OVMF's last word when no boot option loaded (BdsDxe), with no `bitsboot:` before it: bitsboot never ran. (After
-/// bitsboot ran and returned, as with an image without a system, the same line follows a `bitsboot:` line.)
-fn firmware_gave_up(log: &Path) -> bool {
-    std::fs::read(log).is_ok_and(|b| gave_up(&b))
+/// The serial log as a boot's poll loop reads it, every 50 ms. No log is one QEMU has not made yet; any other error is
+/// reported once per boot and reads as that empty log, as it always did. `echoed` is how much of it went to stdout.
+struct Serial<'a> {
+    path: &'a Path,
+    echoed: u64,
+    read_failed: bool,
+    echo_failed: bool,
+}
+
+impl<'a> Serial<'a> {
+    fn new(path: &'a Path) -> Serial<'a> {
+        Serial { path, echoed: 0, read_failed: false, echo_failed: false }
+    }
+
+    fn seen<T>(&mut self, r: std::io::Result<T>) -> Option<T> {
+        match absent(r) {
+            Ok(v) => v,
+            Err(e) => {
+                if !self.read_failed {
+                    self.read_failed = true;
+                    warn(&format!("cannot read the serial log {}", self.path.display()), &e);
+                }
+                None
+            }
+        }
+    }
+
+    fn bytes(&mut self) -> Vec<u8> {
+        let r = std::fs::read(self.path);
+        self.seen(r).unwrap_or_default()
+    }
+
+    fn len(&mut self) -> u64 {
+        let r = std::fs::metadata(self.path);
+        self.seen(r).map_or(0, |m| m.len())
+    }
+
+    fn reached_bitsboot(&mut self) -> bool {
+        reached_bitsboot(&self.bytes())
+    }
+
+    /// OVMF's last word when no boot option loaded (BdsDxe), with no `bitsboot:` before it: bitsboot never ran.
+    /// (After bitsboot ran and returned, as with an image without a system, the same line follows a `bitsboot:` line.)
+    fn firmware_gave_up(&mut self) -> bool {
+        gave_up(&self.bytes())
+    }
+
+    /// Writes what the log gained since the last call to stdout.
+    fn echo_new(&mut self) {
+        let opened = std::fs::File::open(self.path);
+        let Some(mut f) = self.seen(opened) else { return };
+        let at = f.seek(SeekFrom::Start(self.echoed));
+        if self.seen(at).is_none() {
+            return;
+        }
+        let mut buf = Vec::new();
+        let got = f.read_to_end(&mut buf);
+        if self.seen(got).is_some() && !buf.is_empty() {
+            self.echoed += buf.len() as u64;
+            let mut out = std::io::stdout();
+            if let Err(e) = out.write_all(&buf).and_then(|()| out.flush())
+                && !self.echo_failed
+            {
+                self.echo_failed = true;
+                warn("cannot echo the serial log to stdout", &e);
+            }
+        }
+    }
 }
 
 fn gave_up(b: &[u8]) -> bool {
@@ -237,7 +308,7 @@ fn gave_up(b: &[u8]) -> bool {
 
 /// The vCPUs QEMU gets: QemuOpts::smp, or a later `-smp N` among the extra arguments (the gate's NMI steps pass it
 /// there), which QEMU takes over the first.
-fn vcpus(o: &QemuOpts) -> u32 {
+pub fn vcpus(o: &QemuOpts) -> u32 {
     let mut n = o.smp;
     for w in o.extra.windows(2) {
         if w[0] == "-smp"
@@ -303,8 +374,8 @@ fn qemu_command(x: &Path) -> Result<Command, String> {
     Ok(c)
 }
 
-fn reached_bitsboot(log: &Path) -> bool {
-    std::fs::read(log).map(|b| b.windows(9).any(|w| w == b"bitsboot:")).unwrap_or(false)
+fn reached_bitsboot(b: &[u8]) -> bool {
+    b.windows(9).any(|w| w == b"bitsboot:")
 }
 
 fn run_once(root: &Path, o: &QemuOpts, lane: &str, x: &Path, img: &Path, log: &Path) -> Result<Once, String> {
@@ -316,11 +387,13 @@ fn run_once(root: &Path, o: &QemuOpts, lane: &str, x: &Path, img: &Path, log: &P
     let seed = x.join(SEED_VARS);
     let from = if seed.is_file() { seed.clone() } else { PathBuf::from(OVMF_VARS) };
     std::fs::copy(&from, &vars).map_err(|e| format!("copy {}: {e}", from.display()))?;
-    let _ = std::fs::remove_file(log);
-    let args = assemble(root, lane, o, &vars, img, log)?;
+    // An old log would answer this boot's questions (`bitsboot:` reached, OVMF gave up) until QEMU truncates it.
+    clear_file(log)?;
+    let args = assemble(lane, o, &vars, img, log)?;
     if let Err(r) = refuse::check_qemu_args(lane, root, &args) {
         return Err(format!("{r}\nxtask: QEMU was not started."));
     }
+    crate::qemu_sync::sync_images(&args)?;
     let mut child = qemu_command(x)?
         .args(&args)
         .stdin(Stdio::null())
@@ -328,75 +401,76 @@ fn run_once(root: &Path, o: &QemuOpts, lane: &str, x: &Path, img: &Path, log: &P
         .map_err(|e| format!("cannot start qemu-system-x86_64 under setpriv: {e}"))?;
     let pid = child.id();
     let pidfile = x.join(format!("qemu-{}.pid", o.name));
-    let _ = std::fs::write(&pidfile, format!("{pid}\n"));
+    // abi-diff stops a VM through this file.
+    report(std::fs::write(&pidfile, format!("{pid}\n")), || format!("cannot write {}", pidfile.display()));
     eprintln!("xtask: qemu pid {pid} (lane {lane}, name v2-{lane}-{}), timeout {} s, log {}", o.name, o.timeout, log.display());
 
     let stall = stall_secs(vcpus(o), host_load_per_cpu());
     let start = Instant::now();
-    let mut echoed: u64 = 0;
+    let mut serial = Serial::new(log);
+    let mut grew = (0u64, Instant::now());
     let mut timed_out = false;
     let mut seen_loader = false;
     let mut stalled = false;
     let mut gave_up = false;
     let status = loop {
         if o.echo {
-            echo_new(log, &mut echoed);
+            serial.echo_new();
         }
         if let Some(st) = child.try_wait().map_err(|e| e.to_string())? {
-            stalled = !reached_bitsboot(log);
+            stalled = !serial.reached_bitsboot();
             break Some(st);
         }
         // LO-1 review: OVMF said it found nothing to boot (its "Not Found" for the USB stick at many vCPUs): it never
         // tries again by itself, so the boot is a stall now, not after the whole bound.
-        if !seen_loader && firmware_gave_up(log) {
+        if !seen_loader && serial.firmware_gave_up() {
             stalled = true;
             gave_up = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_child(&mut child, "QEMU");
             break None;
         }
         if !seen_loader && start.elapsed() >= Duration::from_secs(stall.min(o.timeout)) {
-            seen_loader = reached_bitsboot(log);
+            seen_loader = serial.reached_bitsboot();
             if !seen_loader {
                 stalled = true;
                 // Exactly the process we started.
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_child(&mut child, "QEMU");
+                break None;
+            }
+        }
+        if let Some(q) = o.quiet {
+            let len = serial.len();
+            if len != grew.0 {
+                grew = (len, Instant::now());
+            }
+            if silent_too_long(grew.1.elapsed(), q) {
+                timed_out = true;
+                stop_child(&mut child, "QEMU");
                 break None;
             }
         }
         if start.elapsed() >= Duration::from_secs(o.timeout) {
             timed_out = true;
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_child(&mut child, "QEMU");
             break None;
         }
         std::thread::sleep(Duration::from_millis(50));
     };
     if o.echo {
-        echo_new(log, &mut echoed);
+        serial.echo_new();
     }
-    let _ = std::fs::remove_file(&pidfile);
-    if keep_as_seed(stalled, seed.is_file(), reached_bitsboot(log)) {
+    report(clear_file(&pidfile), || "the QEMU pid file".into());
+    if keep_as_seed(stalled, seed.is_file(), serial.reached_bitsboot()) {
         let tmp = x.join(format!("{SEED_VARS}.{}", std::process::id()));
-        if std::fs::copy(&vars, &tmp).is_ok() {
-            let _ = std::fs::rename(&tmp, &seed);
-        }
+        let kept = std::fs::copy(&vars, &tmp).and_then(|_| std::fs::rename(&tmp, &seed));
+        report(kept, || format!("cannot keep {} as the OVMF seed", vars.display()));
     }
     Ok(Once { exit: status.and_then(|s| s.code()), timed_out: timed_out || (stalled && status.is_none()), stalled, gave_up })
 }
 
-fn echo_new(log: &Path, pos: &mut u64) {
-    let Ok(mut f) = std::fs::File::open(log) else { return };
-    if f.seek(SeekFrom::Start(*pos)).is_err() {
-        return;
-    }
-    let mut buf = Vec::new();
-    if f.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-        *pos += buf.len() as u64;
-        let _ = std::io::stdout().write_all(&buf);
-        let _ = std::io::stdout().flush();
-    }
+/// Whether a run whose serial log last grew `since` ago has been silent past its quiet bound.
+fn silent_too_long(since: Duration, quiet_s: u64) -> bool {
+    since >= Duration::from_secs(quiet_s)
 }
 
 /// isa-debug-exit: QEMU exits with (value << 1) | 1.
@@ -418,11 +492,24 @@ pub fn cmd_qemu(root: &Path, mut a: Args) -> Result<(), String> {
     let o = QemuOpts::parse(&mut a)?;
     a.positionals()?;
     let img = xdir(root).join(format!("{}.img", o.name));
+    // A scenario's child: its image and guest seconds and its boot's tests go to the scenario's run.
+    let rec = crate::testreg::record::Run::joined();
     if !img.is_file() {
-        let io = ImageOpts { name: o.name.clone(), generation: 1, config_extra: vec![], build: Default::default() };
+        let io = ImageOpts { name: o.name.clone(), generation: 1, config_extra: vec![], build: Default::default(), test_pairing: false };
+        let t = Instant::now();
         image::make_image(root, &io)?;
+        if let Some(r) = &rec {
+            r.phase(crate::testreg::record::Phase::Image, &o.name, t.elapsed().as_secs_f64());
+        }
     }
+    let t = Instant::now();
     let r = run(root, &o)?;
+    if let Some(run) = &rec {
+        run.phase(crate::testreg::record::Phase::Guest, &o.name, t.elapsed().as_secs_f64());
+        let log = report(std::fs::read_to_string(&r.log), || format!("results: cannot read {}", r.log.display())).unwrap_or_default();
+        let boot = run.scenario.clone().unwrap_or_else(|| o.name.clone());
+        crate::testreg::ktestrec::write(run, &crate::ktest::parse(&log), "qemu", &boot, &o);
+    }
     let (ok, msg) = describe_exit(r.exit, r.timed_out);
     println!("xtask: {msg}");
     if ok { Ok(()) } else { Err(msg) }
@@ -430,7 +517,45 @@ pub fn cmd_qemu(root: &Path, mut a: Args) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_ends_only_after_its_quiet_bound_of_silence() {
+        use std::time::Duration;
+        assert!(!super::silent_too_long(Duration::from_secs(179), 180));
+        assert!(super::silent_too_long(Duration::from_secs(180), 180));
+    }
+
+    /// `--quiet N` reaches the run as its quiet bound; a run without it ends at its ceiling only.
+    #[test]
+    fn a_scenario_names_its_quiet_bound() {
+        let parse = |v: &[&str]| super::QemuOpts::parse(&mut crate::util::Args::new(v.iter().map(|s| s.to_string()).collect())).unwrap();
+        assert_eq!(parse(&["--name", "t", "--timeout", "3600", "--quiet", "180"]).quiet, Some(180));
+        assert_eq!(parse(&["--name", "t"]).quiet, None, "a plain run ends at its ceiling only");
+    }
+
     use super::*;
+
+    /// The poll loop's log reads: no log yet is quiet; a log that cannot be read is one warning per boot, not one
+    /// per 50 ms pass, and reads as an empty log, as it always did.
+    #[test]
+    fn an_unreadable_serial_log_warns_once() {
+        let d = std::env::temp_dir().join(format!("xt-serial-log-{}", std::process::id()));
+        crate::util::unstick(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("serial.log");
+        let mut s = Serial::new(&log);
+        crate::util::take_warnings();
+        assert!(!s.reached_bitsboot() && s.len() == 0);
+        assert!(crate::util::take_warnings().is_empty(), "no log yet");
+        std::fs::write(&log, "bitsboot: v2\n").unwrap();
+        assert!(s.reached_bitsboot());
+        crate::util::unreadable(&log);
+        for _ in 0..3 {
+            assert!(!s.reached_bitsboot() && !s.firmware_gave_up());
+            s.echo_new();
+        }
+        assert_eq!(crate::util::take_warnings().len(), 1);
+        crate::util::unstick(&d);
+    }
 
     #[test]
     fn stall_bound_grows_with_vcpus_and_load() {
@@ -443,8 +568,8 @@ mod tests {
 
     #[test]
     fn boot_from_nvme_keeps_the_stick_without_a_boot_index() {
-        let (root, vars, img, log) = (Path::new("/w"), Path::new("/w/v.fd"), Path::new("/w/s.img"), Path::new("/w/l"));
-        let stick = |o: &QemuOpts| assemble(root, "nv", o, vars, img, log).map(|a| a.into_iter().find(|x| x.starts_with("usb-storage")));
+        let (vars, img, log) = (Path::new("/w/v.fd"), Path::new("/w/s.img"), Path::new("/w/l"));
+        let stick = |o: &QemuOpts| assemble("nv", o, vars, img, log).map(|a| a.into_iter().find(|x| x.starts_with("usb-storage")));
         let mut o = QemuOpts::new("t");
         assert_eq!(stick(&o).unwrap().as_deref(), Some("usb-storage,bus=xhci.0,drive=stick,removable=on,bootindex=0"));
         o.boot_nvme = true;
@@ -453,10 +578,10 @@ mod tests {
         assert_eq!(stick(&o).unwrap().as_deref(), Some("usb-storage,bus=xhci.0,drive=stick,removable=on"));
         // nvme-only: neither the stick's device nor its drive.
         o.no_stick = true;
-        let a = assemble(root, "nv", &o, vars, img, log).unwrap();
+        let a = assemble("nv", &o, vars, img, log).unwrap();
         assert!(!a.iter().any(|x| x.starts_with("usb-storage") || x.contains("id=stick")), "{a:?}");
         o.extra.clear();
-        assert!(assemble(root, "nv", &o, vars, img, log).is_err(), "nvme-only still needs the NVMe to boot");
+        assert!(assemble("nv", &o, vars, img, log).is_err(), "nvme-only still needs the NVMe to boot");
     }
 
     #[test]
@@ -530,7 +655,7 @@ mod tests {
         o.hostfwd = vec![(20001, 7777)];
         o.res = Some((2560, 1440));
         let x = root.join("target/xtask");
-        let v = assemble(root, "desk", &o, &x.join("t-vars.fd"), &x.join("t.img"), &x.join("t.log")).unwrap();
+        let v = assemble("desk", &o, &x.join("t-vars.fd"), &x.join("t.img"), &x.join("t.log")).unwrap();
         let j = v.join(" ");
         for need in ["-name v2-desk-t", "isa-debug-exit,iobase=0xf4,iosize=0x04", "disable_s3=1", "-no-reboot", "qemu-xhci,id=xhci",
                      "usb-storage,bus=xhci.0,drive=stick,removable=on,bootindex=0", "-vga none", "VGA,xres=2560,yres=1440,vgamem_mb=64",
@@ -546,12 +671,12 @@ mod tests {
         let mut o = QemuOpts::new("t");
         o.extra = vec!["-drive".into(), "file=/dev/sda,format=raw".into()];
         let x = root.join("target/xtask");
-        let v = assemble(root, "desk", &o, &x.join("v.fd"), &x.join("t.img"), &x.join("t.log")).unwrap();
+        let v = assemble("desk", &o, &x.join("v.fd"), &x.join("t.img"), &x.join("t.log")).unwrap();
         assert!(refuse::check_qemu_args("desk", root, &v).is_err());
         let mut o2 = QemuOpts::new("t");
         o2.net = "user".into();
         o2.hostfwd = vec![(2222, 22)];
-        let v2 = assemble(root, "desk", &o2, &x.join("v.fd"), &x.join("t.img"), &x.join("t.log")).unwrap();
+        let v2 = assemble("desk", &o2, &x.join("v.fd"), &x.join("t.img"), &x.join("t.log")).unwrap();
         assert!(refuse::check_qemu_args("desk", root, &v2).is_err());
     }
 
@@ -561,6 +686,20 @@ mod tests {
         let mut o = QemuOpts::new("t");
         o.hostfwd = vec![(20001, 1)];
         let x = root.join("target/xtask");
-        assert!(assemble(root, "desk", &o, &x.join("v.fd"), &x.join("t.img"), &x.join("t.log")).is_err());
+        assert!(assemble("desk", &o, &x.join("v.fd"), &x.join("t.img"), &x.join("t.log")).is_err());
+    }
+
+    /// Made honest: an old serial log that cannot be taken away is an error; it would answer this boot's questions.
+    #[test]
+    fn an_old_log_that_stays_is_an_error() {
+        let d = std::env::temp_dir().join(format!("xt-qemu-log-{}", std::process::id()));
+        crate::util::unstick(&d);
+        std::fs::create_dir_all(d.join("x")).unwrap();
+        crate::util::stuck_dir(&d.join("logs"));
+        let log = d.join("logs/locked/old.log");
+        let r = run_once(Path::new("/nonexistent-root"), &QemuOpts::new("t"), "nd", &d.join("x"), &d.join("x/t.img"), &log);
+        assert!(r.err().is_some_and(|e| e.starts_with("cannot remove") && e.contains("old.log")));
+        crate::util::unstick(&d.join("logs"));
+        crate::util::unstick(&d);
     }
 }

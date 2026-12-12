@@ -138,6 +138,9 @@ pub mod at {
     pub const MISC_WRM_REG2: usize = 10;
     pub const MISC_WRITE_VALUE: usize = 7;
     pub const MISC_CHANGE_CONFIG_OPTION: usize = 7;
+    /// INV_TLBS (wave 45): the status right behind the header (mes_v12_api_def.h:949-957). Not in `status_at`:
+    /// nothing sends the command yet, and the model's MES refuses it (plan/spec/gpu-rdna4.md section 7, `vm-mes-inv`).
+    pub const INV_TLBS_STATUS: usize = 1;
 }
 
 /// SET_HW_RESOURCES' flag bits (the union after `api_status`, :282-312).

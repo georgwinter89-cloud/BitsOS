@@ -5,8 +5,8 @@
 //! so that `argv[0]` is the lowest string and the strings lie in order argv..., envp..., execfn; the top of what
 //! follows aligned down to 16; the platform string "x86_64" (AT_PLATFORM); 16 random bytes (AT_RANDOM); then the
 //! table `argc, argv[0..argc], NULL, envp[..], NULL, auxv pairs, AT_NULL` with its start (the program's rsp)
-//! aligned down to 16. Linux also moves the top by a random amount (`arch_align_stack`, stack randomisation);
-//! V2 does not randomise yet (open point in the notes).
+//! aligned down to 16. "Aligned down to 16" under the strings is Linux's `arch_align_stack`, which also moves it
+//! down by up to 8191 random bytes (W53 AS: the caller's `align`, `aslr::align_stack`).
 
 use alloc::vec::Vec;
 use uapi::ab::exec::MAX_ARG_STRLEN;
@@ -64,9 +64,11 @@ pub fn check_size(stack: u64, argv: &[&[u8]], envp: &[&[u8]], execfn: &[u8]) -> 
     if total > limit - ptrs { Err(StackError::TooBig) } else { Ok(()) }
 }
 
-/// Builds the image for a stack whose highest address (exclusive) is `top`. `aux` lists the auxv pairs
-/// without AT_NULL, in the order they should appear.
-pub fn build(top: u64, stack: u64, argv: &[&[u8]], envp: &[&[u8]], execfn: &[u8], random: [u8; 16], aux: &[(u64, AuxVal)]) -> Result<Image, StackError> {
+/// Builds the image for a stack whose highest address (exclusive) is `top`. `align` is `arch_align_stack` for
+/// the pointer under the strings (16-aligned, maybe lower). `aux` lists the auxv pairs without AT_NULL, in the
+/// order they should appear.
+#[allow(clippy::too_many_arguments, reason = "Linux's create_elf_tables inputs, each one a different thing")]
+pub fn build(top: u64, stack: u64, argv: &[&[u8]], envp: &[&[u8]], execfn: &[u8], align: impl FnOnce(u64) -> u64, random: [u8; 16], aux: &[(u64, AuxVal)]) -> Result<Image, StackError> {
     check_size(stack, argv, envp, execfn)?;
     // Strings: (address, bytes) placed downward from top - 8.
     let mut p = top - 8;
@@ -89,7 +91,7 @@ pub fn build(top: u64, stack: u64, argv: &[&[u8]], envp: &[&[u8]], execfn: &[u8]
     arg_at.reverse();
     let arg_start = p;
     let env_start = env_at.first().copied().unwrap_or(execfn_at);
-    p &= !15;
+    p = align(p);
     p -= PLATFORM.len() as u64 + 1;
     let platform_at = p;
     p -= 16;
@@ -225,7 +227,7 @@ mod tests {
 
     fn img(argv: &[&[u8]], envp: &[&[u8]]) -> Image {
         let aux = [(AT_PAGESZ, AuxVal::Value(4096)), (AT_RANDOM, AuxVal::Random), (AT_EXECFN, AuxVal::ExecFn), (AT_PLATFORM, AuxVal::Platform)];
-        build(TOP, 8 << 20, argv, envp, b"/bin/hello", [7; 16], &aux).unwrap()
+        build(TOP, 8 << 20, argv, envp, b"/bin/hello", |p| p & !15, [7; 16], &aux).unwrap()
     }
 
     fn reader(i: &Image) -> impl FnMut(u64, usize) -> Option<Vec<u8>> + '_ {

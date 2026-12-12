@@ -292,6 +292,7 @@ pub fn register_system(vector: u8, handler: IrqHandler) -> Result<(), VectorErro
 }
 
 /// Removes a system handler (tests; a CPU-wide service that stops).
+/// Ktest seam: used by acpi's ktests.
 pub fn unregister_system(vector: u8) {
     if (FIRST_SYSTEM..=LAST_SYSTEM).contains(&vector) {
         SYSTEM[(vector - FIRST_SYSTEM) as usize].store(0, Ordering::Release);
@@ -338,11 +339,13 @@ fn all_tables() -> impl Iterator<Item = &'static CpuVectors> {
 }
 
 /// Number of interrupts that arrived on a vector without a handler (every CPU).
+/// Ktest seam: used by acpi's ktests.
 pub fn spurious_count() -> usize {
     (all_tables().map(|t| t.unhandled.load(Ordering::Relaxed)).sum::<u64>() + NO_TABLE.load(Ordering::Relaxed)) as usize
 }
 
 /// Number of LAPIC spurious interrupts (vector 0xFF, every CPU).
+/// Ktest seam: used by acpi's ktests.
 pub fn apic_spurious_count() -> u64 {
     all_tables().map(|t| t.apic_spurious.load(Ordering::Relaxed)).sum()
 }
@@ -404,6 +407,7 @@ pub fn irq_exit_hook_installed() -> bool {
 }
 
 /// How often the interrupt-exit hook switched threads (every CPU).
+/// Ktest seam: used by platform's ktests.
 pub fn irq_exit_switches() -> u64 {
     IRQ_EXIT_SWITCHES.load(Ordering::Relaxed)
 }
@@ -465,7 +469,8 @@ pub fn poll_all() {
     }
 }
 
-/// Names of the registered pollers (for `hw_info`).
+/// Names of the registered pollers.
+/// Ktest seam: used by the ktests of platform and of the igc, rtl8126, virtio-net and xhci drivers.
 pub fn pollers() -> impl Iterator<Item = &'static str> {
     let mut p = POLLERS.load(Ordering::Acquire);
     core::iter::from_fn(move || {

@@ -276,7 +276,7 @@ fn over(c: &mut Canvas, l: &SysLook, t: &Theme) {
         }
     }
     if let (Some(pr), Some(pm)) = (&lay.procs, &l.model.procs) {
-        crate::sys_draw2::procs(c, &p, t, &f, pr, pm, l.hover, l.field.as_ref());
+        crate::sys_draw2::procs(c, &p, t, &f, pr, pm, l);
     }
     if let (Some(dl), Some(dm)) = (&lay.devs, &l.model.devices) {
         crate::sys_draw2::devices(c, &p, t, &f, dl, dm, l.hover);

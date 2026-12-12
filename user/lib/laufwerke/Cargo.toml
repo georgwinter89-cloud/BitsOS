@@ -1,0 +1,17 @@
+[package]
+name = "laufwerke"
+version = "0.1.0"
+edition = "2024"
+description = "LW (wave 52): the drive map of the Windows rooms. Letters C:, D:, E: ... as data, Linux path to Windows form and back, a stick's letter kept by its id, Wine's dosdevices written from the map; the program `laufwerke` the wine launcher calls"
+publish = false
+
+# usys: geteuid for the program's refusal to run as root (the library itself is std only).
+[dependencies]
+usys = { path = "../../tools/usys" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "laufwerke"
+path = "src/main.rs"

@@ -12,7 +12,7 @@ pub struct Tab {
 }
 
 pub const TABS: [Tab; 9] = [
-    Tab { word: "aussehen", title: "Aussehen", sub: "Wie BitsOS aussieht: Design, Farbe, Größe und Schrift." },
+    Tab { word: "aussehen", title: "Aussehen", sub: "Wie BitsOS aussieht und sich bewegt: Design, Farbe, Größe, Schrift und Animationen." },
     Tab { word: "schreibtisch", title: "Schreibtisch", sub: "Wie der Bildschirm aufgebaut ist: Leisten, Favoriten, Arbeitsräume und der Sofa-Modus." },
     Tab { word: "ton", title: "Ton und Bild", sub: "Wo der Ton spielt und wie das Bild auf den Fernseher passt." },
     Tab { word: "netz", title: "Netz und WLAN", sub: "Wie dieser Rechner mit dem Netz verbunden ist." },
@@ -41,11 +41,13 @@ const fn c(id: &'static str, tab: usize, title: &'static str, fold: &'static str
 }
 
 /// The cards in the order the page shows them.
-pub const CARDS: [Card; 30] = [
+pub const CARDS: [Card; 32] = [
     c("design", 0, "Design", "Mehr: Uhrzeiten für „Nach Uhrzeit“"),
     c("akzent", 0, "Akzentfarbe", "Mehr"),
     c("groesse", 0, "Größe", "Mehr: Mauszeiger in Pixeln"),
-    c("schrift", 0, "Schrift und Bewegung", "Mehr: einzelne Schriften"),
+    c("schrift", 0, "Schrift", "Mehr: einzelne Schriften"),
+    // AS-3: the animation sets and Bewegung, their one tempo (A-2).
+    c(ANIM_CARD, 0, "Animationen", "Mehr"),
     c("fein", 0, "", "Mehr: Ecken, Abstände, Leuchten, Rasterlinien"),
     c("farben", 0, "", "Eigene Farben für hell und dunkel"),
     c("aufbau", 1, "Aufbau", "Mehr"),
@@ -56,6 +58,8 @@ pub const CARDS: [Card; 30] = [
     c("ton", 2, "Ton", "Mehr"),
     c("bild", 2, "Bild", "Mehr"),
     c("verbindung", 3, "Verbindung", "Mehr"),
+    // Wave 70 (TB): the home network's FRITZ!Box: the way to "Fernseher-Sperre", fritzd's keys under "Mehr".
+    c("heimnetz", 3, "Heimnetz", "Mehr: Benutzer, Passwort und Fernseher der Fritzbox"),
     // EINS-B (board 4): one assistant, one level, four fixed rules, what it sees, which AI.
     c("darf", 4, "Wie viel er darf", "Mehr"),
     c("gilt", 4, "Gilt immer, in jeder Stufe", "Mehr"),
@@ -76,6 +80,7 @@ pub const CARDS: [Card; 30] = [
 ];
 
 pub const FAV_CARD: &str = "favoriten";
+pub const ANIM_CARD: &str = "animationen";
 pub const OTHER_CARD: &str = "weitere";
 
 /// (pattern, card, under "Mehr"). A pattern is a key, or has one `*` that stands for one or more characters.
@@ -90,7 +95,8 @@ const RULES: &[(&str, &str, bool)] = &[
     ("set.zeiger", "groesse", false),
     ("theme.cursor.size", "groesse", true),
     ("set.schriften", "schrift", false),
-    ("theme.motion", "schrift", false),
+    (crate::page_anim::KEY, ANIM_CARD, false),
+    ("theme.motion", ANIM_CARD, false),
     ("theme.font.*", "schrift", true),
     ("theme.dark.*", "farben", true),
     ("theme.light.*", "farben", true),
@@ -113,6 +119,8 @@ const RULES: &[(&str, &str, bool)] = &[
     ("sofa.*", "sofa", true),
     ("set.netz.*", "verbindung", false),
     ("net.*", "verbindung", false),
+    (crate::tv_page::LINK_KEY, "heimnetz", false),
+    ("fritz.*", "heimnetz", true),
     ("ai.level", "darf", false),
     ("set.gilt.*", "gilt", false),
     ("assistant.never_see", "sieht", false),
@@ -197,6 +205,7 @@ const LABELS: &[(&str, &str)] = &[
     ("theme.scale", "Oberfläche"),
     ("theme.font.size", "Schrift"),
     ("theme.motion", "Bewegung"),
+    (crate::page_anim::KEY, "Animations-Set"),
     ("theme.layout.preset", "Aufbau des Bildschirms"),
     ("theme.layout.address_bar", "Adresszeile"),
     ("theme.layout.favourites_bar", "Favoritenleiste"),
@@ -275,6 +284,8 @@ pub fn tab_word(w: &str) -> Option<usize> {
     match w.as_str() {
         "durchblick" | "ki-und-assistent" => return Some(4),
         "privatsphäre" | "durchblick-und-privatsphäre" => return Some(5),
+        // Wave 70 (TB): the home network's card is in Netz und WLAN.
+        "heimnetz" => return Some(3),
         _ => {}
     }
     TABS.iter().position(|t| t.word == w || t.title.to_lowercase().replace(' ', "-") == w)

@@ -197,6 +197,34 @@ fn a_low_reserve_takes_free_pageblocks_and_hands_over_what_settled() {
     b.check().unwrap();
 }
 
+/// A HighAtomic refill that came up short between the low and the high mark is still due, and the next pass
+/// brings the reserve to its high mark.
+#[test]
+fn a_refill_that_came_up_short_past_the_low_mark_goes_on_to_the_high_mark() {
+    let (b, mut held) = reserved(Kind::User);
+    // All of the reserve's first pageblock settles, and 200 frames of its second: below the low mark.
+    let taken = settle(&b, PAGEBLOCK_FRAMES + 200);
+    assert!(b.reserve_low() && b.reserve_due());
+    // One pageblock comes free elsewhere: the pass brings it in for the full one, then finds none for the second.
+    free_pageblock(&b, &mut held, BASE + 3 * PB, Kind::User);
+    let r = b.refill_reserve(&mut || {});
+    assert_eq!((r.reserved, r.handed, r.short), (1, 1, 1));
+    assert_eq!(b.zone_info(0).free_highatomic, 4 * PAGEBLOCK_FRAMES - 200);
+    // Past the low mark, short of the high one: the refill is not over (wave 62's gate stopped here for good).
+    assert!(!b.reserve_low());
+    assert!(b.reserve_due(), "a refill short of its high mark is still due");
+    free_pageblock(&b, &mut held, BASE + 9 * PB, Kind::User);
+    let r = b.refill_reserve(&mut || {});
+    assert_eq!((r.reserved, r.handed, r.short), (1, 1, 0));
+    let i = b.zone_info(0);
+    assert_eq!((i.pageblocks[HA as usize], i.free_highatomic), (4, 4 * PAGEBLOCK_FRAMES));
+    assert!(!b.reserve_due(), "at its high mark the refill is over");
+    for p in taken {
+        b.free(p, 0, Kind::Other);
+    }
+    b.check().unwrap();
+}
+
 #[test]
 fn a_pass_is_bounded_and_the_next_one_goes_on() {
     // Twelve pageblocks of reserve in 64 MiB, every one of them with frames that stay.

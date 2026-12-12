@@ -7,11 +7,10 @@ use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement};
 use smithay::backend::renderer::element::surface::render_elements_from_surface_tree;
 use smithay::backend::allocator::Fourcc;
-use smithay::input::pointer::CursorImageSurfaceData;
 use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
 use smithay::reexports::wayland_server::Resource;
-use smithay::wayland::compositor::with_states;
 
+use crate::report::Latch;
 use crate::render::{CompElement, CompRenderer};
 use crate::state::App;
 
@@ -76,9 +75,9 @@ fn starting<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Option<CompElem
     });
     let at = app.pointer + Point::from((ox.max(14.0), oy.max(16.0)));
     let at = at.to_physical(s);
-    MemoryRenderBufferRenderElement::from_buffer(renderer, Point::from((at.x.round(), at.y.round())), buf, None, Some(src), Some(size), Kind::Cursor)
-        .ok()
-        .map(CompElement::from)
+    static UPLOAD: Latch = Latch::new();
+    let mark = MemoryRenderBufferRenderElement::from_buffer(renderer, Point::from((at.x.round(), at.y.round())), buf, None, Some(src), Some(size), Kind::Cursor);
+    UPLOAD.check("cursor.mark_unshown", mark).map(CompElement::from)
 }
 
 fn pointer<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompElement<R>> {
@@ -92,9 +91,7 @@ fn pointer<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompElement<
         && let Some(surface) = app.cursor_surface.clone()
         && surface.is_alive()
     {
-        let hot = with_states(&surface, |st| {
-            st.data_map.get::<CursorImageSurfaceData>().map(|d| d.lock().map(|a| a.hotspot).unwrap_or_default()).unwrap_or_default()
-        });
+        let hot: Point<i32, Logical> = crate::cursor_surface::hotspot(&surface).into();
         let loc: Point<i32, smithay::utils::Physical> = (at - hot.to_f64().to_physical(s)).to_i32_round();
         return render_elements_from_surface_tree(renderer, &surface, loc, s, 1.0, Kind::Cursor);
     }
@@ -118,11 +115,9 @@ fn pointer<R: CompRenderer>(app: &mut App, renderer: &mut R) -> Vec<CompElement<
     // Shown at one buffer pixel per output pixel whatever the scale.
     let size: Size<i32, Logical> = ((w as f64 / s).round() as i32, (h as f64 / s).round() as i32).into();
     let loc = Point::from((at.x.round() - img.hot.0 as f64, at.y.round() - img.hot.1 as f64));
-    MemoryRenderBufferRenderElement::from_buffer(renderer, loc, buf, None, Some(src), Some(size), Kind::Cursor)
-        .ok()
-        .map(CompElement::from)
-        .into_iter()
-        .collect()
+    static UPLOAD: Latch = Latch::new();
+    let image = MemoryRenderBufferRenderElement::from_buffer(renderer, loc, buf, None, Some(src), Some(size), Kind::Cursor);
+    UPLOAD.check("cursor.pointer_unshown", image).map(CompElement::from).into_iter().collect()
 }
 
 #[cfg(test)]

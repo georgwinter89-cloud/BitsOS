@@ -62,6 +62,10 @@ impl App {
             eprintln!("bitscomp: programme: search {q:?} from the address");
             jobs.extend(self.prog.search(&q, now));
         }
+        // PK-F: the file view's "Installieren" of a package file: its plan (installed only on a real click).
+        if let Some(f) = view::View::file_of(address) {
+            jobs.push(self.prog.plan_file(&f, now));
+        }
         let program = self.pages.by_pid.get(&pid).and_then(|s| s.view.program.clone());
         if let Some(p) = &program {
             jobs.extend(self.prog.detail(p, now));
@@ -254,9 +258,12 @@ impl App {
         self.prog_send(vec![job]);
     }
 
+    /// One match over the Programme page's parts; the ones that may stop early (a refusal, a dialog first) are
+    /// their own functions below: false is such a stop, which draws no frame here.
     pub(crate) fn prog_act(&mut self, pid: u32, part: ProgPart) {
         let now = Instant::now();
         let v = self.pages.by_pid.get(&pid).map(|s| s.view.clone()).unwrap_or_default();
+        let mut went = true;
         match part {
             ProgPart::Tab(i) => match TABS.get(i) {
                 Some((tab, _, _)) => self.prog_view_set(pid, view::View { tab: *tab, ..view::View::default() }),
@@ -289,42 +296,15 @@ impl App {
                     self.prog_program(pid, &n);
                 }
             }
-            ProgPart::CardGo => {
-                if self.prog_change_refused(pid, "Jetzt installieren") {
-                    return;
-                }
-                if self.prog.card.as_ref().is_some_and(|c| c.action == Action::Remove) {
-                    // A removal runs only through its dialog.
-                    if let Some(c) = self.prog.card.as_mut() {
-                        c.asked = false;
-                    }
-                    return self.prog_ask_remove();
-                }
-                let job = self.prog.go(now);
-                self.prog_send(job.into_iter().collect());
-            }
+            ProgPart::FromFile => went = self.prog_pick_file(pid),
+            ProgPart::CardGo => went = self.prog_card_go(pid, now),
             ProgPart::CardList => {
                 if let Some(c) = self.prog.card.as_mut() {
                     c.show_list = !c.show_list;
                 }
             }
             ProgPart::CardClose => self.prog.close_card(),
-            ProgPart::Extra(i) => {
-                if !self.prog.can("with") {
-                    return;
-                }
-                let Some(c) = self.prog.card.as_ref().filter(|c| c.phase == Phase::Ready || c.phase == Phase::Refused) else { return };
-                let mut with: Vec<String> = c.extras.iter().filter(|e| e.2).map(|e| e.0.clone()).collect();
-                let Some(dep) = c.extras.get(i).map(|e| e.0.clone()) else { return };
-                if with.contains(&dep) {
-                    with.retain(|d| *d != dep);
-                } else {
-                    with.push(dep);
-                }
-                let (a, n) = (c.action, c.name.clone());
-                let job = self.prog.plan(a, &n, &with, false, now);
-                self.prog_send(vec![job]);
-            }
+            ProgPart::Extra(i) => went = self.prog_extra(i, now),
             ProgPart::KeepData => {
                 if !self.prog.can("keep_data") {
                     return;
@@ -338,52 +318,17 @@ impl App {
                     self.prog_remove(pid, &p);
                 }
             }
-            ProgPart::Rollback => {
-                if self.prog_change_refused(pid, "Zurück zu dieser Version") {
-                    return;
-                }
-                if let Some(p) = v.program.clone() {
-                    let job = self.prog.rollback(&p, now);
-                    self.prog_send(vec![job]);
-                }
-            }
-            ProgPart::Clean => {
-                if self.prog_change_refused(pid, "Cache leeren") {
-                    return;
-                }
-                if !self.prog.can("clean") {
-                    eprintln!("bitscomp: programme: clean: bitspkgd has no clean op");
-                    return self.prog_say(pid, crate::programme_text::NO_CLEAN, true);
-                }
-                if let Some(p) = v.program.clone() {
-                    let job = self.prog.clean(&p, now);
-                    self.prog_send(vec![job]);
-                }
-            }
+            ProgPart::Rollback => went = self.prog_rollback(pid, v.program.clone(), now),
+            ProgPart::Clean => went = self.prog_clean(pid, v.program.clone(), now),
             ProgPart::Start => {
                 let id = v.program.as_deref().and_then(|p| self.library.entries.iter().find(|e| e.source == crate::library::Source::Package(p.to_string()))).map(|e| e.id.clone());
                 if let Some(id) = id {
                     self.library_start(&id, Where::Tab);
                 }
             }
-            ProgPart::UpdateAll | ProgPart::Update(_) => {
-                if self.prog_change_refused(pid, "Aktualisieren") || self.prog.busy() {
-                    return;
-                }
-                let names: Vec<String> = match part {
-                    ProgPart::Update(i) => self.prog.updates.get(i).map(|u| u.name.clone()).into_iter().collect(),
-                    _ => self.prog.updates.iter().map(|u| u.name.clone()).collect(),
-                };
-                let job = self.prog.update(&names, now);
-                self.prog_send(job.into_iter().collect());
-            }
-            ProgPart::CheckNow => {
-                if self.prog_change_refused(pid, "Jetzt prüfen") || self.prog.busy() {
-                    return;
-                }
-                let job = self.prog.check_now(now);
-                self.prog_send(job.into_iter().collect());
-            }
+            ProgPart::UpdateAll => went = self.prog_update(pid, None, now),
+            ProgPart::Update(i) => went = self.prog_update(pid, Some(i), now),
+            ProgPart::CheckNow => went = self.prog_check_now(pid, now),
             ProgPart::Tile(i) => {
                 let items = self.prog_items(pid).unwrap_or_default();
                 if let Some((id, _)) = view::tile_ids(&items).get(i).cloned() {
@@ -397,7 +342,145 @@ impl App {
                 }
             }
         }
+        if went {
+            self.needs_frame = true;
+        }
+    }
+
+    fn prog_card_go(&mut self, pid: u32, now: Instant) -> bool {
+        if self.prog_change_refused(pid, "Jetzt installieren") {
+            return false;
+        }
+        if self.prog.card.as_ref().is_some_and(|c| c.action == Action::Remove) {
+            // A removal runs only through its dialog.
+            if let Some(c) = self.prog.card.as_mut() {
+                c.asked = false;
+            }
+            self.prog_ask_remove();
+            return false;
+        }
+        let job = self.prog.go(now);
+        self.prog_send(job.into_iter().collect());
+        true
+    }
+
+    /// "Aus Datei installieren …": the file dialog over the page, for one package file.
+    fn prog_pick_file(&mut self, pid: u32) -> bool {
+        if !self.prog.can("file") {
+            eprintln!("bitscomp: programme: from file: bitspkgd has no file plan");
+            self.prog_say(pid, crate::programme_text::NO_FILE, true);
+            return false;
+        }
+        let Some(w) = self.all_windows().into_iter().find(|w| self.page_pid(w) == Some(pid)) else { return false };
+        let room = self.room_holding(&w).unwrap_or(self.desk.active);
+        let id = self.prog.new_file_dialog();
+        let filter = crate::portal_ask::Filter { name: "Programmpakete".into(), rules: vec![(0, format!("*{}", crate::programme::PACKAGE_SUFFIX))] };
+        let opts = crate::portal_ask::Opts {
+            accept_label: Some("Prüfen".into()),
+            modal: true,
+            multiple: false,
+            directory: false,
+            filters: vec![filter.clone()],
+            current_filter: Some(filter),
+            choices: Vec::new(),
+            current_name: None,
+            current_folder: None,
+            current_file: None,
+            files: Vec::new(),
+        };
+        let req = crate::files_dialog::Request { id, method: crate::portal_ask::Method::OpenFile, title: "Programm aus Datei installieren".into(), opts, program: "Programme".into() };
+        eprintln!("bitscomp: programme: file dialog {id} for a package file");
+        self.dialog_open(req, w, room, crate::room::RoomKind::BitsOs);
+        true
+    }
+
+    /// The answer of bitscomp's own dialog `id`: a chosen package file is planned; a cancel changes nothing.
+    pub(crate) fn prog_file_chosen(&mut self, id: u64, r: crate::portal_ask::Answer) {
+        if self.prog.file_dialog != Some(id) {
+            return crate::report::warn("programme.dialog_unasked", &format!("id={id}"));
+        }
+        self.prog.file_dialog = None;
         self.needs_frame = true;
+        match r {
+            crate::portal_ask::Answer::Chosen { paths, .. } => match paths.first().and_then(|p| p.to_str()) {
+                Some(p) => {
+                    let job = self.prog.plan_file(p, Instant::now());
+                    self.prog_send(vec![job]);
+                }
+                None => self.prog.note = Some(("Der Name der Datei ist kein gültiger Text: sie lässt sich nicht installieren.".into(), true)),
+            },
+            crate::portal_ask::Answer::Cancelled => {}
+            crate::portal_ask::Answer::Failed(why) => self.prog.note = Some((why, true)),
+        }
+    }
+
+    /// An extra package of the card on or off: the plan is made again with it.
+    fn prog_extra(&mut self, i: usize, now: Instant) -> bool {
+        if !self.prog.can("with") {
+            return false;
+        }
+        let Some(c) = self.prog.card.as_ref().filter(|c| c.phase == Phase::Ready || c.phase == Phase::Refused) else { return false };
+        let mut with: Vec<String> = c.extras.iter().filter(|e| e.2).map(|e| e.0.clone()).collect();
+        let Some(dep) = c.extras.get(i).map(|e| e.0.clone()) else { return false };
+        if with.contains(&dep) {
+            with.retain(|d| *d != dep);
+        } else {
+            with.push(dep);
+        }
+        let (a, n) = (c.action, c.name.clone());
+        let job = self.prog.plan(a, &n, &with, false, now);
+        self.prog_send(vec![job]);
+        true
+    }
+
+    fn prog_rollback(&mut self, pid: u32, program: Option<String>, now: Instant) -> bool {
+        if self.prog_change_refused(pid, "Zurück zu dieser Version") {
+            return false;
+        }
+        if let Some(p) = program {
+            let job = self.prog.rollback(&p, now);
+            self.prog_send(vec![job]);
+        }
+        true
+    }
+
+    fn prog_clean(&mut self, pid: u32, program: Option<String>, now: Instant) -> bool {
+        if self.prog_change_refused(pid, "Cache leeren") {
+            return false;
+        }
+        if !self.prog.can("clean") {
+            eprintln!("bitscomp: programme: clean: bitspkgd has no clean op");
+            self.prog_say(pid, crate::programme_text::NO_CLEAN, true);
+            return false;
+        }
+        if let Some(p) = program {
+            let job = self.prog.clean(&p, now);
+            self.prog_send(vec![job]);
+        }
+        true
+    }
+
+    /// One update (`Some(i)`) or all of them.
+    fn prog_update(&mut self, pid: u32, one: Option<usize>, now: Instant) -> bool {
+        if self.prog_change_refused(pid, "Aktualisieren") || self.prog.busy() {
+            return false;
+        }
+        let names: Vec<String> = match one {
+            Some(i) => self.prog.updates.get(i).map(|u| u.name.clone()).into_iter().collect(),
+            None => self.prog.updates.iter().map(|u| u.name.clone()).collect(),
+        };
+        let job = self.prog.update(&names, now);
+        self.prog_send(job.into_iter().collect());
+        true
+    }
+
+    fn prog_check_now(&mut self, pid: u32, now: Instant) -> bool {
+        if self.prog_change_refused(pid, "Jetzt prüfen") || self.prog.busy() {
+            return false;
+        }
+        let job = self.prog.check_now(now);
+        self.prog_send(job.into_iter().collect());
+        true
     }
 
     /// A right click on a tile: the library's circle menu (true: taken).

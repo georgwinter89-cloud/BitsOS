@@ -153,16 +153,6 @@ pub fn check_rdy<B: Bus + ?Sized>(bus: &mut B, st: &mut FwState) -> Rtw89Result<
     }
 }
 
-/// The text Linux prints for a FWDL status (rtw89_fw_check_rdy)
-pub fn fwdl_status_text(status: u32) -> Option<&'static str> {
-    match status {
-        RTW89_FWDL_CHECKSUM_FAIL => Some("fw checksum fail"),
-        RTW89_FWDL_SECURITY_FAIL => Some("fw security fail"),
-        RTW89_FWDL_CV_NOT_MATCH => Some("fw cv not match"),
-        _ => None,
-    }
-}
-
 fn put_field(buf: &mut [u8], at: usize, mask: u32, v: u32) -> Rtw89Result<()> {
     let Some(s) = buf.get_mut(at..at + 4) else {
         return Err(Rtw89Error::FwFile {

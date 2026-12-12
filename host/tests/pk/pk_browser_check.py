@@ -13,6 +13,8 @@ import http.client
 import json
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 PORT, TOKEN, TAR = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 BP, BR, BB = "/bin/bitspkg", "/bin/bitsrun", "/bin/busybox"
@@ -40,7 +42,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=120)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "br9", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -115,11 +117,12 @@ def hour(v, default):
 
 
 def desktop(c):
-    """(dark, accessibility bus) of the image as bitsrun asks them: settingsd's theme (theme.mode, for "auto" the
-    hour and its bounds) and atspid's socket. The expectations follow the image; neither state is assumed."""
+    """(dark, accessibility bus, session bus) of the image as bitsrun asks them: settingsd's theme (theme.mode, for
+    "auto" the hour and its bounds), atspid's socket and portald's. The expectations follow the image; no state is
+    assumed."""
     q = "; ".join(f'v=$(settings get {k} 2>/dev/null) && printf "{k}=%s\\n" "$(echo "$v" | head -n 1)"'
                   for k in ("theme.mode", "theme.auto.light_from", "theme.auto.dark_from"))
-    st, out, err = sh(c, q + '; printf "hour=%s\\n" "$(date +%H)"; [ -S /run/user/1000/at-spi/bus ] && echo bus=yes || echo bus=no')
+    st, out, err = sh(c, q + '; printf "hour=%s\\n" "$(date +%H)"; [ -S /run/user/1000/at-spi/bus ] && echo bus=yes || echo bus=no; [ -S /run/user/1000/session/bus ] && echo session=yes || echo session=no')
     if not ok(st):
         raise SystemExit(f"RED: the image's theme and accessibility bus are not readable: {out}{err}")
     v = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
@@ -131,8 +134,8 @@ def desktop(c):
         dark = (h < f or h >= t) if f <= t else (h < f and h >= t)
     else:
         dark = False
-    print(f"image: theme.mode={mode or '-'} dark={dark} accessibility bus={v.get('bus')}")
-    return dark, v.get("bus") == "yes"
+    print(f"image: theme.mode={mode or '-'} dark={dark} accessibility bus={v.get('bus')} session bus={v.get('session')}")
+    return dark, v.get("bus") == "yes", v.get("session") == "yes"
 
 
 def main():
@@ -151,7 +154,7 @@ def main():
     st, out, err = sh(c, f"mkdir -p '{STICK}/Default' && echo '{{}}' > '{STICK}/Local State' && printf stick-bookmarks > '{STICK}/Default/Bookmarks'"
                          f" && chmod 700 '{STICK}' && ln -s host-4000000 '{STICK}/SingletonLock'")
     need(ok(st), "a stick profile with a stale lock (as the stick's Brave leaves it)", f"{st}\n{out}{err}")
-    dark, bus = desktop(c)
+    dark, bus, session = desktop(c)
     flags = FLAGS + (" --force-dark-mode" if dark else "") + (" --force-renderer-accessibility" if bus else "")
     lib = [BR, "--store", R, "--exec", "/usr/bin/brave"]
     st, out, err = run(c, lib + ["--plan", "brave-bin"], ENV)
@@ -170,7 +173,8 @@ def main():
          "the flags, then the address and the sofa's argument (the lone -- dropped)", v.get("args", "-"))
     a11y = ([("AT_SPI_BUS_ADDRESS", "unix:path=/run/user/1000/at-spi/bus"), ("ACCESSIBILITY_ENABLED", "1"), ("NO_AT_BRIDGE", "(unset)")] if bus
             else [("NO_AT_BRIDGE", "1"), ("AT_SPI_BUS_ADDRESS", "(unset)"), ("ACCESSIBILITY_ENABLED", "(unset)")])
-    for k, want in a11y + [("TMPDIR", "/run/user/1000"), ("GTK_USE_PORTAL", "0"), ("DBUS_SESSION_BUS_ADDRESS", "disabled:"),
+    for k, want in a11y + [("TMPDIR", "/run/user/1000"), ("GTK_USE_PORTAL", "0"),
+                    ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/session/bus" if session else "disabled:"),
                     ("PULSE_SERVER", "none"), ("LANG", "de_DE.UTF-8"), ("WAYLAND_DISPLAY", "wayland-bits-0"), ("LD_LIBRARY_PATH", "(unset)"),
                     ("XDG_CONFIG_HOME", f"{H}/.local/share/brave-bin/config")]:
         need(v.get(f"env {k}") == want, f"environment {k}={want}", v.get(f"env {k}", "-"))

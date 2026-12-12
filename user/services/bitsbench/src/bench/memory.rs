@@ -99,7 +99,7 @@ fn one(files: &Arc<Vec<PathBuf>>, fill: &Path, fill_max: u64, quit: &dyn Fn() ->
                     put += chunk.len() as u64;
                 }
             }
-            let _ = std::fs::remove_file(&f2);
+            crate::events::tidy_file(&f2);
             std::thread::sleep(Duration::from_millis(200));
         }
     }));
@@ -124,15 +124,17 @@ fn one(files: &Arc<Vec<PathBuf>>, fill: &Path, fill_max: u64, quit: &dyn Fn() ->
     let v = if wait(SETTLE) { Some(touch()) } else { None };
     let v = v.filter(|_| wait(LOAD_FOR));
     stop.store(true, Ordering::Relaxed);
+    // A toucher that panicked said so through its panic message.
     for h in hs {
         let _ = h.join();
     }
-    let _ = std::fs::remove_file(fill);
+    crate::events::tidy_file(fill);
     v
 }
 
 pub fn run(ctx: &Ctx) -> Values {
-    let free = std::fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(available).unwrap_or(0);
+    // Unknown free memory is none: the run is refused below as too little.
+    let free = std::fs::read_to_string("/proc/meminfo").map_err(|e| crate::events::failed("memory.meminfo_unreadable", "/proc/meminfo", e)).ok().as_deref().and_then(available).unwrap_or(0);
     let fill_max = (free / 4).min(FILL_MAX);
     if free < (TOUCH as u64) * 4 {
         return Err(Fail::Missing("zu wenig freier Speicher für die Messung".into()));
@@ -156,7 +158,7 @@ pub fn run(ctx: &Ctx) -> Values {
         ctx.sleep(Duration::from_secs(1))?;
         Ok(v)
     });
-    let _ = std::fs::remove_dir_all(&own);
+    crate::events::tidy_dir(&own);
     r
 }
 

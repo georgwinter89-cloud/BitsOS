@@ -1,0 +1,13 @@
+[package]
+name = "fieldfilter"
+version = "0.1.0"
+edition = "2024"
+description = "Field filters on a record's key=value text, shared by the kernel's klog (MCP events) and the journal bitsjournal (owner: RB)"
+publish = false
+
+# No dependencies on purpose: the kernel (no_std + alloc) and the musl journal (std, user/ workspace on the stable
+# toolchain) both build it.
+[dependencies]
+
+[lints]
+workspace = true

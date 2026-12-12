@@ -88,7 +88,7 @@ export async function btcRs() {
   const run = await wzImport('js/btc-run.mjs');
   const { S_DEF, T_DEF_OFF, MON_REG } = await wzImport('js/btc-h2c.mjs');
   const out = [...header('js/btc-run.mjs, js/btc-h2c.mjs, js/btc-wlsta.mjs (coex.c, rtw8852b.c)'),
-    '#![allow(dead_code)]', 'use super::{BtcSlot, MonReg};', ''];
+    '#![allow(dead_code, reason = "Linux\'s coex tables are kept whole; not every name has a user")]', 'use super::{BtcSlot, MonReg};', ''];
   for (const e of ['RSN', 'ACT', 'WSCB', 'BSCB', 'WLINK', 'MLME']) {
     out.push(`/// coex.c enum (btc-run.mjs ${e})`, `pub mod ${e.toLowerCase()} {`);
     for (const [k, v] of Object.entries(run[e])) out.push(`    pub const ${k}: u32 = ${lit(v)};`);

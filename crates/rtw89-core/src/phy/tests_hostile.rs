@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use super::chipbus::{ChipBus, Model, phycap_c2h};
 use super::*;
+use crate::testutil::{xorshift64, Noise, Src};
 use crate::bus::{BusError, BusResult, MemWidth, Width};
 use crate::fw::{Firmware, FwState, RfRegInfo};
 use crate::pci::{PciRings, RingConfig, pci_alloc};
@@ -19,17 +20,8 @@ use crate::pci::{PciRings, RingConfig, pci_alloc};
 /// clock (1 M reads), everything else far below
 const BUDGET: u64 = 5_000_000;
 
-#[derive(Debug, Clone, Copy)]
-enum Src {
-    Const(u32),
-    Rand,
-    /// the chip model, one access in `n` faulty
-    Flaky(u64),
-}
-
 struct Hostile {
-    src: Src,
-    rng: u64,
+    noise: Noise,
     good: ChipBus,
     ops: u64,
 }
@@ -37,31 +29,12 @@ struct Hostile {
 impl Hostile {
     fn new(src: Src, seed: u64) -> Hostile {
         Hostile {
-            src,
-            rng: seed | 1,
+            noise: Noise::new(src, seed),
             good: ChipBus::new(Model {
                 c2h: phycap_c2h(2, 2, 0, 0, 3, RTW89_FWCMD_C2HREG_FUNC_PHY_CAP),
                 ..Model::default()
             }),
             ops: 0,
-        }
-    }
-    fn rand(&mut self) -> u64 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        self.rng
-    }
-    fn fault(&mut self) -> bool {
-        match self.src {
-            Src::Flaky(n) => self.rand().is_multiple_of(n),
-            _ => true,
-        }
-    }
-    fn garbage(&mut self) -> u32 {
-        match self.src {
-            Src::Const(v) => v,
-            _ => (self.rand() >> 16) as u32,
         }
     }
     fn op(&mut self) -> BusResult<()> {
@@ -80,8 +53,8 @@ impl Bus for Hostile {
     fn read(&mut self, w: Width, addr: u32) -> BusResult<u32> {
         self.op()?;
         let v = self.good.read(w, addr)?;
-        Ok(if self.fault() {
-            self.garbage() & w.mask()
+        Ok(if self.noise.fault() {
+            self.noise.garbage() & w.mask()
         } else {
             v
         })
@@ -97,8 +70,8 @@ impl Bus for Hostile {
     fn poll(&mut self, w: Width, addr: u32, mask: u32, want: u32, ms: u16) -> BusResult<()> {
         self.op()?;
         let r = self.good.poll(w, addr, mask, want, ms);
-        if self.fault() {
-            let last = self.garbage();
+        if self.noise.fault() {
+            let last = self.noise.garbage();
             return Err(BusError::PollTimeout {
                 addr,
                 width: w,
@@ -115,17 +88,11 @@ impl Bus for Hostile {
     }
     fn cfg_read(&mut self, _off: u16) -> BusResult<u32> {
         self.op()?;
-        Ok(self.garbage())
+        Ok(self.noise.garbage())
     }
     fn cfg_write(&mut self, off: u16, val: u32) -> BusResult<()> {
         self.op()?;
         self.good.cfg_write(off, val)
-    }
-    fn dma_alloc(&mut self, size: usize, align: usize) -> BusResult<u32> {
-        self.good.dma_alloc(size, align)
-    }
-    fn dma_free(&mut self, addr: u32, size: usize) -> BusResult<()> {
-        self.good.dma_free(addr, size)
     }
     fn mem_write(&mut self, w: MemWidth, addr: u32, val: u64) -> BusResult<()> {
         self.op()?;
@@ -133,17 +100,12 @@ impl Bus for Hostile {
     }
     fn mem_read32(&mut self, _addr: u32) -> BusResult<u32> {
         self.op()?;
-        Ok(self.garbage())
-    }
-    fn mem_write_bytes(&mut self, addr: u32, data: &[u8]) -> BusResult<()> {
-        self.good.mem_write_bytes(addr, data)
-    }
-    fn mem_read_bytes(&mut self, addr: u32, out: &mut [u8]) -> BusResult<()> {
-        self.good.mem_read_bytes(addr, out)
+        Ok(self.noise.garbage())
     }
     fn now_ms(&mut self) -> u64 {
         0
     }
+    crate::forward_bus!(good: dma_alloc, dma_free, mem_write_bytes, mem_read_bytes);
 }
 
 struct NoOps;
@@ -166,10 +128,7 @@ impl<B: Bus + ?Sized> ChipOps<B> for NoOps {
 }
 
 fn firmware() -> Firmware {
-    let p = std::env::var_os("WLAN_TOOLS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::test_desk::desk("werkzeuge/plattform/wlan"))
-        .join("firmware/rtw8852b_fw-2.bin");
+    let p = crate::test_desk::wlan_dir().join("firmware/rtw8852b_fw-2.bin");
     Firmware::parse(std::fs::read(p).expect("the firmware file"), 1, false).unwrap()
 }
 
@@ -306,22 +265,15 @@ fn a_hostile_chip_never_panics() {
     assert!(seen_ok > 0, "some calls went through on the flaky chip");
 }
 
-fn xorshift(s: &mut u64) -> u64 {
-    *s ^= *s << 13;
-    *s ^= *s >> 7;
-    *s ^= *s << 17;
-    *s
-}
-
 #[test]
 fn hostile_tables_maps_and_ppdus_never_panic() {
     let mut s = 0x1234_5678_9abc_def1u64;
     // random tables through the walker, with conditions mixed in
     for _ in 0..2000 {
-        let n = (xorshift(&mut s) % 40) as usize;
+        let n = (xorshift64(&mut s) % 40) as usize;
         let regs = (0..n)
             .map(|_| {
-                let r = xorshift(&mut s);
+                let r = xorshift64(&mut s);
                 let cond: u32 = [0, 0, 0, 0x4, 0x8, 0x9, 0xa, 0xb, 0xf][(r % 9) as usize];
                 (
                     (cond << 28) | ((r >> 8) as u32 & 0x0fff_ffff),
@@ -335,8 +287,8 @@ fn hostile_tables_maps_and_ppdus_never_panic() {
             ver: [0; 4],
         };
         let (rfe, cv) = (
-            (xorshift(&mut s) % 300) as u32,
-            (xorshift(&mut s) % 300) as u32,
+            (xorshift64(&mut s) % 300) as u32,
+            (xorshift64(&mut s) % 300) as u32,
         );
         let _ = tbl::sel_headline(&t, rfe, cv);
         let mut g = BbGain::default();
@@ -349,10 +301,10 @@ fn hostile_tables_maps_and_ppdus_never_panic() {
     // random efuse maps of any length
     for len in [0usize, 1, 5, 100, 1215, 1216, 1300, 2048, 2064, 4000] {
         for _ in 0..20 {
-            let m: Vec<u8> = (0..len).map(|_| xorshift(&mut s) as u8).collect();
+            let m: Vec<u8> = (0..len).map(|_| xorshift64(&mut s) as u8).collect();
             let mut log = vec![0xffu8; 2048];
             let _ = efuse::logical_efuse_map(&m, &mut log);
-            let mut short = vec![0xffu8; (xorshift(&mut s) % 40) as usize];
+            let mut short = vec![0xffu8; (xorshift64(&mut s) % 40) as usize];
             let _ = efuse::logical_efuse_map(&m, &mut short);
             let maps = EfuseMaps {
                 ctrl: None,
@@ -368,7 +320,7 @@ fn hostile_tables_maps_and_ppdus_never_panic() {
     }
     // PPDUs with any bytes
     for _ in 0..5000 {
-        let r = xorshift(&mut s);
+        let r = xorshift64(&mut s);
         let mut p = Ppdu {
             rssi_avg: r as u8,
             rpl_avg: (r >> 8) as u8,

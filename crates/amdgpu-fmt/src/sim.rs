@@ -192,7 +192,9 @@ pub struct Engine {
     /// [`Engine::speak_sdma7`].
     sdma7: bool,
     /// [`Engine::speak_gfx12`].
-    gfx12: bool,
+    gfx12: Option<crate::gfx12::Gfx12Ring>,
+    /// [`Engine::run_client_ibs`].
+    client_ibs: bool,
 }
 
 /// Why [`Engine::new`] refused.
@@ -212,7 +214,7 @@ impl Engine {
         if !ring_dw.is_power_of_two() || ring_base & 0xFF != 0 || ring_base.checked_add(bytes).is_none() {
             return Err(EngineError::BadRing);
         }
-        Ok(Engine { isa, ring_base, ring_dw, rptr: start, stack: Vec::new(), halted: None, limits, armed: None, canonical_ibs: false, sdma7: false, gfx12: false })
+        Ok(Engine { isa, ring_base, ring_dw, rptr: start, stack: Vec::new(), halted: None, limits, armed: None, canonical_ibs: false, sdma7: false, gfx12: None, client_ibs: false })
     }
     /// A compute queue (MEC): a PM4 INDIRECT_BUFFER whose address is not sign-extended from bit 47 halts the engine,
     /// as CP_HQD_ERROR.SUA_ERROR does on the 780M (measured 4.11.; gfx_v11_0_ring_emit_ib_compute writes it unmasked).
@@ -225,11 +227,28 @@ impl Engine {
     pub fn speak_sdma7(&mut self) {
         self.sdma7 = self.isa == Isa::Sdma;
     }
-    /// A GFX 12 command processor's gfx or compute queue (GX-10 wave 44, a change request to GR): it runs only the
-    /// packets Linux's gfx_v12_0.c emits on such a ring ([`crate::gfx12::OPCODES`]); a CE packet, a KIQ packet, a
-    /// type-0 or type-2 packet or any other opcode halts it. RUN_CLEANER_SHADER starts a shader the model does not execute. No effect on an SDMA engine.
-    pub fn speak_gfx12(&mut self) {
-        self.gfx12 = self.isa == Isa::Pm4;
+    /// A GFX 12 command processor's gfx or compute queue (GX-10 wave 44, a change request to GR; per ring kind since
+    /// wave 45, FR): it runs only the packets Linux's gfx_v12_0.c emits on such a ring ([`crate::gfx12::OPCODES`],
+    /// [`crate::gfx12::COMPUTE_OPCODES`]); a CE packet, a KIQ packet, a type-0 or type-2 packet or any other opcode
+    /// halts it, and so do the fields that ring never writes: an IB without INDIRECT_BUFFER_VALID on compute or with
+    /// it on gfx (`emit_ib_compute` against `emit_ib_gfx`, :4525-4565), and the PFP named on compute, which has none
+    /// (WRITE_DATA's ENGINE_SEL, WAIT_REG_MEM's engine). RUN_CLEANER_SHADER starts a shader the model does not
+    /// execute. No effect on an SDMA engine.
+    pub fn speak_gfx12(&mut self, ring: crate::gfx12::Gfx12Ring) {
+        self.gfx12 = (self.isa == Isa::Pm4).then_some(ring);
+    }
+    /// GX-10 wave 46 (JB, a change request to GR): a GFX 12 or SDMA 7 engine of the card whose IBs are a client's.
+    /// Linux does not parse such an IB (gfx_v12_0.c and sdma_v7_0.c have no `parse_cs`): it runs unprivileged and
+    /// the card's privilege check stops it at a register write the client may not make. So inside an IB the ring's
+    /// own packet lists do not apply; context, SH and user-config state (SET_CONTEXT_REG, SET_SH_REG, SET_UCONFIG_REG and
+    /// their index forms) is user state for shaders the model does not run; a register write by SET_CONFIG_REG,
+    /// WRITE_DATA, a WAIT_REG_MEM write-wait or SDMA's SRBM_WRITE is the privileged write: reported unmodelled, never handed to
+    /// the bus, and the engine halts at it (the fakes raise the CP's privileged-register entry, SDMA none). COPY_DATA,
+    /// a KIQ packet on the ring, is a program's too (radeonsi's queries copy with it): it runs, and a copy into a
+    /// register is the privileged write. CE, the other KIQ and type-0 packets still halt as a bad opcode. The ring's
+    /// own frame is held to the lists as before.
+    pub fn run_client_ibs(&mut self) {
+        self.client_ibs = true;
     }
     pub fn isa(&self) -> Isa {
         self.isa
@@ -373,11 +392,14 @@ impl Engine {
             fetched += len;
             let at = self.here();
             let armed = self.armed == Some(at);
-            let step = match self.isa {
-                Isa::Pm4 if self.gfx12 => exec_gfx12(bus, vmid, &buf, &mut events, &mut bytes_left, self.limits.max_bytes, armed),
-                Isa::Pm4 => exec_pm4(bus, vmid, &buf, &mut events, &mut bytes_left, self.limits.max_bytes, armed),
-                Isa::Sdma if self.sdma7 => exec_sdma7(bus, vmid, &buf, &mut events, &mut bytes_left, self.limits.max_bytes, armed),
-                Isa::Sdma => exec_sdma(bus, vmid, &buf, &mut events, &mut bytes_left, self.limits.max_bytes, armed),
+            let client = in_ib && self.client_ibs;
+            let step = match (self.isa, self.gfx12) {
+                (Isa::Pm4, Some(_)) if client => exec_client_pm4(bus, vmid, &buf, &mut events, &mut bytes_left, self.limits.max_bytes, armed),
+                (Isa::Pm4, Some(ring)) => exec_gfx12(ring, bus, vmid, &buf, &mut events, &mut bytes_left, self.limits.max_bytes, armed),
+                (Isa::Pm4, None) => exec_pm4(bus, vmid, &buf, &mut events, &mut bytes_left, self.limits.max_bytes, armed),
+                (Isa::Sdma, _) if self.sdma7 && client && sdma::hdr_op(buf[0]) == sdma::op::SRBM_WRITE => privileged(&mut events, buf[0], buf.get(1).map_or(0, |a| a >> 2), buf.get(2).copied().unwrap_or(0)),
+                (Isa::Sdma, _) if self.sdma7 => exec_sdma7(bus, vmid, &buf, &mut events, &mut bytes_left, self.limits.max_bytes, armed),
+                (Isa::Sdma, _) => exec_sdma(bus, vmid, &buf, &mut events, &mut bytes_left, self.limits.max_bytes, armed),
             };
             let step = match step {
                 // The decoder keeps 48 address bits, so this reads the packet's own words.
@@ -849,17 +871,73 @@ fn exec_pm4<B: GpuBus + ?Sized>(bus: &mut B, vmid: u8, words: &[u32], ev: &mut V
     }
 }
 
-/// One GFX 12 packet: only what Linux's gfx_v12_0.c emits runs, as GFX 11's does.
-fn exec_gfx12<B: GpuBus + ?Sized>(bus: &mut B, vmid: u8, words: &[u32], ev: &mut Vec<Event>, bytes_left: &mut u64, max_bytes: u64, armed: bool) -> Step {
+/// One GFX 12 packet: only what Linux's gfx_v12_0.c emits on this kind of ring runs, as GFX 11's does.
+#[allow(clippy::too_many_arguments)] // exec_pm4's arguments and the ring kind
+fn exec_gfx12<B: GpuBus + ?Sized>(ring: crate::gfx12::Gfx12Ring, bus: &mut B, vmid: u8, words: &[u32], ev: &mut Vec<Event>, bytes_left: &mut u64, max_bytes: u64, armed: bool) -> Step {
+    use crate::gfx12::Gfx12Ring;
     let header = words[0];
-    if !crate::gfx12::emitted(header) {
+    if !crate::gfx12::emitted_on(ring, header) {
         return Step::Hang(Hang::Unsupported { header });
     }
-    if pm4::hdr_opcode(header) == crate::gfx12::RUN_CLEANER_SHADER {
+    let bad = |what| Step::Hang(Hang::BadField { header, what });
+    let compute = ring == Gfx12Ring::Compute;
+    match pm4::hdr_opcode(header) {
+        crate::gfx12::RUN_CLEANER_SHADER => {
+            ev.push(Event::NoEffect { header });
+            return Step::Next;
+        }
+        pm4::op::INDIRECT_BUFFER if words.get(3).is_some_and(|c| (c & pm4::IB_VALID != 0) != compute) => return bad("INDIRECT_BUFFER_VALID on the wrong ring"),
+        pm4::op::WRITE_DATA if compute && words.get(1).is_some_and(|c| c >> 30 != 0) => return bad("WRITE_DATA from the PFP on a compute ring"),
+        pm4::op::WAIT_REG_MEM if compute && words.get(1).is_some_and(|c| (c >> 8) & 3 != 0) => return bad("WAIT_REG_MEM on the PFP on a compute ring"),
+        _ => {}
+    }
+    exec_pm4(bus, vmid, words, ev, bytes_left, max_bytes, armed)
+}
+
+/// A register write from a client's IB: reported unmodelled (the bus never sees it), and the engine halts there.
+fn privileged(ev: &mut Vec<Event>, header: u32, reg: u32, value: u32) -> Step {
+    ev.push(Event::RegWrite { reg, value, modelled: false });
+    Step::Hang(Hang::BadField { header, what: "a register write from a client IB" })
+}
+
+/// One packet of a client's IB on a GFX 12 queue ([`Engine::run_client_ibs`]).
+fn exec_client_pm4<B: GpuBus + ?Sized>(bus: &mut B, vmid: u8, words: &[u32], ev: &mut Vec<Event>, bytes_left: &mut u64, max_bytes: u64, armed: bool) -> Step {
+    let header = words[0];
+    let opcode = pm4::hdr_opcode(header);
+    if header >> 30 == 3 && opcode == pm4::op::COPY_DATA {
+        return client_copy_data(bus, vmid, words, ev, bytes_left, max_bytes, armed);
+    }
+    if header >> 30 != 3 || crate::gfx12::CE_OPCODES.contains(&opcode) || crate::gfx12::KIQ_OPCODES.contains(&opcode) {
+        return Step::Hang(Hang::Unsupported { header });
+    }
+    if crate::gfx12::CLIENT_STATE_OPCODES.contains(&opcode) {
         ev.push(Event::NoEffect { header });
         return Step::Next;
     }
-    exec_pm4(bus, vmid, words, ev, bytes_left, max_bytes, armed)
+    match pm4::decode(words) {
+        Ok((pm4::Packet::SetReg { space: pm4::RegSpace::Config, reg, values }, _)) => privileged(ev, header, reg, values.first().copied().unwrap_or(0)),
+        Ok((pm4::Packet::SetReg { .. }, _)) => {
+            ev.push(Event::NoEffect { header });
+            Step::Next
+        }
+        Ok((pm4::Packet::WriteData { dst_sel: pm4::dst_sel::REG, addr, data, .. }, _)) => privileged(ev, header, addr as u32, data.first().copied().unwrap_or(0)),
+        Ok((pm4::Packet::WaitRegMem(w), _)) if w.operation == 1 => privileged(ev, header, w.addr0, w.reference),
+        _ => exec_pm4(bus, vmid, words, ev, bytes_left, max_bytes, armed),
+    }
+}
+
+/// COPY_DATA from a client's IB: into memory it runs as on the kernel's rings; into a register it is the privileged
+/// write (reported with the immediate value it would have written, 0 for a copied one).
+fn client_copy_data<B: GpuBus + ?Sized>(bus: &mut B, vmid: u8, words: &[u32], ev: &mut Vec<Event>, bytes_left: &mut u64, max_bytes: u64, armed: bool) -> Step {
+    let header = words[0];
+    match pm4::decode(words) {
+        Ok((pm4::Packet::Other { body: [control, src_lo, _, dst_lo, _], .. }, _)) if (control >> 8) & 0xF == copy::SEL_REG => {
+            let value = if control & 0xF == copy::SEL_IMM { *src_lo } else { 0 };
+            privileged(ev, header, *dst_lo, value)
+        }
+        Ok(_) => exec_pm4(bus, vmid, words, ev, bytes_left, max_bytes, armed),
+        Err(e) => Step::Hang(Hang::Pm4(e)),
+    }
 }
 
 /// One SDMA 7.0 packet: the two forms that differ from 6.0 are held to what Linux emits (a copy with CPV and
@@ -872,6 +950,14 @@ fn exec_sdma7<B: GpuBus + ?Sized>(bus: &mut B, vmid: u8, words: &[u32], ev: &mut
         (sdma::op::COPY, Ok((_, _, Some(dcc)))) if dcc != 0 => Step::Hang(Hang::Unsupported { header }),
         (sdma::op::COPY, Ok(_)) => exec_sdma(bus, vmid, &words[..sdma7::COPY_DW - 1], ev, bytes_left, max_bytes, armed),
         (sdma::op::CONST_FILL, Ok(_)) if header & sdma7::FILL_COMPRESS == 0 => Step::Hang(Hang::BadField { header, what: "CONST_FILL without COMPRESS" }),
+        // 7.0's register write (sdma_v7_0.c:1203-1212): the opcode alone and a byte address; 6.0's form with byte
+        // enables and a dword number is not a packet Linux sends this engine.
+        (sdma::op::SRBM_WRITE, Ok(_)) if header != sdma7::frame::WREG => Step::Hang(Hang::BadField { header, what: "a 6.0 SRBM_WRITE on SDMA 7" }),
+        (sdma::op::SRBM_WRITE, Ok(_)) if words[1] & 3 != 0 => Step::Hang(Hang::BadField { header, what: "register write address" }),
+        (sdma::op::SRBM_WRITE, Ok(_)) => {
+            reg_write(bus, ev, words[1] >> 2, words[2]);
+            Step::Next
+        }
         (_, Ok(_)) => exec_sdma(bus, vmid, words, ev, bytes_left, max_bytes, armed),
     }
 }

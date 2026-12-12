@@ -5,7 +5,7 @@
 //! rule limited to one chain.
 
 use crate::dirent::{ATTR_LFN, ATTR_VOLUME, DELETED, ENTRY, Entry};
-use crate::vol::{MAX_DIR_BYTES, State, Volume};
+use crate::vol::{State, Volume};
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -46,10 +46,7 @@ impl Volume {
         let mut todo = vec![g.root];
         let mut buf = vec![0u8; cb];
         while let Some(dir) = todo.pop() {
-            let clusters = st.fat.chain(&*self.dev, dir)?;
-            if clusters.len() * cb > MAX_DIR_BYTES {
-                return Err(EIO);
-            }
+            let clusters = st.fat.chain(&*self.dev, dir, crate::vol::chain_max(&g, true))?;
             'dir: for c in clusters {
                 self.dev.read(g.cluster_sector(c), &mut buf)?;
                 for e in buf.chunks_exact(ENTRY) {

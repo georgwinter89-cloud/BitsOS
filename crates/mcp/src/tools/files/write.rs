@@ -13,7 +13,7 @@ use vfs::{Ctx, MountNs};
 
 /// Keys only Georg's own edit may add or change: fs-fat's list, so the two can never disagree. fs-fat's guard has
 /// the last word (`fs_fat::protect::config_guard`, which also keeps `mcp` from being dropped).
-use fs_fat::protect::GUARDED_KEYS;
+use fs_fat::protect::{GUARDED_KEYS, guarded_lines};
 
 /// How a write changes a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,22 +44,6 @@ pub fn apply(old: &[u8], data: &[u8], change: Change) -> Vec<u8> {
 
 fn is_config_name(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"CONFIG.TXT")
-}
-
-/// The guarded lines of a CONFIG.TXT text (key lower-case, value trimmed), sorted.
-fn guarded_lines(text: &[u8]) -> Vec<(String, String)> {
-    let mut v: Vec<(String, String)> = text
-        .split(|&b| b == b'\n')
-        .filter_map(|l| {
-            let l = String::from_utf8_lossy(l);
-            let l = l.trim().trim_start_matches('\u{feff}');
-            let (k, val) = l.split_once('=')?;
-            let k = k.trim().to_ascii_lowercase();
-            GUARDED_KEYS.contains(&k.as_str()).then(|| (k, String::from(val.trim())))
-        })
-        .collect();
-    v.sort();
-    v
 }
 
 /// R8a: a write may leave the `nvme_write=`/`nvme_data=`/`stick_write=`/`usb_msd_write=` lines of a CONFIG.TXT exactly as they

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(windows)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "the Win32 calls that list, lock and write the disks")]
 pub mod windows;
 #[cfg(any(windows, test))]
 pub mod aligned;

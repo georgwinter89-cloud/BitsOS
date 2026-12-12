@@ -1,8 +1,7 @@
 //! Checker round: work and memory stay bounded for hostile tables (budget, counted notes, per-kind flags),
 //! register pages are never read as tables, and the FADT/MADT rules Linux applies.
 
-#[allow(unused_imports)]
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 use crate::mem::{MemError, PhysMem, TABLE_MAX};
 use crate::parse::{parse, parse_with_budget};
 use crate::ranges::RangeSet;

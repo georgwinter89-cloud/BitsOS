@@ -92,7 +92,8 @@ impl Dump {
     }
 
     /// The dump says it was made up (`# synthetic: yes`), not read from hardware.
-    pub fn is_synthetic(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_synthetic(&self) -> bool {
         self.header_value("synthetic")
             .is_some_and(|v| v.starts_with("yes"))
     }

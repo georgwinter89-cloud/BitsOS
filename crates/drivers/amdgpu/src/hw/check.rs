@@ -102,7 +102,7 @@ fn checked(g: &HardwareGpu) -> Result<Vec<String>, String> {
     let mut at = AT;
     for c in &cases {
         let pages = c.mem.size() / PAGE;
-        let op = PtOp::Map { va: at, pages, mem: c.mem.clone(), first: 0, place: Some(c.place), uswc: c.uswc, flags: c.flags };
+        let op = PtOp::Map { va: at, pages, mem: c.mem.clone(), first: 0, place: Some(c.place), uswc: c.uswc, flags: c.flags, bo_flags: 0 };
         let r = vm.update(core::slice::from_ref(&op));
         if let Some(err) = r.error {
             return Err(format!("{} map: errno {err}", c.what));
@@ -166,7 +166,7 @@ fn jobs_checked(g: &HardwareGpu) -> Result<Vec<String>, String> {
     let vram = g.bo_memory(BoPlace::Vram, 1, 1, false, &owner).map_err(e("VRAM object"))?;
     let vm = g.new_vm(0).map_err(e("VM"))?;
     let at = |n: u64| AT + n * (2 << 20);
-    let map = |n: u64, m: &Arc<dyn Exporter>, place, flags| PtOp::Map { va: at(n), pages: 1, mem: m.clone(), first: 0, place: Some(place), uswc: false, flags };
+    let map = |n: u64, m: &Arc<dyn Exporter>, place, flags| PtOp::Map { va: at(n), pages: 1, mem: m.clone(), first: 0, place: Some(place), uswc: false, flags, bo_flags: 0 };
     let ops = [map(0, &code, BoPlace::Vram, RW | AMDGPU_VM_PAGE_EXECUTABLE), map(1, &gtt, BoPlace::Gtt, RW), map(2, &vram, BoPlace::Vram, RW)];
     if let Some(err) = vm.update(&ops).error {
         return Err(format!("map: errno {err}"));
@@ -251,7 +251,7 @@ fn hold_each(g: &HardwareGpu, jobs: &super::jobs::Jobs, feed: Option<&super::ih:
     let word = g.bo_memory(BoPlace::Gtt, 1, 1, false, &owner).map_err(e("GTT object"))?;
     let vm = g.new_vm(0).map_err(e("VM"))?;
     let at = |n: u64| AT + n * (2 << 20);
-    let map = |n: u64, m: &Arc<dyn Exporter>, place, flags| PtOp::Map { va: at(n), pages: 1, mem: m.clone(), first: 0, place: Some(place), uswc: false, flags };
+    let map = |n: u64, m: &Arc<dyn Exporter>, place, flags| PtOp::Map { va: at(n), pages: 1, mem: m.clone(), first: 0, place: Some(place), uswc: false, flags, bo_flags: 0 };
     if let Some(err) = vm.update(&[map(0, &code, BoPlace::Vram, RW | AMDGPU_VM_PAGE_EXECUTABLE), map(1, &word, BoPlace::Gtt, RW)]).error {
         return Err(format!("map: errno {err}"));
     }

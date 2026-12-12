@@ -2,7 +2,7 @@
 """DS-4 scenario client (50-boot-screen.sh): the boot screen seen through QEMU's screendump (QMP) and the step
 list through MCP (`read_file /proc/bitsos/boot`).
 
-Usage: boot_check.py fail|key|up|nonode|missing|emergency|errlvl|warnlvl <host port> <token> <qmp socket> <run dir> <repo root> <serial log>
+Usage: boot_check.py fail|key|up|nonode|missing|emergency|errlvl|warnlvl|noset|default <host port> <token> <qmp socket> <run dir> <repo root> <serial log>
 fail (ktest_desktop_program=/bin/sleep 15): the boot screen appears early; a screendump equals the Rust model drawn from /proc/bitsos/boot (cargo test
       ... bootscreen_matches_model) mid-start and again with the failing desktop step; after three failed starts
       the text console shows the message.
@@ -11,6 +11,10 @@ up:   the stand-in (fbtest demo) takes the screen; the step list says the deskto
 nonode: no GPU (QEMU has none): the boot screen ends to the text console without a desktop start; /proc/bitsos/boot still
       lists the steps, the desktop step skipped.
 emergency: ktest in.boot.emergency runs while the boot screen is up (the script reads its result).
+noset: the chosen set (keins) has no still picture in the image: /proc/bitsos/boot says so with the screen's line, and a
+      screendump equals the model of the plain ground with that line and the list.
+default: CONFIG names no set: /proc/bitsos/boot says the default set licht is shown, and a screendump equals the model
+      of licht's still picture (the tree's boot.png, no list over it).
 Exit status 0 = green."""
 import http.client
 import json
@@ -19,6 +23,8 @@ import socket
 import subprocess
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 MODE, PORT, TOKEN, QMP_PATH, RUN_DIR, ROOT, SERIAL = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
 next_id = 0
@@ -53,7 +59,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=90)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=90)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "ds4", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -279,6 +285,27 @@ def emergency(q):
         time.sleep(0.2)
 
 
+NOSET_LINE = "keins missing Startbild von „keins“ fehlt: nicht im Startabbild."
+
+
+def noset(q):
+    c = connect(240)
+    t = wait_proc(c, lambda f: f.get("set", "").startswith("keins ") and not f["set"].endswith("pending"), "the boot screen said what became of the set keins")
+    need(proc_fields(t).get("set") == NOSET_LINE, "the set's line says its picture is missing, with the screen's words", t)
+    t = matches_model(c, q, "noset")
+    need(proc_fields(t).get("set") == NOSET_LINE, "the model was drawn from the missing set's line", t)
+    p = ppm_pixel(os.path.join(RUN_DIR, "noset.ppm"), *CORE)
+    need(not is_core(p), f"no set's picture: the ring's core is the plain ground (core pixel {p:06x})")
+
+
+def default(q):
+    c = connect(240)
+    t = wait_proc(c, lambda f: f.get("set", "").startswith("licht ") and not f["set"].endswith("pending"), "the boot screen said what became of the default set licht")
+    need(proc_fields(t).get("set") == "licht shown", "the default set licht's picture is shown", t)
+    t = matches_model(c, q, "default")
+    need(proc_fields(t).get("set") == "licht shown", "the model was drawn from licht's picture", t)
+
+
 def watch_metrics(c):
     """IN-9: (klog has a watch, step lines it handed over, of them unreadable) from MCP `metrics`."""
     t, err = tool(c, "metrics", {"name": "klog.watched,console.bootsteps.", "last": 30, "max": 1, "agg": "last"})
@@ -333,7 +360,7 @@ def errlvl(q):
 
 def main():
     q = Qmp(QMP_PATH)
-    {"fail": fail, "key": key, "up": up, "nonode": nonode, "missing": missing, "emergency": emergency, "errlvl": errlvl, "warnlvl": errlvl}[MODE](q)
+    {"fail": fail, "key": key, "up": up, "nonode": nonode, "missing": missing, "emergency": emergency, "errlvl": errlvl, "warnlvl": errlvl, "noset": noset, "default": default}[MODE](q)
     print(f"in boot screen ({MODE}): green")
 
 

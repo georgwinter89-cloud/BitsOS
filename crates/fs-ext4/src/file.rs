@@ -136,7 +136,7 @@ impl InodeOps for Ops {
     /// `ext4_fallocate` for modes 0 and FALLOC_FL_KEEP_SIZE: unwritten extents on the disk now (ENOSPC now,
     /// and the space stays through eviction and a cut), mode 0 extends the size; other modes EOPNOTSUPP.
     fn fallocate(&self, mode: u32, offset: u64, len: u64) -> Result<bool, i64> {
-        if mode & !vfs::abi::FALLOC_FL_KEEP_SIZE != 0 {
+        if !self.fallocate_takes(mode) {
             return Err(EOPNOTSUPP);
         }
         let f = &self.0;
@@ -152,6 +152,9 @@ impl InodeOps for Ops {
         }
         self.truncate(end)?;
         Ok(true)
+    }
+    fn fallocate_takes(&self, mode: u32) -> bool {
+        mode & !vfs::abi::FALLOC_FL_KEEP_SIZE == 0
     }
     fn truncate(&self, size: u64) -> Result<(), i64> {
         let f = &self.0;

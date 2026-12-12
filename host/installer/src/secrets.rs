@@ -45,8 +45,9 @@ pub fn default_host_dir() -> Option<PathBuf> {
 /// Under sudo the files belong to the person who called it, not to root.
 #[cfg(not(windows))]
 fn sudo_home() -> Option<PathBuf> {
-    let user = std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty() && u != "root")?;
-    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    let user = crate::ui::env_var("SUDO_USER").filter(|u| !u.is_empty() && u != "root")?;
+    // Without it the files go where root's would: noted.
+    let passwd = crate::ui::report(std::fs::read_to_string("/etc/passwd"), || "cannot read /etc/passwd for the sudo user's home".into())?;
     passwd.lines().find_map(|l| {
         let f: Vec<&str> = l.split(':').collect();
         (f.len() >= 7 && f[0] == user).then(|| PathBuf::from(f[5]))
@@ -56,9 +57,10 @@ fn sudo_home() -> Option<PathBuf> {
 #[cfg(unix)]
 fn owner_fix(p: &Path) {
     use std::os::unix::fs::chown;
-    let id = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    // Not under sudo: nothing to hand over. A failed chown leaves the file root's (the person may not read it): noted.
+    let id = |k: &str| crate::ui::env_var(k).and_then(|v| v.parse::<u32>().ok());
     if let (Some(u), Some(g)) = (id("SUDO_UID"), id("SUDO_GID")) {
-        let _ = chown(p, Some(u), Some(g));
+        crate::ui::report(chown(p, Some(u), Some(g)), || format!("cannot give {} to the sudo user", p.display()));
     }
 }
 /// APPDATA is the user's already, but SYSTEM and the administrators may read it too; the token is for the user

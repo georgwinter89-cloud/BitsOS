@@ -13,9 +13,7 @@ pub fn json_str(s: &str) -> String {
         match c {
             '"' => o.push_str("\\\""),
             '\\' => o.push_str("\\\\"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(o, "\\u{:04x}", c as u32);
-            }
+            c if (c as u32) < 0x20 => put(&mut o, format_args!("\\u{:04x}", c as u32)),
             c => o.push(c),
         }
     }
@@ -23,7 +21,12 @@ pub fn json_str(s: &str) -> String {
     o
 }
 
-/// A number from meta.json (`"key": value`), 0 when missing.
+/// Appends to a text being built; writing into a String cannot fail.
+fn put(o: &mut String, args: std::fmt::Arguments) {
+    o.write_fmt(args).expect("writing into a String cannot fail");
+}
+
+/// A number from meta.json (`"key": value`), 0 when missing (a run of an older bitsprof).
 fn meta_num(meta: &str, key: &str) -> f64 {
     let pat = format!("\"{key}\":");
     meta.find(&pat).and_then(|i| meta[i + pat.len()..].trim_start().split([',', '\n', '}']).next()?.trim().parse().ok()).unwrap_or(0.0)
@@ -140,19 +143,19 @@ fn pct(x: f64) -> String {
 pub fn text(s: &Summary) -> String {
     let mut o = String::new();
     let all = s.busy + s.idle;
-    let _ = writeln!(o, "Messung: {:.0} Sekunden, {} Prozessoren, {} Proben pro Sekunde und Prozessor", s.seconds, s.cpus, s.hz);
-    let _ = writeln!(o, "Proben: {all}, davon belegt {} ({}), Leerlauf {}, verloren: {}", s.busy, pct(share(s.busy, all)), s.idle, s.lost);
-    let _ = writeln!(o, "Kosten der Messung: {} der Rechenzeit (etwas zu niedrig: der Wechsel in die Messung ist nicht mitgezählt)", format!("{:.2} %", s.cost * 100.0).replace('.', ","));
-    let _ = writeln!(o, "\nKern: {} der belegten Zeit", pct(share(s.kernel_samples, s.busy)));
+    put(&mut o, format_args!("Messung: {:.0} Sekunden, {} Prozessoren, {} Proben pro Sekunde und Prozessor\n", s.seconds, s.cpus, s.hz));
+    put(&mut o, format_args!("Proben: {all}, davon belegt {} ({}), Leerlauf {}, verloren: {}\n", s.busy, pct(share(s.busy, all)), s.idle, s.lost));
+    put(&mut o, format_args!("Kosten der Messung: {} der Rechenzeit (etwas zu niedrig: der Wechsel in die Messung ist nicht mitgezählt)\n", format!("{:.2} %", s.cost * 100.0).replace('.', ",")));
+    put(&mut o, format_args!("\nKern: {} der belegten Zeit\n", pct(share(s.kernel_samples, s.busy))));
     for f in &s.kernel_top {
-        let _ = writeln!(o, "  {:>7}  {}", pct(share(f.samples, s.busy)), f.name);
+        put(&mut o, format_args!("  {:>7}  {}\n", pct(share(f.samples, s.busy)), f.name));
     }
-    let _ = writeln!(o, "\nProgramme:");
+    put(&mut o, format_args!("\nProgramme:\n"));
     for p in &s.programs {
-        let _ = writeln!(o, "  {} ({} der belegten Zeit, davon im Kern {})", p.name, pct(share(p.samples, s.busy)), pct(share(p.kernel_samples, p.samples)));
+        put(&mut o, format_args!("  {} ({} der belegten Zeit, davon im Kern {})\n", p.name, pct(share(p.samples, s.busy)), pct(share(p.kernel_samples, p.samples))));
         for f in &p.top {
             let place = if f.module == KERNEL { "Kern".to_string() } else { f.module.clone() };
-            let _ = writeln!(o, "    {:>7}  {}  [{place}]", pct(share(f.samples, s.busy)), f.name);
+            put(&mut o, format_args!("    {:>7}  {}  [{place}]\n", pct(share(f.samples, s.busy)), f.name));
         }
     }
     o
@@ -202,7 +205,8 @@ pub fn json(s: &Summary) -> String {
 
 pub fn report(dir: &Path, n: usize, as_json: bool) -> Result<String, String> {
     let bin = std::fs::read(dir.join("profile.bin")).map_err(|e| format!("{}/profile.bin fehlt ({e}).", dir.display()))?;
-    let meta = std::fs::read_to_string(dir.join("meta.json")).unwrap_or_default();
+    // A run without meta.json (cut before its first save) shows zeros where the numbers would be.
+    let meta = crate::read_text(&dir.join("meta.json").to_string_lossy(), "meta.failed").unwrap_or_default();
     let p = Profile::decode(&bin)?;
     let s = summarize(&p, &meta, n);
     Ok(if as_json { json(&s) } else { text(&s) })

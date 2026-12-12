@@ -155,7 +155,7 @@ fn m3u_lines_and_keys() {
 }
 
 fn library(root: &Path) -> scan::Library {
-    let (ev, _) = Events::capture();
+    let (ev, _) = Events::capture("bitsmusik");
     scan::scan(&[root.to_path_buf(), root.join("fehlt")], &ev)
 }
 
@@ -256,7 +256,7 @@ fn deep_folders_stop_at_the_bound() {
         wav(8000, 1, &sine(8000, 1, 0.01, 300.0)),
     )
     .unwrap();
-    let (ev, got) = Events::capture();
+    let (ev, got) = Events::capture("bitsmusik");
     let lib = scan::scan(std::slice::from_ref(&d), &ev);
     assert_eq!(
         lib.tracks

@@ -21,11 +21,12 @@ pub fn title(a: &Asked) -> String {
         (Kind::Settings, _) => "Geschützte Einstellung ändern",
         (Kind::Nvme, _) => "NVMe-Schreibsperre öffnen",
         (Kind::Other, _) => "Aktion eines Systemdienstes",
-        (Kind::Access, _) => "Vollzugriff für den Gaming-PC",
-        (Kind::Pair, _) => "Neuen Gaming-PC koppeln",
+        (Kind::Access, _) => "Vollzugriff für diesen Rechner",
+        (Kind::Pair, _) => "Neuen Rechner koppeln",
         (Kind::Program, "program_remove") => "Programm entfernen",
         (Kind::Program, REFRESH) => "Paketlisten laden",
         (Kind::Program, _) => "Programm installieren",
+        (Kind::Sudo, _) => "Befehle als root (sudo)",
     };
     String::from(t)
 }
@@ -49,12 +50,13 @@ fn what_follows(a: &Asked) -> &'static str {
         Kind::Program if a.tool == "program_remove" => "Danach ist das Programm mit seinem Datenordner weg; andere Programme bleiben, wie sie sind.",
         Kind::Program if a.tool == REFRESH => "Dafür fragt BitsOS die Paketquellen im Internet. Es wird nichts installiert und kein Programm geändert.",
         Kind::Program => "Jedes Programm bekommt seine eigenen Teile; die bisherige Fassung bleibt zum Zurückgehen.",
+        Kind::Sudo => "",
     }
 }
 
 /// MC-10: the access dialog's title; bitscomp adds " bis <Uhrzeit>" for the choice shown.
 pub fn access_title(c: &crate::access::Client) -> String {
-    format!("Vollzugriff für den Gaming-PC ({}, {})", one_line(&c.name), mcp_wire::access::fp_short(&c.fp))
+    format!("Vollzugriff für diesen Rechner ({}, {})", one_line(&c.name), mcp_wire::access::fp_short(&c.fp))
 }
 
 /// MC-10: what the access dialog says below its title: the request, what full access means, how it ends.
@@ -62,9 +64,9 @@ pub fn access_text(hours: i64, reason: &str, peer: &str) -> String {
     let reason = one_line(reason);
     // The reason is the client's own text: set apart and marked, never part of BitsOS's sentence.
     let wish = if reason.is_empty() {
-        format!("Der Gaming-PC ({peer}) bittet um Vollzugriff für {hours} h.")
+        format!("Der Rechner ({peer}) bittet um Vollzugriff für {hours} h.")
     } else {
-        format!("Der Gaming-PC ({peer}) bittet um Vollzugriff für {hours} h.\n\nText vom Gaming-PC (ungeprüft): „{reason}“")
+        format!("Der Rechner ({peer}) bittet um Vollzugriff für {hours} h.\n\nText vom Rechner (ungeprüft): „{reason}“")
     };
     format!(
         "{wish}\n\nMit Vollzugriff darf er bis zur gewählten Zeit ohne weitere Rückfrage alles, was der Kernel kann: Programme als root starten, Dateien lesen und schreiben, den Bildschirm sehen, Tasten und Maus senden, installieren, neu laden und neu starten, alle Prüfungen laufen lassen.\n\nDie interne Platte (NVMe) bleibt zu, außer du kreuzt sie an. Eine Platte mit Windows bleibt immer zu.\n\nBeenden kannst du ihn jederzeit mit Strg+Alt+V."
@@ -200,11 +202,11 @@ mod tests {
 
     #[test]
     fn says_exactly_what_runs() {
-        let a = asked("install_kernel", r#"{"url":"http://10.0.2.2:8770/k/","config":"token=abcdefgh123\nmcp=both\nwlan_psk=geheim\n"}"#);
+        let a = asked("install_kernel", r#"{"url":"http://10.0.2.2:8770/k/","config":"token=abcdefgh123\nmcp=service\nwlan_psk=geheim\n"}"#);
         let t = text(&a);
         assert_eq!(title(&a), "Neuen Kernel installieren");
         assert!(t.contains("von 10.0.2.2:4000") && t.contains("Werkzeug: install_kernel") && t.contains("url: http://10.0.2.2:8770/k/"), "{t}");
-        assert!(t.contains("token=***") && t.contains("wlan_psk=***") && t.contains("mcp=both"), "{t}");
+        assert!(t.contains("token=***") && t.contains("wlan_psk=***") && t.contains("mcp=service"), "{t}");
         assert!(!t.contains("abcdefgh123") && !t.contains("geheim"), "no secret in the dialog: {t}");
         assert!(t.contains("einmal zur Probe"));
         let r = text(&asked("reboot", r#"{"dry_run":true}"#));

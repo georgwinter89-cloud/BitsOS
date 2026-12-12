@@ -13,6 +13,11 @@ use mcpreg::Json;
 use crate::pkg_client::{Job, Msg};
 use crate::programme_text as text;
 
+mod file;
+mod reply;
+
+pub use file::{FileFacts, lines as file_lines};
+
 /// The page's own deadline for a read (bitspkgd answers reads within 30 s; the page says so sooner).
 pub const READ_WAIT: Duration = Duration::from_secs(10);
 /// A run: bitspkgd's own limit and a little; between two progress lines at most `DO_IDLE`.
@@ -23,6 +28,8 @@ pub const REFRESH_WAIT: Duration = Duration::from_secs(1860);
 /// Sources older than this many days get a line on the page (no network means nothing new is found).
 pub const STALE_DAYS: i64 = 7;
 pub const LATE: &str = "Programmverwaltung antwortet nicht";
+/// PK-F: what a package file is called (bitspkg's `localpkg::SUFFIX`; the file view and the dialog offer it).
+pub const PACKAGE_SUFFIX: &str = ".pkg.tar.zst";
 /// The first-start offer (plan §5): installed from the mirrors on Georg's click.
 pub const SUGGESTIONS: [(&str, &str, &str); 2] =
     [("brave-bin", "Brave", "Webbrowser mit eingebautem Werbeblocker"), ("libreoffice-fresh", "LibreOffice", "Texte, Tabellen, Präsentationen und Zeichnungen")];
@@ -64,6 +71,8 @@ pub enum What {
     Refresh,
     Search(u64),
     Plan(Action, String),
+    /// PK-F: the install plan of a package file (its full path).
+    PlanFile(String),
     Do(Action, String),
     Rollback(String),
     Space(String),
@@ -98,6 +107,11 @@ pub struct Installed {
     pub current: Option<String>,
     pub previous: Option<String>,
     pub versions: Vec<String>,
+    /// PK-F: installed from a package file (only a newer file updates it); None when bitspkgd could not read
+    /// where it comes from.
+    pub from_file: Option<bool>,
+    /// A package of the sources now has its name (it was installed while no list was loaded): what that means.
+    pub clash: Option<String>,
 }
 
 /// Per program: info, space and the folder's facts.
@@ -161,6 +175,8 @@ pub struct Card {
     pub asked: bool,
     /// "Alle aktualisieren": how many are left after this one.
     pub queue: Vec<String>,
+    /// PK-F: the plan of a package file: what the file is and brings.
+    pub file: Option<FileFacts>,
 }
 
 impl Card {
@@ -190,6 +206,7 @@ impl Card {
             line: String::new(),
             asked: false,
             queue: Vec::new(),
+            file: None,
         }
     }
 }
@@ -245,6 +262,8 @@ pub struct Model {
     pub check_failed: Vec<(String, String)>,
     /// When "Jetzt prüfen" last loaded the sources (unix seconds).
     pub checked_at: Option<i64>,
+    /// PK-F: the "Aus Datei installieren" dialog whose answer the page waits for.
+    pub file_dialog: Option<u64>,
 }
 
 fn s(j: &Json, k: &str) -> String {
@@ -284,9 +303,10 @@ impl Model {
 
     fn job(&mut self, what: What, line: String, now: Instant) -> Job {
         self.next += 1;
-        let stream = matches!(what, What::Do(..) | What::Refresh);
+        let stream = matches!(what, What::Do(..) | What::Refresh | What::PlanFile(_));
+        // A file's plan reads the whole file: it ends on silence between its progress lines, as a run.
         let (wait, idle) = match what {
-            What::Do(..) => (DO_WAIT, DO_IDLE),
+            What::Do(..) | What::PlanFile(_) => (DO_WAIT, DO_IDLE),
             What::Refresh => (REFRESH_WAIT, DO_IDLE),
             _ => (READ_WAIT, READ_WAIT),
         };
@@ -294,7 +314,8 @@ impl Model {
             What::Facts(p) if valid_name(p) => Some(self.apps.join(p)),
             _ => None,
         };
-        self.pending.push(Pending { id: self.next, what, due: now + wait });
+        // A stream is due within `idle` from its start too, as pkg_client waits for its first line.
+        self.pending.push(Pending { id: self.next, what, due: now + if stream { idle } else { wait } });
         Job { id: self.next, line, stream, wait, idle, local }
     }
 
@@ -455,9 +476,12 @@ impl Model {
         };
         if let Msg::Line(_, j) = &m {
             let what = self.pending.iter().find(|p| p.id == id).map(|p| p.what.clone());
-            if let Some(What::Do(..) | What::Refresh) = what {
+            if let Some(What::Do(..) | What::Refresh | What::PlanFile(_)) = what {
                 if let (Some(What::Do(..)), Some(c)) = (&what, self.card.as_mut().filter(|c| c.phase == Phase::Running)) {
                     text::progress(c, j);
+                }
+                if let (Some(What::PlanFile(_)), Some(c)) = (&what, self.card.as_mut().filter(|c| c.phase == Phase::Asking)) {
+                    text::file_progress(c, j);
                 }
                 // The deadline is between lines: the next one is due within DO_IDLE.
                 if let Some(p) = self.pending.iter_mut().find(|p| p.id == id) {
@@ -482,7 +506,7 @@ impl Model {
                 return Vec::new();
             }
             Msg::Late(_) => {
-                let secs = if matches!(what, What::Do(..)) { DO_IDLE.as_secs() } else { READ_WAIT.as_secs() };
+                let secs = if matches!(what, What::Do(..) | What::PlanFile(_)) { DO_IDLE.as_secs() } else { READ_WAIT.as_secs() };
                 self.lost(&what, LATE.into(), &format!("{LATE} (nach {secs} s)"));
                 return Vec::new();
             }
@@ -494,163 +518,7 @@ impl Model {
             // B6: bitspkgd's own words in the log; the page shows the German reason.
             self.events.push(format!("programme: bitspkgd refused {what:?}: {} {}", s(&reply, "error"), s(&reply, "message")));
         }
-        match what {
-            What::Status => {
-                self.last_check = reply.get("last_check").and_then(Json::as_i64);
-                self.updates_found = reply.get("updates_found").and_then(Json::as_i64);
-                self.features = ok.then(|| strs(&reply, "features"));
-            }
-            What::List(g) | What::Check(_, g) if g != self.era => {}
-            What::List(_) if ok => {
-                self.listed = true;
-                self.installed = arr(&reply, "programs")
-                    .iter()
-                    .map(|p| Installed {
-                        name: s(p, "name"),
-                        current: p.get("current").and_then(Json::as_str).map(String::from),
-                        previous: p.get("previous").and_then(Json::as_str).map(String::from),
-                        versions: strs(p, "versions"),
-                    })
-                    .collect();
-                self.updates.retain(|u| self.installed.iter().any(|i| i.name == u.name));
-                self.check_failed.retain(|(n, _)| self.installed.iter().any(|i| i.name == *n));
-                let era = self.era;
-                let names: Vec<String> = self
-                    .installed
-                    .iter()
-                    .filter(|i| i.current.is_some() && valid_name(&i.name))
-                    .map(|i| i.name.clone())
-                    .filter(|n| !self.pending.iter().any(|p| p.what == What::Check(n.clone(), era)))
-                    .collect();
-                self.check_failed.retain(|(n, _)| !names.contains(n));
-                return names.iter().map(|n| self.job(What::Check(n.clone(), era), line("plan", vec![("action", Json::str("update")), ("name", Json::str(n))]), now)).collect();
-            }
-            What::List(_) => self.say(format!("Liste der Programme: {why}"), true),
-            What::Sources => self.sources_line = if ok { text::sources_line(arr(&reply, "sources")) } else { None },
-            What::Refresh => {
-                if ok {
-                    self.era += 1;
-                    self.checked_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
-                    let bad = n(&reply, "refused");
-                    let t = if bad > 0 { format!("Paketquellen geladen; {bad} abgelehnt (Signatur oder Spiegel): siehe „Quellen und Platz“.") } else { "Paketquellen geladen.".to_string() };
-                    self.events.push(format!("programme: sources refreshed ({bad} refused)"));
-                    self.say(t, bad > 0);
-                    return self.refresh(now);
-                }
-                self.say(format!("Prüfung fehlgeschlagen: {why}"), true);
-            }
-            What::Search(seq) if seq != self.seq => {}
-            What::Search(_) if ok => {
-                self.hits = arr(&reply, "hits")
-                    .iter()
-                    .map(|h| Hit {
-                        repo: s(h, "repo"),
-                        name: s(h, "name"),
-                        version: s(h, "version"),
-                        desc: s(h, "desc"),
-                        rust: h.get("rust").and_then(Json::as_bool) == Some(true),
-                        size: h.get("isize").and_then(Json::as_u64),
-                    })
-                    .collect();
-                self.more = n(&reply, "more") as usize;
-                let notes = strs(&reply, "notes");
-                self.search_note = if notes.is_empty() { String::new() } else { format!("Nicht durchsucht, weil noch nicht geladen: {}.", notes.join(", ")) };
-                self.search_line = match (&self.sources_line, self.hits.is_empty()) {
-                    (_, false) => String::new(),
-                    (Some(l), true) => l.clone(),
-                    (None, true) => format!("Nichts gefunden für „{}“.", self.query.trim()),
-                };
-            }
-            What::Search(_) => {
-                self.hits.clear();
-                self.search_note.clear();
-                self.search_line = if s(&reply, "message").contains("keine Quelle geladen") {
-                    "Noch keine Paketquelle geladen: „Jetzt prüfen“ unter Aktualisierungen lädt sie (braucht Netz).".into()
-                } else {
-                    format!("Suche: {why}")
-                };
-            }
-            What::Plan(action, name) => self.planned(action, &name, &reply, ok, &why),
-            What::Do(action, name) => return self.done(action, &name, &reply, ok, &why, now),
-            What::Check(name, _) => {
-                self.updates.retain(|u| u.name != name);
-                if !ok {
-                    self.check_failed.push((name, why));
-                    return Vec::new();
-                }
-                let changed = arr(&reply, "changed").len();
-                if ok && changed > 0 && reply.get("installable").and_then(Json::as_bool) != Some(false) {
-                    self.updates.push(Update {
-                        name,
-                        version: s(&reply, "version"),
-                        summary: s(&reply, "summary"),
-                        parts: changed,
-                        plan_id: reply.get("plan_id").and_then(Json::as_str).map(String::from),
-                    });
-                    self.updates.sort_by(|a, b| a.name.cmp(&b.name));
-                }
-            }
-            What::Rollback(name) => {
-                if ok {
-                    self.era += 1;
-                    let report = strs(&reply, "report");
-                    let t = format!("{name}: zurück auf {} (vorher {}).", s(&reply, "to"), s(&reply, "from"));
-                    self.events.push(format!("programme: rollback {name} from {} to {}", s(&reply, "from"), s(&reply, "to")));
-                    self.say(report.first().map_or(t.clone(), |r| format!("{t} {r}")), false);
-                    let mut jobs = self.refresh(now);
-                    jobs.extend(self.detail(&name, now));
-                    return jobs;
-                }
-                self.events.push(format!("programme: rollback {name} refused: {why}"));
-                self.say(format!("{name}: nicht zurückgestellt: {why}"), true);
-            }
-            What::Info(name) if ok => {
-                let d = self.details.entry(name).or_default();
-                if let Some(r) = reply.get("repo") {
-                    d.repo = Some(s(r, "repo")).filter(|x| !x.is_empty()).or(d.repo.take());
-                }
-                if let Some(i) = reply.get("installed") {
-                    let o = i.get("origin");
-                    d.signer = o.map(|o| s(o, "signer")).filter(|x| !x.is_empty()).or(d.signer.take());
-                    d.repo = o.map(|o| s(o, "repo")).filter(|x| !x.is_empty()).or(d.repo.take());
-                    let p = strs(i, "permissions");
-                    if !p.is_empty() {
-                        d.permissions = p;
-                    }
-                }
-            }
-            What::Space(name) if ok => {
-                if let Some(p) = arr(&reply, "programs").iter().find(|p| s(p, "name") == name) {
-                    let d = self.details.entry(name).or_default();
-                    d.own = p.get("own").and_then(Json::as_u64);
-                    d.shared = p.get("shared").and_then(Json::as_u64);
-                    d.data = p.get("data").and_then(Json::as_u64);
-                }
-            }
-            What::Facts(name) if ok => {
-                let d = self.details.entry(name).or_default();
-                d.dates = arr(&reply, "versions").iter().map(|v| (s(v, "version"), v.get("time").and_then(Json::as_i64).unwrap_or(0))).collect();
-                if let Some(o) = arr(&reply, "origins").first() {
-                    d.repo = d.repo.take().or(Some(s(o, "repo")).filter(|x| !x.is_empty()));
-                    d.key = Some(s(o, "key")).filter(|x| !x.is_empty());
-                    d.signer = d.signer.take().or(Some(s(o, "packager")).filter(|x| !x.is_empty()));
-                }
-                let p = strs(&reply, "permissions");
-                if d.permissions.is_empty() {
-                    d.permissions = p;
-                }
-            }
-            What::Info(_) | What::Space(_) | What::Facts(_) => self.events.push(format!("programme: details: {why}")),
-            What::Clean(name) => {
-                if ok {
-                    self.say(format!("{name}: Cache geleert ({} frei).", text::bytes(n(&reply, "freed"))), false);
-                    return vec![self.job(What::Space(name.clone()), line("space", vec![("name", Json::str(&name))]), now)];
-                }
-                let t = if s(&reply, "error") == "bad_request" { "das kann die Programmverwaltung noch nicht".to_string() } else { why };
-                self.say(format!("{name}: Cache nicht geleert: {t}"), true);
-            }
-        }
-        Vec::new()
+        self.answered(what, &reply, ok, why, now)
     }
 
     /// No answer at all: every view says so; a run's card fails (what it did meanwhile is in bitspkgd's journal).
@@ -663,7 +531,7 @@ impl Model {
                 self.hits.clear();
                 self.search_line = long.to_string();
             }
-            What::Plan(..) | What::Do(..) => {
+            What::Plan(..) | What::PlanFile(_) | What::Do(..) => {
                 if let Some(c) = self.card.as_mut() {
                     c.phase = Phase::Failed;
                     c.line = if matches!(what, What::Do(..)) { format!("{long}: der Lauf geht dort vielleicht weiter; nach dem Neuladen steht hier, was geschah") } else { long.to_string() };

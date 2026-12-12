@@ -37,12 +37,6 @@ fn skip(test: &str) -> bool {
     false
 }
 
-fn wlan_dir() -> PathBuf {
-    std::env::var_os("WLAN_TOOLS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| common::desk("werkzeuge/plattform/wlan"))
-}
-
 fn unhex(s: &str) -> Vec<u8> {
     if s == "-" {
         return Vec::new();
@@ -868,7 +862,7 @@ fn txrx_equals_the_js_module() {
         let res = Command::new("node")
             .arg(&script)
             .arg(seed)
-            .env("WLAN_TOOLS", wlan_dir())
+            .env("WLAN_TOOLS", common::wlan_dir())
             .output()
             .expect("node (RTW89_SKIP_FAKE=1 skips this test)");
         assert!(

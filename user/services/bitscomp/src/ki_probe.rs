@@ -72,7 +72,7 @@ impl Prober {
             .name("bitscomp-ki-test".into())
             .spawn(move || {
                 let end = run_test(&exe, &name, WAIT);
-                let _ = tx.send(Msg { id: name, run, end });
+                crate::report::receiver_may_be_gone(tx.send(Msg { id: name, run, end }));
             })
             .map_err(|e| {
                 eprintln!("bitscomp: ki: no thread for the test of {id}: {e}");
@@ -121,9 +121,11 @@ pub fn run_test(exe: &Path, id: &str, wait: Duration) -> End {
                     break;
                 }
             }
-            let _ = tx.send(buf);
+            // Gone once `run_test` stopped waiting for the line (its 500 ms).
+            crate::report::receiver_may_be_gone(tx.send(buf));
             // Read on to the end (bounded by OUT_MAX): a closed pipe would end a test that says more than one line
             // with SIGPIPE before its exit code (the gate of 13.11.: Exit(None) for a test that exits 0).
+            // A read error only ends this drain early: nobody waits for these bytes.
             let _ = std::io::copy(&mut rd, &mut std::io::sink());
         });
         if let Err(e) = reader {
@@ -135,17 +137,15 @@ pub fn run_test(exe: &Path, id: &str, wait: Duration) -> End {
             Ok(Some(s)) => break s.code(),
             Ok(None) if began.elapsed() >= wait => {
                 // Only this very child, by its handle.
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::spawn::end_child(&mut child, "ki.test_end_failed");
                 eprintln!("bitscomp: ki: test of provider {id} ended after {} s without an answer", wait.as_secs());
                 return End::Late;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),
             Err(e) => {
                 eprintln!("bitscomp: ki: waiting for the test of {id} failed: {e}");
-                let _ = child.kill();
                 // Reaped, as after the deadline: no zombie stays behind.
-                let _ = child.wait();
+                crate::spawn::end_child(&mut child, "ki.test_end_failed");
                 return End::Failed("Der Test ließ sich nicht beobachten.".into());
             }
         }

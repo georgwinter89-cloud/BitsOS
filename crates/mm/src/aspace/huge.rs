@@ -79,7 +79,7 @@ impl AsCore {
     }
 
     /// 2 MiB entries this space maps now.
-    pub fn huge_pages(&self) -> u64 {
+    pub(crate) fn huge_pages(&self) -> u64 {
         self.ctr.huge()
     }
 
@@ -98,7 +98,7 @@ impl AsCore {
 
     /// ktests only: no 2 MiB block is free for this space's faults (`on`), as when memory is fragmented.
     #[doc(hidden)]
-    pub fn test_fail_huge(&self, on: bool) {
+    pub(crate) fn test_fail_huge(&self, on: bool) {
         self.inner.lock().huge_fail = on;
     }
 

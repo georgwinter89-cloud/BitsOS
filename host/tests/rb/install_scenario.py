@@ -49,6 +49,8 @@ import re
 import socket
 import sys
 import time
+sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "lib"))
+import mcp_tls  # noqa: E402
 
 MODE = sys.argv[1]
 PORT, TOKEN, LOG = int(sys.argv[2]), sys.argv[3], sys.argv[4]
@@ -87,7 +89,7 @@ def connect(wait_s):
     end = time.time() + wait_s
     while True:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=30)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "rb6-scenario", "version": "1"}})
             return c
         except (OSError, http.client.HTTPException, ValueError) as e:
@@ -101,7 +103,7 @@ def silent(seconds):
     end = time.time() + seconds
     while time.time() < end:
         try:
-            c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=2)
+            c = mcp_tls.Qemu("127.0.0.1", PORT, timeout=2)
             rpc(c, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "rb6-scenario", "version": "1"}})
             return False
         except (OSError, http.client.HTTPException, ValueError):
@@ -361,7 +363,7 @@ def cycle():
     hb_pos = len(serial())
     out = os.path.join(os.path.dirname(sys.argv[7]), "collect-heartbeat")
     r = subprocess.run(["node", "host/remote-desk/collect.mjs", f"127.0.0.1:{PORT}", "--only", "01", "--heartbeat-s", "2", "--confirm-wait-s", "120", "--out", out],
-                       env={"PATH": os.environ["PATH"], "BITSOS_TOKEN": TOKEN, "HOME": out}, capture_output=True, text=True, timeout=240)
+                       env={"PATH": os.environ["PATH"], "BITSOS_TOKEN": TOKEN, "HOME": out, "BITSOS_MCP_STORE": mcp_tls.test_store()}, capture_output=True, text=True, timeout=240)
     need(r.returncode == 0 and re.search(r"^ok {3}(confirm|heartbeat): generation 5 confirmed", r.stdout, re.M), "the remote desk's heartbeat kept MCP answering until 5 confirmed itself", r.stdout + r.stderr)
     wait_for(r"kexec boot\.confirmed generation=5 pruned=\"?\[1\]", pos, 5, "generation 5 confirmed (OK), 1 pruned (sys_keep=1)")
     need(True, "generation 5 confirmed itself (OK), 1 pruned by sys_keep=1")

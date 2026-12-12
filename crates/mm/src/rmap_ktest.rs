@@ -216,10 +216,10 @@ fn entries() -> TestResult {
     a.sys_munmap(m, 2 * P).map_err(e)?;
     kassert!(rmap::spaces_of(&i) == 1, "a partial munmap keeps the entry: {}", rmap::spaces_of(&i));
     // File pages 2..8 at m + 2P: shrink to 2..6, then move them elsewhere.
-    let at = a.sys_mremap(m + 2 * P, 6 * P, 4 * P, 0, 0).map_err(e)?;
+    let at = a.sys_mremap_by(&crate::limits::Caller::KERNEL, m + 2 * P, 6 * P, 4 * P, 0, 0).map_err(e)?;
     kassert!(at == m + 2 * P && rmap::spaces_of(&i) == 1, "an mremap shrink keeps the entry: {}", rmap::spaces_of(&i));
     let dst = a.sys_mmap(0, 4 * P, RW, MAP_PRIVATE | MAP_ANONYMOUS, 0).map_err(e)?;
-    let to = a.sys_mremap(at, 4 * P, 4 * P, MREMAP_MAYMOVE | MREMAP_FIXED, dst).map_err(e)?;
+    let to = a.sys_mremap_by(&crate::limits::Caller::KERNEL, at, 4 * P, 4 * P, MREMAP_MAYMOVE | MREMAP_FIXED, dst).map_err(e)?;
     kassert!(to == dst && rmap::spaces_of(&i) == 1, "an mremap move keeps the entry: {}", rmap::spaces_of(&i));
     kassert!(a.read_u64(dst).map_err(e)? == 0x302, "the moved VMA maps file page 2");
     kassert!(charged(&i) == 8, "unmapping leaves the file's pages: {} charged", charged(&i));

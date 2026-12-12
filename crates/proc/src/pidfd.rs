@@ -292,8 +292,3 @@ pub fn fdinfo(f: &OpenFile) -> Option<String> {
     }
     Some(alloc::format!("Pid:\t{id}\nNSpid:\t{ns}\n"))
 }
-
-/// pidfds open now (`proc.pidfds` counts every one made).
-pub fn open_count() -> usize {
-    OBJECTS.lock().len()
-}

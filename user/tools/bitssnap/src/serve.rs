@@ -142,16 +142,16 @@ fn describe(r: &Round) -> Option<String> {
 
 /// The scheduler; `once`: one round (with the settings as they are) and back.
 pub fn serve(once: bool) -> i32 {
-    // Hidden copies of restores a crash, kill or Reload cut off.
-    match restore::sweep() {
-        Ok(g) if !g.is_empty() => log(&format!("removed left-over restore copies: {}", g.join(", "))),
-        _ => {}
-    }
-    if let Ok((_, Some(id))) = Dev::open().and_then(|mut d| d.rollback_status()) {
-        log(&format!("WARNING: this start could not roll /data back to snapshot {id} (klog volume.rollback_failed): it stays scheduled for the next start; cancel it with restore kind volume cancel=true"));
+    // The start's checks need /data, which the kernel may mount long after init started this (a full pool with
+    // many snapshots: 20 s on the Mini-PC). A boot without a pool has nothing for them to find.
+    let at_start = if once { DataState::Ready } else { wait_decided(|| std::fs::read_to_string(DATA_STATE).ok(), std::thread::sleep, log) };
+    if at_start == DataState::Ready {
+        start_checks();
     }
     if !once {
-        std::thread::Builder::new().name("bitssnap-mcp".into()).spawn(mcp_loop).ok();
+        if let Err(e) = std::thread::Builder::new().name("bitssnap-mcp".into()).spawn(mcp_loop) {
+            crate::log_warn(&format!("no thread for the MCP tools ({e}); snapshots go on without them"));
+        }
         // REWIND: the desktop's own way in (local.rs); without it "Zurückspulen" says the service is not there.
         let sock = std::env::var("BITSSNAP_SOCKET").unwrap_or_else(|_| crate::local::SOCKET.into());
         if let Err(e) = crate::local::start(&sock) {
@@ -160,6 +160,7 @@ pub fn serve(once: bool) -> i32 {
         log("started: snapshots of /data every snap.interval_min minutes");
     }
     let mut said_never = String::new();
+    let mut said_state = None::<String>;
     let mut said_settings = None;
     let (mut migrated, mut said_migrate) = (false, None::<String>);
     // Settings and data state at a wake-up; the round uses the settings it fell due under.
@@ -190,7 +191,23 @@ pub fn serve(once: bool) -> i32 {
             }
             said_settings = why.clone();
         }
-        let state = data_state(std::fs::read_to_string(DATA_STATE).ok().as_deref());
+        // Not written yet is the boot's own wait; a failed read is said once per change and reads as not there.
+        let text = match std::fs::read_to_string(DATA_STATE) {
+            Ok(t) => {
+                said_state = None;
+                Some(t)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                let e = e.to_string();
+                if said_state.as_deref() != Some(e.as_str()) {
+                    crate::log_warn(&format!("{DATA_STATE}: {e}; read as not written yet"));
+                    said_state = Some(e);
+                }
+                None
+            }
+        };
+        let state = data_state(text.as_deref());
         if let (DataState::Never(why), true) = (&state, s.enabled)
             && *why != said_never
         {
@@ -215,6 +232,42 @@ pub fn serve(once: bool) -> i32 {
         one_round(s, false);
     });
     0
+}
+
+/// Hidden copies of restores a crash, kill or Reload cut off, and a rollback this start could not do.
+fn start_checks() {
+    match restore::sweep() {
+        Ok(g) if !g.is_empty() => log(&format!("removed left-over restore copies: {}", g.join(", "))),
+        Ok(_) => {}
+        Err(e) => crate::log_warn(&format!("left-over restore copies not looked for: {e}")),
+    }
+    match Dev::open().and_then(|mut d| d.rollback_status()) {
+        Ok((_, Some(id))) => log(&format!("WARNING: this start could not roll /data back to snapshot {id} (klog volume.rollback_failed): it stays scheduled for the next start; cancel it with restore kind volume cancel=true")),
+        Ok((_, None)) => {}
+        // No snapshot device (a kernel or system without it) has no rollback to tell of.
+        Err(e) if e.errno == 2 => {}
+        Err(e) => crate::log_warn(&format!("rollback state not read: {e}")),
+    }
+}
+
+/// Waits (no bound: the kernel's own waits are bounded, so its word comes) until the kernel decided /data; says
+/// every minute that it still waits.
+fn wait_decided(mut read: impl FnMut() -> Option<String>, mut sleep: impl FnMut(Duration), mut say: impl FnMut(&str)) -> DataState {
+    const POLL: Duration = Duration::from_millis(250);
+    const SAY_EVERY: Duration = Duration::from_secs(60);
+    let (mut waited, mut said) = (Duration::ZERO, Duration::ZERO);
+    loop {
+        match data_state(read().as_deref()) {
+            DataState::Pending => {}
+            done => return done,
+        }
+        if waited >= said + SAY_EVERY {
+            say(&format!("still waiting for /data after {} s before the start's checks", waited.as_secs()));
+            said = waited;
+        }
+        sleep(POLL);
+        waited += POLL;
+    }
 }
 
 /// What a wake-up finds: the loop's answer for this data state and these settings.
@@ -464,6 +517,42 @@ mod tests {
         let s = |id, rollback| Snap { id, created_ns: id * 1_000_000_000, auto: true, mounted: false, rollback, bytes: None, label: String::new() };
         let its = items(&[s(1, false), s(2, true), s(3, false)]);
         assert_eq!(its.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    /// The start's checks wait for a data volume that comes after 25 s, quietly.
+    #[test]
+    fn the_start_waits_for_a_slow_data_volume() {
+        // 25 s of "waiting", then the pool: the start's checks run then, not before.
+        let mut reads = 0u32;
+        let mut lines = Vec::new();
+        let got = wait_decided(
+            || {
+                reads += 1;
+                Some(String::from(if reads <= 100 { "waiting\n" } else { "mounted pool rw\n" }))
+            },
+            |_| {},
+            |l| lines.push(String::from(l)),
+        );
+        assert_eq!(got, DataState::Ready);
+        assert_eq!(reads, 101);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    /// A long wait is said once a minute, and the kernel's refusal ends it.
+    #[test]
+    fn the_start_says_a_long_wait_and_ends_it_on_a_refusal() {
+        let mut reads = 0u32;
+        let mut lines = Vec::new();
+        let got = wait_decided(
+            || {
+                reads += 1;
+                (reads > 300).then(|| String::from("skipped no boot stick\n"))
+            },
+            |_| {},
+            |l| lines.push(String::from(l)),
+        );
+        assert_eq!(got, DataState::Never(String::from("skipped no boot stick")));
+        assert_eq!(lines, ["still waiting for /data after 60 s before the start's checks"]);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! dynamic programs are left out with a warning (their ktests then skip).
 
 use super::{Json, Mcp, jstr, run_status};
+use crate::util::entries_reported;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -43,11 +44,12 @@ pub fn build(root: &Path, out: &Path) -> Vec<(String, PathBuf)> {
 
 fn try_build(root: &Path, out: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let dir = root.join("user/abi-tests/dyn");
-    let mut srcs: Vec<PathBuf> = std::fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c")).collect()).unwrap_or_default();
+    // No dyn folder has no dyn sources; one that cannot be read is reported and counts the same, as always.
+    let mut srcs: Vec<PathBuf> = entries_reported(&dir).into_iter().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c")).collect();
     srcs.sort();
     let mut progs = Vec::new();
     for s in srcs {
-        let name = format!("dyn-{}", s.file_stem().unwrap_or_default().to_string_lossy());
+        let name = format!("dyn-{}", s.file_stem().expect("a listed .c file has a name").to_string_lossy());
         let exe = out.join(&name);
         let tmp = out.join(format!(".{name}.{}", std::process::id()));
         let mut c = Command::new("gcc");
@@ -55,7 +57,7 @@ fn try_build(root: &Path, out: &Path) -> Result<Vec<(String, PathBuf)>, String> 
         let link: &[&str] = if name.ends_with("-static") { &["-static-pie"] } else { &["-fPIE", "-pie"] };
         c.args(["-O2", "-Wall", "-Werror", "-std=gnu11", "-pthread"]).args(link).arg(format!("-I{}", root.join("user/abi-tests/c").display())).arg("-o").arg(&tmp).arg(&s);
         // DR-2 CR (INT-W23): a first line `// abi-dyn-link: -ldrm -ldrm_amdgpu` adds libraries (only -l flags).
-        c.args(link_flags(&std::fs::read_to_string(&s).unwrap_or_default())?);
+        c.args(link_flags(&std::fs::read_to_string(&s).map_err(|e| format!("{}: {e}", s.display()))?)?);
         run_status(&mut c, &format!("building {name} (host gcc, glibc)"))?;
         // By a rename: another xtask of a parallel scenario may be reading the last build.
         std::fs::rename(&tmp, &exe).map_err(|e| format!("{}: {e}", exe.display()))?;

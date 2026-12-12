@@ -6,15 +6,11 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// x86_64 Linux open flags (linux-7.3.1/include/uapi/asm-generic/fcntl.h): O_NOFOLLOW refuses a package file that
-/// is a symlink; O_NONBLOCK keeps a FIFO from blocking the open (fs/fifo.c:fifo_open waits for a writer without
-/// it) and does nothing on a regular file; O_NOCTTY keeps a tty from becoming our controlling terminal.
-const O_NOFOLLOW: i32 = 0o400000;
-const O_NONBLOCK: i32 = 0o4000;
-const O_NOCTTY: i32 = 0o400;
-const OPEN_SAFE: i32 = O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
+/// A package file that is a symlink is refused, a FIFO never blocks the open, a tty never becomes ours.
+const OPEN_SAFE: i32 = usys::beneath::O_PLAIN as i32;
+const RENAME_NOREPLACE: usize = 1;
 const RENAME_EXCHANGE: usize = 2;
 const AT_FDCWD: isize = -100;
 const CHUNK: usize = 256 << 10;
@@ -30,7 +26,11 @@ pub fn err(p: &Path, e: impl std::fmt::Display) -> String {
 /// Copies `src` (never through a final symlink) to the new file `dst` with `mode`, hashing on the way; the copy
 /// is on disk when this returns.
 pub fn copy_hashed(src: &Path, dst: &Path, mode: u32) -> Result<(String, u64), String> {
-    let mut i = open_regular(src)?;
+    copy_from(&mut open_regular(src)?, src, dst, mode)
+}
+
+/// Copies what `i` gives (`src` names it in errors) to the new file `dst` with `mode`, hashing on the way.
+pub fn copy_from(i: &mut dyn Read, src: &Path, dst: &Path, mode: u32) -> Result<(String, u64), String> {
     let mut o = OpenOptions::new().write(true).create_new(true).mode(mode).open(dst).map_err(|e| err(dst, e))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; CHUNK];
@@ -57,12 +57,23 @@ pub fn copy_hashed(src: &Path, dst: &Path, mode: u32) -> Result<(String, u64), S
 
 /// Opens `p` for reading only if it is a regular file: never through a final symlink, never blocking on a FIFO,
 /// never taking a tty; the type is checked on the open file (fstat), so a swap after a check cannot slip through.
-fn open_regular(p: &Path) -> Result<File, String> {
+pub fn open_regular(p: &Path) -> Result<File, String> {
     let f = OpenOptions::new().read(true).custom_flags(OPEN_SAFE).open(p).map_err(|e| err(p, e))?;
     if !f.metadata().map_err(|e| err(p, e))?.is_file() {
         return Err(err(p, "not a regular file (device, pipe and socket files cannot be packaged)"));
     }
     Ok(f)
+}
+
+/// All of `r`, at most `max` bytes (`p` names it in messages): one byte more is read to tell, and then the whole
+/// is refused, so a writer that keeps going never makes the reader take more.
+pub fn read_bounded(r: impl Read, max: u64, p: &Path) -> Result<Vec<u8>, String> {
+    let mut v = Vec::new();
+    r.take(max.saturating_add(1)).read_to_end(&mut v).map_err(|e| err(p, e))?;
+    if v.len() as u64 > max {
+        return Err(err(p, format!("größer als {max} Bytes")));
+    }
+    Ok(v)
 }
 
 /// SHA-256 and size of a file (never through a final symlink).
@@ -88,10 +99,120 @@ pub fn tmp_name(p: &Path) -> std::path::PathBuf {
     p.with_file_name(n)
 }
 
+/// A failed step bitspkg goes on after, as one event line: `name`, the path and the reason.
+pub fn io_event(name: &str, p: &Path, why: &dyn std::fmt::Display) {
+    crate::repo::refresh::event(name, &[("path", &p.display().to_string()), ("reason", &why.to_string())]);
+}
+
+/// File bytes below `top` (itself when it is a file), never following a link and never entering another file
+/// system: the first folder on one (a mount below `top`) is `Below::Mount`. A removal that counts what it frees
+/// reads first, and rename(2) moves a folder with a mount somewhere below it (only a mount point itself is EBUSY,
+/// linux-7.3.1/fs/namei.c:6175 vfs_rename), so the mount has to be found here.
+pub fn tree_bytes(top: &Path) -> Result<u64, Below> {
+    let dev = fs::symlink_metadata(top).map_err(|e| Below::Unreadable(err(top, e)))?.dev();
+    let mut sum = 0u64;
+    let mut stack = vec![top.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        let md = fs::symlink_metadata(&p).map_err(|e| Below::Unreadable(err(&p, e)))?;
+        if !md.is_dir() {
+            sum = sum.saturating_add(md.len());
+            continue;
+        }
+        if md.dev() != dev {
+            return Err(Below::Mount(p));
+        }
+        for e in fs::read_dir(&p).map_err(|e| Below::Unreadable(err(&p, e)))? {
+            stack.push(e.map_err(|x| Below::Unreadable(err(&p, x)))?.path());
+        }
+    }
+    Ok(sum)
+}
+
+/// Why `tree_bytes` gave no sum.
+#[derive(Debug)]
+pub enum Below {
+    /// A folder on another file system (mounted below the top): not entered.
+    Mount(PathBuf),
+    Unreadable(String),
+}
+
+impl std::fmt::Display for Below {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Below::Mount(p) => write!(f, "{}: another file system is mounted here; not entered", p.display()),
+            Below::Unreadable(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Removes the leftover `p` of a step that died (a `.new`); one that is not there is no work. One that cannot go
+/// is the error (the create after it would fail on it anyway).
+pub fn remove_stale(p: &Path) -> Result<(), String> {
+    match fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(err(p, e)),
+        _ => Ok(()),
+    }
+}
+
+/// Removes a file a step is done with (a temporary, a refused download): not there is no work; one that cannot
+/// go is an event (`what`), and the step's own answer stands.
+pub fn drop_file(p: &Path, what: &str) {
+    if let Err(e) = fs::remove_file(p)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        io_event(what, p, &e);
+    }
+}
+
+/// `drop_file` for a folder tree (`remove_tree`, which already takes "not there" as done).
+pub fn drop_tree(p: &Path, what: &str) {
+    if let Err(e) = remove_tree(p) {
+        io_event(what, p, &e);
+    }
+}
+
+/// The entries of a listing; one the kernel could not give (the listing breaks off there) is an event (`what`)
+/// and is skipped, as `flatten` skipped it before.
+pub fn entries<'a>(rd: fs::ReadDir, dir: &'a Path, what: &'a str) -> impl Iterator<Item = fs::DirEntry> + 'a {
+    rd.filter_map(move |e| e.map_err(|e| io_event(what, dir, &e)).ok())
+}
+
+/// A small state file bitspkg itself keeps (at most `max` bytes read): not there is `None` (nothing recorded yet);
+/// another failed read is an event (`what`) and counts as nothing recorded too.
+pub fn state_text(p: &Path, max: usize, what: &str) -> Option<String> {
+    match fs::read(p) {
+        Ok(b) => Some(String::from_utf8_lossy(&b[..b.len().min(max)]).into_owned()),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                io_event(what, p, &e);
+            }
+            None
+        }
+    }
+}
+
+/// `symlink_metadata` where only "not there" (NotFound) is `None`; every other failure is the error.
+pub fn try_look(p: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(p) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`try_look`] for a look whose failure changes nothing that is decided: NotFound is `None` without a word;
+/// another failure is an event (`what`) and counts as not there too.
+pub fn look(p: &Path, what: &str) -> Option<fs::Metadata> {
+    try_look(p).unwrap_or_else(|e| {
+        io_event(what, p, &e);
+        None
+    })
+}
+
 /// Writes a small file atomically: `<p>.new`, fsync, rename over `p`, sync the folder.
 pub fn write_atomic(p: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     let tmp = tmp_name(p);
-    let _ = fs::remove_file(&tmp);
+    remove_stale(&tmp)?;
     let mut f = OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp).map_err(|e| err(&tmp, e))?;
     f.write_all(data).map_err(|e| err(&tmp, e))?;
     f.sync_all().map_err(|e| err(&tmp, e))?;
@@ -105,15 +226,29 @@ pub fn write_atomic(p: &Path, data: &[u8], mode: u32) -> Result<(), String> {
 /// Points the symlink `at` to `target` atomically: a new link `<at>.new`, renamed over `at`.
 pub fn set_link(at: &Path, target: &str) -> Result<(), String> {
     let tmp = tmp_name(at);
-    let _ = fs::remove_file(&tmp);
+    remove_stale(&tmp)?;
     std::os::unix::fs::symlink(target, &tmp).map_err(|e| err(&tmp, e))?;
     step("switch link");
     fs::rename(&tmp, at).map_err(|e| err(at, e))?;
     sync_parent(at)
 }
 
+/// The target of the link `at`; `None` when there is none (not there, not a link: EINVAL) or it is no text. A
+/// link that cannot be read otherwise is the error.
+pub fn link_target(at: &Path) -> std::io::Result<Option<String>> {
+    match fs::read_link(at) {
+        Ok(t) => Ok(t.to_str().map(str::to_string)),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`link_target`] where a link that cannot be read is an event and counts as none.
 pub fn read_link(at: &Path) -> Option<String> {
-    fs::read_link(at).ok().and_then(|t| t.to_str().map(str::to_string))
+    link_target(at).unwrap_or_else(|e| {
+        io_event("link.unreadable", at, &e);
+        None
+    })
 }
 
 /// Swaps two names in one step (renameat2 RENAME_EXCHANGE, Linux 3.15; tmpfs and ext4 on V2, FS-1).
@@ -133,6 +268,13 @@ pub fn move_dir(a: &Path, b: &Path) -> Result<(), String> {
 pub fn rename(a: &Path, b: &Path) -> Result<(), String> {
     step("rename");
     fs::rename(a, b).map_err(|e| err(b, e))?;
+    sync_parent(b)
+}
+
+/// Moves `a` to `b` unless a `b` is there (renameat2 RENAME_NOREPLACE, Linux 3.15): a name made meanwhile is kept.
+pub fn rename_noreplace(a: &Path, b: &Path) -> Result<(), String> {
+    step("rename");
+    usys::renameat2(AT_FDCWD, s(a)?, AT_FDCWD, s(b)?, RENAME_NOREPLACE).map(|_| ()).map_err(|e| err(b, e))?;
     sync_parent(b)
 }
 
@@ -170,21 +312,34 @@ pub fn mkdir(p: &Path, mode: u32) -> Result<(), String> {
     }
 }
 
-/// Deletes a tree whose folders may be read-only (installed versions are 0555), never following a symlink.
+/// Deletes a tree whose folders may be read-only (installed versions are 0555), never following a symlink and
+/// never entering another file system (`rm --one-file-system`): a folder mounted below `p` stops the removal
+/// there, so a mount that came along with a renamed folder loses nothing.
 pub fn remove_tree(p: &Path) -> Result<(), String> {
-    let md = match fs::symlink_metadata(p) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(err(p, e)),
-    };
+    match fs::symlink_metadata(p) {
+        Ok(m) => remove_below(p, &m, m.dev()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(err(p, e)),
+    }
+}
+
+fn remove_below(p: &Path, md: &fs::Metadata, dev: u64) -> Result<(), String> {
     if md.is_dir() {
+        if md.dev() != dev {
+            return Err(format!("{}: another file system is mounted here; not entered, nothing of it removed", p.display()));
+        }
         // Only a sealed folder needs opening; chmod is the owner's (or CAP_FOWNER's, linux-7.3.1/fs/attr.c:205
         // setattr_prepare): a folder the program made is left as it is, and a refusal shows up below.
         if md.mode() & 0o700 != 0o700 {
             let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
         }
         for e in fs::read_dir(p).map_err(|e| gone_err(p, e))? {
-            remove_tree(&e.map_err(|e| err(p, e))?.path())?;
+            let c = e.map_err(|e| err(p, e))?.path();
+            match fs::symlink_metadata(&c) {
+                Ok(m) => remove_below(&c, &m, dev)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(err(&c, e)),
+            }
         }
         step("remove folder");
         fs::remove_dir(p).map_err(|e| gone_err(p, e))

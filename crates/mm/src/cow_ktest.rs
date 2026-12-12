@@ -168,11 +168,22 @@ fn dontfork() -> TestResult {
 }
 ktest!("mm.cow.dontfork", Safe, dontfork);
 
-/// A refused fork leaves the parent as it was: refused up front by the space's commit limit (nothing touched), and
-/// refused half-way (the test hook fails the 6th page): the child's shares, tables and charge all go back, no
-/// frame leaks, and the parent's pages (made read-only for the copy-on-write) are taken back writable on the
-/// next store, same frames, same content. (The system-wide commit is checked in `mm.commit.system_limit`.)
+/// A refused fork leaves the parent as it was: refused up front by overcommit mode 2 (`up_front`, nothing
+/// touched), and refused half-way (the test hook fails the 6th page): the child's shares, tables and charge all go
+/// back, no frame leaks, and the parent's pages (made read-only for the copy-on-write) are taken back writable on
+/// the next store, same frames, same content.
 fn fork_refused() -> TestResult {
+    fork_refused_with(false)
+}
+ktest!("mm.cow.fork_refused", Safe, fork_refused);
+
+/// `fork_refused` with the up-front refusal first (QemuOnly: mode 2, written to /proc/sys/vm, holds the machine).
+fn fork_refused_up_front() -> TestResult {
+    fork_refused_with(true)
+}
+ktest!("mm.cow.fork_refused_up_front", QemuOnly, fork_refused_up_front);
+
+fn fork_refused_with(up_front: bool) -> TestResult {
     const N: u64 = 16;
     let a = lazy()?;
     let m = a.sys_mmap(0, N * P, RW, AP, 0).map_err(e)?;
@@ -190,13 +201,17 @@ fn fork_refused() -> TestResult {
         }
         Ok(())
     };
-    // Up front: the space's own limit is below what the child would be charged.
-    a.set_commit_limit(Some(N / 2));
-    kassert!(a.fork().is_err(), "fork past the space's limit");
-    a.set_commit_limit(None);
-    intact("limit")?;
-    kassert!(frames.iter().enumerate().all(|(i, _)| leaf(&a, m + i as u64 * P).is_ok_and(|x| x.1.contains(PageFlags::WRITABLE))),
-        "a fork refused up front must not touch the parent's pages");
+    if up_front {
+        // Mode 2 with room for half of what the child would be charged.
+        let s = crate::overcommit_ktest::Sysctl::never(crate::commit::committed() + N / 2)?;
+        let r = a.fork();
+        drop(s);
+        kassert!(r.is_err(), "fork past mode 2's limit");
+        drop(r);
+        intact("limit")?;
+        kassert!(frames.iter().enumerate().all(|(i, _)| leaf(&a, m + i as u64 * P).is_ok_and(|x| x.1.contains(PageFlags::WRITABLE))),
+            "a fork refused up front must not touch the parent's pages");
+    }
     // Half-way: five pages shared with the child, then the child's sixth map fails.
     a.test_fail_fork_after(Some(5));
     let r = a.fork();
@@ -217,7 +232,6 @@ fn fork_refused() -> TestResult {
     kassert!(b.read_u64(m).map_err(e)? == 0x900, "child after the refused forks");
     Ok(())
 }
-ktest!("mm.cow.fork_refused", Safe, fork_refused);
 
 /// The TLB under fork: every AP has the parent's page loaded writable (it just wrote it); after the fork each
 /// AP's store must fault (present + write), or it would land in the frame the child now shares. 20 rounds.

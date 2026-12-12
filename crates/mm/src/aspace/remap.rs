@@ -10,6 +10,7 @@
 
 use super::huge::{HUGE, HUGE_PAGES};
 use super::{AsCore, Inner};
+use crate::limits::Caller;
 use crate::linux::{Errno, Space, MMAP_MIN_ADDR, MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, TASK_SIZE};
 use crate::vma::Vma;
 use crate::{commit, PAGE};
@@ -17,6 +18,16 @@ use hal::paging::{self, tlb, PageSize, Released};
 
 klog::counter!(REMAP_MOVES, "mm.as.remap_moves");
 klog::counter!(REMAP_MOVED_PAGES, "mm.as.remap_moved_pages");
+
+/// One move of `mremap`: [old, old + old_len) to [to, to + new_len); `dontunmap` keeps the old range (MREMAP_DONTUNMAP).
+#[derive(Clone, Copy)]
+struct Move {
+    old: u64,
+    old_len: u64,
+    to: u64,
+    new_len: u64,
+    dontunmap: bool,
+}
 
 fn align(len: u64) -> u64 {
     // PAGE_ALIGN wraps on Linux too; a wrapped length meets the checks below.
@@ -38,8 +49,8 @@ fn pgoff_of(v: &Vma, addr: u64) -> u64 {
 }
 
 impl AsCore {
-    /// `mremap(addr, old_len, new_len, flags, new_addr)`: the new address.
-    pub fn sys_mremap(&self, addr: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> Result<u64, Errno> {
+    /// `mremap(addr, old_len, new_len, flags, new_addr)` for a program with the limits `who`: the new address.
+    pub fn sys_mremap_by(&self, who: &Caller, addr: u64, old_len: u64, new_len: u64, flags: u64, new_addr: u64) -> Result<u64, Errno> {
         if flags & !(MREMAP_FIXED | MREMAP_MAYMOVE | MREMAP_DONTUNMAP) != 0
             || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0)
             || (flags & MREMAP_DONTUNMAP != 0 && (flags & MREMAP_MAYMOVE == 0 || old_len != new_len))
@@ -58,7 +69,7 @@ impl AsCore {
             return Err(Errno::Fault);
         }
         if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
-            return self.mremap_to(&mut g, addr, old_len, new_addr, new_len, flags);
+            return self.mremap_to(&mut g, addr, old_len, new_addr, new_len, flags, who);
         }
         if old_len >= new_len {
             if old_len != new_len {
@@ -69,7 +80,7 @@ impl AsCore {
             }
             return Ok(addr);
         }
-        let v = resize_check(&g.space, addr, old_len, new_len, flags)?;
+        let v = resize_check(&g.space, addr, old_len, new_len, flags, who)?;
         if old_len == v.end - addr && expandable(&g.space, &v, new_len - old_len) {
             self.expand(&mut g, &v, addr + new_len)?;
             return Ok(addr);
@@ -78,10 +89,12 @@ impl AsCore {
             return Err(Errno::NoMem);
         }
         let to = g.space.place(0, new_len, false, false)?;
-        self.move_vma(&mut g, &v, addr, old_len, to, new_len, false)
+        self.move_vma(&mut g, &v, Move { old: addr, old_len, to, new_len, dontunmap: false })
     }
 
-    fn mremap_to(&self, g: &mut Inner, addr: u64, old_len: u64, new_addr: u64, new_len: u64, flags: u64) -> Result<u64, Errno> {
+    // Linux's five mremap arguments, the space's lock and the caller's limits.
+    #[allow(clippy::too_many_arguments)]
+    fn mremap_to(&self, g: &mut Inner, addr: u64, old_len: u64, new_addr: u64, new_len: u64, flags: u64, who: &Caller) -> Result<u64, Errno> {
         if new_addr & (PAGE - 1) != 0 || new_len > TASK_SIZE || new_addr > TASK_SIZE - new_len {
             return Err(Errno::Inval);
         }
@@ -98,7 +111,11 @@ impl AsCore {
             self.remove_range(g, s, e, tlb::Cause::Mremap)?;
             old_len = new_len;
         }
-        let v = resize_check(&g.space, addr, old_len, new_len, flags)?;
+        let v = resize_check(&g.space, addr, old_len, new_len, flags, who)?;
+        // MREMAP_DONTUNMAP grows the space by the whole old length (mm/mremap.c:1527).
+        if flags & MREMAP_DONTUNMAP != 0 && !who.may_expand(g.space.tree.pages(), g.space.tree.data_pages(), old_len / PAGE, v.is_data()) {
+            return Err(Errno::NoMem);
+        }
         // get_unmapped_area: MAP_FIXED takes the address (its range was checked above);
         // DONTUNMAP alone treats it as a hint.
         // DONTUNMAP alone treats it as a hint; `security_mmap_addr` then refuses an address below mmap_min_addr
@@ -107,14 +124,14 @@ impl AsCore {
         if to < MMAP_MIN_ADDR {
             return Err(Errno::Perm);
         }
-        self.move_vma(g, &v, addr, old_len, to, new_len, flags & MREMAP_DONTUNMAP != 0)
+        self.move_vma(g, &v, Move { old: addr, old_len, to, new_len, dontunmap: flags & MREMAP_DONTUNMAP != 0 })
     }
 
     /// Grows `v` in place up to `new_end` (the range above is free): charged like the VMA, merged into it.
     fn expand(&self, g: &mut Inner, v: &Vma, new_end: u64) -> Result<(), Errno> {
         let pages = (new_end - v.end) / PAGE;
         let need = if v.flags.account { pages } else { 0 };
-        g.charge(need, 0)?;
+        g.charge(need)?;
         let mut ext = v.clone();
         ext.start = v.end;
         ext.end = new_end;
@@ -132,12 +149,12 @@ impl AsCore {
     }
 
     /// Moves [old, old + old_len) of `v` to `to` with `new_len` (old_len <= new_len), Linux `move_vma`.
-    #[allow(clippy::too_many_arguments)]
-    fn move_vma(&self, g: &mut Inner, v: &Vma, old: u64, old_len: u64, to: u64, new_len: u64, dontunmap: bool) -> Result<u64, Errno> {
+    fn move_vma(&self, g: &mut Inner, v: &Vma, m: Move) -> Result<u64, Errno> {
+        let Move { old, old_len, to, new_len, dontunmap } = m;
         let delta = if dontunmap { new_len } else { new_len - old_len };
         let need = if v.flags.account { delta / PAGE } else { 0 };
         g.space.tree.reserve(4).map_err(|_| Errno::NoMem)?;
-        g.charge(need, 0)?;
+        g.charge(need)?;
         let before = g.space.committed;
         // Linux move_vma keeps hiwater_vm as it was: the VMA counted twice for the move is no peak.
         let peak = g.space.tree.peak_pages();
@@ -240,7 +257,7 @@ impl AsCore {
 }
 
 /// Linux `vma_to_resize`: the VMA at `addr` may become `new_len` long (EFAULT, EINVAL as Linux).
-fn resize_check(space: &Space, addr: u64, old_len: u64, new_len: u64, flags: u64) -> Result<Vma, Errno> {
+fn resize_check(space: &Space, addr: u64, old_len: u64, new_len: u64, flags: u64, who: &Caller) -> Result<Vma, Errno> {
     let v = space.tree.find(addr).ok_or(Errno::Fault)?.clone();
     if old_len == 0 && !may_share(&v) {
         return Err(Errno::Inval);
@@ -259,6 +276,10 @@ fn resize_check(space: &Space, addr: u64, old_len: u64, new_len: u64, flags: u64
     }
     if is_device(&v) {
         return Err(Errno::Fault);
+    }
+    // `may_expand_vm` by the growth (mm/mremap.c:1870).
+    if !who.may_expand(space.tree.pages(), space.tree.data_pages(), new_len.saturating_sub(old_len) / PAGE, v.is_data()) {
+        return Err(Errno::NoMem);
     }
     Ok(v)
 }

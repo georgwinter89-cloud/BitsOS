@@ -33,6 +33,9 @@ for n in "${PKGS[@]}"; do
     cp "$f" "$f.sig" "$OUT/fixture/"
 done
 (cd "$OUT/fixture" && repo-add -q fixture.db.tar.gz ./*.pkg.tar.zst > /dev/null)
+# repo-add's links point at the .tar.gz files: the mirror serves plain copies, the file lists too (bitspkg refuses
+# a source without them, PACKAGES.md 6.5; as host/tests/pk/fixture-mirror.sh).
 rm -f "$OUT/fixture/fixture.db" "$OUT/fixture/fixture.files"
 cp "$OUT/fixture/fixture.db.tar.gz" "$OUT/fixture/fixture.db"
+cp "$OUT/fixture/fixture.files.tar.gz" "$OUT/fixture/fixture.files"
 echo "skripte mirror in $OUT: ${#PKGS[@]} packages, $(du -sm "$OUT/fixture" | cut -f1) MB"

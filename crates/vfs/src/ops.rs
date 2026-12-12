@@ -93,7 +93,7 @@ impl<'a> Ctx<'a> {
             Err(d) => {
                 POLICY_REFUSED.inc();
                 klog::event!(Info, "vfs", "policy.refused", pid = self.subject.pid, program = self.subject.program.0, path = &*text, write = write, create = create, reason = d.reason.as_str());
-                Err(EACCES)
+                Err(d.errno(EACCES))
             }
         }
     }
@@ -121,7 +121,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// `may_delete`: write+search on the directory, the sticky-bit rule, the type rule.
-    fn may_delete(&self, dir: &Path, victim: &Arc<Dentry>, isdir: bool) -> Result<(), Errno> {
+    pub(crate) fn may_delete(&self, dir: &Path, victim: &Arc<Dentry>, isdir: bool) -> Result<(), Errno> {
         let dm = &dir.dentry.inode.meta;
         // inode_permission: no write access at all to an immutable inode.
         if dir.dentry.inode.immutable.load(core::sync::atomic::Ordering::Relaxed) {
@@ -737,7 +737,7 @@ impl<'a> Ctx<'a> {
         crate::trash::guard::check_source(self, &odir, &olast.name)?;
         let sb = odir.dentry.sb.clone();
         let _w = sb.write_begin()?;
-        let _g = sb.lock_names();
+        let _g = sb.lock_names_for_rename(self.replaced_file(&odir, &olast.name, &ndir, &nlast.name, flags))?;
         let old = odir.dentry.child(&olast.name).ok_or(ENOENT)?;
         let new = ndir.dentry.child(&nlast.name);
         if flags & abi::RENAME_NOREPLACE != 0 && new.is_some() {
@@ -910,32 +910,6 @@ impl<'a> Ctx<'a> {
             o.may_write(&p.dentry)?;
         }
         p.dentry.inode.permission(self.cred, (mode & 7) | crate::inode::MAY_ACCESS)
-    }
-
-    /// truncate(path, len) (`len` already checked >= 0).
-    pub fn truncate(&self, base: Option<&Path>, path: &[u8], len: u64) -> Result<(), Errno> {
-        let p = self.lookup(base, path, true)?;
-        let i = &p.dentry.inode;
-        if i.is_dir() {
-            return Err(EISDIR);
-        }
-        if !i.is_reg() {
-            return Err(EINVAL);
-        }
-        if p.mnt.is_readonly() {
-            return Err(EROFS);
-        }
-        if let Some(o) = &p.dentry.sb.ops {
-            o.may_write(&p.dentry)?;
-        }
-        i.permission(self.cred, MAY_WRITE)?;
-        // `vfs_truncate`: get_write_access (ETXTBSY for a running program's file).
-        let _w = i.get_write_access()?;
-        self.policy(&p, None, true, false)?;
-        let _g = p.dentry.sb.write_begin()?;
-        i.truncate(len)?;
-        crate::inotify::hooks::changed(&p.dentry, crate::setattr::ATTR_MTIME, true);
-        Ok(())
     }
 
     /// chdir: a searchable directory.

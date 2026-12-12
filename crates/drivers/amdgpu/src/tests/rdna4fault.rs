@@ -330,3 +330,14 @@ fn the_bind_rule_for_both_hubs_holds_every_line() {
     c.feed_trail(&t, 0, &bus).unwrap_or_else(|d| panic!("{d}"));
     c.finish().unwrap();
 }
+
+/// Round 3's debug line: each CP register by name with its value, one not read as "-".
+#[test]
+fn the_cp_registers_at_a_fault_are_named_with_their_values() {
+    let mut v = std::vec![Some(0u32); 11];
+    v[2] = Some(0xC002_5800);
+    v[4] = None;
+    let t = crate::rdna4::ihfault::cp_text(&v);
+    assert!(t.starts_with("GRBM_STATUS=0x0 CP_STAT=0x0 CP_ME_HEADER_DUMP=0xc0025800 CP_PFP_HEADER_DUMP=0x0 CP_IB1_BASE_LO=- "), "{t}");
+    assert!(t.ends_with("CP_IB2_BUFSZ=0x0"), "{t}");
+}

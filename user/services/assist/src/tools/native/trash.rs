@@ -9,18 +9,12 @@
 //! alone) there is no trash and the call deletes for real; it asked Georg first in every case (F4), and the
 //! question then says "endgültig". Inside the trash nothing is deleted: emptying it is Georg's own step.
 
+use papierkorb::Refused;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const FOLDER: &str = ".papierkorb";
-/// The kernel's control node of the trash: where it is, the kernel diverts removals of a tree.
-const NODE: &str = "/dev/bitsos/papierkorb";
-/// The trash of a file system whose top takes no writes (the boot stick).
-const STICK_HOME: &str = "BITSOS2/home";
-/// The child that removes: in the service's tree, or in a fresh one it enters itself; its chat as its label.
-const REMOVER: &str = "t=/proc/self/bitsos_tree; case $(cat $t) in tree=*) ;; *) echo enter > $t || exit 97;; esac; \
-                       echo \"chat $2\" > $t 2>/dev/null; exec rm -rf -- \"$1\"";
+pub use papierkorb::FOLDER;
 
 /// File systems that keep nothing over a restart, or are the kernel's views.
 const FLEETING: [&str; 15] =
@@ -47,17 +41,31 @@ impl Put {
     }
 }
 
-/// The mount point of the file system `p` lies on: the highest folder above it on the same device.
+/// The mount point of the file system `p` lies on: the highest folder above it on the same device. None when
+/// `p` (or a folder above it) cannot be looked at: the caller deletes nothing then.
 fn mount_of(p: &Path) -> Option<PathBuf> {
-    let dev = std::fs::symlink_metadata(p).ok()?.dev();
+    let dev = looked_at(p, std::fs::symlink_metadata(p))?.dev();
     let mut at = p.to_path_buf();
     while let Some(up) = at.parent() {
-        if std::fs::metadata(up).ok()?.dev() != dev {
+        if looked_at(up, std::fs::metadata(up))?.dev() != dev {
             break;
         }
         at = up.to_path_buf();
     }
     Some(at)
+}
+
+/// A path's metadata for `mount_of`: not there is None; any other error is None too, said (the caller's answer
+/// names only the path).
+fn looked_at(p: &Path, r: std::io::Result<std::fs::Metadata>) -> Option<std::fs::Metadata> {
+    match r {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            crate::report::failed("trash.mount_unknown", &p.display().to_string(), e);
+            None
+        }
+    }
 }
 
 /// Whether the file system mounted at `mount` keeps nothing, by its type in `mounts` (the text of /proc/mounts).
@@ -72,8 +80,12 @@ fn fleeting_in(mounts: &str, mount: &Path) -> bool {
     kind.is_some_and(|t| FLEETING.contains(&t.as_str()))
 }
 
+/// Mounts that cannot be read are none: the file is kept in the trash (the safe side), said.
 fn fleeting(mount: &Path) -> bool {
-    let text = std::fs::read_to_string("/proc/mounts").or_else(|_| std::fs::read_to_string("/proc/self/mounts")).unwrap_or_default();
+    let text = std::fs::read_to_string("/proc/mounts").or_else(|_| std::fs::read_to_string("/proc/self/mounts")).unwrap_or_else(|e| {
+        crate::report::failed("trash.mounts_unreadable", "/proc/mounts", e);
+        String::new()
+    });
     fleeting_in(&text, mount)
 }
 
@@ -102,6 +114,7 @@ fn bin_for(mount: &Path, real: &Path, home: Option<&Path>) -> Result<PathBuf, St
     let make = |p: &Path| std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p);
     let first = mount.join(FOLDER);
     let Err(e) = make(&first) else { return Ok(first) };
+    // A device that cannot be told matches no home: the error below names the first folder's reason.
     let dev = std::fs::symlink_metadata(real).map(|m| m.dev()).ok();
     if let Some(home) = home.filter(|h| h.is_absolute() && h.parent().is_some())
         && std::fs::metadata(home).ok().map(|m| m.dev()) == dev
@@ -120,9 +133,10 @@ static KEEP_IN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// test never writes into a trash of the host itself (a mount's root or the user's home). The first call wins.
 #[doc(hidden)]
 pub fn keep_tests_in(dir: &Path) -> PathBuf {
-    let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
-    let _ = KEEP_IN.set(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
-    KEEP_IN.get().cloned().unwrap_or_default()
+    // A test that cannot make its trash fails here with the reason, not later for another one.
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    let _ = KEEP_IN.set(std::fs::canonicalize(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())));
+    KEEP_IN.get().cloned().expect("set just above")
 }
 
 fn now() -> u64 {
@@ -147,7 +161,7 @@ pub fn put(path: &Path, chat: &str, command: &str) -> Result<Put, String> {
         gone.map_err(|e| format!("{}: {e}", real.display()))?;
         return Ok(Put { id: None, original: real, at: None, own: false });
     }
-    if Path::new(NODE).exists() {
+    if papierkorb::kernel_keeps() {
         return by_kernel(real, &mount, chat);
     }
     let bin = match KEEP_IN.get() {
@@ -172,7 +186,10 @@ pub fn put(path: &Path, chat: &str, command: &str) -> Result<Put, String> {
     let made = std::fs::DirBuilder::new().mode(0o700).create(&entry).and_then(|()| std::fs::DirBuilder::new().recursive(true).mode(0o700).create(at.parent().unwrap_or(&entry)));
     made.map_err(|e| format!("{}: {e}; nothing was deleted", entry.display()))?;
     let undo = || {
-        let _ = std::fs::remove_dir_all(&entry);
+        // A half entry that stays behind holds no file of Georg's (nothing was moved yet): said, not undone.
+        if let Err(e) = std::fs::remove_dir_all(&entry) {
+            crate::report::failed("trash.entry_left", &entry.display().to_string(), e);
+        }
     };
     if let Err(e) = std::fs::write(entry.join("record.json"), record.to_text() + "\n") {
         undo();
@@ -185,41 +202,22 @@ pub fn put(path: &Path, chat: &str, command: &str) -> Result<Put, String> {
     Ok(Put { id: Some(id), original: real, at: Some(at), own: false })
 }
 
-/// The kernel's way: the child removes, the kernel moves the name into the trash; its entry is the newest one of
-/// that child that holds the name.
+/// The kernel's way: the child removes (the papierkorb crate's remover, the file view's too), the kernel moves
+/// the name into the trash; its entry is the newest one of that child that holds the name.
 fn by_kernel(real: PathBuf, mount: &Path, chat: &str) -> Result<Put, String> {
-    let child = std::process::Command::new("/bin/sh")
-        .args(["-c", REMOVER, "loeschen"])
-        .arg(&real)
-        .arg(chat)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{}: {e}; nothing was deleted", real.display()))?;
-    let pid = child.id();
-    let out = child.wait_with_output().map_err(|e| format!("{}: {e}", real.display()))?;
-    if !out.status.success() {
-        let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(match out.status.code() {
-            Some(97) => "the trash's process tree could not be entered; nothing was deleted".into(),
-            _ => format!("{}: {}", real.display(), if why.is_empty() { "not removed".into() } else { why }),
-        });
+    let pid = papierkorb::remove(&real, Some(chat)).map_err(|r| match r {
+        Refused::Tree => "the trash's process tree could not be entered; nothing was deleted".to_string(),
+        // Not started, or not waited for: whether rm ran is not known then, so nothing is claimed.
+        Refused::Spawn(e) => format!("{}: {e}", real.display()),
+        Refused::Rm(why) => format!("{}: {why}", real.display()),
+    })?;
+    let found = papierkorb::entry_of(mount, pid, &real);
+    // A trash or entry that cannot be read is said (it may be a broken one); the entry is looked for among the rest.
+    for (at, e) in &found.unreadable {
+        crate::report::failed("trash.unreadable", &at.display().to_string(), e);
     }
-    let found = [mount.join(FOLDER), mount.join(STICK_HOME).join(FOLDER)]
-        .iter()
-        .filter_map(|bin| std::fs::read_dir(bin).ok())
-        .flatten()
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let rec = crate::json::parse(&std::fs::read_to_string(e.path().join("record.json")).ok()?).ok()?;
-            let top = PathBuf::from(rec.get("path")?.as_str()?);
-            let mine = rec.get("pid").and_then(crate::json::Json::as_i64) == Some(i64::from(pid)) && real.starts_with(&top);
-            mine.then(|| (rec.get("time").and_then(crate::json::Json::as_i64).unwrap_or(0), e.file_name().to_string_lossy().into_owned(), e.path()))
-        })
-        .max();
-    Ok(match found {
-        Some((_, id, dir)) => Put { id: Some(id), original: real, at: Some(dir), own: false },
+    Ok(match found.entry {
+        Some(e) => Put { id: Some(e.id), original: real, at: Some(e.dir), own: false },
         None => Put { id: None, original: real, at: None, own: true },
     })
 }

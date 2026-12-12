@@ -4,7 +4,7 @@
 //! `futex_parse_waitv`: an entry may carry FUTEX2_NUMA and FUTEX2_MPOL, keyed by `key_of`).
 
 use super::table::{self, Key};
-use super::{Flags, KeyRef, Room, Space, Table, buckets, cancel_block, expired, key_of, me, wake_entry};
+use super::{Flags, KeyRef, Room, Space, Table, Woken, buckets, cancel_block, expired, key_of, me, wake_entry};
 use super::{Deadline, REQUEUED, TIMEOUTS, WAITS, begin, enqueue, not_loaded, retry_fault, sleep, unqueue};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +27,11 @@ pub fn requeue(sp: &dyn Space, a1: u64, a2: u64, flags: impl Into<Flags>, nr_wak
         let k1 = key_of(sp, a1, f, false)?;
         let k2 = key_of(sp, a2, f, false)?;
         let (i1, i2) = (t.index(&k1.key), t.index(&k2.key));
+        let (b1, b2) = (t.bucket(i1), t.bucket(i2));
+        // requeue.c:475: the target's count first, so a wake there never skips the waiters on their way over.
+        let _moving = b2.arrive();
         loop {
+            let mut wq = Woken::new();
             let (mut q1, mut q2) = t.lock2(i1, i2);
             if let Some(c) = cmp {
                 match sp.word(a1, WordOp::Load) {
@@ -62,11 +66,17 @@ pub fn requeue(sp: &dyn Space, a1: u64, a2: u64, flags: impl Into<Flags>, nr_wak
                 continue;
             }
             let (mut moved, k2key) = (0u64, k2.key);
-            let n = table::requeue(&mut q1, q2.as_deref_mut(), &k1.key, &k2key, nr_wake, nr_requeue, &mut wake_entry, &mut |e| {
+            let n = table::requeue(&mut q1, q2.as_deref_mut(), &k1.key, &k2key, nr_wake, nr_requeue, &mut |e| wake_entry(b1, e, &mut wq), &mut |e| {
                 e.who.futex.set_loc(e.slot, i2);
                 moved += 1;
             });
+            if i1 != i2 {
+                // `requeue_futex`: each moved entry counts in its new bucket.
+                b2.came(moved as usize);
+                b1.left(moved as usize);
+            }
             drop((q1, q2));
+            wq.wake_all();
             REQUEUED.add(moved);
             return n;
         }
@@ -145,7 +155,9 @@ pub fn wake_op(sp: &dyn Space, a1: u64, a2: u64, shared: bool, nr_wake: i32, nr_
         let k1 = sp.key(a1, shared, false)?;
         let k2 = sp.key(a2, shared, true)?;
         let (i1, i2) = (t.index(&k1.key), t.index(&k2.key));
+        let (b1, b2) = (t.bucket(i1), t.bucket(i2));
         loop {
+            let mut wq = Woken::new();
             let (mut q1, mut q2) = t.lock2(i1, i2);
             let Some(op) = word_op(&e) else {
                 return Err(ENOSYS);
@@ -171,15 +183,16 @@ pub fn wake_op(sp: &dyn Space, a1: u64, a2: u64, shared: bool, nr_wake: i32, nr_
                 return Err(ENOSYS);
             };
             // A PI waiter on either key: EINVAL (Linux's `goto out_unlock`, the ones before it stay woken).
-            let mut ret = table::wake(&mut q1, &k1.key, nr_wake, super::BITSET_MATCH_ANY, &mut wake_entry)?;
+            let mut ret = table::wake(&mut q1, &k1.key, nr_wake, super::BITSET_MATCH_ANY, &mut |e| wake_entry(b1, e, &mut wq))?;
             if hit {
                 let q = match q2.as_deref_mut() {
                     Some(q) => q,
                     None => &mut *q1,
                 };
-                ret += table::wake(q, &k2.key, nr_wake2, super::BITSET_MATCH_ANY, &mut wake_entry)?;
+                ret += table::wake(q, &k2.key, nr_wake2, super::BITSET_MATCH_ANY, &mut |e| wake_entry(b2, e, &mut wq))?;
             }
             drop((q1, q2));
+            wq.wake_all();
             return Ok(ret);
         }
     }
@@ -236,16 +249,20 @@ pub fn wait_multiple(sp: &dyn Space, items: &[WaitvItem], deadline: Option<Deadl
             for (i, it) in items.iter().enumerate() {
                 let key: Key = keys[i].key;
                 let bi = t.index(&key);
-                let mut q = t.lock(bi);
+                let b = t.bucket(bi);
+                let mut arrival = b.arrive();
+                let mut q = b.lock();
                 let r = if room.fits(&mut q, 1) { sp.word(it.addr, WordOp::Load).map_err(Some) } else { Err(None) };
                 match r {
                     Ok(v) if v == it.val => {
                         enqueue(&mut q, bi, &me, key, super::BITSET_MATCH_ANY, i as u32);
+                        arrival.queued();
                         continue;
                     }
                     _ => {}
                 }
                 drop(q);
+                drop(arrival);
                 cancel_block(&me);
                 // A futex woken meanwhile wins over any error.
                 if let Some(w) = unqueue_multiple(t, &me, i) {

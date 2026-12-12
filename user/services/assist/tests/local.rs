@@ -175,7 +175,8 @@ fn without_the_socket_or_refused_at_it_the_settings_tools_remain() {
 
     // No socket: an older kernel, or MCP is off.
     let s = stage("local-absent", recording("anthropic-tools.sse"));
-    let gone = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-such-tools.sock");
+    let sockets = common::short::ShortDir::new();
+    let gone = sockets.join("no-such-tools.sock");
     let absent = LocalTools::open(&gone, BUDGET);
     assert_eq!(absent.as_ref().err(), Some(&Why::Absent));
     let tools = Tools::new(&s.w, absent);
@@ -306,13 +307,12 @@ fn a_socket_that_hangs_costs_one_call_and_esc_ends_it() {
     assert_eq!(tools.list().len(), 6);
 
     // A socket nobody accepts on at all.
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("door-deaf-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let sockets = common::short::ShortDir::new();
+    let path = sockets.join("door-deaf.sock");
     let _deaf = std::os::unix::net::UnixListener::bind(&path).unwrap();
     let t = Instant::now();
     assert_eq!(LocalTools::open_within(&path, BUDGET, Duration::from_millis(300), Duration::from_secs(5)).err(), Some(Why::Hang));
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -398,14 +398,14 @@ fn an_assistant_steered_from_outside_does_not_go_to_the_door() {
 }
 
 /// A tools socket named from outside may be anything but the kernel's door: under its own name, through a
-/// link, as a second name of the same file, or through a link that is turned towards the door later.
+/// link, as a second name of the same file, or through a link that is turned towards the door later. It also
+/// guards wire.rs's own O_PATH open, but only in the musl build (ul/10-programs-linux): glibc's std keeps O_PATH
+/// in `custom_flags`, so the gnu run passes with std's open as well.
 #[test]
 fn a_socket_named_from_outside_is_never_the_door() {
     let kernel = honest("never-kernel");
     let other = honest("never-other");
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("never-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::short::ShortDir::new();
     let (link, hard, turning) = (dir.join("link.sock"), dir.join("hard.sock"), dir.join("turning.sock"));
     std::os::unix::fs::symlink(&kernel.path, &link).unwrap();
     std::fs::hard_link(&kernel.path, &hard).unwrap();
@@ -426,7 +426,6 @@ fn a_socket_named_from_outside_is_never_the_door() {
     let said = tools.call("version", &Json::obj(), &|| false).unwrap_err();
     assert!(said.contains("named from outside"), "{said}");
     assert_eq!((kernel.asked.lock().unwrap().len(), other.called()), (0, vec!["version".to_string()]));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// What the list says goes to the provider with every question: a description is cut, a tool with an

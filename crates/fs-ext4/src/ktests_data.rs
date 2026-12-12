@@ -114,6 +114,10 @@ fn fs_ext4_pool() -> TestResult {
             data::user_dirs(&ns, "/x").map_err(e)?;
             let st = Ctx::kernel(&ns).stat(None, b"/x/home/1000", true).map_err(e)?;
             kassert!(st.uid == data::UID && st.mode & 0o7777 == 0o700, "home/1000 uid {} mode {:o}", st.uid, st.mode);
+            for rel in data::HOME_DIRS {
+                let d = Ctx::kernel(&ns).stat(None, format!("/x/{rel}").as_bytes(), true).map_err(e)?;
+                kassert!(d.uid == data::UID && d.mode & 0o7777 == 0o755, "{rel} uid {} mode {:o}", d.uid, d.mode);
+            }
             let ino = work(&ns, "/x")?;
             vfs::writeback::Flush::stop(&*m.vol).map_err(e)?;
             ns.umount(&ns.lookup_path(b"/x", true).map_err(e)?).map_err(e)?;
@@ -210,7 +214,7 @@ fn fs_ext4_data() -> TestResult {
     kassert!(p.is_mount_root() && p.mnt.is_readonly() == !writable, "/data mount root {} readonly {}", p.is_mount_root(), p.mnt.is_readonly());
     kassert!(source == if pool { "/dev/mapper/data" } else { "/dev/loop0" }, "/data source {source}");
     if writable {
-        for (p, uid) in [("/data/appdata", data::UID), ("/data/home/1000", data::UID)] {
+        for (p, uid) in [("/data/appdata", data::UID), ("/data/home/1000", data::UID), ("/data/windows", data::UID)] {
             let a = Ctx::kernel(&ns).stat(None, p.as_bytes(), true).map_err(e)?;
             kassert!(a.uid == uid, "{p} uid {}", a.uid);
         }

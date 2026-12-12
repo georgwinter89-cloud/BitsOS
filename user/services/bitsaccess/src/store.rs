@@ -39,6 +39,8 @@ pub struct Store {
     /// The kernel's state as the last batch said it.
     pub on: bool,
     pub lost: u64,
+    /// What reading or removing day files could not do (the log went on without it), for the service to say.
+    pub trouble: Vec<String>,
 }
 
 /// The UTC day of unix ms `t`.
@@ -81,32 +83,60 @@ impl Store {
         Store { dir: dir.to_path_buf(), learning: true, ..Store::default() }
     }
 
-    /// Loads what `dir` holds (missing files are an empty log).
+    /// Loads what `dir` holds (missing files are an empty log; files that cannot be read or lines that do not
+    /// parse are left out and named in `trouble`).
     pub fn open(dir: &Path) -> Store {
         let mut s = Store { dir: dir.to_path_buf(), ..Store::default() };
-        if let Ok(rd) = fs::read_dir(dir.join("days")) {
-            for f in rd.flatten() {
-                let name = f.file_name().to_string_lossy().to_string();
-                let Some(day) = name.strip_suffix(".jsonl") else { continue };
-                let text = fs::read_to_string(f.path()).unwrap_or_default();
-                let m = s.days.entry(day.to_string()).or_default();
-                for e in text.lines().filter_map(|l| mcpreg::Json::parse(l).ok()).filter_map(|j| Entry::from_json(&j)) {
-                    m.entry(e.key()).and_modify(|x| x.absorb(&e)).or_insert(e);
+        match fs::read_dir(dir.join("days")) {
+            Ok(rd) => {
+                for f in rd.flatten() {
+                    let name = f.file_name().to_string_lossy().to_string();
+                    let Some(day) = name.strip_suffix(".jsonl") else { continue };
+                    s.read_day(day, &f.path());
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => s.trouble.push(format!("store.days_unreadable: {}: {e}", dir.display())),
         }
         let today = day_of(crate::now_ms());
         match fs::read_to_string(dir.join("seen")) {
             Ok(t) => s.seen = t.lines().filter(|l| !l.is_empty()).map(|l| seen_line(l, &today)).collect(),
-            Err(_) => s.learning = true,
+            // No marks yet: the first batch learns.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => s.learning = true,
+            Err(e) => {
+                s.trouble.push(format!("store.seen_unreadable: {e}; the next batch learns again"));
+                s.learning = true;
+            }
         }
         s
+    }
+
+    /// One day file into `days` (an unreadable one stays an empty day).
+    fn read_day(&mut self, day: &str, path: &Path) {
+        let text = fs::read_to_string(path).unwrap_or_else(|e| {
+            self.trouble.push(format!("store.day_unreadable: {}: {e}", path.display()));
+            String::new()
+        });
+        let m = self.days.entry(day.to_string()).or_default();
+        let mut bad = 0;
+        for l in text.lines() {
+            match mcpreg::Json::parse(l).ok().as_ref().and_then(Entry::from_json) {
+                Some(e) => {
+                    m.entry(e.key()).and_modify(|x| x.absorb(&e)).or_insert(e);
+                }
+                None => bad += 1,
+            }
+        }
+        if bad > 0 {
+            self.trouble.push(format!("store.bad_lines: {}: {bad} lines left out", path.display()));
+        }
     }
 
     /// /data came later than the log: what the disk holds joins what was kept in memory meanwhile (marks too;
     /// the batches before only learned when the disk had no marks yet).
     pub fn load_disk(&mut self) {
-        let disk = Store::open(&self.dir);
+        let mut disk = Store::open(&self.dir);
+        self.trouble.append(&mut disk.trouble);
         for (day, m) in disk.days {
             let mine = self.days.entry(day.clone()).or_default();
             for (k, e) in m {
@@ -208,10 +238,6 @@ impl Store {
         self.days.retain(|d, _| *d >= cut);
     }
 
-    /// Bytes the day files take.
-    pub fn bytes(&self) -> u64 {
-        fs::read_dir(self.dir.join("days")).map(|rd| rd.flatten().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
-    }
 
     /// Drops days older than `keep_days`, then the oldest days while the files take more than `max_bytes` (today
     /// stays). Answers the days removed.
@@ -219,7 +245,16 @@ impl Store {
         let cut = day_of(now.saturating_sub(keep_days * DAY_MS));
         let today = day_of(now);
         let mut gone: Vec<String> = self.days.keys().filter(|d| **d < cut).cloned().collect();
-        let size = |d: &str| fs::metadata(self.dir.join("days").join(format!("{d}.jsonl"))).map_or(0, |m| m.len());
+        let mut stat_failed = Vec::new();
+        // A day not written yet has no file: 0 bytes.
+        let mut size = |d: &str| match fs::metadata(self.dir.join("days").join(format!("{d}.jsonl"))) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => {
+                stat_failed.push(format!("store.stat_failed: {d}: {e}; counted as 0 bytes"));
+                0
+            }
+        };
         let mut total: u64 = self.days.keys().filter(|d| !gone.contains(d)).map(|d| size(d)).sum();
         for d in self.days.keys() {
             if total <= max_bytes || *d == today {
@@ -230,10 +265,14 @@ impl Store {
                 gone.push(d.clone());
             }
         }
+        self.trouble.append(&mut stat_failed);
         for d in &gone {
             self.days.remove(d);
             self.dirty.remove(d);
-            let _ = fs::remove_file(self.dir.join("days").join(format!("{d}.jsonl")));
+            match fs::remove_file(self.dir.join("days").join(format!("{d}.jsonl"))) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => self.trouble.push(format!("store.remove_failed: {d}: {e}; the file stays")),
+                _ => {}
+            }
         }
         // A mark not touched for `keep_days` goes too: the log no longer knows that time.
         let before = self.seen.len();

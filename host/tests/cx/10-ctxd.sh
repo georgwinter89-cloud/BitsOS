@@ -6,11 +6,16 @@
 # CX-5: the V2 service mode against a stand-in settingsd (tests/system.rs); CX-3: learning and the replay of
 # host/tests/cx/sessions/ (tests/learning.rs). The test knobs (fake embedder, CTXD_TEST_*) exist only in the
 # build the tests make: the dev-dependency on ctxd itself turns on its feature test-knobs.
-# ctxd is its own cargo workspace (user/services/ctxd), so `cargo xtask test` does not build it; this does.
+# ctxd is its own cargo workspace (user/services/ctxd): the gate's step "ctxd tests" runs these tests too, but there a
+# test that needs the model passes unrun without one (cx-skips.txt); this script runs every one with the real model.
 # The tests with the real model need user/services/ctxd/third_party/ (gitignored downloads and the llama.cpp build,
 # one copy per machine is enough): CTXD_THIRD_PARTY=<dir>, else this worktree's, else lane CX's, linked in here.
 # Without it this script is RED and CTXD_REQUIRE_MODEL=1 makes each model test fail instead of passing unrun.
 # Ports: 29541-29548.
+# proves: ctxd's host tests pass with the real model: recall on the German test set, kill -9 during indexing, private roots never in MCP output, hostile input, learning replay
+# run: fullrun
+# vcpus: 0
+# mem: 0
 set -euo pipefail
 ROOT="${BITSOS_ROOT:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 cd "$ROOT/user/services/ctxd"

@@ -2,7 +2,7 @@
 //! radial glow behind the stage and a second one low right and the vignette (dark), all baked into one opaque image
 //! per theme and output size and drawn as the bottom element. It is never redrawn while the theme and the output stay,
 //! so a still desktop costs nothing; the glows are dithered so their 4-13 % alpha shows no bands. The scanlines (dark,
-//! theme.scanlines) are drawn right over it by the shaders (`fx::plan::ground`, WY-19b).
+//! theme.scanlines) and the animation set's ambient are drawn right over it by the shaders (`fx::plan::ground`).
 
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::Kind;
@@ -259,9 +259,9 @@ pub fn elements<R: CompRenderer>(app: &mut App, renderer: &mut R, placements: &[
     let src: Rectangle<f64, Logical> = Rectangle::from_size(Size::from((w as f64, h as f64)));
     let at: Point<f64, Physical> = Point::from((o.x as f64, o.y as f64));
     let size: Size<i32, Logical> = (full.w, full.h).into();
-    let paper = MemoryRenderBufferRenderElement::from_buffer(renderer, at, buf, None, Some(src), Some(size), Kind::Unspecified)
-        .ok()
-        .map(CompElement::from);
+    static UPLOAD: crate::report::Latch = crate::report::Latch::new();
+    let paper = MemoryRenderBufferRenderElement::from_buffer(renderer, at, buf, None, Some(src), Some(size), Kind::Unspecified);
+    let paper = UPLOAD.check("wallpaper.unshown", paper).map(CompElement::from);
     stage.into_iter().chain(glass.into_iter().map(CompElement::from)).chain(paper).collect()
 }
 

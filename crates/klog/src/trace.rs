@@ -1,5 +1,6 @@
 //! Per-CPU trace rings for high-rate events (RB-7a, B6): context switches, IRQ storms, syscalls slower than a
-//! limit, lock waits over a limit, page-fault bursts, and `mark` for any subsystem.
+//! limit, lock waits over a limit, the holders of locks waited on for a slice (W67), page-fault bursts, and `mark`
+//! for any subsystem.
 //!
 //! An entry is six words, written without a lock (Linux `kernel/trace/ring_buffer.c` in overwrite mode, much
 //! simplified): the writer reserves a position with one `fetch_add` on the ring's head, marks the slot as being
@@ -32,16 +33,25 @@ pub enum Kind {
     Fault = 4,
     /// `mark`: name id = (subsystem, name), `a`/`b` free.
     Mark = 5,
+    /// W67: the thread (the waiter) has slept `ksync::HOLD_SLICE_NS` for a lock and names its holder (`lock_hold`):
+    /// name id = the lock, `a` = holder id (low 32 bits, `UNKNOWN_HOLDER`: owner word empty) | holder state << 32
+    /// | site line << 40, `b` = µs it has held the lock at least (low 40 bits) | (site file key + 1) << 40 (0: none).
+    LockHold = 6,
 }
 
-const KINDS: [Kind; 6] = [Kind::Switch, Kind::Irq, Kind::Syscall, Kind::LockWait, Kind::Fault, Kind::Mark];
+const KINDS: [Kind; 7] = [Kind::Switch, Kind::Irq, Kind::Syscall, Kind::LockWait, Kind::Fault, Kind::Mark, Kind::LockHold];
+
+/// `LockHold`'s holder id when the lock was held but its owner word empty (a hand-over in progress).
+pub const UNKNOWN_HOLDER: u32 = u32::MAX;
+const LOW40: u64 = (1 << 40) - 1;
+const LOW24: u64 = (1 << 24) - 1;
 
 impl Kind {
     fn from_u8(v: u8) -> Option<Kind> {
         KINDS.get(v as usize).copied()
     }
     pub fn word(self) -> &'static str {
-        ["switch", "irq", "syscall", "lock", "fault", "mark"][self as usize]
+        ["switch", "irq", "syscall", "lock", "fault", "mark", "hold"][self as usize]
     }
     pub fn parse(s: &str) -> Option<Kind> {
         KINDS.iter().copied().find(|k| k.word() == s)
@@ -112,7 +122,7 @@ pub fn enabled(k: Kind) -> bool {
     ENABLED.load(Ordering::Relaxed) & k.bit() != 0
 }
 
-/// The kinds recorded (CONFIG `trace=`): `all`, `off`, or a list `switch,irq,syscall,lock,fault,mark`.
+/// The kinds recorded (CONFIG `trace=`): `all`, `off`, or a list `switch,irq,syscall,lock,fault,mark,hold`.
 pub fn set_kinds(spec: &str) -> Result<(), alloc::string::String> {
     let mask = parse_kinds(spec)?;
     ENABLED.store(mask, Ordering::Relaxed);
@@ -424,6 +434,47 @@ pub fn lock_wait(name: &'static str, addr: usize, ticks: u64) {
     }
 }
 
+counter!(HOLD_UNKNOWN, "trace.hold_unknown");
+counter!(HOLD_SITE_UNFIT, "trace.hold_site_unfit");
+counter!(HOLD_ID_UNFIT, "trace.hold_id_unfit");
+
+/// ksync (installed as its long-wait hook): a thread slept a slice for a lock and names its holder. Recorded
+/// whatever the lock-wait limit: a slice is far above it. A holder the owner word did not name, a holder id and a
+/// site whose line or file key do not fit their bits, are counted (`trace.hold_unknown`, `trace.hold_id_unfit`,
+/// `trace.hold_site_unfit`) and shown as unknown, never as another thread or line.
+pub fn lock_hold(w: &ksync::LongWait) {
+    if !enabled(Kind::LockHold) {
+        return;
+    }
+    let (id, _) = crate::keys::lookup("lock", w.name);
+    let (holder, state) = match w.holder {
+        Some(h) if h.id < UNKNOWN_HOLDER as u64 => (h.id, h.state as u64),
+        Some(h) => {
+            HOLD_ID_UNFIT.inc();
+            (UNKNOWN_HOLDER as u64, h.state as u64)
+        }
+        None => {
+            HOLD_UNKNOWN.inc();
+            (UNKNOWN_HOLDER as u64, ksync::HolderState::Unknown as u64)
+        }
+    };
+    let (file, line) = match w.site {
+        Some(l) => {
+            let (f, _) = crate::keys::lookup(l.file(), "site");
+            let f = f as u64 + 1;
+            if f > LOW24 || l.line() as u64 > LOW24 {
+                HOLD_SITE_UNFIT.inc();
+                (0, 0)
+            } else {
+                (f, l.line() as u64)
+            }
+        }
+        None => (0, 0),
+    };
+    let us = (w.held_ns / 1000).min(LOW40);
+    push(Kind::LockHold, id, holder | state << 32 | line << 40, us | file << 40);
+}
+
 /// mm: a user page fault at `addr`. Records one entry per window in which this CPU took more than the limit.
 #[inline]
 pub fn page_fault(addr: u64) {
@@ -467,6 +518,7 @@ impl Entry {
             Kind::Irq => Level::Warn,
             Kind::Fault => Level::Info,
             Kind::Syscall | Kind::LockWait | Kind::Mark => Level::Debug,
+            Kind::LockHold => Level::Info,
             Kind::Switch => Level::Trace,
         }
     }
@@ -480,7 +532,7 @@ impl Entry {
             Kind::Switch => "sched",
             Kind::Irq => "irq",
             Kind::Syscall => "syscall",
-            Kind::LockWait => "lock",
+            Kind::LockWait | Kind::LockHold => "lock",
             Kind::Fault => "mm",
             Kind::Mark => self.names().map_or("?", |n| n.0),
         }
@@ -492,9 +544,27 @@ impl Entry {
             Kind::Irq => "trace.irq_storm",
             Kind::Syscall => "trace.slow_syscall",
             Kind::LockWait => "trace.lock_wait",
+            Kind::LockHold => "trace.lock_hold",
             Kind::Fault => "trace.fault_burst",
             Kind::Mark => self.names().map_or("?", |n| n.1),
         }
+    }
+
+    /// `LockHold`'s fields: `lock= holder= state= site=<file>:<line> held_ms=` (`holder=unknown`, `site=unknown`).
+    fn write_hold(&self, s: &mut impl Write) -> core::fmt::Result {
+        write!(s, "lock={} holder=", self.names().map_or("?", |n| n.1))?;
+        match (self.a & 0xFFFF_FFFF) as u32 {
+            UNKNOWN_HOLDER => write!(s, "unknown")?,
+            h => write!(s, "{h}")?,
+        }
+        let state = ksync::HolderState::from_u8((self.a >> 32) as u8).map_or("?", |h| h.word());
+        write!(s, " state={state} site=")?;
+        let file = (self.b >> 40).checked_sub(1).and_then(|k| crate::keys::get(k as u32)).and_then(|k| k.names());
+        match file {
+            Some((file, "site")) => write!(s, "{file}:{}", self.a >> 40)?,
+            _ => write!(s, "unknown")?,
+        }
+        write!(s, " held_ms={}", (self.b & LOW40) / 1000)
     }
 
     /// `key=value ...` like a klog record's text (numbers and static names only: nothing to escape).
@@ -513,6 +583,7 @@ impl Entry {
             Kind::LockWait => write!(s, "lock={} addr={:#x} us={}", self.names().map_or("?", |n| n.1), self.a, self.b / 1000),
             Kind::Fault => write!(s, "addr={:#x} faults={} window_ms={}", self.a, self.b, FAULT_WINDOW_NS / 1_000_000),
             Kind::Mark => write!(s, "a={} b={}", self.a, self.b),
+            Kind::LockHold => self.write_hold(s),
         }?;
         write!(s, " cpu={} thread={}", self.cpu, self.thread)
     }

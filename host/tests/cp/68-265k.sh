@@ -6,6 +6,10 @@
 # or timing measured here says anything about the bare-metal path. The boots:
 #  1. ktests with this run's own cp.host.kvm_265k: 20 CPUs, the Intel paths, HWP refused (hypervisor), one feature set.
 #  2. a whole boot, no ktest: init and the console shell come up on all 20 CPUs (no render node: the text console).
+# proves: on this 265K under KVM with 20 CPUs the Intel ktests pass, HWP is refused, and a whole boot brings init and the console shell up
+# run: gate
+# vcpus: 20
+# mem: 2G
 set -eu
 cd "$BITSOS_ROOT"
 RUN="$BITSOS_RUN_DIR"
@@ -64,6 +68,6 @@ L="$RUN/boot.log"
 check "$L" 'console desktop.no_gpu reason=gpu' "no GPU in QEMU: the text console stays"
 check "$L" 'smp done cpus=20 planned=19 up=19 failed=0' "20 CPUs up"
 check "$L" 'ul init.start pid=1' "init started"
-check "$L" 'init: started the console shell /bin/sh' "the console shell came up"
+check "$L" 'init: (started the console shell /bin/sh|first start: asking for the sudo password)' "the console shell came up"
 refuse "$L" 'PANIC|panic\.|Kernel panic|cpu ap.failed' "no panic, no failed AP"
 exit $fail

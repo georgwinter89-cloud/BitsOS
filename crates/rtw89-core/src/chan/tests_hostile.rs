@@ -13,16 +13,8 @@ use crate::phy::efuse::Efuse;
 use crate::rfk1::fake::RfFake;
 use crate::rfk1::tests_hostile::{BUDGET, Hostile, sources};
 use crate::tables::chan::TXPWR_CONF;
+use crate::testutil::stream as rng;
 
-fn rng(seed: u64) -> impl FnMut() -> u64 {
-    let mut s = seed | 1;
-    move || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        s
-    }
-}
 
 /// The scheduler's TX enables from the chip, nothing else
 struct Quiet;

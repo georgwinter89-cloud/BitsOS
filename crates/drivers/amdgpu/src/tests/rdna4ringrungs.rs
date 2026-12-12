@@ -1,5 +1,5 @@
 //! Wave 44, item RG: the stage `ringtest` on the model. Every rung passes on Linux's frames; the end-of-pipe
-//! entries arrive through the IH reader by ring id; the remap goes through MES; what the rungs took is given back;
+//! entries arrive through the IH reader by ring id; what the rungs took is given back;
 //! a second call (the enables already on) is held against the forms without them; the rungs need `gcring`; a ring
 //! test on the queue MES unmapped fails on the fake before its map again.
 
@@ -33,13 +33,15 @@ fn every_rung_passes_on_linuxs_frames_and_gives_back_what_it_took() {
         assert_eq!(ringih::eops(ih, k), want, "{k:?}");
     }
     assert!(d.lines.iter().filter(|l| l.contains("its end-of-pipe entry came through the IH reader: true")).count() == 5, "{:?}", d.lines);
+    // No remap at boot (round 3): no queue is unmapped through MES.
+    assert!(!d.lines.iter().any(|l| l.contains("REMOVE_QUEUE") || l.contains("unmapped")), "{:?}", d.lines);
     // Given back: the write-back slots and the IB page's GART entries.
     assert_eq!((s.mes.up.as_ref().unwrap().pool.used(), &s.nb.gart.as_ref().unwrap().bound), (slots, &bound));
     assert!(s.rings.ib_mc.is_none() && s.rings.ib_page.is_some() && s.rings.eop_on);
     // The call held against Linux's forms, line for line.
     let last = d.lines.last().unwrap();
     assert!(last.starts_with("linuxseq gc-ring: equal: the call's register accesses are Linux's forms, line for line: the end-of-pipe enables"), "{last}");
-    assert_eq!(ringseq::expected(true).unwrap().len(), 6 + 3 + 3 + 3);
+    assert_eq!(ringseq::expected(true).unwrap().len(), 6 + 3 + 3);
     // A second call: the enables stay on and are not written again; the rest is the same and equal.
     let (d, m) = rig.run(&mut s, Stage::RingTest, m, &mut Stick::full());
     assert!(d.pass && m.refused.is_empty(), "{}\n{}", d.line, d.lines.join("\n"));

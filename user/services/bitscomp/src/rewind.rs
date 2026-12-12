@@ -643,6 +643,34 @@ pub const ALL_TEXT: [&str; 4] = [
     "Bis zum Neustart lässt sich das hier rückgängig machen, danach mit diesem Stand.",
 ];
 
+/// The folders a restore put back but could not make safe (bitssnap's `problems`, at the top of a path's answer
+/// and in a program's `data`), each with what is missing: none on an everyday restore.
+pub fn problems(j: &Json) -> Vec<String> {
+    let list = j.get("problems").or_else(|| j.get("data").and_then(|d| d.get("problems")));
+    list.and_then(Json::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|p| {
+            let what = match p.get("what").and_then(Json::as_str)? {
+                "not_synced" => "nicht sicher geschrieben",
+                "owner_mode" => "Besitzer und Rechte nicht gesetzt",
+                _ => "nicht sicher",
+            };
+            Some(format!("{} ({what})", p.get("path")?.as_str()?))
+        })
+        .collect()
+}
+
+/// What a done restore says (way A): with problems it is "fertig mit Problemen" and names each folder, never
+/// the plain success. `done` is the everyday sentence; the bool says whether it is shown as a problem.
+pub fn done_text(done: String, j: &Json) -> (String, bool) {
+    let p = problems(j);
+    if p.is_empty() {
+        return (done, false);
+    }
+    (format!("Fertig mit Problemen: {} Ordner nicht sicher: {}. {done}", p.len(), p.join(", ")), true)
+}
+
 /// The German sentence for a refusal or failure of bitssnap (`error` of its answer, or the client's reason).
 pub fn failed(code: &str) -> &'static str {
     match code {

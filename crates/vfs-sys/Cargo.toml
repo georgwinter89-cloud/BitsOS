@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 description = "The file syscalls of vfs registered with syscall! on a process's memory, plus their ktests (owner: FS)"
 
+# RV-15: its ktests that read the lock statistics are built only into the test kernel (kernel feature `ktest`).
+[features]
+lockstat = ["ksync/lockstat"]
+
 [dependencies]
 vfs = { path = "../vfs" }
 syscall = { path = "../syscall" }
@@ -26,6 +30,8 @@ mcp = { path = "../mcp" }
 block = { path = "../block" }
 bootinfo = { path = "../bootinfo" }
 kexec = { path = "../kexec" }
+# /sys/bitsos/stick: the boot stick's write decision for settingsd (KR, wave 61).
+fs-fat = { path = "../fs-fat" }
 # NW-5 change request: read/write/readv/writev on a socket fd go to the socket layer.
 net = { path = "../net" }
 

@@ -218,12 +218,4 @@ impl Mdio {
         self.base = saved;
         result
     }
-
-    pub fn read_paged<H: Hw + ?Sized>(&mut self, hw: &H, page: u16, reg: u16) -> Result<u16, OcpError> {
-        let saved = self.base;
-        self.base = page_base(page);
-        let result = self.phy_read(hw, reg);
-        self.base = saved;
-        result
-    }
 }

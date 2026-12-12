@@ -87,7 +87,7 @@ mod tests {
     use super::*;
 
     fn peer(pid: u32, uid: u32, exe: Option<&str>, by: Source) -> Peer {
-        Peer { pid, uid: Some(uid), exe: exe.map(str::to_string), by }
+        Peer { pid, uid: Some(uid), exe: exe.map(str::to_string), by, mcp_run: Some(false) }
     }
 
     #[test]
@@ -112,7 +112,7 @@ mod tests {
         for (own, p, holder, what) in refused {
             assert!(judge(own, &p, holder).is_err(), "{what}");
         }
-        let nobody = Peer { pid: 0, uid: None, exe: None, by: Source::Given };
+        let nobody = Peer { pid: 0, uid: None, exe: None, by: Source::Given, mcp_run: Some(false) };
         assert!(judge(1000, &nobody, None).is_err());
     }
 

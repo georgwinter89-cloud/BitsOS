@@ -273,9 +273,18 @@ fn tcp_shutdown_against_blocked_calls() {
     }
 }
 
-/// NW-10: poll, select and epoll subscribe to AF_INET sockets' queue (`inet::READY`), so a sleeper wakes with the
-/// data instead of at the next 10 ms look (BusyBox wget stalled ~9 ms each time its buffer ran dry). An epoll
-/// sleeping with a long timeout returns the socket once data arrives.
+/// The one queue an AF_INET socket names (its own, Linux `sk->sk_wq`): its address and its wake count now.
+fn own_queue(p: &Prog, fd: u64) -> (usize, u64) {
+    let f = p.fds.get(fd as usize).unwrap();
+    let mut got = Vec::new();
+    f.file.poll_wait(&mut |q| got.push((q as *const vfs::poll::PollQueue as usize, q.seq())));
+    assert_eq!(got.len(), 1, "an AF_INET socket names exactly one queue, its own");
+    got[0]
+}
+
+/// NW-10, PF: poll, select and epoll subscribe to an AF_INET socket's own queue, so a sleeper wakes with the data
+/// instead of at the next 10 ms look (BusyBox wget stalled ~9 ms each time its buffer ran dry). An epoll sleeping
+/// with a long timeout returns the socket once data arrives, and traffic on one connection wakes no other socket.
 #[test]
 fn inet_sockets_wake_poll_and_epoll() {
     use vfs::epoll::{new_epoll, EPOLL_CTL_ADD};
@@ -289,13 +298,14 @@ fn inet_sockets_wake_poll_and_epoll() {
     assert_eq!(connect(&p, cli, &lo(24659)), 0);
     let s = p.call(sys::accept4, [srv, 0, 0, SOCK_NONBLOCK, 0, 0]);
     assert!(s >= 0, "accept {s}");
+    let other_cli = p.socket(AF_INET, SOCK_STREAM) as u64;
+    assert_eq!(connect(&p, other_cli, &lo(24659)), 0);
+    let other = p.call(sys::accept4, [srv, 0, 0, SOCK_NONBLOCK, 0, 0]);
+    assert!(other >= 0, "accept {other}");
+    let mine = own_queue(&p, s as u64);
+    let (theirs, theirs_seen) = own_queue(&p, other as u64);
+    assert!(mine.0 != theirs && mine.0 != own_queue(&p, cli).0 && mine.0 != own_queue(&p, srv).0, "each socket has its own queue");
     let f = p.fds.get(s as usize).unwrap();
-    let mut named = 0;
-    f.file.poll_wait(&mut |q| {
-        assert!(core::ptr::eq(q, &super::inet::READY), "an AF_INET socket names inet::READY");
-        named += 1;
-    });
-    assert_eq!(named, 1, "exactly one queue");
     let ep = new_epoll();
     vfs::epoll::Epoll::ctl(&ep, EPOLL_CTL_ADD, &f, s as i32, (E::IN, 7), false).unwrap();
     let sleeper = {
@@ -311,23 +321,20 @@ fn inet_sockets_wake_poll_and_epoll() {
     let got = sleeper.join().unwrap();
     assert_eq!(got.len(), 1, "woken with the socket: {got:?}");
     assert!(got[0].0 & E::IN != 0 && got[0].1 == 7, "{got:?}");
+    assert!(own_queue(&p, s as u64).1 > mine.1, "the data woke the receiver's queue");
+    assert_eq!(own_queue(&p, other as u64).1, theirs_seen, "and not another connection's socket");
     assert_eq!(p.recv(s as u64, 8, 0).0, 4);
-    p.close(s as u64);
-    p.close(cli);
-    p.close(srv);
+    for fd in [s as u64, other as u64, cli, other_cli, srv] {
+        p.close(fd);
+    }
 }
 
-/// An epoll item for `fd` and a thread waiting on it for 20 s. AF_INET sockets name `inet::READY` and the epoll
-/// never looks again by itself, so the thread comes back with an event only when READY woke it.
+/// An epoll item for `fd` and a thread waiting on it for 20 s. AF_INET sockets name their own queue and the
+/// epoll never looks again by itself, so the thread comes back with an event only when that queue was woken.
 fn sleeper(p: &Prog, fd: u64, mask: u32) -> std::thread::JoinHandle<Vec<(u32, u64)>> {
     use vfs::epoll::{new_epoll, EPOLL_CTL_ADD};
     let f = p.fds.get(fd as usize).unwrap();
-    let mut named = 0;
-    f.file.poll_wait(&mut |q| {
-        assert!(core::ptr::eq(q, &super::inet::READY));
-        named += 1;
-    });
-    assert_eq!(named, 1, "an AF_INET socket names inet::READY (no 10 ms looks)");
+    own_queue(p, fd);
     let ep = new_epoll();
     vfs::epoll::Epoll::ctl(&ep, EPOLL_CTL_ADD, &f, fd as i32, (mask, fd), false).unwrap();
     std::thread::spawn(move || {
@@ -438,4 +445,85 @@ fn tcp_quickack_reads_back_as_linux() {
     for fd in [t, c, a as u64] {
         p.close(fd);
     }
+}
+
+/// W67 MR: `TCP_BITSOS_RESERVE` holds the stack's kept pool for good, so it is root's (CAP_NET_ADMIN): uid 1000
+/// gets EPERM and its listener takes no pool. Root sets it before `listen` (getsockopt shows it), its listener
+/// makes the pool's spares, and after `listen` the option is EINVAL; closing the listener gives the pool back.
+/// UDP has no such option. Without the option's check uid 1000 would pin the pool.
+#[test]
+fn the_reserve_option_is_roots_and_comes_before_listen() {
+    use super::inet::TCP_BITSOS_RESERVE as RESERVE;
+    stack();
+    let st = super::inet::stack_opt().unwrap();
+    let ns = ns();
+    let user = Prog::new(&ns, 31, 1000);
+    let fd = user.socket(AF_INET, SOCK_STREAM) as u64;
+    assert_eq!(user.setopt_int(fd, SOL_TCP, RESERVE, 1), -EPERM);
+    assert_eq!(user.getopt_int(fd, SOL_TCP, RESERVE), 0);
+    let root = Prog::new(&ns, 32, 0);
+    let udp = root.socket(AF_INET, SOCK_DGRAM) as u64;
+    assert_eq!(root.setopt_int(udp, SOL_TCP, RESERVE, 1), -ENOPROTOOPT);
+    let srv = root.socket(AF_INET, SOCK_STREAM) as u64;
+    assert_eq!(root.setopt_int(srv, SOL_TCP, RESERVE, 2), -EINVAL, "one bit");
+    assert_eq!(root.setopt_int(srv, SOL_TCP, RESERVE, 1), 0);
+    assert_eq!(root.getopt_int(srv, SOL_TCP, RESERVE), 1);
+    let before = st.kept_info();
+    assert_eq!(bind(&root, srv, &any(24740)), 0);
+    assert_eq!(root.call(sys::listen, [srv, 3, 0, 0, 0, 0]), 0);
+    let k = st.kept_info();
+    assert!(k.spare >= before.spare + crate::stack::iface::RESERVE_MIN && k.made >= before.made + crate::stack::iface::RESERVE_MIN, "the reserved listener made its spares: {before:?} -> {k:?}");
+    assert_eq!(root.setopt_int(srv, SOL_TCP, RESERVE, 0), -EINVAL, "after listen");
+    assert_eq!(root.getopt_int(srv, SOL_TCP, RESERVE), 1);
+    // The loopback side of a 0.0.0.0 listener still takes connections (it is not pooled).
+    let cli = root.socket(AF_INET, SOCK_STREAM) as u64;
+    assert_eq!(connect(&root, cli, &lo(24740)), 0);
+    assert_eq!(root.close(srv), 0);
+    assert_eq!(st.kept_info().spare, before.spare, "the pool's target went with the listener");
+    // uid 1000's listener without the option takes no pool.
+    assert_eq!(bind(&user, fd, &any(24741)), 0);
+    assert_eq!(user.call(sys::listen, [fd, 3, 0, 0, 0, 0]), 0);
+    assert_eq!(st.kept_info().spare, before.spare);
+}
+
+/// W67 MR: the reserve is the kernel stack's pool; a listener in a namespace (its own loopback only) has none, so
+/// root of the initial user namespace, who may set `TCP_BITSOS_RESERVE` there, gets EOPNOTSUPP at `listen` instead
+/// of a listener without the reserve it asked for.
+#[test]
+fn a_reserved_listener_in_a_namespace_is_refused() {
+    use super::inet::TCP_BITSOS_RESERVE;
+    use super::tests_netns::{enter, up, view};
+    stack();
+    let fs = ns();
+    let p = Prog::new(&fs, 67, 0);
+    let net = view(0xF000_0067);
+    enter(&net, None);
+    up(&net);
+    let t = p.socket(AF_INET, SOCK_STREAM) as u64;
+    assert_eq!(p.setopt_int(t, SOL_TCP, TCP_BITSOS_RESERVE, 1), 0);
+    assert_eq!(bind(&p, t, &lo(8081)), 0);
+    assert_eq!(p.call(sys::listen, [t, 4, 0, 0, 0, 0]), -(EOPNOTSUPP as i64));
+    assert_eq!(p.setopt_int(t, SOL_TCP, TCP_BITSOS_RESERVE, 0), 0);
+    assert_eq!(p.call(sys::listen, [t, 4, 0, 0, 0, 0]), 0, "without the option it listens");
+    p.close(t);
+    enter(&None, None);
+}
+
+/// W67 MR: `TCP_BITSOS_RESERVE` needs CAP_NET_ADMIN over the initial user namespace. Root of an unprivileged user
+/// namespace in the initial network namespace (what bubblewrap and pressure-vessel give Steam's uid-1000 programs)
+/// has every capability there and none over the initial one: EPERM, so it cannot pin the kernel stack's pool.
+/// With `can` instead of `can_initial` the option would be set.
+#[test]
+fn a_user_namespace_root_may_not_set_the_reserve() {
+    use super::inet::TCP_BITSOS_RESERVE;
+    use super::tests_netns::{enter, ns_root};
+    stack();
+    let fs = ns();
+    let p = Prog::new(&fs, 68, 1000);
+    enter(&None, Some(ns_root(68, true)));
+    let t = p.socket(AF_INET, SOCK_STREAM) as u64;
+    assert_eq!(p.setopt_int(t, SOL_TCP, TCP_BITSOS_RESERVE, 1), -EPERM);
+    assert_eq!(p.getopt_int(t, SOL_TCP, TCP_BITSOS_RESERVE), 0);
+    p.close(t);
+    enter(&None, None);
 }

@@ -59,13 +59,15 @@ pub enum Verdict {
 }
 
 /// Proof that `seccomp.change` is held.
-pub struct ChangeGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+pub struct ChangeGuard {
+    _held: MutexGuard<'static, ()>,
+}
 
 static CHANGE: Mutex<()> = Mutex::named("seccomp.change", ());
 
 /// Takes `seccomp.change`.
 pub fn change() -> ChangeGuard {
-    ChangeGuard(CHANGE.lock())
+    ChangeGuard { _held: CHANGE.lock() }
 }
 
 /// Why attaching failed.

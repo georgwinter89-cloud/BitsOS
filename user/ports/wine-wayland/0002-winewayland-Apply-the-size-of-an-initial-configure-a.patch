@@ -1,0 +1,76 @@
+From b56997ac984ea2fe2b554cc6928ce50fd03ee7a0 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 01:50:40 +0100
+Subject: [PATCH 2/2] winewayland: Apply the size of an initial configure
+ acknowledged early.
+
+The initial configure is acknowledged as soon as the window surface is
+flushed, to show windows which don't go through the message loop, but the
+config was then dropped and its size never applied. Under a tiling
+compositor a window thus kept its own size in its tile until the next
+configure. Keep the config requested, so that wayland_configure_window still
+applies its size, without acknowledging its serial a second time.
+---
+ dlls/winewayland.drv/wayland_surface.c | 11 +++++++----
+ dlls/winewayland.drv/window.c          |  6 ++++--
+ 2 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index a854ba7..7e88fe5 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -861,24 +861,27 @@ static BOOL wayland_surface_reconfigure_xdg(struct wayland_surface *surface, REC
+ {
+     struct wayland_window_config *window = &surface->window;
+ 
+-    /* Acknowledge any compatible processed config. */
++    /* Acknowledge any compatible processed config, unless it is the initial
++     * config which was acknowledged early (see below). */
+     if (surface->processing.serial && surface->processing.processed &&
+         wayland_surface_config_is_compatible(&surface->processing, rect,
+                                              window->state))
+     {
++        BOOL acked = surface->processing.serial == surface->current.serial;
+         surface->current = surface->processing;
+         memset(&surface->processing, 0, sizeof(surface->processing));
+-        xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
++        if (!acked) xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
+     }
+     /* If this is the initial configure, and we have a compatible requested
+      * config, use that, in order to draw windows that don't go through the
+-     * message loop (e.g., some splash screens). */
++     * message loop (e.g., some splash screens). The requested config stays
++     * pending, so that its size is still applied by wayland_configure_window,
++     * e.g. the size of a tiled state. */
+     else if (!surface->current.serial && surface->requested.serial &&
+              wayland_surface_config_is_compatible(&surface->requested, rect,
+                                                   window->state))
+     {
+         surface->current = surface->requested;
+-        memset(&surface->requested, 0, sizeof(surface->requested));
+         xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
+     }
+     else if (!surface->current.serial ||
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 7c42aec..8c2a9c1 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -631,11 +631,13 @@ static void wayland_configure_window(HWND hwnd)
+                               surface->window.minimized;
+     if (restoring_from_minimize)
+     {
++        BOOL acked = surface->processing.serial == surface->current.serial;
+         TRACE("hwnd=%p restoring from minimize\n", hwnd);
+         surface->current = surface->processing;
+         memset(&surface->processing, 0, sizeof(surface->processing));
+-        xdg_surface_ack_configure(surface->xdg_surface,
+-                                  surface->current.serial);
++        if (!acked)
++            xdg_surface_ack_configure(surface->xdg_surface,
++                                      surface->current.serial);
+         wayland_win_data_release(data);
+         send_message(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+         return;
+-- 
+2.56.1
+

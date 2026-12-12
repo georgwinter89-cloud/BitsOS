@@ -3,14 +3,14 @@
 //! exist from boot and the settings page "KI" adds a provider by putting its name on the list.
 //!
 //! The keys are `assist`'s (owner and applier): it reads them for every question, and it alone reads the
-//! secret `key`, as the program of that name in settingsd's own directory (`builtin::HOLDERS`). settingsd makes
-//! the secret's record (`owners.rs`) together with the definition, so nobody has to register first.
+//! secret `key`, as the program of that name in settingsd's own directory. settingsd makes the secret's record
+//! (`owners.rs` `hold`) together with the definition, so nobody has to register first (nobody may: `rules.rs`).
 //!
 //! Taking a name off the list removes the provider: its values, the stored key, their journal entries and the
-//! key's record, in the same step and the same write of `ai.toml` as the list change. Whenever that loses
-//! something stored it needs Georg's own yes: `"confirmed": true` from the session's compositor or from root
-//! (`vouch.rs`; from anybody else `not_confirmer`). Only a request removes. A list that comes from a file (a
-//! start, the stick coming back) never deletes: what is stored for a name missing there stays in the file as
+//! key's record, in the same step and the same write of `ai.toml` as the list change. Only the desktop's page
+//! „KI“ changes the list (RV-4, `rules.rs`); whenever that loses something stored it needs its `"confirmed":
+//! true` as well, which the compositor sends only after Georg's own yes (`vouch.rs`). Only a request removes.
+//! A list that comes from a file (a start, the stick coming back) never deletes: what is stored for a name missing there stays in the file as
 //! settings nobody registered and comes back with the name.
 //!
 //! A removed provider also leaves every role (`ai.role.*`) that named it, each as a change of its own in the
@@ -195,7 +195,7 @@ impl Registry {
             self.pending.retain(|k| !gone.contains(k));
         }
         if !gone.is_empty() {
-            self.forget_records(gone);
+            self.forget_records(HOLDER, gone);
             self.notify_keys("unregistered", HOLDER, gone);
         }
         self.sync_providers(true);
@@ -212,7 +212,7 @@ impl Registry {
     /// records are made again at every start anyway).
     pub(crate) fn sync_providers(&mut self, store: bool) {
         let ids = self.listed(self.values.get(LIST));
-        let before = self.secrets.clone();
+        let before = self.records.clone();
         let mut left = BTreeSet::new();
         for id in self.made.clone().into_iter().filter(|id| !ids.contains(id)) {
             self.made.remove(&id);

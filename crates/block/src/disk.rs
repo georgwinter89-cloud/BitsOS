@@ -31,12 +31,16 @@
 //! device call, a wait or a klog event), `block.table`, `block.disk.gates`, a request's `block.req.data`/
 //! `block.req.result` (spin, leaves). A device is called with no lock of this crate held.
 
+mod device;
+mod direct;
 mod dispatch;
+mod reqs;
+pub use device::DiskDevice;
 
 use crate::error::{BlockError, Refusal};
 use crate::frames::PageFrames;
 use crate::policy::{self, DiskKind, StickMatch, WriteCheck, WriteGate};
-use crate::queue::{Elevator, Entry, Kind};
+use crate::queue::{Elevator, Entry, Kind, Ranges};
 use crate::table::{self, Scan};
 use alloc::format;
 use alloc::string::String;
@@ -46,7 +50,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use devmodel::block::{BlockDevice, BlockInfo, FrameIo, IoBuf, IoPriority};
 use devmodel::DevError;
 use ksync::{Completion, Spare, SpinLock, WaitQueue};
-
 pub use crate::frames::PageSeg;
 
 /// Default deadline of a request (B4).
@@ -202,10 +205,10 @@ impl Req {
 struct Queue {
     elev: Elevator,
     /// Queued and in-flight requests.
-    reqs: Vec<Arc<Req>>,
+    reqs: reqs::Reqs,
     /// What the device has now (members of batches, direct reads): a younger request overlapping one of them
-    /// with a write involved waits (the elevator's order rule across slots).
-    inflight: Vec<Entry>,
+    /// with a write involved waits (the order rule across slots). Room for every queued one (`submit_via`).
+    inflight: Ranges,
     /// Byte reads straight into a caller's buffer under way (`Disk::read`; no request of their own).
     direct: usize,
     stopped: bool,
@@ -376,7 +379,7 @@ impl Disk {
             dev,
             kind,
             block_size: info.block_size,
-            q: SpinLock::named("block.queue", Queue { elev: Elevator::new(), reqs: Vec::new(), inflight: Vec::new(), direct: 0, stopped: false, closed: false, held: Vec::new() }),
+            q: SpinLock::named("block.queue", Queue { elev: Elevator::new(), reqs: reqs::Reqs::new(), inflight: Ranges::new(), direct: 0, stopped: false, closed: false, held: Vec::new() }),
             slots,
             active: AtomicU32::new(0),
             passthrough,
@@ -434,10 +437,11 @@ impl Disk {
     pub fn slots(&self) -> u32 {
         self.slots
     }
-    pub fn set_timeout_ns(&self, ns: u64) {
+    #[cfg(test)]
+    pub(crate) fn set_timeout_ns(&self, ns: u64) {
         self.timeout_ns.store(ns.max(1), Ordering::Relaxed);
     }
-    pub fn set_age_ns(&self, ns: u64) {
+    pub(crate) fn set_age_ns(&self, ns: u64) {
         self.age_ns.store(ns.max(1), Ordering::Relaxed);
     }
     pub fn is_stopped(&self) -> bool {
@@ -773,35 +777,34 @@ impl Disk {
             start_ns: now(),
         });
         // The lists grow with `block.queue` dropped (`ksync::Spare`): under the spin lock the heap can neither
-        // reclaim nor wait (10 KiB on the preloader's reads, Mini-PC 12.11.2026). Every check is made again after
-        // the relock. While the lock is dropped the request is in no list and its submit has not returned, so it
-        // has no order to keep yet: it enters by its id (`Elevator::push`) and waits behind what the device has
-        // that it overlaps (`held_by`), as a submit that took its id just before another's.
+        // reclaim nor wait (10 KiB on the preloader's reads, Mini-PC 12.11.2026); `inflight` too, as `Disk::next`
+        // moves queued requests there under it. Every check is made again after the relock. While the lock is
+        // dropped the request is in no list and its submit has not returned, so it has no order to keep yet: it
+        // enters by its id (`Elevator::push`) and waits behind what the device has that it overlaps (`held_by`).
         let entry = Entry { id, kind, lba, blocks, prio, at_ns: now() };
-        let (mut held, mut reqs, mut elev) = (Spare::new(), Spare::new(), Spare::new());
+        let (mut held, mut reqs, mut elev, mut busy) = (Spare::new(), Spare::new(), Spare::new(), Spare::new());
         loop {
             let mut q = self.q.lock();
             if q.stopped {
                 return Err(BlockError::Gone);
             }
-            let grow = if q.closed {
-                if !held.fits(&mut q.held, 1) {
-                    drop(q);
-                    held.grow()
-                } else {
-                    q.held.push((entry, req.clone()));
-                    break;
-                }
+            let grow = if q.closed && !held.fits(&mut q.held, 1) {
+                drop(q);
+                held.grow()
+            } else if q.closed {
+                q.held.push((entry, req.clone()));
+                break;
             } else if !reqs.fits(&mut q.reqs, 1) {
                 drop(q);
                 reqs.grow()
             } else if !q.elev.fits(&mut elev) {
                 drop(q);
                 elev.grow()
+            } else if !{ let queued = q.elev.len(); busy.fits(&mut q.inflight, queued + 1) } {
+                drop(q);
+                busy.grow()
             } else {
-                if q.elev.push(entry).is_err() {
-                    return Err(BlockError::NoMemory);
-                }
+                q.elev.push(entry).map_err(|_| BlockError::NoMemory)?;
                 q.reqs.push(req.clone());
                 req.queued.store(true, Ordering::SeqCst);
                 break;
@@ -983,49 +986,6 @@ pub fn stick_str(s: StickMatch) -> &'static str {
         StickMatch::Yes => "yes",
         StickMatch::No => "no",
         StickMatch::Unknown => "unknown",
-    }
-}
-
-/// A `Disk` is a `C: BlockDevice` itself, so partitions, crypt and bitsvol stack on it and their writes pass
-/// its hook. Byte-slice reads go straight into the caller's buffer when they can (`Disk::read`), frames pass
-/// down unchanged (BL-2).
-pub struct DiskDevice(pub Arc<Disk>);
-
-impl BlockDevice for DiskDevice {
-    fn name(&self) -> &str {
-        &self.0.name
-    }
-    fn info(&self) -> BlockInfo {
-        let mut i = self.0.dev.info();
-        i.read_only |= self.0.write_policy().is_err();
-        i
-    }
-    fn read_blocks(&self, lba: u64, buf: &mut [u8], prio: IoPriority) -> Result<(), DevError> {
-        self.0.read(lba, buf, prio).map_err(BlockError::to_dev)
-    }
-    fn write_blocks(&self, lba: u64, buf: &[u8], fua: bool, prio: IoPriority) -> Result<(), DevError> {
-        self.0.write(lba, buf, fua, prio).map_err(BlockError::to_dev)
-    }
-    fn flush(&self) -> Result<(), DevError> {
-        self.0.flush(IoPriority::Normal).map_err(BlockError::to_dev)
-    }
-    fn settle(&self) -> Result<(), DevError> {
-        self.0.settle().map_err(BlockError::to_dev)
-    }
-    fn discard(&self, lba: u64, blocks: u64) -> Result<(), DevError> {
-        self.discard_at(lba, blocks, IoPriority::Background)
-    }
-    fn discard_at(&self, lba: u64, blocks: u64, prio: IoPriority) -> Result<(), DevError> {
-        self.0.discard(lba, blocks, prio).map_err(BlockError::to_dev)
-    }
-    fn read_frames(&self, reqs: &[FrameIo], prio: IoPriority) -> Result<(), DevError> {
-        self.0.read_frames(reqs, prio).map_err(BlockError::to_dev)
-    }
-    fn write_frames(&self, lba: u64, buf: &IoBuf, fua: bool, prio: IoPriority) -> Result<(), DevError> {
-        self.0.write_frames(lba, buf, fua, prio).map_err(BlockError::to_dev)
-    }
-    fn queue_depth(&self) -> u32 {
-        self.0.slots
     }
 }
 

@@ -214,6 +214,9 @@ klog::counter!(pub ISOLATED, "mm.compact.isolated");
 klog::counter!(pub STALL, "mm.compact.stall");
 klog::counter!(pub FAIL, "mm.compact.fail");
 klog::counter!(pub SUCCESS, "mm.compact.success");
+// Askers a zone's deferral turned away (Linux's tracepoint `mm_compaction_deferred`): after a run whose scanners met
+// without a block, up to 1 << MAX_DEFER_SHIFT askers of that order or more skip the zone without a run.
+klog::counter!(pub DEFERRED_ASKS, "mm.compact.deferred");
 // W35 MM-2: last tries after a run whose scanners met (targets out of any pageblock, `Buddy::compact_last`), and
 // those that made the block.
 klog::counter!(pub LAST_TRIES, "mm.compact.last_tries");
@@ -286,11 +289,13 @@ pub fn take_orders() -> u32 {
 }
 
 /// The orders asked for and not taken yet.
+/// Ktest seam: used by mm's ktests.
 pub fn pending_orders() -> u32 {
     ORDERS.load(Relaxed)
 }
 
 /// Wakes asked for since boot (`wake_kcompactd`).
+/// Ktest seam: used by mm's ktests.
 pub fn wakes_asked() -> u64 {
     u64::from(WOKEN.load(Relaxed))
 }

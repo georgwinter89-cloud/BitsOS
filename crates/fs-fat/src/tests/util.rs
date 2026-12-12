@@ -156,12 +156,12 @@ pub fn load(img: &Path) -> Arc<MemDev> {
 
 /// Mounts a plain test volume (no stick rules) read-write.
 pub fn mount_plain(dev: &Arc<MemDev>) -> Arc<Volume> {
-    Volume::mount(dev.clone(), Options { writable: true, stick: false }, Clock::UTC_EPOCH).unwrap()
+    Volume::mount(dev.clone(), Options { writable: true, stick: false, owner: (0, 0) }, Clock::UTC_EPOCH).unwrap()
 }
 
 /// Mounts with the stick rules, read-write.
 pub fn mount_stick(dev: &Arc<MemDev>) -> Arc<Volume> {
-    Volume::mount(dev.clone(), Options { writable: true, stick: true }, Clock::UTC_EPOCH).unwrap()
+    Volume::mount(dev.clone(), Options { writable: true, stick: true, owner: (0, 0) }, Clock::UTC_EPOCH).unwrap()
 }
 
 /// A fresh view with `vol` at /boot.

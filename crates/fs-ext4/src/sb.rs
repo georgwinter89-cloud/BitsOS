@@ -39,6 +39,8 @@ pub const CHECKSUM: usize = 0x3FC;
 pub const STATE_VALID: u16 = 1;
 pub const STATE_ERROR: u16 = 2;
 
+// The feature bits as Linux's fs/ext4/ext4.h names them (EXT4_FEATURE_*), kept as a mirror of the disk format:
+// a bit without a user still names a feature a volume may carry.
 pub mod compat {
     pub const HAS_JOURNAL: u32 = 0x4;
     pub const EXT_ATTR: u32 = 0x8;
@@ -151,6 +153,16 @@ impl Geo {
     }
     pub fn group_of_block(&self, b: u64) -> u32 {
         ((b - self.first_data_block) / self.bpg) as u32
+    }
+    /// An allocation goal inside the volume (else its first data block) and its group: where the block allocator's
+    /// search starts (`free_run`, and `write_probe`, which reads what that search will read).
+    pub fn goal_group(&self, goal: u64) -> (u64, u32) {
+        let goal = if goal >= self.first_data_block && goal < self.blocks { goal } else { self.first_data_block };
+        (goal, self.group_of_block(goal))
+    }
+    /// The group a new file's inode comes from first: its directory's (`alloc_inode`, `create_probe`).
+    pub fn group_of_inode(&self, ino: u32) -> u32 {
+        (ino.max(1) - 1) / self.ipg
     }
     /// Whether group `g` holds a superblock backup (`ext4_bg_has_super`, linux-7.3.1/fs/ext4/balloc.c:858).
     pub fn has_super(&self, g: u32) -> bool {

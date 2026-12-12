@@ -1,6 +1,7 @@
 //! A bundle = one plug-over's files: KERNEL + INITRD (+ bitsboot if it changed) (V2-PLAN §7.1). Checked before
 //! any plan, so a file bitsboot would refuse never reaches the stick.
 use super::gate::{V2_LOADER_MARK, contains};
+use crate::util::before;
 use std::path::{Path, PathBuf};
 
 pub struct Sources {
@@ -173,16 +174,20 @@ pub fn check_bitsboot(b: &[u8]) -> Result<(), String> {
 
 /// A CONFIG.TXT the tool may put on a stick that has none: never one that sets `nvme_write`, `stick_write`,
 /// `usb_msd_write` (R8a: only Georg's own edit turns them on; `wlan` is free since 21.10., R8d) or `gp_nvme`
-/// (GP-DISK: only Georg names a disk of the Gaming-PC for the driver).
+/// (GP-DISK: only Georg names a disk of the Gaming-PC for the driver), nor `mcp_confirmer` (QEMU's test confirmer).
 pub fn check_config(text: &[u8]) -> Result<(), String> {
     for raw in text.split(|&c| c == b'\n') {
         let line = String::from_utf8_lossy(raw);
-        let line = line.split('#').next().unwrap_or("");
+        let line = before(&line, "#");
         if let Some((k, _)) = line.split_once('=') {
             let k = k.trim();
             // R8a (FS-6, US-4): stick_write and usb_msd_write open USB disks for writing.
             if ["nvme_write", "stick_write", "usb_msd_write", "gp_nvme"].iter().any(|g| k.eq_ignore_ascii_case(g)) {
                 return Err(format!("it sets {k}: only Georg turns that on, by his own edit (R8)"));
+            }
+            // Wave 65: the scenarios' scripted confirmer answers Georg's dialogs; it exists for QEMU alone.
+            if k.eq_ignore_ascii_case("mcp_confirmer") {
+                return Err(format!("it sets {k}: the test confirmer is for QEMU images only, never a real stick"));
             }
         }
     }
@@ -255,10 +260,31 @@ pub mod tests {
         assert!(check_kernel(&bad).is_err());
         assert!(check_kernel(&k[..100]).is_err());
         assert!(check_kernel(b"").is_err());
+        // Only a kernel that is not built yet is passed over: the gate runs the host tests before it builds the
+        // images (decision for the desk, cleanup-survey.md). Any other read error is red.
         let real = crate::util::root().join("target/x86_64-unknown-none/debug/kernel");
-        if let Ok(b) = std::fs::read(&real) {
+        if let Some(b) = built(&real) {
             assert!(check_kernel(&b).is_ok(), "the built kernel passes");
         }
+    }
+
+    /// A file `cargo xtask build` makes: None while it is not built yet, a red test when it is there but cannot be read.
+    fn built(p: &std::path::Path) -> Option<Vec<u8>> {
+        match std::fs::read(p) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("{} is there but cannot be read: {e}", p.display()),
+        }
+    }
+
+    #[test]
+    fn a_built_file_not_there_is_passed_over_and_one_that_cannot_be_read_is_red() {
+        let dir = std::env::temp_dir().join(format!("xtask-built-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(built(&dir.join("not-built")).is_none());
+        let unreadable = std::panic::catch_unwind(|| built(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(unreadable.is_err(), "a folder in the file's place (EISDIR) is red");
     }
 
     fn set_u64(b: &mut [u8], o: usize, v: u64) {
@@ -363,7 +389,7 @@ pub mod tests {
         b[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(check_bitsboot(&b).is_err());
         let real = crate::util::root().join("target/x86_64-unknown-uefi/debug/bitsboot.efi");
-        if let Ok(b) = std::fs::read(&real) {
+        if let Some(b) = built(&real) {
             assert!(check_bitsboot(&b).is_ok(), "the built bitsboot passes");
         }
         assert!(check_config(b"loglevel=info\n# nvme_write=on is Georg's\npanic=reboot\n").is_ok());
@@ -374,5 +400,6 @@ pub mod tests {
         assert!(check_config(b"usb_msd_write=on\n").is_err());
         assert!(check_config(b"gp_nvme=81:00.0/1d97:5236\n").is_err());
         assert!(check_config(b"gp_net=on\ngp_stick=on\n").is_ok(), "the tiers the desk writes for a round");
+        assert!(check_config(b"mcp=service\nmcp_confirmer=test\n").unwrap_err().contains("QEMU images only"), "wave 65: the test confirmer never on a real stick");
     }
 }

@@ -23,28 +23,8 @@ const PROG: &str = "/bin/fs-inotify";
 const LINUX: &str = include_str!("../../../host/tests/fs/inotify-linux.txt");
 static RUN: AtomicU64 = AtomicU64::new(0);
 
-/// The block of `mode`: (end line, stdout lines).
-fn block(mode: &str) -> Option<(&'static str, Vec<&'static str>)> {
-    let mut inside = false;
-    let mut end = None;
-    let mut v = Vec::new();
-    for l in LINUX.lines().filter(|l| !l.starts_with('#')) {
-        if let Some(m) = l.strip_prefix("=== ") {
-            if inside {
-                break;
-            }
-            inside = m == mode;
-        } else if inside && end.is_none() {
-            end = Some(l);
-        } else if inside {
-            v.push(l);
-        }
-    }
-    end.map(|e| (e, v))
-}
-
 fn one_mode(mode: &str) -> TestResult {
-    let (end, lines) = block(mode).ok_or_else(|| format!("inotify-linux.txt has no {mode} block"))?;
+    let (end, lines) = crate::linux_txt::block(LINUX, mode).ok_or_else(|| format!("inotify-linux.txt has no {mode} block"))?;
     let argv = ["fs-inotify", mode];
     let env = ["HOME=/", "PATH=/bin"];
     let out = proc::stdio::Capture::new(1 << 16);

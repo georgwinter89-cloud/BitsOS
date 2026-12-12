@@ -14,8 +14,15 @@ use crate::render::Composer;
 use crate::state::App;
 use crate::wm::Action;
 
+/// The answer line to a control socket peer. A peer that left before it (or does not read it within its 100 ms,
+/// `ctl::read_line_later`) is no error: the command ran, nobody waits for its answer.
 pub fn reply(mut s: UnixStream, answer: &str) {
-    let _ = s.write_all(format!("{answer}\n").as_bytes());
+    if let Err(e) = s.write_all(format!("{answer}\n").as_bytes()) {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, TimedOut, WouldBlock};
+        if !matches!(e.kind(), BrokenPipe | ConnectionReset | WouldBlock | TimedOut) {
+            crate::report::error("ctl.answer_lost", e);
+        }
+    }
 }
 
 /// Whether the peer `pid` is in the assistant's tree. A peer that cannot be seen any more counts as inside
@@ -33,9 +40,23 @@ fn in_tree(pid: Option<i32>) -> bool {
         return true;
     }
     let assist = crate::assist_serve::EXE;
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().and_then(|p| std::fs::canonicalize(p).ok());
+    let exe = known(std::fs::read_link(format!("/proc/{pid}/exe")).and_then(std::fs::canonicalize));
     // Both must be known: an exe that cannot be read (the peer ended) is never the service.
-    exe.is_none() || exe != std::fs::canonicalize(&assist).ok()
+    exe.is_none() || exe != known(std::fs::canonicalize(assist))
+}
+
+/// A program's file, None when it is not there (a peer that ended, no assistant on this machine); another error
+/// is said, and the file then counts as unknown too.
+fn known(p: std::io::Result<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    match p {
+        Ok(p) => Some(p),
+        Err(e) => {
+            if !crate::report::not_found(&e) {
+                crate::report::error("ctl.peer_exe_unread", e);
+            }
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -50,12 +71,24 @@ mod tests {
         c.wait().unwrap();
         assert!(super::in_tree(Some(pid)), "a peer that wrote its line and ended");
     }
+
+    #[test]
+    fn an_exe_that_cannot_be_read_is_unknown_and_only_a_real_error_is_said() {
+        let c = crate::report::tests::capture();
+        let said = || crate::report::tests::lines(&c).iter().filter(|l| l.contains("ctl.peer_exe_unread") && l.contains("wy-test-denied")).count();
+        let gone = std::io::Error::new(std::io::ErrorKind::NotFound, "wy-test-gone");
+        assert_eq!(super::known(Err(gone)), None);
+        assert_eq!(super::known(Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "wy-test-denied"))), None);
+        assert_eq!(said(), 1);
+        assert_eq!(super::known(Ok("/bin/x".into())), Some(std::path::PathBuf::from("/bin/x")));
+    }
 }
 
 /// Ok(Some): run the line as before; Ok(None): answered here.
 pub fn take(app: &mut App, comp: &mut dyn Composer, cmd: String, stream: UnixStream) -> Option<(String, UnixStream)> {
     let words: Vec<&str> = cmd.split_whitespace().collect();
     let cred = crate::clients::peer_cred(&stream);
+    // A peer the socket does not name (another pid namespace) is nobody: pid 0 matches no question, uid MAX no one.
     let (pid, uid) = cred.unwrap_or((0, u32::MAX));
     let tree = in_tree(cred.map(|c| c.0));
     if tree {
@@ -81,6 +114,7 @@ pub fn take(app: &mut App, comp: &mut dyn Composer, cmd: String, stream: UnixStr
     }
     let line = match words.first().copied() {
         Some("bits-mit") => {
+            // Questions count from 1: a missing or malformed number is refused as a question that is not there.
             let n: u64 = words.get(1).and_then(|n| n.parse().ok()).unwrap_or(0);
             let inner = cmd.trim_start().splitn(3, char::is_whitespace).nth(2).unwrap_or("").trim().to_string();
             if let Err(why) = gate::take_yes(n, pid, &inner).and_then(|()| gate::recheck(app, &inner)) {

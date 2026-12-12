@@ -5,10 +5,11 @@ use crate::settings::Values;
 fn inputs(size: (i32, i32), workspaces: usize) -> Inputs {
     Inputs {
         size,
-        favourites: vec!["programm/terminal".into(), "einstellungen/aussehen".into()],
+        favourites: vec![FavItem { label: "Terminal".into(), icon: true }, FavItem { label: "einstellungen/aussehen".into(), icon: false }],
         workspaces,
         minimized: 0,
         reveal: None,
+        tv: None,
     }
 }
 
@@ -226,4 +227,20 @@ fn classic_has_plus_n_and_a_list_when_not_every_minimised_window_fits() {
     if one.min_more.is_some() {
         assert!(one.min_items.is_empty() && one.min_list.len() == 3);
     }
+}
+
+/// A program in the favourites bar has room for its icon before its name; any other address is its text alone
+#[test]
+fn a_programs_favourite_makes_room_for_its_icon() {
+    let t = theme(&[]);
+    let f = fav_font(&t);
+    let item = |label: &str, icon: bool| FavItem { label: label.into(), icon };
+    let i = Inputs { favourites: vec![item("Discord", true), item("Discord", false), item("einstellungen/aussehen", false)], ..inputs((2048, 1152), 1) };
+    let c = layout(&t, &i);
+    let text = logical_width(&f, "Discord", t.scale) + 2 * FAV_PAD;
+    assert_eq!(c.fav_items[0].w, text + FAV_ICON + FAV_ICON_GAP, "icon, gap, name");
+    assert_eq!(c.fav_items[1].w, text, "the same name without an icon");
+    assert_eq!(c.fav_items[2].w, logical_width(&f, "einstellungen/aussehen", t.scale) + 2 * FAV_PAD);
+    assert_eq!(c.fav_items[1].x, c.fav_items[0].x + c.fav_items[0].w + FAV_GAP);
+    assert!(FAV_ICON <= c.fav_items[0].h, "the icon fits the item's height");
 }

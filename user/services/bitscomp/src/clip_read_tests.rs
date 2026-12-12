@@ -9,7 +9,7 @@ use smithay::input::keyboard::{Keysym, ModifiersState};
 use super::*;
 
 const SHORT: Limits =
-    Limits { cap: LINE_CAP, idle: Duration::from_millis(150), total: Duration::from_millis(600), line: true };
+    Limits { cap: LINE_CAP, idle: Duration::from_millis(150), total: Some(Duration::from_millis(600)), line: true };
 
 /// The pipe's reading end, its writing end given to `write` on a thread (it may block on a full pipe).
 fn piped(write: impl FnOnce(std::io::PipeWriter) + Send + 'static) -> PipeReader {
@@ -105,7 +105,7 @@ fn an_owner_that_gives_nothing_or_trickles_is_given_up() {
     let t = Instant::now();
     assert_eq!(read(r, SHORT), Err(Why::Slow));
     let took = t.elapsed();
-    assert!(took >= SHORT.total && took < Duration::from_millis(2000), "{took:?}");
+    assert!(took >= SHORT.total.expect("SHORT ends") && took < Duration::from_millis(2000), "{took:?}");
     assert_eq!(IDLE, Duration::from_secs(2), "the field's deadline");
 }
 
@@ -129,4 +129,65 @@ fn the_size_cap_holds() {
     let got = read(r, Limits { cap: 8, line: false, ..SHORT }).expect("its start");
     assert_eq!(got, "aäaäa", "8 bytes are aäaäa plus half an ä");
     assert_eq!(LINE_CAP, 64 << 10);
+}
+
+/// Wave 60: giving the clipboard to a program that pastes: a reader gets all of it (more than a pipe holds), one
+/// that left ends the giving at once (EPIPE), one that never reads is given up after `IDLE`, so no writer thread
+/// waits for ever.
+#[test]
+fn giving_ends_with_the_reader() {
+    let data: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 251) as u8).collect();
+    let (mut r, w) = std::io::pipe().unwrap();
+    let want = data.clone();
+    let reader = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        got
+    });
+    give(OwnedFd::from(w), &data).unwrap();
+    assert_eq!(reader.join().unwrap(), want);
+    let (r, w) = std::io::pipe().unwrap();
+    drop(r);
+    assert_eq!(give(OwnedFd::from(w), &data).unwrap_err().kind(), ErrorKind::BrokenPipe);
+    let (_r, w) = std::io::pipe().unwrap();
+    let t = Instant::now();
+    assert_eq!(give(OwnedFd::from(w), &data).unwrap_err().kind(), ErrorKind::TimedOut);
+    assert!(t.elapsed() >= IDLE && t.elapsed() < IDLE * 3, "{:?}", t.elapsed());
+}
+
+/// Wave 60: a list of files is read whole, however long (no cap cuts a list in the middle).
+#[test]
+fn a_list_of_files_is_read_whole() {
+    let list: String = (0..20_000).map(|i| format!("file:///data/Bilder/Bild%20{i}.jpg\n")).collect();
+    let want = list.clone();
+    let r = piped(move |mut w| w.write_all(list.as_bytes()).unwrap());
+    assert_eq!(read(r, Limits::FILES).unwrap(), want);
+}
+
+/// Wave 61 (FW's second look): a list of files has no total time, only the idle deadline: a slow but steady owner
+/// writing for longer than a field's total is read to its end; the same owner under a field's total is given up,
+/// and an owner that stops giving for the idle time is given up either way.
+#[test]
+fn a_slow_steady_list_is_read_to_its_end_and_only_silence_ends_it() {
+    assert!(Limits::FILES.total.is_none() && Limits::FILES.idle == IDLE);
+    let steady = |w: &mut std::io::PipeWriter| {
+        for i in 0..20 {
+            w.write_all(format!("file:///data/Bilder/{i}.jpg\n").as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let files = Limits { idle: SHORT.idle, ..Limits::FILES };
+    let t = Instant::now();
+    let got = read(piped(move |mut w| steady(&mut w)), files).expect("the whole list");
+    assert!(t.elapsed() > SHORT.total.unwrap(), "the owner wrote for longer than a field's total: {:?}", t.elapsed());
+    assert_eq!(got.lines().count(), 20);
+    let field = Limits { line: false, ..SHORT };
+    assert_eq!(read(piped(move |mut w| steady(&mut w)), field), Err(Why::Slow), "a field's total still ends it");
+    let silent = piped(move |mut w| {
+        w.write_all(b"file:///data/a.jpg\n").unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+    });
+    let t = Instant::now();
+    assert_eq!(read(silent, files), Err(Why::Slow));
+    assert!(t.elapsed() < Duration::from_millis(1200), "given up after the idle time: {:?}", t.elapsed());
 }

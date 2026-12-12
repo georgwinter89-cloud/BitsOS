@@ -2,7 +2,8 @@
 //! freeze have changed nothing yet and give up with EINTR, as a change does while the volume is frozen; a truncate
 //! stays (the VFS has cut its pages already, Linux's truncate waits for write-back without a way out too).
 
-use super::flight::{pattern, read_all, slow, step, wait_inside, Opener, BOTH, MIB};
+use super::gate::{wait_inside, Opener};
+use super::flight::{pattern, read_all, slow, step, BOTH, MIB};
 use super::util::*;
 use super::write::file;
 use crate::errno::EINTR;

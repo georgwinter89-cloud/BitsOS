@@ -85,7 +85,12 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use ksync::{Mutex, SpinLock};
 
+mod config;
+mod lock_ktests;
 mod vcnlive;
+
+pub use config::{BusChoice, bus_choice, bus_line};
+use config::{BusBack, LiveGuard, back_outside, enable_outside};
 
 /// The carve-out's CPU mapping pieces.
 pub const CHUNK: u64 = PIECE;
@@ -1120,8 +1125,8 @@ fn set_note(n: StopNote) {
     }
 }
 
-fn note_of(dv: &'static State, hw: &mut dyn Hw, a: &Addrs, ring: RingFate, gc: GcFate, tmr_destroyed: bool) -> StopNote {
-    handoff::read_note(hw, a, ring, gc, tmr_destroyed, dv.bus_master_ours.load(Ordering::Acquire))
+fn note_of(hw: &mut dyn Hw, a: &Addrs, ring: RingFate, gc: GcFate, tmr_destroyed: bool, bus_master_left_on: bool) -> StopNote {
+    handoff::read_note(hw, a, ring, gc, tmr_destroyed, bus_master_left_on)
 }
 
 /// GC as this boot last left it (a run that did not touch GC leaves it as it was).
@@ -1367,53 +1372,6 @@ fn register_quiesce() {
     }
 }
 
-/// Bus master off on the function again when this driver switched it on (bridges stay, as `disable_device` does)
-/// and no PSP is quarantined.
-fn bus_master_back(dv: &'static State, regs: &DcnRegs, out: &mut Vec<String>) {
-    let quarantined = dv.quarantined.load(Ordering::Acquire) > 0;
-    let ours = !quarantined && dv.bus_master_ours.swap(false, Ordering::AcqRel);
-    let off = ours.then(|| regs.pci().disable_device_logged()).map(|d| (d.bus_master_was_on, d.refused, d.incomplete));
-    out.push(bus_line(bus_choice(quarantined, ours, regs.pci().command() & 0x4 != 0), off));
-}
-
-/// What a stop (or a run's end) does with bus master, and the line it prints (GX-7f: every stop prints one).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BusChoice {
-    /// A quarantined PSP may still use its buffers: left on.
-    Quarantined,
-    /// This driver switched it on (or took it over from the kernel before's note): off again.
-    SwitchOff,
-    /// On, but not by this driver: not ours to switch off.
-    NotOurs,
-    /// Off, as found.
-    AsFound,
-    /// A ring and TMR are kept: stays on.
-    Kept,
-}
-
-pub fn bus_choice(quarantined: bool, ours: bool, on_now: bool) -> BusChoice {
-    match (quarantined, ours, on_now) {
-        (true, _, _) => BusChoice::Quarantined,
-        (false, true, _) => BusChoice::SwitchOff,
-        (false, false, true) => BusChoice::NotOurs,
-        (false, false, false) => BusChoice::AsFound,
-    }
-}
-
-/// `off`: what `disable_device` reported (bus master was on, refused, incomplete) for `SwitchOff`.
-pub fn bus_line(c: BusChoice, off: Option<(bool, bool, bool)>) -> String {
-    match c {
-        BusChoice::Quarantined => String::from("bus master: left on (a quarantined PSP may still use its buffers; reboot)"),
-        BusChoice::SwitchOff => {
-            let (was_on, refused, incomplete) = off.unwrap_or((false, false, true));
-            format!("bus master: off again on the function (was on: {was_on}, refused {refused}, incomplete {incomplete})")
-        }
-        BusChoice::NotOurs => String::from("bus master: left on, as found (it was on before this driver switched anything, and no note says the kernel before left it: not ours to switch off; the engines this driver started are stopped)"),
-        BusChoice::AsFound => String::from("bus master: off (as found)"),
-        BusChoice::Kept => String::from("bus master: stays on (TMR and ring are kept)"),
-    }
-}
-
 /// Parks a PSP that may still hold its buffers: never freed, later runs refused until a reboot.
 fn quarantine(dv: &'static State, p: Psp<Mailbox13>, out: &mut Vec<String>) {
     dv.quarantined.fetch_add(1, Ordering::AcqRel);
@@ -1424,14 +1382,6 @@ fn quarantine(dv: &'static State, p: Psp<Mailbox13>, out: &mut Vec<String>) {
     klog::event!(Error, "gx", "bringup.quarantine", buffers = p.buffers().count(); "PSP buffers kept out of the BO manager until a reboot");
     // No Drop on `Psp`: dropping it gives nothing back to the BO manager.
     drop(p);
-}
-
-fn dma_lines(regs: &DcnRegs, when: &str) -> Vec<String> {
-    regs.pci()
-        .dma_status()
-        .iter()
-        .map(|s| format!("dma {when}: {} command {:#06x} status {:#06x} bus master {} trouble {}", s.at, s.command, s.status, s.bus_master(), s.trouble()))
-        .collect()
 }
 
 /// The tool: `Ok(text)` for every run (its first line says PASS, FAIL or REFUSED), `Err` when there is no GPU.
@@ -1888,9 +1838,7 @@ fn stop_chain(g: &Gpu, lines: &mut Vec<String>, reset: bool) -> (Result<bool, ()
     let Some(mut l) = taken else {
         lines.push(String::from("no ring kept: nothing to stop"));
         g.hw().held.stop_found_no_chain();
-        if !reset {
-            bus_master_back(dv, g.regs, lines);
-        }
+        lines.extend(back_outside(dv, guard, (!reset).then(|| BusBack::decide(dv)), g.regs.pci(), false));
         let halted = g.hw().halts.proven();
         if !halted {
             lines.push(String::from("stop: the last stop left an engine running: this one vouches for nothing"));
@@ -1970,14 +1918,16 @@ fn stop_chain(g: &Gpu, lines: &mut Vec<String>, reset: bool) -> (Result<bool, ()
         (None, true) => {}
         (_, false) => quarantine(dv, l.psp, lines),
     }
-    if !reset {
-        bus_master_back(dv, g.regs, lines);
-    }
-    // The note after bus master is settled (it says whether bus master is still ours and on).
-    let n = note_of(dv, &mut l.owner, &addrs, if quiet { RingFate::Destroyed } else { RingFate::NotDestroyed }, gc, r.is_ok());
+    // Bus master is decided here and switched after the lock (config space is outer to it, CONTRACTS R5); the note
+    // says how it is left.
+    let back = (!reset).then(|| BusBack::decide(dv));
+    let left_on = back.as_ref().map_or(dv.bus_master_ours.load(Ordering::Acquire), |b| b.left_ours(dv));
+    let n = note_of(&mut l.owner, &addrs, if quiet { RingFate::Destroyed } else { RingFate::NotDestroyed }, gc, r.is_ok(), left_on);
+    let at = lines.len();
     lines.push(format!("note for the next kernel: {}", n.text()));
     set_note(n);
     g.hw().halts.stop_ran(halted, all_engines);
+    lines.splice(at..at, back_outside(dv, guard, back, g.regs.pci(), false));
     (Ok(quiet), halted)
 }
 
@@ -2222,7 +2172,7 @@ fn run(g: &Gpu, until: Until, args: Args, lines: &mut Vec<String>) -> Result<boo
         dv.vm_ack_linux.store(args.ack_linux, Ordering::Release);
         return gart_continue(g, &mut live, until, args.variant, lines);
     }
-    fresh(g, until, args, &mut live, lines)
+    fresh(g, until, args, live, lines)
 }
 
 /// GX-7m2: a `gfx_ring` with `again` while the kept run's CP still runs GFX ring 0 directly (a passed e1b/e1c, no
@@ -2251,7 +2201,7 @@ fn restart(g: &Gpu, until: Until, args: Args, lines: &mut Vec<String>) -> Result
         }
     }
     // The stop wrote: a refusal from here on is a FAIL with its reason, not "nothing written".
-    let Some(mut live) = dv.live.lock_timeout(WAIT_NS) else {
+    let Some(live) = dv.live.lock_timeout(WAIT_NS) else {
         lines.push(String::from("gfx_ring again: busy after the stop (another run holds the PSP): nothing started"));
         return Ok(false);
     };
@@ -2264,13 +2214,15 @@ fn restart(g: &Gpu, until: Until, args: Args, lines: &mut Vec<String>) -> Result
         lines.push(String::from("gfx_ring again: a run was kept again after the stop (another caller): nothing started"));
         return Ok(false);
     }
-    fresh(g, until, args, &mut live, lines)
+    fresh(g, until, args, live, lines)
 }
 
 /// A run with no kept one: discovery, firmware, the engine from the PSP on. Its own frame (GX-7m2): the locals are
-/// large and a continue (`gart_continue`, e.g. `until=vm`) must not carry them on MCP's 64 KiB thread.
+/// large and a continue (`gart_continue`, e.g. `until=vm`) must not carry them on MCP's 64 KiB thread. `live`: the
+/// caller's PSP lock (nothing kept); bus master is switched with it let go (`config`), and the picture's
+/// before/after window is under it whole.
 #[inline(never)]
-fn fresh(g: &Gpu, until: Until, args: Args, live: &mut Option<Live>, lines: &mut Vec<String>) -> Result<bool, ()> {
+fn fresh(g: &Gpu, until: Until, args: Args, live: LiveGuard<'_>, lines: &mut Vec<String>) -> Result<bool, ()> {
     let dv = g.st();
     let (Ok(a), Some(bos)) = (&g.display, &g.bos) else {
         return refuse(lines, String::from("display or BO manager gone"));
@@ -2355,37 +2307,23 @@ fn fresh(g: &Gpu, until: Until, args: Args, live: &mut Option<Live>, lines: &mut
         None
     };
 
-    // The picture before: the DCN snapshot and the display's write count.
+    register_quiesce();
+    let f = g.regs.pci();
+    let mut live = match enable_outside(dv, live, f, lines) {
+        Ok(l) => l,
+        Err(why) => return refuse(lines, why),
+    };
+
+    // The picture before: the DCN snapshot and the display's write count (read-only; after the config space, which
+    // writes no GPU register).
     let before = snapshot::take(g.regs, false);
     let dcn0 = dcn::marks();
     let crc0 = crc_now(g.regs, a);
-    lines.extend(dma_lines(g.regs, "before"));
-    let had_master = g.regs.pci().command() & 0x4 != 0;
-    register_quiesce();
-    if had_master && !dv.bus_master_ours.load(Ordering::Acquire) && inherited_note().is_some_and(|n| n.bus_master_left_on) && !dv.bus_master_inherited.swap(true, Ordering::AcqRel) {
-        dv.bus_master_ours.store(true, Ordering::Release);
-        lines.push(String::from("bus master: found on, left by the kernel before (its note): this driver switches it off again"));
-    }
-    // Recorded before the switch: a failure half-way (some bridges set) is still ours to set back.
-    if !had_master {
-        dv.bus_master_ours.store(true, Ordering::Release);
-    }
-    match g.regs.pci().enable_device(true) {
-        Ok(e) => {
-            lines.push(format!("bus master: on (command {:#06x}; bridges switched on: {})", e.command, e.bridges_bus_master.iter().map(|l| format!("{l}")).collect::<Vec<_>>().join(" ")));
-        }
-        Err(e) => {
-            lines.push(format!("enable_device failed: {e}"));
-            bus_master_back(dv, g.regs, lines);
-            return refuse(lines, String::from("bus master could not be switched on: no PSP register written"));
-        }
-    }
-    lines.extend(dma_lines(g.regs, "after enable"));
 
     // Everything in use before the run but the boot's PSP pool: protected by the watcher, never mapped by the
     // PSP's pieces.
     let Some(pool) = dv.pool.lock_timeout(WAIT_NS) else {
-        bus_master_back(dv, g.regs, lines);
+        lines.extend(back_outside(dv, live, Some(BusBack::decide(dv)), f, false));
         return refuse(lines, String::from("busy: the PSP buffer pool is locked"));
     };
     let forbid: Vec<Range<u64>> = bos.lock().used().filter(|r| !pool.holds(r)).collect();
@@ -2488,13 +2426,14 @@ fn fresh(g: &Gpu, until: Until, args: Args, live: &mut Option<Live>, lines: &mut
     let touched_rings = out.report.steps.iter().any(|s| matches!(s, crate::gpucore::psp::Step::RingCreated { .. } | crate::gpucore::psp::Step::StaleRingDestroyed { .. }));
     let sdma_addrs = sdma_ran.and(inp.sdma.as_ref().map(|s| s.addrs));
     let gfx_addrs = gfx_ran.and(inp.gfx_ring.as_ref().map(|x| x.addrs));
-    if let Some(psp) = out.kept.take() {
-        let n = note_of(dv, &mut owner, &addrs, RingFate::NotDestroyed, gc, false);
+    let back = if let Some(psp) = out.kept.take() {
+        let n = note_of(&mut owner, &addrs, RingFate::NotDestroyed, gc, false, dv.bus_master_ours.load(Ordering::Acquire));
         set_note(n);
         lines.push(bus_line(BusChoice::Kept, None));
         *dv.mes_up.lock() = mes_up;
         *live = Some(Live { owner, psp, gc, addrs, sdma: sdma_addrs, gfx: gfx_addrs, mes: mes_up, un: un_addrs, vcn: None });
         dv.kept.store(true, Ordering::Release);
+        None
     } else {
         // No kept run to halt them later: MES, the CP and SDMA 0 are halted now (an engine must never outlive its
         // owner); MES first, while the CP still runs the queues it unmaps.
@@ -2525,13 +2464,15 @@ fn fresh(g: &Gpu, until: Until, args: Args, live: &mut Option<Live>, lines: &mut
                 g.hw().halts.halt_failed();
             }
         }
-        bus_master_back(dv, g.regs, lines);
+        // Decided now, switched after the picture and the lock (config space is outer to it, CONTRACTS R5).
+        let b = BusBack::decide(dv);
         if touched_rings || gc != gc_before {
             let ring = if quarantined_now { RingFate::NotDestroyed } else { RingFate::Destroyed };
-            set_note(note_of(dv, &mut owner, &addrs, ring, gc, !quarantined_now));
+            set_note(note_of(&mut owner, &addrs, ring, gc, !quarantined_now, b.left_ours(dv)));
         }
-    }
-    lines.extend(dma_lines(g.regs, "after the run"));
+        Some(b)
+    };
+    let at = lines.len();
 
     // The picture after: nothing of the display may have changed.
     let after = snapshot::take(g.regs, false);
@@ -2539,6 +2480,8 @@ fn fresh(g: &Gpu, until: Until, args: Args, live: &mut Option<Live>, lines: &mut
     lines.extend(pl);
     let (crc_same, cl) = crc_compare(&crc0, &crc_now(g.regs, a));
     lines.extend(cl);
+    // Its lines where they always stood: before the picture's.
+    lines.splice(at..at, back_outside(dv, live, back, f, true));
     let pass = verdict(until, passed, same, crc_same);
     if let Some(v) = gfx_variant {
         lines.push(gfx_verdict_line(v, pass));

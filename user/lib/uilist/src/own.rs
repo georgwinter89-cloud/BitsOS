@@ -57,19 +57,30 @@ pub fn parse_own(bytes: &[u8]) -> Result<Vec<Element>, String> {
 pub fn write_own(runtime_dir: &Path, pid: u32, elements: &[Element]) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = runtime_dir.join(OWN_DIR);
-    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
     let mut v = elements.to_vec();
     crate::scrub(&mut v);
     let text = serde_json::to_vec(&File { elements: v }).map_err(std::io::Error::other)?;
     let tmp = dir.join(format!(".{pid}.json.new"));
-    let _ = std::fs::remove_file(&tmp);
+    // A leftover of an earlier write that died before its rename.
+    remove_if_there(&tmp)?;
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     f.write_all(&text)?;
     drop(f);
     std::fs::rename(&tmp, own_file(runtime_dir, pid))
 }
 
-/// The program's side at its end.
-pub fn remove_own(runtime_dir: &Path, pid: u32) {
-    let _ = std::fs::remove_file(own_file(runtime_dir, pid));
+/// The program's side at its end; a file that is not there is no error.
+pub fn remove_own(runtime_dir: &Path, pid: u32) -> std::io::Result<()> {
+    remove_if_there(&own_file(runtime_dir, pid))
+}
+
+fn remove_if_there(p: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }

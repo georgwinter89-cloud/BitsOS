@@ -3,11 +3,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::desktop_entry::{self as de, parse};
 use crate::icon_png;
 
 /// A fresh scratch folder under the target dir (never outside the worktree).
-fn scratch(name: &str) -> PathBuf {
+pub(crate) fn scratch(name: &str) -> PathBuf {
     let target = option_env!("CARGO_TARGET_DIR").map_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"), PathBuf::from);
     let d = target.join("pk-l1a-tests").join(format!("{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -15,18 +14,18 @@ fn scratch(name: &str) -> PathBuf {
     d
 }
 
-fn write(p: &Path, text: &str) {
+pub(crate) fn write(p: &Path, text: &str) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, text).unwrap();
 }
 
-fn script(p: &Path) {
+pub(crate) fn script(p: &Path) {
     use std::os::unix::fs::PermissionsExt;
     write(p, "#!/bin/sh\nexit 0\n");
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn desktop(name: &str, exec: &str, extra: &str) -> String {
+pub(crate) fn desktop(name: &str, exec: &str, extra: &str) -> String {
     format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n{extra}")
 }
 
@@ -42,120 +41,7 @@ fn german_order_puts_umlauts_with_their_letter() {
     assert_eq!(letter(""), '?');
 }
 
-#[test]
-fn desktop_entry_fields_and_german_names() {
-    let t = "# c\n[Desktop Entry]\nType=Application\nName=Text Editor\nName[de]=Texteditor\nName[de_DE]=Texteditor DE\n\
-             GenericName[de]=Textbearbeitung\nComment=Edit\nIcon=org.x.Editor\nExec=editor --new %U\nTryExec=editor\n\
-             Terminal=false\nCategories=Utility;TextEditor;\nKeywords=text;edit;\nKeywords[de]=Text;Schreiben\\;Lesen;\n\
-             StartupWMClass=org.x.Editor\nActions=new-window;\nOnlyShowIn=GNOME;BitsOS;\n\n[Desktop Action new-window]\nName=New\nExec=editor\n";
-    let e = parse(t.as_bytes(), "/x.desktop").unwrap();
-    assert_eq!(e.name, "Texteditor DE");
-    assert_eq!(e.generic, "Textbearbeitung");
-    assert_eq!(e.exec, ["editor", "--new"]);
-    assert_eq!(e.keywords, ["Text", "Schreiben;Lesen"]);
-    assert_eq!(e.categories, ["Utility", "TextEditor"]);
-    assert_eq!(e.wm_class, "org.x.Editor");
-    assert_eq!(e.actions, ["new-window"]);
-    assert_eq!(e.try_exec, "editor");
-    assert_eq!(e.not_shown(), None);
-    let hide = |extra: &str| parse(desktop("A", "a", extra).as_bytes(), "").unwrap().not_shown();
-    assert_eq!(hide("NoDisplay=true\n"), Some("NoDisplay=true"));
-    assert_eq!(hide("Hidden=true\n"), Some("Hidden=true"));
-    assert_eq!(hide("OnlyShowIn=KDE;\n"), Some("OnlyShowIn without BitsOS"));
-    assert_eq!(hide("NotShowIn=BitsOS;\n"), Some("NotShowIn=BitsOS"));
-    assert!(parse(b"[Desktop Entry]\nType=Link\nName=A\nURL=x\n", "").unwrap_err().contains("Type=Link"));
-    assert!(parse(b"[Desktop Entry]\nType=Application\nExec=a\n", "").unwrap_err().contains("no Name"));
-    // One sloppy line does not take the program out: a bad boolean is false, a bad key is skipped, with warnings.
-    let lax = parse(desktop("A", "a", "Terminal=yes\nNoDisplay=1\nX_Bad Key=1\n[Desktop Action x]\nName[=y\n").as_bytes(), "").unwrap();
-    assert!(!lax.terminal && !lax.no_display);
-    assert_eq!(lax.warnings.len(), 4, "{:?}", lax.warnings);
-}
-
-#[test]
-fn exec_quoting_and_field_codes_as_the_spec_says() {
-    let ex = |s: &str| de::exec_args(&de::unescape(s), "ic", "Name X", "/a/b.desktop");
-    assert_eq!(ex("foo %f").unwrap(), ["foo"]);
-    assert_eq!(ex("\"/opt/my app/bin\" --x %U").unwrap(), ["/opt/my app/bin", "--x"]);
-    // The value's own escapes first (\\ -> \), then the quoting: `\"` inside quotes is a quote.
-    assert_eq!(ex(r#"sh -c "echo \\"hi\\" \\$HOME \\\\""#).unwrap(), ["sh", "-c", r#"echo "hi" $HOME \"#]);
-    assert_eq!(ex("printf 100%%").unwrap(), ["printf", "100%"]);
-    assert_eq!(ex("app %i").unwrap(), ["app", "--icon", "ic"]);
-    assert_eq!(de::exec_args("app %i", "", "n", "").unwrap(), ["app"]);
-    assert_eq!(ex("app --name=%c %k").unwrap(), ["app", "--name=Name X", "/a/b.desktop"]);
-    assert_eq!(ex("app %d %D %n %N %v %m %F").unwrap(), ["app"]);
-    assert_eq!(ex("app --file=%f").unwrap(), ["app", "--file="]);
-    assert_eq!(ex("app \"\"").unwrap(), ["app", ""]);
-    assert_eq!(ex("app \"100%%\"").unwrap(), ["app", "100%"]);
-    assert_eq!(ex("  a\\s  b ").unwrap(), ["a", "b"]);
-    assert!(ex("app %z").unwrap_err().contains("%z"));
-    assert!(ex("app \"open").unwrap_err().contains("unterminated"));
-    assert!(ex("app %").is_err());
-    // Field codes inside quotes (forbidden by the spec, read as glib reads them).
-    assert_eq!(ex("sh -c \"foo %U\"").unwrap(), ["sh", "-c", "foo "]);
-    assert_eq!(ex("sh -c \"run %c %k %i\"").unwrap(), ["sh", "-c", "run Name X /a/b.desktop --icon ic"]);
-    assert_eq!(ex("app \"%f\" \"%F\"x").unwrap(), ["app", "x"], "a quoted code alone leaves no argument");
-    assert_eq!(ex("app \"printf %s\"").unwrap(), ["app", "printf %s"], "an unknown code inside quotes is kept");
-}
-
-#[test]
-fn hostile_desktop_files_are_refused_without_a_panic() {
-    let big = desktop("A", "a", &format!("Comment={}\n", "x".repeat(de::MAX_BYTES)));
-    assert!(parse(big.as_bytes(), "").unwrap_err().contains("larger"), "64 KiB + 1");
-    let mut exact = desktop("A", "a", "Comment=");
-    exact.push_str(&"x".repeat(de::MAX_BYTES - exact.len() - 1));
-    exact.push('\n');
-    assert_eq!(exact.len(), de::MAX_BYTES);
-    assert!(parse(exact.as_bytes(), "").is_ok(), "exactly 64 KiB is read");
-    let mut bin = desktop("A", "a", "").into_bytes();
-    bin.extend_from_slice(&[0xff, 0xfe, 0, 1, 0x80]);
-    assert!(parse(&bin, "").unwrap_err().contains("UTF-8"));
-    assert!(parse(format!("[Desktop Entry]\nName={}\n", "y".repeat(1 << 20)).as_bytes(), "").is_err(), "a line of 1 MiB");
-    assert!(parse(desktop("A", "app \"open", "").as_bytes(), "").unwrap_err().contains("unterminated"));
-    let mut groups = desktop("A", "a", "");
-    for i in 0..10_000 {
-        groups.push_str(&format!("[G{i}]\n"));
-    }
-    assert!(parse(groups.as_bytes(), "").is_err(), "10 000 groups");
-    let mut lines = desktop("A", "a", "");
-    lines.push_str(&"#\n".repeat(de::MAX_LINES));
-    assert!(parse(lines.as_bytes(), "").unwrap_err().contains("lines"));
-    for bad in ["Name=A\n[Desktop Entry]\n", "[Other]\nA=b\n", "[Desktop Entry\nType=Application\n", "[Desktop Entry]\nno equals\n",
-        "[Desktop Entry]\n[Desktop Entry]\n", "[Desktop Entry]\nKey With Space=1\n", "", "\0\0\0"] {
-        assert!(parse(bad.as_bytes(), "").is_err(), "{bad:?}");
-    }
-}
-
-/// Every `.desktop` file of the build host, copied into a scratch folder: none may panic.
-#[test]
-fn corpus_of_the_build_hosts_desktop_files() {
-    let src = Path::new("/usr/share/applications");
-    let dir = scratch("apps-corpus");
-    let mut n = 0;
-    for e in std::fs::read_dir(src).expect("the build host has /usr/share/applications").flatten() {
-        let p = e.path();
-        if p.extension().is_some_and(|x| x == "desktop") && std::fs::copy(&p, dir.join(e.file_name())).is_ok() {
-            n += 1;
-        }
-    }
-    let (mut ok, mut refused, mut hidden) = (0, 0, 0);
-    for p in super::files_with(&dir, "desktop") {
-        let bytes = std::fs::read(&p).unwrap();
-        match parse(&bytes, &p.to_string_lossy()) {
-            Ok(e) if e.not_shown().is_some() => hidden += 1,
-            Ok(_) => ok += 1,
-            Err(e) => {
-                refused += 1;
-                println!("refused {}: {e}", p.file_name().unwrap().to_string_lossy());
-            }
-        }
-    }
-    println!("desktop corpus: {n} files, {ok} accepted, {refused} refused, {hidden} not shown (NoDisplay/Hidden/OnlyShowIn)");
-    assert!(n > 0 && ok > 0 && hidden > 0, "{n} {ok} {hidden}");
-    assert_eq!(ok + refused + hidden, n);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn png(w: u32, h: u32, colour: u8, depth: u8, rows: &[u8], extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn png(w: u32, h: u32, colour: u8, depth: u8, rows: &[u8], extra: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
     let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         let mut c = kind.to_vec();
@@ -270,7 +156,7 @@ fn checksum(px: &[u8]) -> u64 {
     px.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
-fn exe(p: &Path) -> bool {
+pub(crate) fn exe(p: &Path) -> bool {
     crate::spawn::executable(p)
 }
 
@@ -289,10 +175,15 @@ fn fake(root: &Path) -> Roots {
     // The icon is a symlink loop: refused by metadata, the fallback shows.
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink("writer.png", bin.join("writer.png")).unwrap();
-    // Package "jq": a manifest program only; package "foot": a .desktop file and hicolor icons in its root tree.
-    script(&apps.join("jq/1.0/bin/jq"));
-    write(&apps.join("jq/1.0/manifest.toml"), "format = 1\nname = \"jq\"\nprogram = \"bin/jq\"\n[[file]]\npath = \"x\"\n");
+    // Package "jq": a manifest program only (a view-layout tree, usr/ at the top); package "foot": a .desktop file
+    // and hicolor icons in its root tree.
+    script(&apps.join("jq/1.0/usr/bin/jq"));
+    write(&apps.join("jq/1.0/manifest.toml"), "format = 1\nname = \"jq\"\nprogram = \"usr/bin/jq\"\n[[file]]\npath = \"x\"\n");
     std::os::unix::fs::symlink("1.0", apps.join("jq/current")).unwrap();
+    // Package "flat": its program in the tree's own bin/, which bitsrun's view does not show (its /bin is usr/bin).
+    script(&apps.join("flat/1/bin/flat"));
+    write(&apps.join("flat/1/manifest.toml"), "format = 1\nname = \"flat\"\nprogram = \"bin/flat\"\n");
+    std::os::unix::fs::symlink("1", apps.join("flat/current")).unwrap();
     let r = apps.join("foot/2/root");
     script(&r.join("usr/bin/foot"));
     write(&r.join("usr/share/applications/terminal.desktop"), &desktop("Fuß-Terminal", "foot %U", "Icon=foot\nKeywords=shell;\n"));
@@ -305,7 +196,7 @@ fn fake(root: &Path) -> Roots {
         std::fs::write(r.join(format!("usr/share/icons/hicolor/{s}/apps/foot.png")), &png).unwrap();
     }
     std::os::unix::fs::symlink("2", apps.join("foot/current")).unwrap();
-    Roots { bin, apps, path: String::new(), steam: None }
+    Roots { bin, apps, path: String::new(), steam: None, wine: None }
 }
 
 #[test]
@@ -314,14 +205,18 @@ fn sources_duplicates_icons_and_search() {
     let roots = fake(&root);
     let mut s = scan(&roots, &exe);
     let ids: Vec<(&str, String)> = s.index.entries.iter().map(|e| (e.id.as_str(), e.source.word())).collect();
-    assert_eq!(ids, [("einstellungen", "builtin".into()), ("terminal", "package:foot".into()), ("jq", "package:jq".into()),
-        ("sofa-modus", "builtin".into()), ("system", "builtin".into()), ("tryyes", "stick".into()), ("writer", "stick".into())], "A-Z by name: Einstellungen, Fuß-Terminal, Jq, Sofa-Modus, System, TryYes, Writer; {:?}", s.notes);
+    // Wave 60: the built-in "Datei-Explorer" is first by name (every room has it in the index; the library shows
+    // it in a Windows room only, library_view::rows).
+    assert_eq!(ids, [("datei-explorer", "builtin".into()), ("einstellungen", "builtin".into()), ("terminal", "package:foot".into()), ("jq", "package:jq".into()),
+        ("sofa-modus", "builtin".into()), ("system", "builtin".into()), ("tryyes", "stick".into()), ("writer", "stick".into())], "A-Z by name: Datei-Explorer, Einstellungen, Fuß-Terminal, Jq, Sofa-Modus, System, TryYes, Writer; {:?}", s.notes);
     let notes = s.notes.join("\n");
     assert!(notes.contains("terminal from package:foot wins over stick") && notes.contains("wins over builtin"), "{notes}");
     assert!(notes.contains("ghost") && notes.contains("broken.desktop: refused") && notes.contains("NoDisplay"), "{notes}");
     assert!(notes.contains("tryno.desktop: left out: TryExec does-not-exist not found"), "{notes}");
-    assert!(notes.contains("pkgtry.desktop: left out: TryExec nothere not in the package"), "{notes}");
-    let foot = &s.index.entries[1];
+    assert!(notes.contains("left out: program bin/flat is not in the package"), "a program the view does not show: {notes}");
+    assert!(notes.contains("pkgtry.desktop: left out: TryExec nothere is not in the package"), "{notes}");
+    // By id, not by place: wave 60's built-in "Datei-Explorer" comes first.
+    let foot = s.index.entries.iter().find(|e| e.id == "terminal").unwrap();
     // Started in its own view (bitsrun), the program's path as the view shows it (Georg 16.11.: Brave from the
     // repository ended at once when the desktop started its script outside the view).
     assert_eq!(foot.exec, ["/bin/bitsrun", "--exec", "/usr/bin/foot", "foot"]);
@@ -340,7 +235,7 @@ fn sources_duplicates_icons_and_search() {
     assert_eq!(jq.icon_state(), "fallback:J (no .desktop file)");
     let mut cache = IconCache::default();
     decode_icons(&mut s.index, &mut cache, &mut s.notes);
-    assert!(matches!(&s.index.entries[1].icon, Icon::Image(_, a) if a.w == TILE && a.h == TILE));
+    assert!(matches!(&s.index.entries.iter().find(|e| e.id == "terminal").unwrap().icon, Icon::Image(_, a) if a.w == TILE && a.h == TILE));
     let w = s.index.by_address("programm/writer").unwrap();
     assert!(w.icon_state().starts_with("fallback:W ("), "the symlink loop: {}", w.icon_state());
     // Search: name word prefix before inside, GenericName and keywords after, ties A-Z.
@@ -350,7 +245,7 @@ fn sources_duplicates_icons_and_search() {
     assert_eq!(names("SHELL"), ["terminal"]);
     assert_eq!(names("in"), ["einstellungen", "terminal"]);
     assert_eq!(names("writerl"), ["writer"], "the launcher's file name");
-    assert_eq!(names("").len(), 7);
+    assert_eq!(names("").len(), 8, "the index's all, wave 60's built-in Datei-Explorer with them");
     assert!(names("zzz").is_empty());
     let lines = Index::lines(&s.index.matches(""));
     assert!(lines.lines().all(|l| l.split('\t').count() == 5), "{lines}");
@@ -375,18 +270,20 @@ fn hidden_masks_lower_sources_and_terminal_programs_run_in_foot() {
     write(&apps.join("p/1/usr/share/applications/vi.desktop"), &desktop("Vi", "vi", "Hidden=true\n"));
     std::os::unix::fs::symlink("1", apps.join("p/current")).unwrap();
     write(&bin.join("einstellungen.desktop"), &desktop("X", "edl", "Hidden=true\n"));
-    let s = scan(&Roots { bin: bin.clone(), apps, path: String::new(), steam: None }, &exe);
+    let s = scan(&Roots { bin: bin.clone(), apps, path: String::new(), steam: None, wine: None }, &exe);
     let ids: Vec<&str> = s.index.entries.iter().map(|e| e.id.as_str()).collect();
-    assert_eq!(ids, ["ed", "sofa-modus", "system", "terminal"], "{:?}", s.notes);
+    // Wave 60: the built-in "Datei-Explorer" is in the index too.
+    assert_eq!(ids, ["datei-explorer", "ed", "sofa-modus", "system", "terminal"], "{:?}", s.notes);
     let notes = s.notes.join("\n");
     assert!(notes.contains("vi from stick left out: Hidden=true in package:p"), "{notes}");
     assert!(notes.contains("einstellungen from builtin left out: Hidden=true in stick"), "{notes}");
-    let ed = &s.index.entries[0];
+    let ed = s.index.entries.iter().find(|e| e.id == "ed").unwrap();
     let mut want: Vec<String> = crate::terminal::TERMINAL.iter().map(|s| s.to_string()).collect();
     want.extend(["--app-id=ed".to_string(), "/bin/sh".to_string(), bin.join("edl").to_string_lossy().into_owned()]);
     assert_eq!(ed.argv(), want);
     assert!(ed.owns("ed") && !ed.owns("foot"), "its own foot window is ed's, another terminal is not");
-    assert_eq!(s.index.entries[1].argv(), s.index.entries[1].exec, "a program that is no terminal program starts as it is");
+    let sofa = s.index.entries.iter().find(|e| e.id == "sofa-modus").unwrap();
+    assert_eq!(sofa.argv(), sofa.exec, "a program that is no terminal program starts as it is");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -418,9 +315,11 @@ fn programs_added_and_removed_while_watched() {
             ev.dispatch(Duration::from_millis(50), data).unwrap();
         }
     };
-    until(&mut data, "the seven entries", &|i| i.entries.len() == 7);
-    script(&roots.apps.join("htop/3/bin/htop"));
-    write(&roots.apps.join("htop/3/manifest.toml"), "program = \"bin/htop\"\n");
+    // Wave 60: eight with the built-in "Datei-Explorer".
+    until(&mut data, "the eight entries", &|i| i.entries.len() == 8);
+    // A view-layout tree (usr/ at the top), as bitsrun starts it.
+    script(&roots.apps.join("htop/3/usr/bin/htop"));
+    write(&roots.apps.join("htop/3/manifest.toml"), "program = \"usr/bin/htop\"\n");
     std::os::unix::fs::symlink("3", roots.apps.join("htop/current")).unwrap();
     until(&mut data, "htop added", &|i| i.by_address("programm/htop").is_some());
     std::fs::remove_file(roots.apps.join("jq/current")).unwrap();
@@ -429,8 +328,8 @@ fn programs_added_and_removed_while_watched() {
     std::fs::remove_dir_all(roots.apps.join("htop")).unwrap();
     until(&mut data, "htop removed", &|i| i.by_address("programm/htop").is_none());
     std::fs::create_dir_all(roots.apps.join("htop")).unwrap();
-    script(&roots.apps.join("htop/4/bin/htop"));
-    write(&roots.apps.join("htop/4/manifest.toml"), "program = \"bin/htop\"\n");
+    script(&roots.apps.join("htop/4/usr/bin/htop"));
+    write(&roots.apps.join("htop/4/manifest.toml"), "program = \"usr/bin/htop\"\n");
     std::os::unix::fs::symlink("4", roots.apps.join("htop/current")).unwrap();
     until(&mut data, "htop back through its new folder's watch", &|i| i.by_address("programm/htop").is_some());
     std::fs::remove_file(roots.bin.join("writerl")).unwrap();
@@ -501,7 +400,7 @@ fn brave_from_the_repositories_is_the_sticks_one_tile() {
     let (bin, apps) = (root.join("bin"), root.join("apps"));
     script(&bin.join("brave"));
     write(&bin.join("brave.desktop"), &desktop("Brave", "brave", "StartupWMClass=brave-browser\n"));
-    let roots = Roots { bin: bin.clone(), apps: apps.clone(), path: String::new(), steam: None };
+    let roots = Roots { bin: bin.clone(), apps: apps.clone(), path: String::new(), steam: None, wine: None };
     let only_stick = scan(&roots, &exe);
     let e = only_stick.index.by_address("programm/brave").unwrap();
     assert_eq!((e.source.word(), e.exec[0].as_str()), ("stick".into(), "/bin/sh"), "without the package: the stick's Brave");
@@ -520,4 +419,101 @@ fn brave_from_the_repositories_is_the_sticks_one_tile() {
     assert!(s.notes.iter().any(|n| n == "brave from package:brave-bin wins over stick"), "{:?}", s.notes);
     assert!(s.index.by_address("programm/brave-browser").is_none());
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// An installed Discord has a tile: links inside a package are followed from its root as bitsrun's view will, the
+/// start keeps the link's path, and a link out of the root, a loop or a dangling link leaves the entry out with a note
+#[test]
+fn links_inside_a_package_are_followed_as_bitsruns_view_does() {
+    let symlink = |to: &str, at: PathBuf| {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(to, at)
+    };
+    let root = scratch("links");
+    let (bin, apps) = (root.join("bin"), root.join("apps"));
+    std::fs::create_dir_all(&bin).unwrap();
+    let pkg = |name: &str, exec: &str, extra: &str| {
+        let r = apps.join(format!("{name}/1/root"));
+        write(&r.join(format!("usr/share/applications/{name}.desktop")), &desktop(name, exec, extra));
+        if !apps.join(format!("{name}/current")).exists() {
+            symlink("1", apps.join(format!("{name}/current"))).unwrap();
+        }
+        r
+    };
+    // Discord as Arch ships it: usr/bin/discord -> /usr/share/discord/discord, absolute.
+    let r = pkg("discord", "/usr/bin/discord", "Icon=discord\n");
+    script(&r.join("usr/share/discord/discord"));
+    symlink("/usr/share/discord/discord", r.join("usr/bin/discord")).unwrap();
+    // A relative link, a chain through a linked folder, TryExec through a link.
+    let r = pkg("rel", "rel", "TryExec=/usr/bin/rel\n");
+    script(&r.join("usr/share/rel/rel"));
+    symlink("../share/rel/rel", r.join("usr/bin/rel")).unwrap();
+    let r = pkg("chain", "chain", "");
+    script(&r.join("opt/chain-3/run"));
+    symlink("chain-3", r.join("opt/chain")).unwrap();
+    symlink("/opt/chain/run", r.join("usr/bin/chain-real")).unwrap();
+    symlink("chain-real", r.join("usr/bin/chain")).unwrap();
+    // Refused: out of the root (absolute to the host's /etc does not exist in the root; climbing does not count).
+    let r = pkg("out", "out", "");
+    symlink("../../../../../bin/sh", r.join("usr/bin/out")).unwrap();
+    let r = pkg("hostsh", "/usr/bin/hostsh", "");
+    symlink("/bin/sh", r.join("usr/bin/hostsh")).unwrap();
+    let r = pkg("loop", "loop", "");
+    symlink("loop2", r.join("usr/bin/loop")).unwrap();
+    symlink("/usr/bin/loop", r.join("usr/bin/loop2")).unwrap();
+    let r = pkg("dangling", "dangling", "");
+    symlink("/usr/lib/dangling/none", r.join("usr/bin/dangling")).unwrap();
+    let r = pkg("plain", "plain", "");
+    write(&r.join("usr/share/plain/plain"), "not executable");
+    symlink("/usr/share/plain/plain", r.join("usr/bin/plain")).unwrap();
+    let r = pkg("trylink", "/usr/share/rel/x", "TryExec=trylink\n");
+    script(&r.join("usr/share/rel/x"));
+    symlink("/etc/passwd", r.join("usr/bin/trylink")).unwrap();
+    // A manifest-only package (format 2) whose program is a link inside its root.
+    let m = apps.join("mono/1");
+    write(&m.join("manifest.toml"), "format = 2\nname = \"mono\"\nprogram = \"root/usr/bin/mono\"\n");
+    script(&m.join("root/usr/lib/mono/mono"));
+    symlink("/usr/lib/mono/mono", m.join("root/usr/bin/mono")).unwrap();
+    symlink("1", apps.join("mono/current")).unwrap();
+    let m = apps.join("monout/1");
+    write(&m.join("manifest.toml"), "format = 2\nname = \"monout\"\nprogram = \"root/usr/bin/monout\"\n");
+    symlink("../../..", m.join("root/usr/bin/up")).unwrap();
+    symlink("up/manifest.toml", m.join("root/usr/bin/monout")).unwrap();
+    symlink("1", apps.join("monout/current")).unwrap();
+
+    let roots = Roots { bin, apps: apps.clone(), path: String::new(), steam: None, wine: None };
+    let s = scan(&roots, &exe);
+    let exec = |id: &str| s.index.by_address(&format!("programm/{id}")).map(|e| e.exec.clone());
+    assert_eq!(exec("discord").unwrap(), ["/bin/bitsrun", "--exec", "/usr/bin/discord", "discord"], "the link's path, the view follows it: {:?}", s.notes);
+    assert_eq!(s.index.by_address("programm/discord").unwrap().name, "discord");
+    assert_eq!(exec("rel").unwrap(), ["/bin/bitsrun", "--exec", "/usr/bin/rel", "rel"], "{:?}", s.notes);
+    assert_eq!(exec("chain").unwrap(), ["/bin/bitsrun", "--exec", "/usr/bin/chain", "chain"], "{:?}", s.notes);
+    assert_eq!(exec("mono").unwrap(), ["/bin/bitsrun", "mono"], "{:?}", s.notes);
+    for id in ["out", "hostsh", "loop", "dangling", "plain", "trylink", "monout"] {
+        assert!(exec(id).is_none(), "{id} is left out: {:?}", s.notes);
+    }
+    let notes = s.notes.join("\n");
+    let note = |file: &str, says: &str| assert!(s.notes.iter().any(|n| n.contains(file) && n.contains(says)), "{file}: {says}\n{notes}");
+    note("out.desktop", "left out: out links out of the package (to ../../../../../bin/sh)");
+    note("hostsh.desktop", "left out: /usr/bin/hostsh is not in the package");
+    note("loop.desktop", "left out: loop is a link loop (more than 40 links)");
+    note("dangling.desktop", "left out: dangling is not in the package");
+    note("plain.desktop", "left out: plain is no executable file in the package");
+    note("trylink.desktop", "left out: TryExec trylink is not in the package");
+    note("monout/current", "left out: program root/usr/bin/monout links out of the package (to ../../..)");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_manifest_that_is_no_text_names_no_program_and_is_reported() {
+    let c = crate::report::tests::capture();
+    let d = scratch("manifest-bytes");
+    let m = d.join("manifest.toml");
+    std::fs::write(&m, [b'p', 0xff, 0xfe]).unwrap();
+    assert_eq!(manifest_program(&m), None, "as before: no program");
+    assert_eq!(manifest_program(&d.join("none.toml")), None);
+    let said = crate::report::tests::lines(&c);
+    assert_eq!(said.len(), 1, "only the unreadable one: {said:?}");
+    assert!(said[0].starts_with("bitscomp file.read_failed path=") && said[0].contains("manifest.toml"), "{said:?}");
+    let _ = std::fs::remove_dir_all(&d);
 }

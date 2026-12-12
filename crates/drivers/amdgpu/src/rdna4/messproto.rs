@@ -20,6 +20,7 @@
 //! | `BLICK` | a look that only reads: `BLICK <look> nach=<stage> START` on the disk before it reads, then its lines |
 //! | `LOG` | the kernel's own log lines of the run |
 //! | `WEITER`, `STOPP` | the stop rule's decision after a stage |
+//! | `OBEN` | wave 47: the start at boot's last step after the chain, line by line (runtime, job rungs, proof, node, flip) |
 //! | `ENDE` | the last line |
 
 use super::chainseq::{self, Chosen, Verdict};
@@ -142,7 +143,7 @@ pub fn first_read(trail: &[Access], byte: u32) -> Option<Option<u32>> {
 /// what decides its lines (`chainseq::rules`, with what this boot chose).
 pub fn rules(section: &str, s: &Session, vram_bytes: u64) -> Vec<String> {
     let told = s.nb.gart.as_ref().map(super::gcstage::Told::of);
-    let chosen = Chosen { l: s.layout.as_ref(), taken: s.bump.as_ref(), told: told.as_ref(), irq: &[], mes: s.mes.kiq, sdma: s.sdma.bound };
+    let chosen = Chosen { l: s.layout.as_ref(), taken: s.bump.as_ref(), told: told.as_ref(), irq: &[], mes: s.mes.kiq, sdma: s.sdma.bound, doorbells: s.late.doorbells };
     let rules = match chainseq::rules(section, vram_bytes, chosen) {
         Ok(r) => r,
         Err(why) => return alloc::vec![format!("REGELN {section} none why={why}")],
@@ -163,6 +164,7 @@ pub fn rules(section: &str, s: &Session, vram_bytes: u64) -> Vec<String> {
                 Rule::BindBothBefore { .. } => format!("REGELN {section} bind-both-before {names}"),
                 Rule::BindMesBefore { .. } => format!("REGELN {section} bind-mes-before {names}"),
                 Rule::Untraced { byte, .. } => format!("REGELN {section} untraced {names} byte={byte:#x}"),
+                Rule::Update { mask, set, .. } => format!("REGELN {section} update {names} mask={mask:#x} set={set:#x}"),
                 Rule::PairPoll(p) => format!("REGELN {section} pair-poll {names} max={} first_is={:#x}:{:#x} second_is={:#x}:{:#x}", p.max, p.first_is.0, p.first_is.1, p.second_is.0, p.second_is.1),
             }
         })
@@ -215,13 +217,8 @@ pub fn lines(key: &str, who: &str, text: &str) -> String {
 
 /// The protocol's head: what the run is, the rules it follows, the facts of the machine.
 pub fn head(f: &Facts, build: &str, levels: &str) -> String {
-    let order: Vec<&str> = super::messung::RUN.iter().map(|s| s.name()).collect();
-    let mut h = String::new();
-    h.push_str("## BitsOS: Messprotokoll der Grafikkarte RX 9070 XT (gpu-messung)\n");
-    h.push_str(&format!("KOPF format={}\nKOPF kernel={build}\nKOPF karte={} {:04x}:{:04x} rev {:#04x}\n", super::messung::FORMAT, f.key, f.vendor, f.device, f.revision));
-    h.push_str(&format!("KOPF loglevel={levels}\nKOPF stufen={}\nKOPF grenze_s={}\nKOPF aus_nach_s={}\n", order.join(","), super::messung::LIMIT_US / 1_000_000, super::messung::OFF_IN_S));
-    h.push_str(&format!("KOPF stapel_budget={}\n", super::fakemodel::STAGE_STACK));
-    h.push_str(&format!("KOPF ausfuehrung={}\n", f.rev_id.map_or(String::from("ungelesen"), |r| format!("{r}"))));
+    let mut h = String::from("## BitsOS: Messprotokoll der Grafikkarte RX 9070 XT (gpu-messung)\n");
+    h.push_str(&kopf(f, build, levels));
     h.push_str("## Was die Messung tut\n");
     for l in RULES {
         h.push_str("REGEL ");
@@ -229,6 +226,30 @@ pub fn head(f: &Facts, build: &str, levels: &str) -> String {
         h.push('\n');
     }
     h
+}
+
+/// The head's facts (`KOPF` lines): the measurement's and the start at boot's (`bootrec`).
+pub fn kopf(f: &Facts, build: &str, levels: &str) -> String {
+    let order: Vec<&str> = super::messung::RUN.iter().map(|s| s.name()).collect();
+    let mut h = format!("KOPF format={}\nKOPF kernel={build}\nKOPF karte={} {:04x}:{:04x} rev {:#04x}\n", super::messung::FORMAT, f.key, f.vendor, f.device, f.revision);
+    h.push_str(&format!("KOPF loglevel={levels}\nKOPF stufen={}\nKOPF grenze_s={}\nKOPF aus_nach_s={}\n", order.join(","), super::messung::LIMIT_US / 1_000_000, super::messung::OFF_IN_S));
+    h.push_str(&format!("KOPF stapel_budget={}\n", super::fakemodel::STAGE_STACK));
+    h.push_str(&format!("KOPF ausfuehrung={}\n", f.rev_id.map_or(String::from("ungelesen"), |r| format!("{r}"))));
+    h
+}
+
+/// The stop rule's line for a stage that passed (`WEITER`): `answers` of the card were not the trace's.
+pub fn go_line(stage: &str, answers: usize) -> String {
+    if answers == 0 {
+        format!("WEITER {stage} gleich wie Linux\n")
+    } else {
+        format!("WEITER {stage} {answers} Antworten der Karte sind nicht die der Mitschrift; die Stufe selbst ist gleich wie Linux\n")
+    }
+}
+
+/// The stop rule's line for a stop (`STOPP`): plain German, then the detail.
+pub fn stop_line(stage: &str, plain: &str, detail: &str) -> String {
+    format!("STOPP {stage} {plain} | {detail}\n")
 }
 
 /// The head's rules, in plain German.

@@ -200,9 +200,14 @@ pub struct Facts {
     pub config_bytes: u64,
     pub bootinfo_bytes: u64,
     pub secrets_blanked: u32,
+    /// R-4: the checks of the copied image (its read-only part) and initramfs against the hashes the kernel
+    /// before staged (`None`: it handed on none, as at a firmware start).
+    pub copy_image: Option<crate::copycheck::Verdict>,
+    pub copy_initrd: Option<crate::copycheck::Verdict>,
 }
 
-/// FNV-1a 64 of a physical range, read in pieces (smaller ones when memory is short; `None` without any).
+/// FNV-1a 64 of a physical range, read in pieces (smaller ones when memory is short; `None` without any, or for
+/// a range hal refuses).
 pub fn fnv_phys(phys: u64, len: u64) -> Option<u64> {
     let mut h = Fnv::new();
     let mut buf = alloc::vec::Vec::new();
@@ -218,7 +223,9 @@ pub fn fnv_phys(phys: u64, len: u64) -> Option<u64> {
     let mut off = 0;
     while off < len {
         let n = (len - off).min(buf.len() as u64) as usize;
-        hal::kexec_stub::read_phys(phys + off, &mut buf[..n]);
+        if !hal::kexec_stub::read_phys(phys + off, &mut buf[..n]) {
+            return None;
+        }
         h.update(&buf[..n]);
         off += n as u64;
     }
@@ -232,17 +239,27 @@ fn collect() -> Option<Facts> {
     // The hash only while the module is readable (`module_readable`; collect runs in an initcall, before the
     // release, so in practice always).
     let readable = initrd.filter(module_readable);
+    let note = crate::crash::note_from_last(crate::copycheck::TAG).and_then(|b| crate::copycheck::CopyNote::parse(&b));
+    // The lean stick kernel skips hashing the initramfs at every boot for one log line (desk 24.10.), but not
+    // when the kernel before asks for the copy check (only after a Reload).
+    let (hash, copy_initrd) =
+        crate::copycheck::hash_and_judge(note.as_ref().map(|n| &n.initrd), readable.map(|m| (m.phys, m.size)), !cfg!(bitsos_no_ktests));
+    // The image's read-only part, as long as the kernel before staged it, at most this image's size.
+    let image = note.as_ref().map(|n| n.image);
+    let image_region = bi.kernel_image().zip(image).map(|(k, w)| (k.phys_base, w.bytes.min(k.phys_size)));
+    let (_, copy_image) = crate::copycheck::hash_and_judge(image.as_ref(), image_region, false);
     Some(Facts {
         counter: bi.reload().map(|r| r.counter).unwrap_or(0),
         tsc_hz_handed: tsc.calibrated_hz,
         tsc_calibrated_at_reload: tsc.calibrated_at_reload,
         initrd_phys: initrd.map(|m| m.phys).unwrap_or(0),
         initrd_bytes: initrd.map(|m| m.size).unwrap_or(0),
-        // The lean stick kernel skips hashing ~60 MB at every boot for one log line (desk 24.10.).
-        initrd_fnv: if cfg!(bitsos_no_ktests) { 0 } else { readable.and_then(|m| fnv_phys(m.phys, m.size)).unwrap_or(0) },
+        initrd_fnv: hash.unwrap_or(0),
         config_bytes: bi.config().map(|c| c.len() as u64).unwrap_or(0),
         bootinfo_bytes: bi.total_size() as u64,
         secrets_blanked: secrets_blanked(),
+        copy_image,
+        copy_initrd,
     })
 }
 
@@ -271,6 +288,76 @@ fn handover_event() -> Result<(), &'static str> {
         bootinfo_bytes = f.bootinfo_bytes,
         secrets_blanked = f.secrets_blanked
     );
+    copy_event(&f);
+    if crate::copycheck::start(&f) == crate::copycheck::Start::Halt {
+        halt_wrong_image(&f);
+    }
     Ok(())
+}
+
+/// R-5 (Georg 05.12.): this kernel's own code is known to be wrong, so it stops before the device level. It runs
+/// inside `kexec.handover`, a Subsys initcall: no initcall has the Device level, the Service ones (`ext4.data`
+/// mounts /data, `fat.stick`, `crash.disk`) come after Subsys, and the kernel binds the PCI drivers (the NVMe and
+/// xHCI disks, the Samsung guard's) only after every level (ktest `rb.reload.halt_order`, host test
+/// `the_kernel_binds_its_drivers_after_the_init_levels`). R-7: it ends like every stop, by `panic=` and
+/// `panic_delay=` (`crash::action`). R-6: the watchdog chip that ran through the jump is served since
+/// `fch-wdt.early` (Subsys, before this initcall: ktest `rb.wdt.early_order`) and counts on the stop's grace from
+/// here, so it restarts the machine also when this code does not. R-8: the record in the crash page
+/// (`crash::halt::Record`). Interrupts go off before the other CPUs stop, as on the panic path: an interrupt after
+/// the NMIs could enter the scheduler and wait for a lock or a TLB answer from a stopped CPU, and the reset would
+/// never come.
+fn halt_wrong_image(f: &Facts) -> ! {
+    use crate::crash::{self, halt};
+    let reload = f.counter;
+    let action = crash::action();
+    // The record's lines allocate: built before the other CPUs stop (a stopped CPU may hold the heap's lock).
+    let mut rec = halt::Record::open();
+    for l in halt::lines(reload, &[("image", f.copy_image), ("initrd", f.copy_initrd)]) {
+        rec.line(&l);
+    }
+    let watchdog = rec.watchdog(action);
+    // The journal stays English like every log line; the text console speaks German like its other lines.
+    let (then, dann) = halt::then(action, watchdog);
+    klog::event!(Error, "kexec", "reload.halted", reload = reload;
+        "this kernel's own code is not what the kernel before staged. No disk is bound, /data is not mounted; {then}.");
+    // klogd draws the console's log lines; drawn first, `reload.copy_differs` and `reload.halted` stand above.
+    klog::drain_deferred(usize::MAX);
+    // The boot picture would hide the text console; the sentence goes there in clear, whatever `console_log=`
+    // says. No newline after it: it stays the open line, so a log line klogd draws late still lands above it.
+    console::bootscreen::fallback("reload.halted", &alloc::format!(
+        "\nReload {reload}: Der neue Kernel ist nicht so angekommen, wie der alte ihn bereitgelegt hat. Keine Platte eingebunden, /data nicht eingehängt; {dann}."));
+    klog::drain_deferred(usize::MAX);
+    hal::cpu::disable_interrupts();
+    // Nothing else of this code runs meanwhile; after the drain, since a stopped CPU may hold the log's locks.
+    crash::stop_others();
+    rec.commit();
+    crash::finish(action)
+}
+
+/// R-4: whether the stub copied the image and the initramfs exactly, one line each (after a Reload only).
+fn copy_event(f: &Facts) {
+    if f.copy_image.is_none() && f.copy_initrd.is_none() {
+        if f.counter > 0 {
+            klog::event!(Warn, "kexec", "reload.copy_unchecked", reload = f.counter;
+                "the kernel before handed on no hashes of what it staged (no crash page, or an older kernel): the copy is not checked");
+        }
+        return;
+    }
+    copy_line(f.counter, "image", f.copy_image);
+    copy_line(f.counter, "initrd", f.copy_initrd);
+}
+
+fn copy_line(reload: u32, what: &'static str, v: Option<crate::copycheck::Verdict>) {
+    use crate::copycheck::Verdict;
+    match v {
+        None => {}
+        Some(Verdict::NotCopied) => klog::event!(Info, "kexec", "reload.copy_checked", reload = reload, what = what, kept = true; "nothing of it was copied"),
+        Some(Verdict::Same { bytes, fnv }) => klog::event!(Info, "kexec", "reload.copy_checked", reload = reload, what = what, bytes = bytes, fnv = klog::Hex(fnv);
+            "the stub copied exactly the bytes staged"),
+        Some(Verdict::Unreadable) => klog::event!(Warn, "kexec", "reload.copy_unchecked", reload = reload, what = what; "it could not be hashed here: the copy is not checked"),
+        Some(Verdict::Differs { want_bytes, want_fnv, got_bytes, got_fnv }) => klog::event!(Error, "kexec", "reload.copy_differs", reload = reload, what = what,
+            want_bytes = want_bytes, want_fnv = klog::Hex(want_fnv), got_bytes = got_bytes, got_fnv = klog::Hex(got_fnv);
+            "what this kernel got is not what the kernel before staged: the copy in the jump went wrong"),
+    }
 }
 kreg::initcall!(kreg::Level::Subsys, "kexec.handover", handover_event);

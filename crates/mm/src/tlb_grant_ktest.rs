@@ -1,14 +1,14 @@
-//! ktests of MM-tlb2 (YT-4a CR 7: the TLB shootdown IPI storm during Cobalt's 1080p playback): a write fault
+//! ktests of MM-tlb2 (YT-4a CR 7: the TLB shootdown IPI storm during a video player's 1080p playback): a write fault
 //! that only widens rights (fbdev deferred io's dirty mark, copy-on-write reuse) takes no shootdown round, a
 //! CPU with the old read-only translation recovers through one spurious fault; one munmap or madvise of a
-//! Cobalt-sized buffer is one round; and `mm.tlb.cobalt` runs Cobalt's pattern (decoder threads that mmap,
+//! decoder-sized buffer is one round; and `mm.tlb.playback` runs a video player's pattern (decoder threads that mmap,
 //! fill, madvise and munmap 2-8 MB buffers at 60 Hz on their own CPUs, a renderer writing a deferred-io frame
 //! buffer that is write-protected every frame) and reports rounds and IPIs per second. Rounds are counted per
 //! space (`tlb::generation`), so other programs' shootdowns do not disturb the counts.
 
 use crate::device::{Aperture, DeviceMap, DeviceOps, DevicePage};
 use crate::dma::{DmaBuffer, DmaCache, DmaConstraints};
-use crate::linux::{madv, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED};
+use crate::linux::{madv, MmapArgs, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED};
 use crate::tlb_ktest::{ap_activate, aps, frame_errors, on, ap_read_in, ap_write_in, FAULT, PF_P, PF_W, PROBE_ROOT, WRITE_VAL};
 use crate::{AddressSpace, Fill};
 use alloc::format;
@@ -95,7 +95,7 @@ fn fb(a: &AddressSpace, want: u64) -> Result<Option<Fb>, String> {
     };
     let dev = Arc::new(DirtyDev::new(pages));
     let map = DeviceMap::new(dev.clone(), alloc::vec![Aperture::Ram(buf.clone())]).map_err(e)?;
-    let base = a.sys_mmap_device(0, pages * P, RW, MAP_SHARED, 0, &f, &map).map_err(e)?;
+    let base = a.sys_mmap_device(MmapArgs { addr: 0, len: pages * P, prot: RW, flags: MAP_SHARED, off: 0 }, &f, &map).map_err(e)?;
     Ok(Some(Fb { dev, map, base, pages, _buf: buf }))
 }
 
@@ -312,7 +312,7 @@ fn gather() -> TestResult {
 }
 ktest!("mm.tlb.gather", Safe, gather);
 
-/// What the Cobalt-like threads did.
+/// What the player-like threads did.
 #[derive(Default)]
 struct Work {
     cycles: AtomicU64,
@@ -385,10 +385,10 @@ fn resched_sent() -> u64 {
     klog::metrics::snapshot().find(|(n, _)| *n == "sched.resched_ipis_sent").map_or(0, |(_, v)| v)
 }
 
-/// Cobalt's playback pattern for 2 s; rounds, IPIs and shootdown interrupts per second go to `ktest.tlb_cobalt`.
+/// A video player's playback pattern for 2 s; rounds, IPIs and shootdown interrupts per second go to `ktest.tlb_playback`.
 /// Every round is one of: a write-protect per frame, a madvise and a munmap per decoder cycle (tables freed with
 /// the munmap ride on its round). The grants of the renderer's write faults must not add any.
-fn cobalt() -> TestResult {
+fn playback() -> TestResult {
     const RUN_NS: u64 = 2 * SEC;
     let cpus: Vec<usize> = (0..hal::percpu::cpu_count()).filter(|&c| hal::smp::is_online(c)).collect();
     if cpus.len() < 2 {
@@ -409,7 +409,7 @@ fn cobalt() -> TestResult {
     for (k, &c) in cpus.iter().rev().take(decoders + 1).enumerate() {
         let (a, f, w, errs) = (a.clone(), f.clone(), w.clone(), errs.clone());
         let o = sched::SpawnOpts { cpu: Some(c), pin: true, ..sched::SpawnOpts::default() };
-        let h = sched::spawn_with("mm-tlb-cobalt", sched::Class::Normal, o, move || {
+        let h = sched::spawn_with("mm-tlb-playback", sched::Class::Normal, o, move || {
             let r = if k == 0 { renderer(&a, &f, until, &w) } else { decoder(&a, k as u64, until, &w) };
             paging::activate(paging::home_root());
             if let Err(x) = r {
@@ -424,7 +424,7 @@ fn cobalt() -> TestResult {
     // MM-13: the decoders' buffers are 2 MiB multiples (huge pages); a DONTNEED of an odd half splits the huge page
     // it cuts, one round each, as Linux's `pmdp_invalidate` (other spaces' splits may be counted too: more slack).
     let splits = crate::thp::SPLIT_PMD.get() - splits0;
-    kassert!(joined, "a Cobalt-like thread did not finish within 60 s");
+    kassert!(joined, "a player-like thread did not finish within 60 s");
     if let Some(x) = errs.lock().first().cloned() {
         return Err(x);
     }
@@ -432,13 +432,13 @@ fn cobalt() -> TestResult {
     let ms = ((t1 - t0) / 1_000_000).max(1);
     let per_s = |n: u64| n * 1000 / ms;
     let rounds = g1 - g0;
-    klog::event!(Info, "mm", "ktest.tlb_cobalt", cpus = cpus.len(), decoders = decoders, fb_pages = f.pages, ms = ms, cycles = cycles, frames = frames,
+    klog::event!(Info, "mm", "ktest.tlb_playback", cpus = cpus.len(), decoders = decoders, fb_pages = f.pages, ms = ms, cycles = cycles, frames = frames,
         stores = stores, rounds = rounds, rounds_per_s = per_s(rounds), ipis_per_s = per_s(s1.ipis - s0.ipis), irqs_per_s = per_s(s1.irqs - s0.irqs),
         irqs_per_cpu_s = per_s(s1.irqs - s0.irqs) / cpus.len() as u64, grants = s1.grants - s0.grants, full_flushes = s1.full_flushes - s0.full_flushes,
         page_flushes = s1.page_flushes - s0.page_flushes, lazy_leaves = s1.lazy_leaves - s0.lazy_leaves, lazy_skips = s1.lazy_skips - s0.lazy_skips,
         lazy_catchups = s1.lazy_catchups - s0.lazy_catchups, kernel = s1.kernel - s0.kernel,
         resched_ipis_per_s = per_s(r1 - r0), fills = fills, resched = r1 - r0, thp_splits = splits;
-        "Cobalt-like playback: decoder buffers 2-8 MB at 60 Hz, a deferred-io frame buffer written every frame");
+        "player-like playback: decoder buffers 2-8 MB at 60 Hz, a deferred-io frame buffer written every frame");
     drop(f);
     drop(a);
     kassert!(frames >= 2 && cycles >= 2, "too little happened: {frames} frames, {cycles} decoder cycles");
@@ -457,4 +457,4 @@ fn cobalt() -> TestResult {
     Ok(())
 }
 // Only with the desktop stopped: it compares all user frames of the machine, and a running desktop moves them too (4.11., W30 round).
-ktest!("mm.tlb.cobalt", Screen, cobalt);
+ktest!("mm.tlb.playback", Screen, playback);

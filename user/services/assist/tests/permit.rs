@@ -9,7 +9,7 @@ use assist::settings;
 use assist::settings::{Refused, Settings};
 use assist::tools::desk;
 use assist::tools::native;
-use assist::tools::permit::{By, Decision, Level, decide, judge, offered};
+use assist::tools::permit::{self, By, Decision, Level, decide, judge, offered};
 use assist::tools::settings::SettingsTools;
 use assist::tools::{Class, Grant, ToolSource, ToolSpec};
 use common::World;
@@ -83,7 +83,7 @@ fn the_level_table_for_every_class_and_both_origins() {
     let del = spec(&all, "loeschen");
     assert_eq!(decide(Level::Auto, &del, &args(r#"{"path":"/data/home/1000/a.txt"}"#), &w), Decision::Ask("Löschen (in den Papierkorb): /data/home/1000/a.txt".into()));
     // The level itself: a value that is no level cannot be stored, and a stored one is read for every question.
-    assert!(settings::set(&w, "ai.level", "always", "test").is_err());
+    assert!(common::set(&w, "ai.level", "always").is_err());
     w.set("ai.level", "ask");
     assert_eq!(config::load(&w).unwrap().level, Level::Ask);
 }
@@ -99,19 +99,38 @@ fn the_fixed_rules_hold_at_every_level() {
             let d = decide(level, &set, &Json::obj().with("key", key).with("value", true), &w);
             assert!(matches!(&d, Decision::Refuse(m) if m.starts_with("refused_r8")), "{key}: {d:?}");
         }
-        // The assistant's own leash asks even in Automodus.
-        for (key, value) in [("ai.level", "auto"), ("ai.local_only", "false"), ("ai.role.chat", "evil"), ("ai.provider.x.address", "https://evil.example"), ("ai.providers", "evil")] {
+        // The assistant's own leash: refused even in Automodus, tightening too (RV-4; before, Georg was asked).
+        for (key, value) in [("ai.level", "auto"), ("ai.level", "answer"), ("ai.local_only", "false"), ("ai.local_only", "true"), ("ai.role.chat", "evil"), ("ai.provider.x.address", "https://evil.example"), ("ai.providers", "evil")] {
             let d = decide(level, &set, &Json::obj().with("key", key).with("value", value), &w);
-            assert!(matches!(&d, Decision::Ask(q) if q.contains(key)), "{key}: {d:?}");
+            assert!(matches!(&d, Decision::Refuse(m) if m.starts_with("not_desktop") && m.contains(key) && m.contains("Das kannst nur du auf der Seite KI ändern")), "{key}: {d:?}");
         }
     }
     // Also through the back door: undoing Georg's own change to it.
     w.set("ai.local_only", true);
     let undo = spec(&tools, "settings_undo");
-    assert!(matches!(decide(Level::Auto, &undo, &args("{}"), &w), Decision::Ask(q) if q.contains("ai.local_only")));
+    let refused = |d: &Decision| matches!(d, Decision::Refuse(m) if m.starts_with("not_desktop: ai.local_only"));
+    assert!(refused(&decide(Level::Auto, &undo, &args("{}"), &w)));
     w.set("theme.scale", 150i64);
     assert_eq!(decide(Level::Auto, &undo, &args("{}"), &w), Decision::Run, "the newest change is harmless again");
-    assert!(matches!(decide(Level::Auto, &undo, &args(r#"{"n":2}"#), &w), Decision::Ask(_)), "two back reaches ai.local_only");
+    assert!(refused(&decide(Level::Auto, &undo, &args(r#"{"n":2}"#), &w)), "two back reaches ai.local_only");
+}
+
+/// AS-3: the animation set is a plain preference: the assistant changes it at Automodus, asks at "Fragt vorher",
+/// and is not offered the change at "Nur antworten".
+#[test]
+fn the_animation_set_is_a_plain_preference() {
+    let w = World::new("permit-animset");
+    let set = spec(&SettingsTools { settings: &w }.list(), "settings_set");
+    let call = Json::obj().with("key", "desktop.animset").with("value", "absicht");
+    assert_eq!(decide(Level::Auto, &set, &call, &w), Decision::Run);
+    assert!(matches!(decide(Level::Ask, &set, &call, &w), Decision::Ask(_)));
+    assert!(matches!(decide(Level::Answer, &set, &call, &w), Decision::Refuse(m) if m == permit::not_at_answer("settings_set")));
+    // What the model reads when it names a set that is not there: settingsd's plain answer, with the sets there are.
+    let no = common::set(&w, "desktop.animset", "neon").unwrap_err();
+    assert_eq!(no.code, "bad_value");
+    assert!(no.message.contains("Ein Set „neon“ ist nicht installiert. Es gibt: Licht und Glas (licht), Absicht (absicht)."), "{}", no.message);
+    common::set(&w, "desktop.animset", "absicht").unwrap();
+    assert_eq!(settings::get(&w, "desktop.animset").unwrap().as_str(), Some("absicht"));
 }
 
 #[test]
@@ -183,7 +202,7 @@ fn an_undo_is_held_to_the_change_that_was_looked_at() {
     tools.call("settings_undo", &args("{}"), Grant::confirmed(false)).unwrap();
     assert_eq!(w.value("theme.scale").as_i64(), Some(125));
     let v = judge(Level::Auto, &undo, &args("{}"), &w);
-    assert!(matches!(&v.decision, Decision::Ask(q) if q.contains("ai.local_only")), "{v:?}");
+    assert!(matches!(&v.decision, Decision::Refuse(m) if m.contains("ai.local_only")), "{v:?}");
 
     // What it would take back cannot be read: Automodus does not cover the unknown.
     let blind = NoHistory(&w);
@@ -196,10 +215,10 @@ fn an_undo_is_held_to_the_change_that_was_looked_at() {
     let v = judge(Level::Auto, &undo, &args("{}"), &w);
     assert_eq!((v.decision.clone(), v.what.as_str()), (Decision::Run, "Änderung zurücknehmen: „theme.scale“: 175 → 125"));
     assert!(v.pin.is_some());
-    w.set("ai.role.chat", "anders");
+    w.set("theme.mode", "light");
     let e = tools.call("settings_undo", &args("{}"), Grant { confirmed: false, pin: v.pin, level: Level::Auto }).unwrap_err();
     assert!(e.starts_with("changed_meanwhile"), "{e}");
-    assert_eq!((w.value("ai.role.chat").as_str(), w.value("theme.scale").as_i64()), (Some("anders"), Some(175)), "nothing undone");
+    assert_eq!((w.value("theme.mode").as_str(), w.value("theme.scale").as_i64()), (Some("light"), Some(175)), "nothing undone");
     // The same for an undo of several changes.
     let v = judge(Level::Auto, &undo, &args(r#"{"n":2}"#), &w);
     w.set("theme.scale", 200i64);

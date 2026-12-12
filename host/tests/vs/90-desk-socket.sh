@@ -7,9 +7,17 @@
 # nothing changed by any of them; root's confirmed restore brings the file back (a before-restore snapshot first);
 # another uid (1001, BusyBox chpst) is refused before anything is looked at; every restore and refusal is in the
 # kernel log. desk_socket_check.py has every check. Ports: lane range + 90. Afterwards on the host: fsck.fat -n clean.
+# proves: bitssnap's desktop socket answers uid 1000's reads, refuses unconfirmed or foreign restores, and restores only on root's confirmed request, every step in the log
+# run: fullrun
+# vcpus: 2
+# mem: 4G
 set -eu
 export LC_ALL=C
 cd "${BITSOS_ROOT:-$(git rev-parse --show-toplevel)}"
+# shellcheck source=host/tests/lib-wait.bash
+. host/tests/lib-wait.bash
+# shellcheck source=host/tests/lib/mcp.bash
+. host/tests/lib/mcp.bash
 RUN_DIR="${BITSOS_RUN_DIR:-target/xtask/runs/vs-90-desk-socket}"
 mkdir -p "$RUN_DIR"
 RUN_DIR="$(realpath "$RUN_DIR")"
@@ -37,7 +45,7 @@ stop_qemu() {
 }
 trap stop_qemu EXIT
 
-cargo xtask image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64" > "$RUN_DIR/image.out" 2>&1 \
+mcp_image --name "$NAME" --config-extra "token=$TOKEN;mcp_port=8765;loglevel=info;nvme_write=off;data_img_mb=64" > "$RUN_DIR/image.out" 2>&1 \
     || { tail -20 "$RUN_DIR/image.out"; fail "cargo xtask image"; }
 ESP="target/xtask/esp-$NAME"
 CONTENT=$(du -sb "$ESP" | cut -f1)
@@ -54,8 +62,7 @@ cargo xtask qemu --name "$NAME" --net igb --mem 4096 --hostfwd "$FWD:8765" --tim
     -- -machine i8042=off -device qemu-xhci,id=xb -device usb-kbd,bus=xb.0,port=1,id=kbd1 -qmp "unix:$SOCK,server=on,wait=off" \
     > "$RUN_DIR/qemu.out" 2>&1 &
 QPID=$!
-for _ in $(seq 100); do [ -S "$SOCK" ] && break; sleep 0.1; done
-[ -S "$SOCK" ] || { cat "$RUN_DIR/qemu.out"; fail "QEMU did not start"; }
+wait_qmp_socket "$SOCK" "$QPID" || { cat "$RUN_DIR/qemu.out"; fail "QEMU did not start"; }
 python3 -I "$HERE/desk_socket_check.py" "$FWD" "$TOKEN" "$LOG" "$SOCK"
 stop_qemu
 if grep -a "PANIC\|lock.violation" "$LOG"; then fail "a failure line in the log"; fi

@@ -1,4 +1,4 @@
-//! In-kernel tests of MC-push over the kernel loopback (a server of the test's own, the kernel's real tool list)
+//! In-kernel tests of MC-push through the kernel's call machinery (`testclient`, the kernel's real tool list)
 //! with the files served by a small HTTP server thread on 127.0.0.1, the way `host/mcp/push.mjs` works:
 //! - `mc.push.tmpfs` (Safe, rerunnable, only /tmp): fetch into a staging tree (parents:true), `manifest` hashes
 //!   equal to SHA-256 of the served bytes, `move_tree` over a package tree with a removal, the second run
@@ -10,7 +10,7 @@
 //!   move_tree takes out of it (root, 0755); the home itself never moved away.
 
 use crate::sha256::{Sha256, hex};
-use crate::testclient::{Client, with_server};
+use crate::testclient::{Client, with_tools};
 use crate::tools::install_ktests::Http;
 use crate::{Json, TOOLS};
 use alloc::format;
@@ -19,8 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use ktest::{TestResult, kassert, ktest};
 
-/// MCP and HTTP servers of these tests (the next ones of 16 when taken); MC range 25000-25499.
-const PORT: u16 = 25330;
+/// The HTTP server of these tests (the next one of 16 when taken); MC range 25000-25499.
 const HTTP_PORT: u16 = 25350;
 
 fn sha(d: &[u8]) -> String {
@@ -81,7 +80,7 @@ fn push_tmpfs() -> TestResult {
     }
     let (big, small) = (body(700_001, 3), body(5, 9));
     let http = Http::start_on(HTTP_PORT, vec![(String::from("/p/big"), big.clone()), (String::from("/p/small"), small.clone())])?;
-    let r = with_server(PORT, TOOLS.entries(), |c| push_flow(c, &http, stage, pkg, &big, &small));
+    let r = with_tools(TOOLS.entries(), |c| push_flow(c, &http, stage, pkg, &big, &small));
     drop(http);
     let _ = ns.remove_tree("/tmp/mcpush-k");
     sched::reap();
@@ -196,7 +195,7 @@ fn push_stick() -> TestResult {
     let sys_before = ns.list_dir("/boot/BITSOS2/SYS").map_err(|e| format!("SYS: {e}"))?.len();
     let (big, small) = (body(1_300_007, 5), body(17, 1));
     let http = Http::start_on(HTTP_PORT, vec![(String::from("/p/big"), big.clone()), (String::from("/p/small"), small.clone())])?;
-    let r = with_server(PORT, TOOLS.entries(), |c| {
+    let r = with_tools(TOOLS.entries(), |c| {
         push_flow(c, &http, stage, pkg, &big, &small)?;
         kassert!(ns.read_file(&format!("{pkg}/lib/big.bin"), 4 << 20).ok().as_deref() == Some(&big[..]), "big.bin differs on the stick");
         // The stick rule: SYS, CONFIG.TXT, STICK.ID, outside BITSOS2, by any spelling.

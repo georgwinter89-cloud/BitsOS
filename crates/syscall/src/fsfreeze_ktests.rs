@@ -21,6 +21,20 @@ const STATE: &str = "/run/bitsos/data-state";
 /// The /data thread waits up to 120 s for the stick; a missing line means a boot without that thread.
 const DATA_WAIT_NS: u64 = 150_000_000_000;
 
+/// /data when it is ext4, after waiting while its state line says it is still coming (FS-8c mounts it in the
+/// background after boot).
+pub(crate) fn ext4_data(ns: &vfs::MountNs) -> Option<alloc::sync::Arc<vfs::Dentry>> {
+    let start = time::now_ns();
+    while time::now_ns().saturating_sub(start) < DATA_WAIT_NS {
+        let st = ns.read_file(STATE, 256).unwrap_or_default();
+        if !(st.is_empty() || st.starts_with(b"waiting") || st.starts_with(b"creating")) {
+            break;
+        }
+        sched::sleep_ns(100_000_000);
+    }
+    ns.lookup("/data").ok().filter(|d| vfs::statfs::of(&d.sb, false).is_ok_and(|s| s.ftype == 0xEF53))
+}
+
 ktest!("ab.fsfreeze", Run("vs/30-snapshots"), fsfreeze);
 fn fsfreeze() -> TestResult {
     let ns = vfs::root_ns();
@@ -38,19 +52,9 @@ fn fsfreeze() -> TestResult {
         let nfd = root.p.fds.install(vfs::OpenFile::new(null, vfs::OpenFlags { read: true, ..Default::default() })).map_err(|e| format!("{e}"))? as u64;
         expect("FIFREEZE on a file without a path", root.call(nr::IOCTL, &[nfd, FIFREEZE, 0]), -EOPNOTSUPP)?;
         expect("FITHAW on a file without a path", root.call(nr::IOCTL, &[nfd, FITHAW, 0]), -EINVAL)?;
-        // /data comes up in the background after boot (FS-8c): wait while its state line says it is still coming.
-        let start = time::now_ns();
-        while time::now_ns().saturating_sub(start) < DATA_WAIT_NS {
-            let st = ns.read_file(STATE, 256).unwrap_or_default();
-            if !(st.is_empty() || st.starts_with(b"waiting") || st.starts_with(b"creating")) {
-                break;
-            }
-            sched::sleep_ns(100_000_000);
-        }
-        let ext4 = ns.lookup("/data").ok().filter(|d| vfs::statfs::of(&d.sb, false).is_ok_and(|s| s.ftype == 0xEF53));
-        let Some(_) = ext4 else {
+        if ext4_data(&ns).is_none() {
             return Ok(false);
-        };
+        }
         let data = ns.open_flags(b"/data", O_RDONLY | 0o200000, 0).map_err(|e| format!("/data: {e}"))?;
         let dfd = root.p.fds.install(data).map_err(|e| format!("{e}"))? as u64;
         let frozen = root.call(nr::IOCTL, &[dfd, FIFREEZE, 0]);

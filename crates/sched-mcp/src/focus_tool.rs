@@ -1,7 +1,8 @@
 //! The `sched_focus` MCP tool (owner SC, Safety change; SC-7a, B4): makes a process the program in front, or
-//! grants/revokes the compositor or input grant, so its threads run in the Interactive class. It stands in for
-//! the compositor (bitscomp, WY) until that calls `sched::interactive::set_focus` itself. Without `pid` it only
-//! reports. A pid is a thread group (tgid); 0 with the focus grant clears the focus.
+//! grants/revokes the compositor or input grant, so its threads run in the Interactive class (never 'remote':
+//! MCP's gate gives that one). It stands in for the compositor (bitscomp, WY) until that calls
+//! `sched::interactive::set_focus` itself. Without `pid` it only reports. A pid is a thread group (tgid); 0 with
+//! the focus grant clears the focus.
 
 use alloc::format;
 use alloc::string::String;
@@ -26,7 +27,11 @@ pub fn render(focus: Option<u64>, grants: &[(u64, u8)], did: Option<&str>) -> St
 fn tool(_ctx: &ToolContext, args: &Json) -> ToolResult {
     let bad = |n: &str| ToolError::BadArgument(String::from(n));
     let grant = match args.get("grant").filter(|v| !v.is_null()) {
-        Some(v) => Grant::from_name(v.as_str().ok_or_else(|| bad("grant"))?).ok_or_else(|| bad("grant"))?,
+        Some(v) => match Grant::from_name(v.as_str().ok_or_else(|| bad("grant"))?) {
+            // W67-1: MCP's gate alone gives or ends 'remote', at the hello of the boot's /bin/bitsmcp; never a caller.
+            Some(Grant::Remote) | None => return Err(bad("grant")),
+            Some(g) => g,
+        },
         None => Grant::Focus,
     };
     let revoke = match args.get("revoke").filter(|v| !v.is_null()) {
@@ -93,6 +98,8 @@ fn ktest_focus_tool() -> ktest::TestResult {
         let out = call(r#"{"pid":0}"#).map_err(|e| format!("{e:?}"))?;
         ktest::kassert!(out.contains("focus=none\n") && h.thread().class() == sched::Class::Normal, "{out}");
         ktest::kassert!(matches!(call(r#"{"grant":"x"}"#), Err(ToolError::BadArgument(ref n)) if n == "grant"));
+        let remote = call(&format!(r#"{{"pid":{g},"grant":"remote"}}"#));
+        ktest::kassert!(matches!(remote, Err(ToolError::BadArgument(ref n)) if n == "grant"), "{remote:?}");
         ktest::kassert!(matches!(call(r#"{"pid":-1}"#), Err(ToolError::BadArgument(ref n)) if n == "pid"));
         ktest::kassert!(matches!(call(&format!(r#"{{"pid":{}}}"#, g + (1 << 20))), Err(ToolError::Failed(_))), "a group without threads");
         let out = call("{}").map_err(|e| format!("{e:?}"))?;
@@ -116,5 +123,16 @@ mod tests {
     fn renders_the_report() {
         assert_eq!(render(None, &[], None), "focus=none\ngroup grants\n");
         assert_eq!(render(Some(9), &[(9, 4), (12, 3)], Some("focus 9 (before: 0), threads 2")), "focus 9 (before: 0), threads 2\nfocus=9\ngroup grants\n9 focus\n12 compositor,input\n");
+    }
+
+    /// The 'remote' grant is refused, given or revoked: without the refusal the tool grants it (or ends bitsmcp's
+    /// own) for any pid, past MCP's gate, and the call fails later on the missing process instead.
+    #[test]
+    fn the_remote_grant_is_the_gates_alone() {
+        let ctx = ToolContext { caller: policy::Subject::KERNEL, deadline_ns: u64::MAX };
+        for a in [r#"{"pid":5,"grant":"remote"}"#, r#"{"pid":5,"grant":"remote","revoke":true}"#] {
+            let args = Json::parse(a).expect("valid JSON");
+            assert!(matches!(tool(&ctx, &args), Err(ToolError::BadArgument(ref n)) if n == "grant"), "{a}");
+        }
     }
 }

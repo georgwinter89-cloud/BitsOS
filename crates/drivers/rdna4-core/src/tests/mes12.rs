@@ -33,7 +33,7 @@ fn the_values_mes_v12_0_writes_are_the_traces() {
 }
 
 fn prop() -> Prop {
-    Prop { mqd: 0x2A_9000, ring: 0x2A_A000, ring_bytes: mes12::RING_BYTES, rptr: 0x1740, wptr: 0x1760, eop: 0x2B_2000, doorbell: Pipe::Kiq.doorbell(), high_priority: false }
+    Prop { mqd: 0x2A_9000, ring: 0x2A_A000, ring_bytes: mes12::RING_BYTES, rptr: 0x1740, wptr: 0x1760, eop: 0x2B_2000, doorbell: Pipe::Kiq.doorbell(), high_priority: false, shadow: 0, csa: 0, fence: 0 }
 }
 
 #[test]
@@ -62,6 +62,10 @@ fn the_kernel_queues_mqds_are_gfx_v12_0s() {
     use mqd12::g as gf;
     assert_eq!((g[gf::HQD_CNTL], g[gf::RB_DOORBELL_CONTROL], g[gf::HQD_QUANTUM], g[gf::MQD_CONTROL], g[gf::HQD_ACTIVE]), (0x20F0_080A, 0x4000_0458, 0x0A01, 0x100, 1));
     assert_eq!((g[gf::MQD_BASE_ADDR], g[gf::HQD_BASE], g[gf::HQD_RPTR_ADDR], g[gf::RB_WPTR_POLL_ADDR_LO]), (0x2A_9000, 0x2AA0, 0x1740, 0x1760));
+    assert_eq!((g[gf::SHADOW_BASE_LO], g[gf::FW_WORK_AREA_BASE_LO], g[gf::FENCE_ADDRESS_LO]), (0, 0, 0));
+    let placed = mqd12::gfx(&Prop { shadow: 0x1_2340_0000, csa: 0x5_6000, fence: 0x7_8000, ..p });
+    assert_eq!((placed[gf::SHADOW_BASE_LO], placed[gf::SHADOW_BASE_HI]), (0x2340_0000, 1));
+    assert_eq!((placed[gf::FW_WORK_AREA_BASE_LO], placed[gf::FW_WORK_AREA_BASE_HI], placed[gf::FENCE_ADDRESS_LO], placed[gf::FENCE_ADDRESS_HI]), (0x5_6000, 0, 0x7_8000, 0));
 }
 
 #[test]

@@ -87,9 +87,10 @@ fn accept(t: &mut T, listener: i64) -> Result<i64, String> {
     Ok(fd)
 }
 
-/// The test images are started from memory, so their label names no file.
-const PLAIN: &str = "bitsos:program:1:init:0:0:";
-const APART: &str = "bitsos:program:1:own:0:0:";
+/// The test images are started from memory, so their label names no file; `T` starts them as program 1
+/// (`proc::MCP_PROGRAM`, the id a process of MCP's `run` has).
+const PLAIN: &str = "bitsos:program:2:1:init:0:0:";
+const APART: &str = "bitsos:program:2:1:own:0:0:";
 
 fn peer_label() -> TestResult {
     let path = format!("/tmp/peer-ktest-{}.sock", seq());
@@ -141,6 +142,12 @@ fn peer_label() -> TestResult {
             let got = label(&mut boxed, fd, 64);
             kassert!(got.as_deref() == Ok(APART), "socketpair end {fd}: {got:?}");
         }
+
+        // The id is the image's own (A5): one of BitsOS's own programs is told from one MCP's `run` started.
+        let own = held(OTHER, 1000, None, policy::ProgramId::SYSTEM)?;
+        let got = proc::peer::record(&own).label.clone();
+        end(&own);
+        kassert!(got.starts_with(b"bitsos:program:2:0:init:"), "a program of BitsOS's own: {:?}", String::from_utf8_lossy(&got));
         Ok(())
     })();
     let _ = vfs::Ctx::kernel(&vfs::root_ns()).unlink(None, path.as_bytes());
@@ -151,11 +158,12 @@ ktest!("nw.sock.peer_label", Safe, peer_label);
 const ASSIST: &str = "/bin/assist";
 const OTHER: &str = "/bin/mcp-fakesvc";
 
-fn held(path: &str, uid: u32) -> Result<Arc<Process>, String> {
+fn held(path: &str, uid: u32, parent: Option<&Arc<Process>>, program: policy::ProgramId) -> Result<Arc<Process>, String> {
     let argv = [path];
-    let mut o = proc::SpawnOptions::new(&argv, &[], policy::ProgramId(1));
+    let mut o = proc::SpawnOptions::new(&argv, &[], program);
     o.uid = uid;
     o.held = true;
+    o.parent = parent;
     proc::spawn_with(path, &o).map_err(|e| format!("spawn {path}: {e}"))
 }
 
@@ -186,8 +194,9 @@ fn steal(t: &mut T, target: &Process) -> Result<i64, String> {
     Ok(t.call(PIDFD_GETFD, &[pfd as u64, 0, 0]))
 }
 
-/// A program of uid 1000 reads and writes another program of uid 1000 and takes its files, as Linux lets it;
-/// not the assistant: spawn closed its image before its first instruction. Root still may.
+/// A program of uid 1000 reads and writes another program of uid 1000 that is its child and takes its files, as
+/// Linux with Yama scope 1 lets it (RV-2: not one that is no descendant); not the assistant, even as its child:
+/// spawn closed its image before its first instruction. Root still may.
 fn closed() -> TestResult {
     for path in [ASSIST, OTHER] {
         if vfs::Ctx::kernel(&vfs::root_ns()).lookup(None, path.as_bytes(), true).is_err() {
@@ -195,9 +204,10 @@ fn closed() -> TestResult {
         }
     }
     let mut me = T::new("peer-snoop")?;
-    let assist = held(ASSIST, 1000)?;
-    let other = held(OTHER, 1000);
-    let root = held(OTHER, 0);
+    let assist = held(ASSIST, 1000, Some(&me.p), proc::MCP_PROGRAM)?;
+    let other = held(OTHER, 1000, Some(&me.p), proc::MCP_PROGRAM);
+    let apart = held(OTHER, 1000, None, proc::MCP_PROGRAM);
+    let root = held(OTHER, 0, None, proc::MCP_PROGRAM);
     let r = (|| -> TestResult {
         let other = other.as_ref().map_err(|e| e.clone())?;
         kassert!(assist.mm_flags.dumpable() == 0 && other.mm_flags.dumpable() == 1, "dumpable: assist {}, another program {}", assist.mm_flags.dumpable(), other.mm_flags.dumpable());
@@ -205,6 +215,9 @@ fn closed() -> TestResult {
         expect("process_vm_writev of another program", vm(&mut me, PROCESS_VM_WRITEV, other), 4)?;
         let fd = steal(&mut me, other)?;
         kassert!(fd >= 0, "pidfd_getfd of another program: {fd}");
+        let apart = apart.as_ref().map_err(|e| e.clone())?;
+        expect("process_vm_readv of a program that is no child (Yama)", vm(&mut me, PROCESS_VM_READV, apart), -EPERM)?;
+        expect("pidfd_getfd of a program that is no child (Yama)", steal(&mut me, apart)?, -EPERM)?;
         expect("process_vm_readv of the assistant", vm(&mut me, PROCESS_VM_READV, &assist), -EPERM)?;
         expect("process_vm_writev of the assistant", vm(&mut me, PROCESS_VM_WRITEV, &assist), -EPERM)?;
         expect("pidfd_getfd of the assistant", steal(&mut me, &assist)?, -EPERM)?;
@@ -217,7 +230,7 @@ fn closed() -> TestResult {
         Ok(())
     })();
     end(&assist);
-    for p in [&other, &root].into_iter().flatten() {
+    for p in [&other, &apart, &root].into_iter().flatten() {
         end(p);
     }
     r

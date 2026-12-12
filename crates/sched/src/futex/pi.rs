@@ -33,8 +33,9 @@
 //! `FAULT_RETRY_LIMIT` (B4).
 
 use super::table::{self, Key, PI_BITSET};
-use super::{Deadline, FEntry, FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, Space, Table};
-use super::{begin, buckets, cancel_block, enqueue, expired, me, not_loaded, retry_fault, sleep, wake_entry};
+use super::bucket::Bucket;
+use super::{Deadline, FEntry, FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS, NO_BUCKET, Space, Table, Woken};
+use super::{begin, buckets, cancel_block, enqueue, expired, me, not_loaded, retry_fault, sleep, unqueue_then, wake_entry};
 use crate::pi::{self, Live, LockId, Owner, WaitError};
 use crate::{State, Thread};
 use alloc::sync::Arc;
@@ -166,10 +167,13 @@ pub fn lock_pi(sp: &dyn Space, addr: u64, shared: bool, deadline: Option<Deadlin
         let key = kr.key;
         let lock = LockId::Futex(key);
         let bi = t.index(&key);
-        let mut q = t.lock(bi);
+        let b = t.bucket(bi);
+        let mut arrival = b.arrive();
+        let mut q = b.lock();
         if !room.fits(&mut q, 1) {
             // Before the word is looked at: nothing to undo.
             drop(q);
+            drop(arrival);
             room.grow()?;
             continue;
         }
@@ -193,7 +197,7 @@ pub fn lock_pi(sp: &dyn Space, addr: u64, shared: bool, deadline: Option<Deadlin
         // the book's lock, so an owner that starts to exit either finds us in its records or we see it exiting.
         let mut live = Live::new();
         let state = {
-            let mut b = pi::book();
+            let mut bk = pi::book();
             let state = match owner {
                 Some(o) if fresh => owner_state(o.id),
                 _ => RUNNING,
@@ -201,11 +205,12 @@ pub fn lock_pi(sp: &dyn Space, addr: u64, shared: bool, deadline: Option<Deadlin
             if state == RUNNING && !trylock {
                 begin(&me);
                 enqueue(&mut q, bi, &me, key, PI_BITSET, 0);
-                if let Err(e) = b.wait(&mut live, lock, Owner { id: me.id, tid }, pi::own_of(&me), owner, true) {
+                if let Err(e) = bk.wait(&mut live, lock, Owner { id: me.id, tid }, pi::own_of(&me), owner, true) {
+                    // Never queued after all: the arrival's drop takes it off the count again.
                     let _ = table::remove(&mut q, 0, &|w: &Arc<Thread>| Arc::ptr_eq(w, &me));
-                    me.futex.set_loc(0, u32::MAX);
+                    me.futex.set_loc(0, NO_BUCKET);
                     cancel_block(&me);
-                    drop(b);
+                    drop(bk);
                     drop(q);
                     if e == WaitError::NoMemory {
                         return Err(ENOMEM);
@@ -214,6 +219,7 @@ pub fn lock_pi(sp: &dyn Space, addr: u64, shared: bool, deadline: Option<Deadlin
                     klog::event!(Info, "futex", "pi.deadlock", thread = me.id, tid = tid; "FUTEX_LOCK_PI would close a cycle of owners (EDEADLK)");
                     return Err(EDEADLK);
                 }
+                arrival.queued();
             }
             state
         };
@@ -297,7 +303,10 @@ fn again(races: &mut u32) -> Result<(), i64> {
 fn wait_granted(t: &Table, me: &Arc<Thread>, sp: &dyn Space, deadline: Option<Deadline>) -> Result<(), i64> {
     loop {
         sleep(me, sp, deadline);
-        if me.futex.woken.load(Ordering::Acquire) {
+        // The hand-over is the slot's clear, the waker's last write (`wake_entry`); `woken` alone is stored before
+        // it, and a waiter that left on it could have its next wait's slot cleared by the late store. Linux's PI
+        // waiter takes the bucket lock again after its wake for the same reason (futex_lock_pi).
+        if me.futex.woken.load(Ordering::Acquire) && me.futex.loc(0) == NO_BUCKET {
             return Ok(());
         }
         let why = if expired(deadline) { Some(ETIMEDOUT) } else { sp.interrupted() };
@@ -319,23 +328,17 @@ fn wait_granted(t: &Table, me: &Arc<Thread>, sp: &dyn Space, deadline: Option<De
 /// Takes `me`'s PI entry off its bucket and out of the book (one step under the bucket lock); false when an
 /// unlock or an owner's exit took it (the lock is ours).
 fn unqueue(t: &Table, me: &Arc<Thread>) -> bool {
-    loop {
-        let bi = me.futex.loc(0);
-        if bi == u32::MAX {
-            return false;
-        }
-        let mut q = t.lock(bi);
-        if me.futex.loc(0) != bi {
-            continue;
-        }
-        if table::remove(&mut q, 0, &|w: &Arc<Thread>| Arc::ptr_eq(w, me)).is_none() {
-            return false;
-        }
+    let left = unqueue_then(t, me, 0, || {
         let mut live = Live::new();
         pi::book().leave(&mut live, me.id);
-        drop(q);
-        live.apply();
-        return true;
+        live
+    });
+    match left {
+        Some(live) => {
+            live.apply();
+            true
+        }
+        None => false,
     }
 }
 
@@ -390,7 +393,9 @@ pub fn unlock_pi(sp: &dyn Space, addr: u64, shared: bool) -> Result<(), i64> {
         let kr = sp.key(addr, shared, true)?;
         let key = kr.key;
         let lock = LockId::Futex(key);
-        let mut q = t.lock(t.index(&key));
+        let bucket = t.bucket(t.index(&key));
+        let mut wq = Woken::new();
+        let mut q = bucket.lock();
         let r = if let Some(top) = q.iter().find(|e| e.key == key) {
             if !top.is_pi() {
                 return Err(EINVAL);
@@ -403,9 +408,10 @@ pub fn unlock_pi(sp: &dyn Space, addr: u64, shared: bool) -> Result<(), i64> {
             let Some(new) = b.top(lock) else { return Err(EINVAL) };
             match cmpxchg(sp, addr, uval, FUTEX_WAITERS | new.tid) {
                 Ok(cur) if cur == uval => {
-                    hand(&mut q, &mut b, &mut live, lock, new, false);
+                    hand(bucket, &mut q, &mut b, &mut live, lock, new, false, &mut wq);
                     drop(b);
                     drop(q);
+                    wq.wake_all();
                     live.apply();
                     HANDOVERS.inc();
                     return Ok(());
@@ -433,16 +439,18 @@ pub fn unlock_pi(sp: &dyn Space, addr: u64, shared: bool) -> Result<(), i64> {
     }
 }
 
-/// Gives `lock` to waiter `new` (bucket lock `q` and the book held): out of the book's waiters, recorded as the
-/// owner, its entry off the bucket, woken (`fixup`: it writes the word itself).
-fn hand(q: &mut Vec<FEntry>, b: &mut pi::Locked, live: &mut Live, lock: LockId, new: Owner, fixup: bool) {
+/// Gives `lock` to waiter `new` (the lock `q` of `bucket` and the book held): out of the book's waiters, recorded as
+/// the owner, its entry off the bucket, put on `wq` to be woken after the locks (`fixup`: it writes the word
+/// itself).
+#[allow(clippy::too_many_arguments, reason = "the two held locks, the deferred work of each and the hand-over itself")]
+fn hand(bucket: &Bucket, q: &mut Vec<FEntry>, b: &mut pi::Locked, live: &mut Live, lock: LockId, new: Owner, fixup: bool, wq: &mut Woken) {
     b.leave(live, new.id);
     b.set_owner(live, lock, Some(new));
     let LockId::Futex(key) = lock else { return };
     if let Some(i) = q.iter().position(|e| e.key == key && e.is_pi() && e.who.id == new.id) {
         let e = q.remove(i);
         e.who.futex.pi_fixup.store(fixup, Ordering::Release);
-        wake_entry(e);
+        wake_entry(bucket, e, wq);
     }
 }
 
@@ -470,7 +478,9 @@ pub(crate) fn owner_exits(t: &Arc<Thread>) {
     }
     if let Ok(tb) = buckets() {
         for key in keys {
-            let mut q = tb.lock(tb.index(&key));
+            let bucket = tb.bucket(tb.index(&key));
+            let mut wq = Woken::new();
+            let mut q = bucket.lock();
             let mut live = Live::new();
             let mut b = pi::book();
             let lock = LockId::Futex(key);
@@ -478,9 +488,10 @@ pub(crate) fn owner_exits(t: &Arc<Thread>) {
                 continue;
             }
             let Some(new) = b.top(lock) else { continue };
-            hand(&mut q, &mut b, &mut live, lock, new, true);
+            hand(bucket, &mut q, &mut b, &mut live, lock, new, true, &mut wq);
             drop(b);
             drop(q);
+            wq.wake_all();
             live.apply();
             OWNER_DIED.inc();
             klog::event!(Debug, "futex", "pi.owner_exit", thread = t.id, to = new.id, tid = new.tid);

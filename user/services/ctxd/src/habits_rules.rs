@@ -132,7 +132,6 @@ pub fn best_window(hours: &[u8]) -> (u8, u32) {
 pub fn items(recs: &[Rec], now: i64) -> Vec<Item> {
     let g = groups(recs);
     let nm = names(recs);
-    let name = |k: &str| nm.get(k).cloned().unwrap_or_else(|| k.to_string());
     let marks = |id: &str, part: &str| g.get(id).map(|v| v.iter().filter(|r| r.part == part).count()).unwrap_or(0);
     let mut out = Vec::new();
     let mut starts: HashMap<&str, u32> = HashMap::new();
@@ -145,131 +144,178 @@ pub fn items(recs: &[Rec], now: i64) -> Vec<Item> {
         let (part, key) = (first.part.as_str(), first.key.as_str());
         let declined = marks(id, "undo") > 0;
         let hinted = marks(id, "hint") > 0;
-        let item = |title: String, reason: String, state: &'static str, count: u32, apply: Option<Apply>| Item {
-            id: id.clone(),
-            part: part.into(),
-            app: key.into(),
-            title,
-            reason,
-            state: if declined && state == "nachgemacht" { "abgelehnt" } else { state },
-            count,
-            apply: if declined { None } else { apply },
-            hinted,
-            apps: Vec::new(),
-        };
+        let l = Learned { id, part, key, own: &own, declined, hinted, now, names: &nm };
         if part == crate::habits_vorrang::PART {
             let own: Vec<&Rec> = own.iter().map(|r| **r).collect();
-            if let Some(l) = crate::habits_vorrang::learned(&own, v, now, &name(key)) {
+            if let Some(l) = crate::habits_vorrang::learned(&own, v, now, &l.name(key)) {
                 out.push(Item { id: id.clone(), part: part.into(), app: key.into(), title: l.title, reason: l.reason, state: l.state, count: l.count, apply: l.apply, hinted: l.hinted, apps: Vec::new() });
             }
             continue;
         }
         // Rückgängig: shown (and deletable) whatever the records say now; never imitated until deleted.
         if declined && matches!(part, "fenster" | "breite") {
-            let n = name(key);
+            let n = l.name(key);
             let what = if part == "fenster" { "Fenstergröße" } else { "Kachelbreite" };
-            out.push(item(format!("{n}: {what} wird nicht mehr nachgemacht"), "weil du beim Nachmachen „Rückgängig“ gewählt hast".into(), "abgelehnt", own.len() as u32, None));
+            out.push(l.item(format!("{n}: {what} wird nicht mehr nachgemacht"), "weil du beim Nachmachen „Rückgängig“ gewählt hast".into(), "abgelehnt", own.len() as u32, None));
             continue;
         }
-        match part {
-            "fenster" => {
-                let last: Vec<&&Rec> = own.iter().rev().take(LAST).copied().collect();
-                let s = last[0].val.clone().unwrap_or_default();
-                let row = last.len() >= IN_A_ROW && last[..IN_A_ROW].iter().all(|r| r.val.as_deref() == Some(s.as_str()));
-                let total: f64 = own.iter().map(|r| weight(r.ts, now)).sum();
-                let same: f64 = own.iter().filter(|r| r.val.as_deref() == Some(s.as_str())).map(|r| weight(r.ts, now)).sum();
-                let held = row && mass(last[..IN_A_ROW].iter().map(|r| **r), now) >= IN_A_ROW as f64 * FADED;
-                let recent: Vec<&&Rec> = last.iter().copied().filter(|r| fresh(r, now)).collect();
-                let k = recent.iter().filter(|r| r.val.as_deref() == Some(s.as_str())).count() as u32;
-                let (how, done) = match s.as_str() {
-                    "maximised" => ("maximiert", "maximiert hast"),
-                    "fullscreen" => ("im Vollbild", "im Vollbild benutzt hast"),
-                    _ => continue,
-                };
-                if held && total > 0.0 && same / total >= SHARE {
-                    let n = name(key);
-                    out.push(item(format!("{n} startet {how}"), format!("weil du {n} {k} von {} Mal {done}", recent.len()), "nachgemacht", k, Some(Apply::State(s))));
-                }
-            }
-            "breite" => {
-                let w: Vec<f64> = own.iter().rev().take(IN_A_ROW).filter_map(|r| r.num).collect();
-                if w.len() < IN_A_ROW || mass(own.iter().rev().take(IN_A_ROW).map(|r| **r), now) < IN_A_ROW as f64 * FADED {
-                    continue;
-                }
-                let mut sorted = w.clone();
-                sorted.sort_by(f64::total_cmp);
-                let med = sorted[sorted.len() / 2];
-                let agree = w.iter().all(|x| (x - med).abs() <= WIDTH_AGREE * med);
-                if agree && (med - 1.0).abs() >= WIDTH_OFF {
-                    let n = name(key);
-                    let how = if med > 1.0 { "breitere" } else { "schmalere" };
-                    let k = own.len() as u32;
-                    out.push(item(format!("{n} bekommt eine {how} Kachel"), format!("weil du die Kachel von {n} {} so breit gezogen hast", mal(k)), "nachgemacht", k, Some(Apply::Width(med))));
-                }
-            }
-            "zusammen" => {
-                let c = own.len() as u32;
-                let apps: Vec<String> = key.split('+').map(str::to_string).collect();
-                let rarer = apps.iter().map(|a| starts.get(a.as_str()).copied().unwrap_or(0)).min().unwrap_or(0);
-                let den = rarer.max(c);
-                let held = mass(own.iter().map(|r| **r), now) >= TOGETHER_MIN as f64 * FADED;
-                if held && c >= TOGETHER_MIN && c as f64 / den as f64 >= TOGETHER_SHARE && apps.len() == 2 {
-                    let (a, b) = (name(&apps[0]), name(&apps[1]));
-                    let mut it = item(format!("{a} und {b} zusammen starten"), format!("weil du {a} und {b} {c} von {den} Mal zusammen startest"), "vorgeschlagen", c, None);
-                    it.apps = apps;
-                    out.push(it);
-                }
-            }
-            "zeiten" | "sofa" => {
-                let hours: Vec<u8> = own.iter().map(|r| hour_of(r)).collect();
-                let n = hours.len() as u32;
-                let (h0, k) = best_window(&hours);
-                let min = if part == "sofa" { 3 } else { TIME_MIN };
-                if n >= min && k as f64 / n as f64 >= TIME_SHARE && mass(own.iter().map(|r| **r), now) >= min as f64 * FADED {
-                    let h1 = (h0 + HOURS) % 24;
-                    let who = if part == "sofa" { "den Sofa-Modus".to_string() } else { name(key) };
-                    let head = if part == "sofa" { "Sofa-Modus".to_string() } else { name(key) };
-                    out.push(item(format!("{head} meist zwischen {h0} und {h1} Uhr"), format!("weil du {who} {k} von {n} Mal in dieser Zeit gestartet hast"), "gelernt", n, None));
-                }
-            }
-            "ton" => {
-                let merged = merge_sound(&own);
-                if merged.len() < SOUND_MIN || mass(merged.iter().copied(), now) < SOUND_MIN as f64 * FADED {
-                    continue;
-                }
-                let last = &merged[merged.len() - SOUND_MIN..];
-                let out_same = last.iter().all(|r| r.val == last[0].val);
-                let vols: Vec<f64> = last.iter().filter_map(|r| r.num).collect();
-                let vol_same = vols.len() == last.len() && vols.iter().all(|v| (v - vols[0]).abs() <= 10.0);
-                if out_same && vol_same {
-                    let n = name(key);
-                    let what = match (&last[0].val, vols.last()) {
-                        (Some(o), Some(v)) => format!("Ton über {o} mit {v:.0} %"),
-                        (Some(o), None) => format!("Ton über {o}"),
-                        (None, Some(v)) => format!("Lautstärke {v:.0} %"),
-                        (None, None) => continue,
-                    };
-                    let k = merged.len() as u32;
-                    out.push(item(format!("{n}: {what}"), format!("weil du bei {n} {} diesen Ton eingestellt hast", mal(k)), "gelernt", k, None));
-                }
-            }
-            "auswahl" => {
-                let k = own.len() as u32;
-                if k >= PICK_MIN && mass(own.iter().map(|r| **r), now) >= PICK_MIN as f64 * FADED {
-                    let n = name(key);
-                    let via = match own.last().and_then(|r| r.val.as_deref()) {
-                        Some("library") => "in der Programmübersicht",
-                        Some("sofa") => "im Sofa-Modus",
-                        Some("passend") => "unter „Gerade passend“",
-                        _ => "in der Adresszeile",
-                    };
-                    out.push(item(format!("Oft gewählt: {n}"), format!("weil du es {} {via} gewählt hast", mal(k)), "gelernt", k, None));
-                }
-            }
-            _ => {}
-        }
+        let found = match part {
+            "fenster" => window_item(&l),
+            "breite" => width_item(&l),
+            "zusammen" => together_item(&l, &starts),
+            "zeiten" | "sofa" => time_item(&l),
+            "ton" => sound_item(&l),
+            "auswahl" => pick_item(&l),
+            _ => None,
+        };
+        out.extend(found);
     }
     out
+}
+
+/// One learned thing's records as `items` reads them, and how its item is made and its programs named.
+struct Learned<'a> {
+    id: &'a String,
+    part: &'a str,
+    key: &'a str,
+    own: &'a [&'a &'a Rec],
+    declined: bool,
+    hinted: bool,
+    now: i64,
+    names: &'a HashMap<String, String>,
+}
+
+impl Learned<'_> {
+    fn item(&self, title: String, reason: String, state: &'static str, count: u32, apply: Option<Apply>) -> Item {
+        Item {
+            id: self.id.clone(),
+            part: self.part.into(),
+            app: self.key.into(),
+            title,
+            reason,
+            state: if self.declined && state == "nachgemacht" { "abgelehnt" } else { state },
+            count,
+            apply: if self.declined { None } else { apply },
+            hinted: self.hinted,
+            apps: Vec::new(),
+        }
+    }
+
+    fn name(&self, k: &str) -> String {
+        self.names.get(k).cloned().unwrap_or_else(|| k.to_string())
+    }
+}
+
+/// `fenster`: the window state Georg keeps choosing, once it held in a row and is most of his choices.
+fn window_item(l: &Learned<'_>) -> Option<Item> {
+    let last: Vec<&&Rec> = l.own.iter().rev().take(LAST).copied().collect();
+    let s = last[0].val.clone().unwrap_or_default();
+    let row = last.len() >= IN_A_ROW && last[..IN_A_ROW].iter().all(|r| r.val.as_deref() == Some(s.as_str()));
+    let total: f64 = l.own.iter().map(|r| weight(r.ts, l.now)).sum();
+    let same: f64 = l.own.iter().filter(|r| r.val.as_deref() == Some(s.as_str())).map(|r| weight(r.ts, l.now)).sum();
+    let held = row && mass(last[..IN_A_ROW].iter().map(|r| **r), l.now) >= IN_A_ROW as f64 * FADED;
+    let recent: Vec<&&Rec> = last.iter().copied().filter(|r| fresh(r, l.now)).collect();
+    let k = recent.iter().filter(|r| r.val.as_deref() == Some(s.as_str())).count() as u32;
+    let (how, done) = match s.as_str() {
+        "maximised" => ("maximiert", "maximiert hast"),
+        "fullscreen" => ("im Vollbild", "im Vollbild benutzt hast"),
+        _ => return None,
+    };
+    if held && total > 0.0 && same / total >= SHARE {
+        let n = l.name(l.key);
+        return Some(l.item(format!("{n} startet {how}"), format!("weil du {n} {k} von {} Mal {done}", recent.len()), "nachgemacht", k, Some(Apply::State(s))));
+    }
+    None
+}
+
+/// `breite`: the tile width Georg keeps pulling to, once the last ones agree.
+fn width_item(l: &Learned<'_>) -> Option<Item> {
+    let w: Vec<f64> = l.own.iter().rev().take(IN_A_ROW).filter_map(|r| r.num).collect();
+    if w.len() < IN_A_ROW || mass(l.own.iter().rev().take(IN_A_ROW).map(|r| **r), l.now) < IN_A_ROW as f64 * FADED {
+        return None;
+    }
+    let mut sorted = w.clone();
+    sorted.sort_by(f64::total_cmp);
+    let med = sorted[sorted.len() / 2];
+    let agree = w.iter().all(|x| (x - med).abs() <= WIDTH_AGREE * med);
+    if agree && (med - 1.0).abs() >= WIDTH_OFF {
+        let n = l.name(l.key);
+        let how = if med > 1.0 { "breitere" } else { "schmalere" };
+        let k = l.own.len() as u32;
+        return Some(l.item(format!("{n} bekommt eine {how} Kachel"), format!("weil du die Kachel von {n} {} so breit gezogen hast", mal(k)), "nachgemacht", k, Some(Apply::Width(med))));
+    }
+    None
+}
+
+/// `zusammen`: two programs Georg starts together most of the times he starts the rarer one.
+fn together_item(l: &Learned<'_>, starts: &HashMap<&str, u32>) -> Option<Item> {
+    let c = l.own.len() as u32;
+    let apps: Vec<String> = l.key.split('+').map(str::to_string).collect();
+    let rarer = apps.iter().map(|a| starts.get(a.as_str()).copied().unwrap_or(0)).min().unwrap_or(0);
+    let den = rarer.max(c);
+    let held = mass(l.own.iter().map(|r| **r), l.now) >= TOGETHER_MIN as f64 * FADED;
+    if held && c >= TOGETHER_MIN && c as f64 / den as f64 >= TOGETHER_SHARE && apps.len() == 2 {
+        let (a, b) = (l.name(&apps[0]), l.name(&apps[1]));
+        let mut it = l.item(format!("{a} und {b} zusammen starten"), format!("weil du {a} und {b} {c} von {den} Mal zusammen startest"), "vorgeschlagen", c, None);
+        it.apps = apps;
+        return Some(it);
+    }
+    None
+}
+
+/// `zeiten` and `sofa`: the hours a program (or the sofa mode) is mostly started in.
+fn time_item(l: &Learned<'_>) -> Option<Item> {
+    let hours: Vec<u8> = l.own.iter().map(|r| hour_of(r)).collect();
+    let n = hours.len() as u32;
+    let (h0, k) = best_window(&hours);
+    let min = if l.part == "sofa" { 3 } else { TIME_MIN };
+    if n >= min && k as f64 / n as f64 >= TIME_SHARE && mass(l.own.iter().map(|r| **r), l.now) >= min as f64 * FADED {
+        let h1 = (h0 + HOURS) % 24;
+        let who = if l.part == "sofa" { "den Sofa-Modus".to_string() } else { l.name(l.key) };
+        let head = if l.part == "sofa" { "Sofa-Modus".to_string() } else { l.name(l.key) };
+        return Some(l.item(format!("{head} meist zwischen {h0} und {h1} Uhr"), format!("weil du {who} {k} von {n} Mal in dieser Zeit gestartet hast"), "gelernt", n, None));
+    }
+    None
+}
+
+/// `ton`: the output and volume Georg keeps setting for a program.
+fn sound_item(l: &Learned<'_>) -> Option<Item> {
+    let merged = merge_sound(l.own);
+    if merged.len() < SOUND_MIN || mass(merged.iter().copied(), l.now) < SOUND_MIN as f64 * FADED {
+        return None;
+    }
+    let last = &merged[merged.len() - SOUND_MIN..];
+    let out_same = last.iter().all(|r| r.val == last[0].val);
+    let vols: Vec<f64> = last.iter().filter_map(|r| r.num).collect();
+    let vol_same = vols.len() == last.len() && vols.iter().all(|v| (v - vols[0]).abs() <= 10.0);
+    if out_same && vol_same {
+        let n = l.name(l.key);
+        let what = match (&last[0].val, vols.last()) {
+            (Some(o), Some(v)) => format!("Ton über {o} mit {v:.0} %"),
+            (Some(o), None) => format!("Ton über {o}"),
+            (None, Some(v)) => format!("Lautstärke {v:.0} %"),
+            (None, None) => return None,
+        };
+        let k = merged.len() as u32;
+        return Some(l.item(format!("{n}: {what}"), format!("weil du bei {n} {} diesen Ton eingestellt hast", mal(k)), "gelernt", k, None));
+    }
+    None
+}
+
+/// `auswahl`: a program Georg often picks, and where.
+fn pick_item(l: &Learned<'_>) -> Option<Item> {
+    let k = l.own.len() as u32;
+    if k >= PICK_MIN && mass(l.own.iter().map(|r| **r), l.now) >= PICK_MIN as f64 * FADED {
+        let n = l.name(l.key);
+        let via = match l.own.last().and_then(|r| r.val.as_deref()) {
+            Some("library") => "in der Programmübersicht",
+            Some("sofa") => "im Sofa-Modus",
+            Some("passend") => "unter „Gerade passend“",
+            _ => "in der Adresszeile",
+        };
+        return Some(l.item(format!("Oft gewählt: {n}"), format!("weil du es {} {via} gewählt hast", mal(k)), "gelernt", k, None));
+    }
+    None
 }
 
 /// Sound records of one program with the changes of one slider drag merged (the last one counts).

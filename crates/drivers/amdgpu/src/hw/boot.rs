@@ -209,8 +209,36 @@ impl Default for BootSlot {
     }
 }
 
-/// The kernel's call before init starts: every device the 780M's driver drives gets its thread; a machine without one
-/// costs nothing and tells the desktop's start that there is no GPU. `get` is CONFIG, for the test-only stand-in.
+/// What a GPU's start at boot tells the desktop's start (`console::bootscreen`; the card's tests record it).
+pub trait Screen: Sync {
+    /// The desktop waits until `until_ns` at the latest.
+    fn hold(&self, until_ns: u64);
+    /// The GPU is up: the desktop starts.
+    fn up(&self);
+    /// No desktop: the text console with this one line.
+    fn no_gpu(&self, line: String);
+}
+
+/// The console's boot screen and desktop start.
+pub struct Console;
+
+impl Screen for Console {
+    fn hold(&self, until_ns: u64) {
+        console::bootscreen::hold_desktop(until_ns);
+    }
+    fn up(&self) {
+        console::bootscreen::desktop_gpu_up();
+    }
+    fn no_gpu(&self, line: String) {
+        console::bootscreen::desktop_no_gpu(line);
+    }
+}
+
+pub static CONSOLE: Console = Console;
+
+/// The kernel's call before init starts: every device the 780M's driver drives gets its thread, and so does the RX
+/// 9070 XT whose firmware picture is the console (wave 47, `rdna4::livecardboot`); a machine without either costs
+/// nothing and tells the desktop's start that there is no GPU. `get` is CONFIG, for the test-only stand-in.
 pub fn start(get: &dyn Fn(&str) -> Option<String>) {
     let reg = crate::devs::registry();
     // The scenario's stand-in (a machine with a chip has none to spare, and no test may play it there).
@@ -235,11 +263,27 @@ pub fn start(get: &dyn Fn(&str) -> Option<String>) {
     }
     if !any {
         *reg.machine.state.lock() = State::NoChip;
-        match reg.all().iter().filter(|d| d.family == crate::devs::Family::Rdna4).count() {
-            0 => klog::event!(Info, "gx", "boot.no_chip"; "this machine has no AMD GPU function: no desktop, the text console stays"),
-            cards => klog::event!(Info, "gx", "boot.read_only", cards = cards; "the cards here are attached read-only (GP-GPU1), nothing is brought up: the text console stays"),
+        // Linux's console owner (`video_is_primary_device`): the card whose BAR0 holds the firmware's picture comes
+        // up; a second card stays read-only, as every card did before wave 47.
+        let card = reg.display().filter(|d| d.family == crate::devs::Family::Rdna4);
+        let others = reg.all().iter().filter(|d| d.family == crate::devs::Family::Rdna4 && !d.display).count();
+        if others > 0 {
+            klog::event!(Info, "gx", "boot.read_only", cards = others; "the cards here that show no picture are attached read-only (GP-GPU1), nothing is brought up");
         }
-        console::bootscreen::desktop_no_gpu(String::from(NO_CHIP_LINE));
+        match card {
+            // Its start holds the desktop and tells it, also when its thread does not start.
+            Some(d) => {
+                if let Err(e) = crate::rdna4::livecardboot::start(d, &CONSOLE) {
+                    klog::event!(Error, "gx", "rdna4.boot.not_started", card = d.index, why = e.as_str());
+                }
+            }
+            None => {
+                if others == 0 {
+                    klog::event!(Info, "gx", "boot.no_chip"; "this machine has no AMD GPU function: no desktop, the text console stays");
+                }
+                CONSOLE.no_gpu(String::from(NO_CHIP_LINE));
+            }
+        }
     }
 }
 
@@ -247,7 +291,7 @@ pub fn start(get: &dyn Fn(&str) -> Option<String>) {
 pub(crate) fn spawn<C: Chip + Send + 'static>(slot: &'static BootSlot, chip: C, bound_ns: u64) {
     let deadline = chip.now_ns().saturating_add(bound_ns);
     *slot.state.lock() = State::Running;
-    console::bootscreen::hold_desktop(deadline);
+    CONSOLE.hold(deadline);
     // GS-1: `at_ms` is the monotonic clock (CLOCK_MONOTONIC in user space): the desk's start table lines up on it.
     klog::event!(Info, "gx", "boot.start", bound_s = bound_ns / 1_000_000_000, at_ms = time::now_ns() / 1_000_000);
     let started = sched::spawn("gpu-boot", sched::Class::Normal, move || {
@@ -284,8 +328,8 @@ fn finish(slot: &BootSlot, r: Report) {
     };
     *slot.state.lock() = State::Done(r);
     match line {
-        None => console::bootscreen::desktop_gpu_up(),
-        Some(l) => console::bootscreen::desktop_no_gpu(l),
+        None => CONSOLE.up(),
+        Some(l) => CONSOLE.no_gpu(l),
     }
 }
 
@@ -314,17 +358,21 @@ impl BootSlot {
     }
 }
 
-/// The answer for a tool call without a device of its own: the 780M's bring-up, else the machine's slot (no device,
-/// or the scenario's stand-in).
+/// The answer for a tool call without a device of its own: the 780M's bring-up, else the start of the RX 9070 XT
+/// whose firmware picture is the console (`cardboot::answer`), else the machine's slot (no device, or the scenario's
+/// stand-in); a card that shows no picture is named read-only.
 pub fn answer() -> String {
     let reg = crate::devs::registry();
     match reg.first(crate::devs::Family::Phoenix) {
         Some(d) => d.boot.answer(),
         None => {
-            let mut s = reg.machine.answer();
-            let cards = reg.all().iter().filter(|d| d.family == crate::devs::Family::Rdna4).count();
+            let mut s = match reg.display().filter(|d| d.family == crate::devs::Family::Rdna4) {
+                Some(d) => format!("RX 9070 XT {} ({}), the card that shows the picture:\n{}", d.card_name(), d.key, crate::rdna4::cardboot::answer(d.key)),
+                None => reg.machine.answer(),
+            };
+            let cards = reg.all().iter().filter(|d| d.family == crate::devs::Family::Rdna4 && !d.display).count();
             if cards > 0 {
-                s += &format!("boot: {cards} RX 9070 XT attached read-only (GP-GPU1): they have no bring-up yet; gpu {{\"device\":\"list\"}} names them\n");
+                s += &format!("boot: {cards} RX 9070 XT that show no picture, attached read-only (GP-GPU1): they have no bring-up; gpu {{\"device\":\"list\"}} names them\n");
             }
             s
         }

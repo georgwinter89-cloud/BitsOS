@@ -3,7 +3,8 @@
 //! accepted, the client decides), `initialize`, `notifications/*` (202), `ping`, `tools/list`, `tools/call`.
 //!
 //! Generic over the tool set (`ToolSet`) and what the host does around a call (`Host`: events, the policy
-//! hook), so the kernel's server and the user-space service `bitsmcp` build the same answers from one code.
+//! hook), so the user-space service `bitsmcp` and the kernel's local door (`/run/bitsos/tools.sock`) build the same
+//! answers from one code.
 
 use crate::{Json, Safety, ToolError, ToolOutput, ToolResult, b64, json, schema};
 use alloc::format;

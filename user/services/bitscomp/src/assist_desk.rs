@@ -50,6 +50,7 @@ impl App {
     }
 }
 
+/// The same JSON for serde: `j` was parsed from a line, so its text (no NaN, no infinity) parses again.
 fn to_value(j: &Json) -> Value {
     serde_json::from_str(&j.to_string()).unwrap_or(Value::Null)
 }

@@ -25,8 +25,22 @@ use crate::state::App;
 /// The duplicate of a client's socket, shared by its watcher source and its `ClientState`.
 pub type Watch = Arc<OwnedFd>;
 
+/// None when no fd is left for it (EMFILE): the client then works, but only the display's own epoll wakes for it.
 pub fn duplicate(stream: &UnixStream) -> Option<Watch> {
-    stream.try_clone().ok().map(|s| Arc::new(OwnedFd::from(s)))
+    match stream.try_clone() {
+        Ok(s) => Some(Arc::new(OwnedFd::from(s))),
+        Err(e) => {
+            crate::report::error("client.watch_unduplicated", e);
+            None
+        }
+    }
+}
+
+/// Sends what every client has queued. wayland-backend 0.3.17's server flushes each client on its own and keeps a
+/// client's error to that client (rs/server_impl/handle.rs `flush`: `None` flushes all and answers Ok), so there is
+/// no error for all of them together.
+pub fn flush_all(dh: &mut smithay::reexports::wayland_server::DisplayHandle) {
+    dh.flush_clients().expect("flushing every client answers Ok (wayland-backend 0.3.17 rs server)");
 }
 
 /// Called when the display drops the client, for whatever reason.
@@ -76,6 +90,32 @@ pub fn peer_label(stream: &UnixStream) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// A peer of the session (`own` uid, SO_PEERCRED `cred`) with the kernel's record of its program (SO_PEERSEC
+/// `label`, usys::label): its pid and the record, or why not. A kernel that keeps no record (a Linux host) leaves
+/// no program to tell apart, and a record this reader cannot read is none; the caller judges the record itself.
+pub fn recorded_peer(cred: Option<(i32, u32)>, own: u32, label: Option<&[u8]>) -> Result<(u32, usys::label::Fields<'_>), String> {
+    let (pid, uid) = cred.ok_or("the socket names no peer (SO_PEERCRED)")?;
+    if uid != own {
+        return Err(format!("pid {pid} runs as uid {uid}, not as this session's uid {own}"));
+    }
+    match label.and_then(usys::label::fields) {
+        Some(Some(f)) => Ok((pid as u32, f)),
+        Some(None) => Err(format!("pid {pid}: the kernel's record is of a kind this desktop cannot read")),
+        None => Err(format!("pid {pid}: this kernel keeps no record of the program, so none can be told apart")),
+    }
+}
+
+/// A peer of the session that the kernel's record names as the program `want` (that very file, `at` says where
+/// a path is on disk): its pid, or why not. portald's dialog line and fritzd's link judge their peer by it.
+pub fn program_peer(cred: Option<(i32, u32)>, own: u32, label: Option<&[u8]>, at: impl FnOnce(&str) -> Option<(u64, u64)>, want: &str) -> Result<u32, String> {
+    let (pid, f) = recorded_peer(cred, own, label)?;
+    match f.runs().and_then(|r| r.told(at)) {
+        Some(p) if p == want => Ok(pid),
+        Some(p) => Err(format!("pid {pid} is {p}, not {want}")),
+        None => Err(format!("pid {pid}: the kernel's record names no program of this system")),
+    }
+}
+
 /// Whether the peer has closed its end (a peek reads end of file). False while it is alive, even if it does not
 /// read: then bitscomp itself dropped it (its output queue overflowed, or a malformed request).
 pub fn peer_closed(w: &Watch) -> bool {
@@ -89,7 +129,7 @@ pub fn peer_closed(w: &Watch) -> bool {
 pub fn watch(handle: &LoopHandle<'static, App>, w: Watch, id: ClientId) {
     let raw = w.as_raw_fd();
     let peek = w.clone();
-    let _ = handle.insert_source(Generic::new(w, Interest::READ, Mode::Level), move |_, _, app| {
+    let source = handle.insert_source(Generic::new(w, Interest::READ, Mode::Level), move |_, _, app| {
         app.woke.clients += 1;
         if app.dh.backend_handle().get_client_data(id.clone()).is_err() {
             return Ok(PostAction::Remove);
@@ -108,6 +148,10 @@ pub fn watch(handle: &LoopHandle<'static, App>, w: Watch, id: ClientId) {
         }
         Ok(if n > 0 || again { PostAction::Continue } else { PostAction::Remove })
     });
+    // Unwatched, the client still works; only the display's own epoll wakes for it then.
+    if let Err(e) = source {
+        crate::report::error("client.watch_unregistered", e);
+    }
 }
 
 /// Whether the socket takes more data now (poll POLLOUT). A unix stream socket stops being writable once the data
@@ -170,6 +214,8 @@ fn read_twice_missed<D: 'static>(
             continue;
         }
         reads += 1;
+        // Its error is the client's end (or WouldBlock: no whole message yet), as in the display's own dispatch:
+        // the display drops the client and `ClientState::disconnected` says why.
         let _ = display.backend().dispatch_single_client(data, id);
     }
     reads

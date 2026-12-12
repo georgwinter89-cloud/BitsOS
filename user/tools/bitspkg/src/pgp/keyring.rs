@@ -190,7 +190,7 @@ fn fpr_lines(p: &Path, text: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 pub fn read_dir(dir: &Path) -> Result<Vec<Source>, String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|e| e.map_err(|x| crate::fsx::io_event("pgp.keyring.unreadable", dir, &x)).ok()?.file_name().into_string().ok())
         .filter_map(|n| n.strip_suffix(".gpg").map(str::to_string))
         .collect();
     names.sort();

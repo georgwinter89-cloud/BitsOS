@@ -3,8 +3,9 @@
 //! linux-7.3.1 `xhci_pci_quirks` has no entry for these IDs; its AMD-wide ones need xHCI 0.96 or old chipsets).
 
 pub const VENDOR_AMD: u16 = 0x1022;
-/// The Mini-PC's xHCI controllers (`usb.md` §2).
-pub const MINIPC_IDS: [(u16, u16); 4] = [(VENDOR_AMD, 0x15B9), (VENDOR_AMD, 0x15BA), (VENDOR_AMD, 0x15C0), (VENDOR_AMD, 0x15C1)];
+/// The Mini-PC's xHCI controllers (`usb.md` §2), what the tests check the quirks against.
+#[cfg(test)]
+pub(crate) const MINIPC_IDS: [(u16, u16); 4] = [(VENDOR_AMD, 0x15B9), (VENDOR_AMD, 0x15BA), (VENDOR_AMD, 0x15C0), (VENDOR_AMD, 0x15C1)];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Quirks {
@@ -27,7 +28,8 @@ pub fn for_id(vendor: u16, _device: u16) -> Quirks {
 }
 
 /// The Gaming-PC's two controllers (plan/spec/gaming-pc.md §5): the CPU's and the chipset's (keyboard, mouse, stick).
-pub const GAMING_PC_IDS: [(u16, u16); 2] = [(VENDOR_INTEL, 0x7EC0), (VENDOR_INTEL, 0x7F6E)];
+#[cfg(test)]
+pub(crate) const GAMING_PC_IDS: [(u16, u16); 2] = [(VENDOR_INTEL, 0x7EC0), (VENDOR_INTEL, 0x7F6E)];
 
 /// How long the bring-up waits for the controller. `cnr_ns`: `None` = what is left of `hcrst_ns`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

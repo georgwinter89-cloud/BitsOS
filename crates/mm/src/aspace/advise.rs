@@ -208,6 +208,7 @@ impl AsCore {
             FaultReason::Bus => Errno::Fault,
             _ => Errno::NoMem,
         };
+        g.space.tree.mark_anon(s);
         let mut va = s;
         while va < e {
             // `madvise_populate`: a guard's SIGSEGV is EFAULT.

@@ -3,7 +3,8 @@
 use crate::usages::Usages;
 use alloc::vec::Vec;
 
-/// Main item data bits (HID 1.11 §6.2.2.5), the same values as Linux `HID_MAIN_ITEM_*`.
+/// Main item data bits (HID 1.11 §6.2.2.5), the same values as Linux `HID_MAIN_ITEM_*`: the whole list, not every
+/// bit has a reader.
 pub mod flags {
     pub const CONSTANT: u32 = 0x001;
     pub const VARIABLE: u32 = 0x002;

@@ -5,6 +5,7 @@
 //!
 //! All `Safe` and rerunnable: every test makes its own processes and kills them at the end.
 
+use crate::ktest_kit::{diff_known, have};
 use crate::sched_sys::{self, nr as snr};
 use alloc::format;
 use alloc::string::String;
@@ -55,12 +56,7 @@ impl T {
         Ok(T { p, th, ctx: UserContext::new(0x40_0078, hal::USER_TOP - 4096), mem, _pin })
     }
     fn call(&mut self, n: usize, args: &[u64]) -> i64 {
-        let mut a = [0u64; 6];
-        a[..args.len()].copy_from_slice(args);
-        let r = &mut self.ctx.regs;
-        (r.rax, r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9) = (n as u64, a[0], a[1], a[2], a[3], a[4], a[5]);
-        crate::dispatch(&self.p, &self.th, &mut self.ctx);
-        self.ctx.regs.rax as i64
+        crate::ktest_kit::play(&self.p, &self.th, &mut self.ctx, n, args)
     }
     fn a(&self, at: u64) -> u64 {
         self.mem + at
@@ -314,7 +310,9 @@ fn scheduler_calls() -> TestResult {
         expect("setparam 70 in front", root.call(set, &[0, rp]), 0)?;
         expect("SCHED_RR 70 in front", root.call(nr::SCHED_SETSCHEDULER, &[0, 2, rp]), 0)?;
         expect("getscheduler RR", root.call(snr::SCHED_GETSCHEDULER, &[0]), 2)?;
-        expect("a user changes root's RR thread", t.call(nr::SCHED_SETSCHEDULER, &[root.pid(), 1, rp]), -EPERM)?;
+        // The caller's own copy of the parameter: `rp` is an address in root's space, which ASLR places elsewhere.
+        t.put(24, &70i32.to_le_bytes());
+        expect("a user changes root's RR thread", t.call(nr::SCHED_SETSCHEDULER, &[root.pid(), 1, t.a(24)]), -EPERM)?;
         Ok(())
     })();
     let _ = sched::interactive::set_focus(prev).or_else(|_| sched::interactive::set_focus(0));
@@ -390,10 +388,6 @@ fn times_rusage() -> TestResult {
 // ---------------------------------------------------------------------------------------------------------
 // Real programs
 
-fn have(path: &str) -> bool {
-    vfs::root_ns().lookup(path).is_ok()
-}
-
 fn run(path: &str, argv: &[&str]) -> Result<(Arc<Process>, Arc<proc::stdio::Capture>), String> {
     let out = proc::stdio::Capture::new(1 << 20);
     let env = ["HOME=/", "PATH=/bin", "ABI_TEST=1"];
@@ -423,18 +417,7 @@ fn finish(p: &Arc<Process>, out: &proc::stdio::Capture, ns: u64) -> Result<i32, 
 /// Lines of `got` that differ from CachyOS's `want` (lines starting with a known prefix are skipped).
 fn diff(got: &str, want: &str, known: &str) -> Vec<String> {
     let known: Vec<&str> = known.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).filter_map(|l| l.split(": ").next()).collect();
-    let g: Vec<&str> = got.lines().collect();
-    let mut d = Vec::new();
-    for (i, w) in want.lines().enumerate() {
-        let gl = g.get(i).copied().unwrap_or("<missing>");
-        if gl != w && !known.iter().any(|k| w.starts_with(k)) {
-            d.push(format!("line {}: linux '{w}' got '{gl}'", i + 1));
-        }
-    }
-    if g.len() > want.lines().count() {
-        d.push(format!("{} extra lines", g.len() - want.lines().count()));
-    }
-    d
+    diff_known(got, want, &|_, w| known.iter().any(|k| w.starts_with(k)))
 }
 
 ktest!("sc.sched.abi", Safe, abi);

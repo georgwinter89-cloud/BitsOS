@@ -53,7 +53,7 @@ impl App {
     pub(crate) fn ki_key_open(&mut self) -> bool {
         let Some(t) = self.ki.typing.as_ref() else { return false };
         let (pid, idle) = (t.pid, crate::pacer::now().saturating_sub(t.last) >= IDLE);
-        if !idle && self.ki_keys_at() == Some(pid) && self.ki_secret_edit(pid) {
+        if !idle && self.ki_keys_at() == Some(pid) && self.page_secret_edit(pid) {
             return true;
         }
         self.ki.typing = None;
@@ -107,7 +107,7 @@ impl App {
     pub(crate) fn ki_own_click(&mut self) {
         self.ki.swallow = false;
         if let Some(pid) = self.ki.typing.as_ref().map(|t| t.pid)
-            && !(self.ki_keys_at() == Some(pid) && self.ki_secret_edit(pid))
+            && !(self.ki_keys_at() == Some(pid) && self.page_secret_edit(pid))
         {
             self.ki_key_own_end();
         }

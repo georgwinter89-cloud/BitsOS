@@ -1,7 +1,8 @@
 //! `bits einstellungen liste|lesen|setzen`: settingsd's `list`, `get` and `set` with settingsd's own rules (types,
 //! locked and confirm keys, secrets shown as `***`). From the assistant's tree a change is judged as the
 //! assistant's own settings tool: refused at "Nur antworten", asked on the desktop at "Fragt vorher", and never
-//! with `confirmed` (a key that asks first stays Georg's).
+//! with `confirmed` (a key that asks first stays Georg's). The AI's settings (`ai.*`) it never changes, from
+//! anywhere: only Georg on the page „KI“ (RV-4; settingsd refuses this program too), so nobody is asked first.
 
 use std::time::Duration;
 
@@ -71,6 +72,9 @@ fn setzen(a: &[String]) -> R {
         return Err(Fail::usage("einstellungen setzen <schlüssel> <wert> [--bestaetigt]"));
     };
     let value = rest[1..].iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" ");
+    if settingsd::rules::desk_only(key) {
+        return Err(Fail::refused(format!("{key}: {}", settingsd::rules::ONLY_YOU)));
+    }
     let tree = bitstree::of_self().inside();
     if tree {
         if confirm {
